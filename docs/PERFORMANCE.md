@@ -189,6 +189,7 @@ A scenario is a JSON list of steps:
 { "dirty":    { "count": 40 } }
 { "wait_for": { "condition": "operation_idle", "timeout_ms": 30000 } }
 { "snapshot": { "snapshot": "after-scroll" } }
+{ "screenshot": { "screenshot": "after-scroll" } }
 { "end_mark": { "mark": "graph-scroll" } }
 ```
 
@@ -227,6 +228,13 @@ fixed window size but are **not** independent of layout: move a panel and a
 recorded click lands somewhere else. Keystrokes and actions carry the weight of
 a scenario for that reason; mouse steps exist mainly for scroll and hover,
 which have no keyboard equivalent exercising the same path.
+
+`screenshot` has nothing to do with measuring. It asks whatever is watching the
+run to save the window as `<name>.png`, and waits until that has happened, so an
+image is tied to a step rather than to a guess at how long the app took to get
+there. `scripts/screenshot.ps1` is the watcher on Windows; with no watcher —
+`RGITUI_PERF_SHOTS` unset — the step is skipped. The `screens` scenario is a
+tour built from these, for comparing the UI before and after a change.
 
 ## The corpus
 
