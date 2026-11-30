@@ -378,12 +378,17 @@ impl DiffViewer {
             return;
         }
         self.image_zoom = zoom;
+        self.reset_image_scroll();
+        self.image_pan = None;
+        cx.notify();
+    }
+
+    /// Put both panes back at the top-left corner.
+    fn reset_image_scroll(&mut self) {
         for handle in &self.image_scroll {
             handle.set_offset(point(px(0.), px(0.)));
         }
         self.image_scroll_seen = Default::default();
-        self.image_pan = None;
-        cx.notify();
     }
 
     /// Decode the loaded content's images, unless that is already done.
@@ -434,6 +439,9 @@ impl DiffViewer {
         self.image_generation = self.image_generation.wrapping_add(1);
         self.images_built_from = None;
         self.image_pan = None;
+        // The next picture starts at its own corner, not where this one was
+        // left.
+        self.reset_image_scroll();
         let images = std::mem::take(&mut self.images);
         release_textures(images, cx);
     }
@@ -756,20 +764,33 @@ impl DiffViewer {
     /// as its own picture reaches.
     ///
     /// The two pictures may differ in size, so the panes do not always end on
-    /// the same offset. Each is remembered separately: a follower stopped
-    /// short by its own range must not read as a scroll of its own, or it
-    /// would drag the pane the user is scrolling back to where it can reach.
+    /// the same offset, and each is remembered separately. A pane counts as
+    /// scrolled only when what it shows has moved: a handle can hold an offset
+    /// past its range until the next layout pulls it back (a wheel notch or a
+    /// drag at the end of the picture), and a resize can shrink the range
+    /// under an offset that was inside it. Neither is the user scrolling that
+    /// pane, and reading it as one would drag the other pane along.
     fn sync_image_scroll(&mut self) {
         let [old, new] = &self.image_scroll;
-        let (leader, follower) = if old.offset() != self.image_scroll_seen[0] {
-            (old, new)
-        } else if new.offset() != self.image_scroll_seen[1] {
-            (new, old)
-        } else {
-            return;
-        };
-        follower.set_offset(offset_within(leader.offset(), follower.max_offset()));
-        self.image_scroll_seen = [old.offset(), new.offset()];
+        let shown = [
+            offset_within(old.offset(), old.max_offset()),
+            offset_within(new.offset(), new.max_offset()),
+        ];
+        let seen = [
+            offset_within(self.image_scroll_seen[0], old.max_offset()),
+            offset_within(self.image_scroll_seen[1], new.max_offset()),
+        ];
+        if shown[0] != seen[0] {
+            old.set_offset(shown[0]);
+            new.set_offset(offset_within(shown[0], new.max_offset()));
+        } else if shown[1] != seen[1] {
+            new.set_offset(shown[1]);
+            old.set_offset(offset_within(shown[1], old.max_offset()));
+        }
+        self.image_scroll_seen = [
+            offset_within(old.offset(), old.max_offset()),
+            offset_within(new.offset(), new.max_offset()),
+        ];
     }
 }
 

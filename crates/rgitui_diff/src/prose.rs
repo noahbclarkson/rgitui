@@ -21,7 +21,7 @@ use gpui::{
     div, list, px, rems, AnyElement, App, ClickEvent, Context, ElementId, ImageSource,
     ListSizingBehavior, RenderImage, SharedString,
 };
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, RefDefs, Tag};
 use rgitui_git::{FileVersion, FileVersions};
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, StyledExt};
@@ -170,18 +170,10 @@ pub(crate) fn split_blocks(text: &str) -> BlockDocument {
 
     // Reference definitions produce no block, but a block that links through
     // one needs it to render alone.
-    let mut definition_spans: Vec<Range<usize>> = parser
-        .reference_definitions()
-        .iter()
-        .map(|(_, definition)| definition.span.clone())
-        .collect();
-    definition_spans.sort_by_key(|span| span.start);
-    let definitions: String = definition_spans
-        .iter()
-        .filter_map(|span| text.get(span.clone()))
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let definitions = parser.reference_definitions();
+    let has_definitions = definitions.iter().next().is_some();
+    // Blocks come in document order, so their lines are counted in one pass.
+    let (mut counted_to, mut line) = (0usize, 1usize);
 
     let blocks = ranges
         .into_iter()
@@ -189,18 +181,28 @@ pub(crate) fn split_blocks(text: &str) -> BlockDocument {
             // From the start of its line: a list item's continuation lines
             // are indented relative to the marker's column.
             let start = text[..range.start].rfind('\n').map_or(0, |ix| ix + 1);
+            match text.get(counted_to..start) {
+                Some(between) => line += between.matches('\n').count(),
+                None => line = text[..start].matches('\n').count() + 1,
+            }
+            counted_to = start;
             let source = text.get(start..range.end)?.trim_end();
             if source.trim().is_empty() {
                 return None;
             }
-            let source: SharedString = source.to_string().into();
-            let render_source = if !definitions.is_empty() && source.contains('[') {
-                format!("{source}\n\n{definitions}").into()
+            let used = if has_definitions {
+                definitions_used(source, definitions, text)
             } else {
+                String::new()
+            };
+            let source: SharedString = source.to_string().into();
+            let render_source = if used.is_empty() {
                 source.clone()
+            } else {
+                format!("{source}\n\n{used}").into()
             };
             Some(Block {
-                line: text[..start].matches('\n').count() + 1,
+                line,
                 source,
                 render_source,
                 kind,
@@ -208,6 +210,40 @@ pub(crate) fn split_blocks(text: &str) -> BlockDocument {
         })
         .collect();
     BlockDocument { blocks, images }
+}
+
+/// The definitions of the references `block` links through, as written in
+/// `text` and in its order.
+///
+/// Only those: a changelog can hold hundreds of definitions and thousands of
+/// items that each use one, and a copy of every definition in every item is
+/// most of the document again per item.
+fn definitions_used(block: &str, definitions: &RefDefs<'_>, text: &str) -> String {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for (open, _) in block.match_indices('[') {
+        let rest = &block[open + 1..];
+        // A label holds no bracket of its own, so it ends at the first one.
+        let Some(end) = rest.find(['[', ']']) else {
+            break;
+        };
+        if !rest[end..].starts_with(']') {
+            continue;
+        }
+        // Labels match whatever the spacing and line breaks inside them.
+        let label = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(definition) = definitions.get(&label) {
+            if !spans.contains(&definition.span) {
+                spans.push(definition.span.clone());
+            }
+        }
+    }
+    spans.sort_by_key(|span| span.start);
+    spans
+        .iter()
+        .filter_map(|span| text.get(span.clone()))
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// How a row of the prose diff differs between the two versions.
@@ -672,7 +708,10 @@ impl DiffViewer {
         else {
             return;
         };
-        let destinations: Vec<String> = self
+        // Only images in the repository are asked for, and only they count
+        // against the limit: badges and other remote pictures listed first
+        // must not use it up.
+        let requests: Vec<(String, String)> = self
             .prose
             .images
             .iter()
@@ -683,16 +722,15 @@ impl DiffViewer {
                         .values()
                         .any(|pending| pending == *destination)
             })
+            .filter_map(|destination| {
+                let path = resolve_repository_path(&document_path, destination)?;
+                FileKind::of(&path)
+                    .is_image()
+                    .then(|| (destination.clone(), path))
+            })
             .take(MAX_EMBEDDED_IMAGES.saturating_sub(self.prose_images.len()))
-            .cloned()
             .collect();
-        for destination in destinations {
-            let Some(path) = resolve_repository_path(&document_path, &destination) else {
-                continue;
-            };
-            if !FileKind::of(&path).is_image() {
-                continue;
-            }
+        for (destination, path) in requests {
             let id = self.next_request_id();
             self.embedded_requests.insert(id, destination);
             cx.emit(DiffViewerEvent::ContentRequested(ContentRequest {
@@ -1186,6 +1224,37 @@ mod tests {
             "See [the guide][guide] first."
         );
         assert_eq!(document.blocks[1].render_source, document.blocks[1].source);
+    }
+
+    #[test]
+    fn a_block_carries_only_the_definitions_it_links_through() {
+        let text = "- Fixed [#1] and [the\n  Guide].\n- Fixed [#2][].\n- A [plain] bracket and an ![image][shot].\n\n[#1]: https://example.com/1\n[#2]: https://example.com/2\n[the guide]: https://example.com/guide\n[shot]: img/shot.png\n";
+        let document = split_blocks(text);
+        let definitions_of = |index: usize| -> Vec<&str> {
+            let block = &document.blocks[index];
+            block.render_source[block.source.len()..]
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        assert_eq!(document.blocks.len(), 3);
+        assert_eq!(
+            definitions_of(0),
+            vec![
+                "[#1]: https://example.com/1",
+                "[the guide]: https://example.com/guide"
+            ]
+        );
+        assert_eq!(definitions_of(1), vec!["[#2]: https://example.com/2"]);
+        assert_eq!(definitions_of(2), vec!["[shot]: img/shot.png"]);
+        assert_eq!(
+            document
+                .blocks
+                .iter()
+                .map(|block| block.line)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
     }
 
     #[test]

@@ -366,6 +366,8 @@ impl DiffViewer {
         self.view = ContentView::File;
         // A match is in the source, whatever the file's rendered form shows.
         self.reveal_as_source = true;
+        // Rows built while another view was up left the file's list unsized.
+        self.sync_wrap_list_state();
         self.selected_lines = None;
         self.selection_anchor = None;
         self.highlighted_row = None;

@@ -21,9 +21,13 @@ use crate::{DiffViewer, SyntaxLineHighlighter};
 const MAX_CODE_BLOCK_BYTES: usize = 64 * 1024;
 
 /// How many coloured blocks are kept. Rendered Markdown asks for every block
-/// on screen again on each frame it draws, and a description rarely shows
-/// more than a handful at once.
-const BLOCK_CACHE_CAPACITY: usize = 32;
+/// it draws again on each frame, and a long conversation is drawn whole, so
+/// the cache has to hold all of one view's blocks or it misses on every one.
+const BLOCK_CACHE_CAPACITY: usize = 256;
+
+/// The most source the kept blocks may add up to; their colours are of the
+/// same order.
+const BLOCK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 type BlockHighlights = Vec<(Range<usize>, HighlightStyle)>;
 
@@ -160,9 +164,6 @@ pub fn highlight_code_block(
     let highlights = parse_code_block(code, token, appearance);
     let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if !cache.iter().any(is_this_block) {
-        if cache.len() >= BLOCK_CACHE_CAPACITY {
-            cache.remove(0);
-        }
         cache.push(CachedBlock {
             hash,
             code: code.into(),
@@ -170,6 +171,10 @@ pub fn highlight_code_block(
             appearance,
             highlights: highlights.clone(),
         });
+        let mut bytes: usize = cache.iter().map(|block| block.code.len()).sum();
+        while cache.len() > BLOCK_CACHE_CAPACITY || (bytes > BLOCK_CACHE_BYTES && cache.len() > 1) {
+            bytes -= cache.remove(0).code.len();
+        }
     }
     highlights
 }
