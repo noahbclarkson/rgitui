@@ -2,8 +2,8 @@
 //!
 //! A row shows one ref chip and folds the rest into a `+N` chip whose tooltip
 //! names them, as Zed's git graph does (`git_ui/src/git_graph.rs`), so a commit
-//! carrying a branch, its remote and a tag no longer pushes its subject off the
-//! row. Every chip follows one rule: its icon says what kind of ref it is
+//! carrying a branch, its remote and a tag still has room for its subject.
+//! Every chip follows one rule: its icon says what kind of ref it is
 //! (branch or tag), a filled chip is local and an outlined one exists only on a
 //! remote, and the checked-out branch carries a check mark and a stronger tint.
 //! The chip borrows its lane's colour, which ties it to the line it labels.

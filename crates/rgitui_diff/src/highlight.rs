@@ -5,7 +5,9 @@
 //! here instead, with the parser's state carried from line to line, so a block
 //! comment or a multi-line string is coloured to its end.
 
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 
 use gpui::HighlightStyle;
 use rgitui_theme::Appearance;
@@ -17,6 +19,25 @@ use crate::{DiffViewer, SyntaxLineHighlighter};
 /// The most source [`highlight_code_block`] will colour. Past it the cost has
 /// no bound but the block's length, and the caller draws on the UI thread.
 const MAX_CODE_BLOCK_BYTES: usize = 64 * 1024;
+
+/// How many coloured blocks are kept. Rendered Markdown asks for every block
+/// on screen again on each frame it draws, and a description rarely shows
+/// more than a handful at once.
+const BLOCK_CACHE_CAPACITY: usize = 32;
+
+type BlockHighlights = Vec<(Range<usize>, HighlightStyle)>;
+
+/// One block's colours, with everything they were worked out from.
+struct CachedBlock {
+    hash: u64,
+    code: Box<str>,
+    token: Box<str>,
+    appearance: Appearance,
+    highlights: BlockHighlights,
+}
+
+/// The blocks coloured most recently, the latest last.
+static BLOCK_CACHE: Mutex<Vec<CachedBlock>> = Mutex::new(Vec::new());
 
 /// A highlighter that remembers where the previous line left the parser.
 pub(crate) struct DocumentHighlighter {
@@ -100,6 +121,9 @@ impl DocumentHighlighter {
 /// and, failing that, treated as a file extension. An unknown language, an
 /// empty one, or a block over 64 KiB comes back with no colours: the text is
 /// still the caller's to draw.
+///
+/// The last few blocks are remembered, so a view that draws the same block on
+/// every frame parses it once.
 pub fn highlight_code_block(
     code: &str,
     language: &str,
@@ -112,6 +136,45 @@ pub fn highlight_code_block(
     if token.is_empty() || code.len() > MAX_CODE_BLOCK_BYTES {
         return Vec::new();
     }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut hasher);
+    token.hash(&mut hasher);
+    let hash = hasher.finish();
+    let is_this_block = |block: &CachedBlock| {
+        block.hash == hash
+            && block.appearance == appearance
+            && &*block.token == token
+            && &*block.code == code
+    };
+    {
+        let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = cache.iter().position(is_this_block) {
+            let block = cache.remove(position);
+            let highlights = block.highlights.clone();
+            cache.push(block);
+            return highlights;
+        }
+    }
+
+    let highlights = parse_code_block(code, token, appearance);
+    let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.iter().any(is_this_block) {
+        if cache.len() >= BLOCK_CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push(CachedBlock {
+            hash,
+            code: code.into(),
+            token: token.into(),
+            appearance,
+            highlights: highlights.clone(),
+        });
+    }
+    highlights
+}
+
+fn parse_code_block(code: &str, token: &str, appearance: Appearance) -> BlockHighlights {
     let assets = DiffViewer::syntax_assets();
     let Some(syntax) = assets
         .syntax_set
@@ -176,6 +239,24 @@ mod tests {
         // The second line is a comment only because the first opened one.
         assert_eq!(colour_at(0), colour_at(code.find("still").expect("text")));
         assert_ne!(colour_at(0), colour_at(code.find("let").expect("text")));
+    }
+
+    #[test]
+    fn a_block_asked_for_again_gets_the_same_colours_for_its_own_text() {
+        let code = "let remembered = 1; // a block no other test colours";
+        let first = highlight_code_block(code, "rust", Appearance::Dark);
+        assert_eq!(highlight_code_block(code, "rust", Appearance::Dark), first);
+        assert_eq!(
+            first,
+            parse_code_block(code, "rust", Appearance::Dark),
+            "a remembered block is what parsing it gives"
+        );
+
+        // The same text under another language or appearance is another block.
+        let as_toml = highlight_code_block(code, "toml", Appearance::Dark);
+        assert_eq!(as_toml, parse_code_block(code, "toml", Appearance::Dark));
+        let light = highlight_code_block(code, "rust", Appearance::Light);
+        assert_eq!(light, parse_code_block(code, "rust", Appearance::Light));
     }
 
     #[test]

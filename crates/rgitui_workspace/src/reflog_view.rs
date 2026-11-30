@@ -322,8 +322,8 @@ impl Render for ReflogView {
                         let view_click = view.clone();
                         let entry_oid = entry.new_oid.to_string();
 
-                        // A row reveals its commit in the graph when clicked,
-                        // as Enter does; the hash is no longer the only target.
+                        // The whole row reveals its commit in the graph when
+                        // clicked, as Enter does.
                         let view_actions = view.clone();
                         let action_oid = entry.new_oid.to_string();
                         let action_tint = if is_selected {

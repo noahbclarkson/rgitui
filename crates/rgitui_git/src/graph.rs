@@ -640,10 +640,10 @@ pub fn compute_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
 /// Lane assignment decides `has_incoming` as it places each node, but later
 /// passes rewrite edges (the ghost main lane above `main_tip` is trimmed), and
 /// a node whose first child reaches it from another lane, curving in at the
-/// bottom of the child's row, was left with no segment from the top of its own
-/// row down to the dot: the curve stopped short of the commit. The painter
-/// draws exactly what the rows say, so deriving the flag from what the row
-/// above actually leaves at its bottom keeps every lane continuous.
+/// bottom of the child's row, needs a segment from the top of its own row
+/// down to the dot or the curve stops short of the commit. The painter draws
+/// exactly what the rows say, so deriving the flag from what the row above
+/// actually leaves at its bottom keeps every lane continuous.
 fn connect_nodes_to_the_row_above(rows: &mut [GraphRow]) {
     let mut lanes_from_above: Vec<usize> = Vec::new();
     for row in rows.iter_mut() {

@@ -577,6 +577,11 @@ impl CommitPanel {
         let Some((summary, body)) = split_pasted_message(&text) else {
             return;
         };
+        // Both fields are read-only while a message is being generated; the
+        // field's own paste refuses, and so must this one.
+        if self.is_ai_generating() {
+            return;
+        }
         cx.stop_propagation();
         self.summary_editor.update(cx, |e: &mut TextInput, cx| {
             e.insert_text(&summary, window, cx)
@@ -1463,8 +1468,8 @@ mod tests {
         assert!(!commit_ready(true, 0, false));
     }
 
-    /// Rewording the last commit stages nothing, and used to be impossible:
-    /// the button stayed disabled until some unrelated change was staged.
+    /// Rewording the last commit stages nothing, so an amend is ready with
+    /// nothing staged.
     #[test]
     fn an_amend_may_only_reword() {
         assert!(commit_ready(true, 0, true));

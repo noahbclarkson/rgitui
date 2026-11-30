@@ -50,6 +50,15 @@ impl SettingsWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
+        // The caption's close button and the system's own close do not go
+        // through `close`, and a field still focused has not committed.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |this, cx| this.commit_pending_edits(cx))
+                .ok();
+            true
+        });
+
         Self {
             view,
             focus,
@@ -189,8 +198,7 @@ impl Render for SettingsWindow {
                 ))
             })
             // No footer: the window has a title bar with a close button, and
-            // Esc closes it too. The old bar spent a strip of every page on a
-            // second, untranslated "Close".
+            // Esc closes it too.
             .child(div().flex_1().min_h_0().child(body))
     }
 }

@@ -1,14 +1,10 @@
 //! What every workspace dialog is drawn with.
 //!
-//! Each dialog used to build its own backdrop and card, and they drifted: four
-//! widths, two paddings, three backdrop strengths, hint text above the buttons
-//! in some and beside them in none. The create-stash dialog went further and
-//! attached its contents to the backdrop instead of the card, so it drew as a
-//! row of loose pieces across the window and its field sat outside the element
-//! that handles Escape, which left the dialog impossible to close from the
-//! keyboard. [`Dialog`] owns that structure on top of [`rgitui_ui::Modal`], so
-//! a dialog only says what goes in it: title, body rows, footer hint and
-//! buttons.
+//! [`Dialog`] owns the backdrop, the card, its width and padding and where the
+//! hint and buttons go, on top of [`rgitui_ui::Modal`], so every dialog has the
+//! same frame and its fields always sit inside the element that handles
+//! Escape. A dialog only says what goes in it: title, body rows, footer hint
+//! and buttons.
 //!
 //! The card is capped to the window height and its body scrolls, so a dialog
 //! stays usable in a small window. A press on the backdrop dismisses; it is a

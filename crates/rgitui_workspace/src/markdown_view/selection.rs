@@ -765,6 +765,14 @@ impl Element for SelectableText {
                 state.press_on_text = true;
                 state.dragging = true;
                 if event.modifiers.shift && state.anchor.is_some() {
+                    // Everything was selected: the selection now ends here,
+                    // and starts at the first text there is to copy.
+                    if state.covers_everything() {
+                        state.anchor = state.sorted_frame().first().map(|first| TextPoint {
+                            key: first.key,
+                            offset: 0,
+                        });
+                    }
                     state.granularity = None;
                     state.head = Some(point);
                 } else {

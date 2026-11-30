@@ -666,6 +666,7 @@ impl<'a> Renderer<'a> {
                     .flex_row()
                     .w_full()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .child(
                         div()
                             .flex_1()
@@ -919,6 +920,7 @@ impl<'a> Renderer<'a> {
             .flex()
             .flex_row()
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .child(
                 div()
                     .flex_1()
@@ -957,6 +959,11 @@ impl<'a> Renderer<'a> {
                     let loading_label = label.clone();
                     let failed_label = label.clone();
                     let muted = palette.muted;
+                    let link = image.link.clone();
+                    let tooltip: SharedString = match &link {
+                        Some(link) => link.clone().into(),
+                        None => label,
+                    };
                     children.push(
                         div()
                             .id(ElementId::NamedInteger(
@@ -964,7 +971,12 @@ impl<'a> Renderer<'a> {
                                 u64::from(self.next_text) * 64 + ix as u64,
                             ))
                             .max_w_full()
-                            .tooltip(Tooltip::text(label))
+                            .tooltip(Tooltip::text(tooltip))
+                            .when_some(link, |element, link| {
+                                element
+                                    .cursor_pointer()
+                                    .on_click(move |_, _window, cx| cx.open_url(&link))
+                            })
                             .child(
                                 img(source)
                                     .max_w_full()
@@ -988,7 +1000,8 @@ impl<'a> Renderer<'a> {
                     );
                 }
                 None => {
-                    let inline = Inline::linked(&label, &image.url);
+                    let inline =
+                        Inline::linked(&label, image.link.as_deref().unwrap_or(&image.url));
                     children.push(self.text(&inline, palette.body, image_separator));
                 }
             }

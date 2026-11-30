@@ -985,6 +985,21 @@ impl SettingsView {
         )
         .detach();
 
+        // The graph's own Display menu writes these two straight to the
+        // settings. This page saves every copy it holds, so its copies follow
+        // or the next change made here would put the old values back.
+        cx.observe_global::<SettingsState>(|this, cx| {
+            let settings = cx.global::<SettingsState>().settings();
+            let (node_style, subject_column) =
+                (settings.graph_node_style, settings.show_subject_column);
+            if this.graph_node_style != node_style || this.show_subject_column != subject_column {
+                this.graph_node_style = node_style;
+                this.show_subject_column = subject_column;
+                cx.notify();
+            }
+        })
+        .detach();
+
         // The picker keeps the notes it was handed, so it is rebuilt too.
         cx.observe_global::<rgitui_i18n::ActiveLanguage>(|this, cx| {
             this.translate_placeholders(cx);

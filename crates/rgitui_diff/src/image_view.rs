@@ -13,7 +13,8 @@ use gpui::prelude::*;
 use gpui::{
     canvas, checkerboard, div, img, point, px, size, AnyElement, App, AvailableSpace, Bounds,
     ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, RenderImage, ScrollHandle, SharedString, SvgRenderer, Window, SMOOTH_SVG_SCALE_FACTOR,
+    Pixels, Point, RenderImage, ScrollHandle, SharedString, SvgRenderer, Window,
+    SMOOTH_SVG_SCALE_FACTOR,
 };
 use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use rgitui_git::{FileChangeKind, FileVersion, FileVersions};
@@ -380,7 +381,7 @@ impl DiffViewer {
         for handle in &self.image_scroll {
             handle.set_offset(point(px(0.), px(0.)));
         }
-        self.image_scroll_synced = point(px(0.), px(0.));
+        self.image_scroll_seen = Default::default();
         self.image_pan = None;
         cx.notify();
     }
@@ -751,19 +752,34 @@ impl DiffViewer {
     }
 
     /// Keep the before and after panes on the same part of the picture: when
-    /// one has been scrolled since the last frame, the other follows.
+    /// one has been scrolled since the last frame, the other follows as far
+    /// as its own picture reaches.
+    ///
+    /// The two pictures may differ in size, so the panes do not always end on
+    /// the same offset. Each is remembered separately: a follower stopped
+    /// short by its own range must not read as a scroll of its own, or it
+    /// would drag the pane the user is scrolling back to where it can reach.
     fn sync_image_scroll(&mut self) {
         let [old, new] = &self.image_scroll;
-        let synced = self.image_scroll_synced;
-        let (old_offset, new_offset) = (old.offset(), new.offset());
-        if old_offset != synced {
-            new.set_offset(old_offset);
-            self.image_scroll_synced = old_offset;
-        } else if new_offset != synced {
-            old.set_offset(new_offset);
-            self.image_scroll_synced = new_offset;
-        }
+        let (leader, follower) = if old.offset() != self.image_scroll_seen[0] {
+            (old, new)
+        } else if new.offset() != self.image_scroll_seen[1] {
+            (new, old)
+        } else {
+            return;
+        };
+        follower.set_offset(offset_within(leader.offset(), follower.max_offset()));
+        self.image_scroll_seen = [old.offset(), new.offset()];
     }
+}
+
+/// `offset` held to what a pane that can scroll `max` in each direction can
+/// show. Scroll offsets run from zero down to minus the maximum.
+fn offset_within(offset: Point<Pixels>, max: Point<Pixels>) -> Point<Pixels> {
+    point(
+        offset.x.clamp(-max.x.max(px(0.)), px(0.)),
+        offset.y.clamp(-max.y.max(px(0.)), px(0.)),
+    )
 }
 
 /// Remove the textures of `images` from every window's atlas.
@@ -795,6 +811,26 @@ pub(crate) fn image_scroll_handles() -> [ScrollHandle; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_following_pane_stops_where_its_own_picture_ends() {
+        let leader = point(px(-40.), px(-300.));
+        assert_eq!(
+            offset_within(leader, point(px(100.), px(500.))),
+            leader,
+            "within reach, the panes agree"
+        );
+        assert_eq!(
+            offset_within(leader, point(px(0.), px(120.))),
+            point(px(0.), px(-120.)),
+            "a smaller picture scrolls as far as it goes"
+        );
+        assert_eq!(
+            offset_within(point(px(10.), px(5.)), point(px(100.), px(100.))),
+            point(px(0.), px(0.)),
+            "never past the top-left corner"
+        );
+    }
 
     #[test]
     fn an_image_within_the_budget_keeps_its_dimensions() {

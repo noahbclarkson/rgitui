@@ -18,6 +18,11 @@ pub(crate) enum RefNameError {
     Empty,
     Whitespace,
     LeadingDotOrDash,
+    LeadingSlash,
+    /// A part after a slash starts with a dot, as in `feature/.hidden`.
+    PartStartsWithDot,
+    /// A part before a slash ends in `.lock`, as in `a.lock/b`.
+    PartEndsWithLock,
     TrailingDotOrSlash,
     DoubleDot,
     DoubleSlash,
@@ -36,6 +41,9 @@ impl RefNameError {
             Self::Empty => t!("ref_name.empty"),
             Self::Whitespace => t!("ref_name.whitespace"),
             Self::LeadingDotOrDash => t!("ref_name.leading"),
+            Self::LeadingSlash => t!("ref_name.leading_slash"),
+            Self::PartStartsWithDot => t!("ref_name.part_dot"),
+            Self::PartEndsWithLock => t!("ref_name.part_lock"),
             Self::TrailingDotOrSlash => t!("ref_name.trailing"),
             Self::DoubleDot => t!("ref_name.double_dot"),
             Self::DoubleSlash => t!("ref_name.double_slash"),
@@ -67,8 +75,18 @@ pub(crate) fn validate_ref_name(name: &str) -> Result<(), RefNameError> {
     if name.starts_with('.') || name.starts_with('-') {
         return Err(RefNameError::LeadingDotOrDash);
     }
+    if name.starts_with('/') {
+        return Err(RefNameError::LeadingSlash);
+    }
     if name.ends_with(".lock") {
         return Err(RefNameError::LockSuffix);
+    }
+    // Git applies the dot and `.lock` rules to every part between slashes.
+    if name.contains("/.") && !name.contains("/..") && !name.ends_with("/.") {
+        return Err(RefNameError::PartStartsWithDot);
+    }
+    if name.contains(".lock/") {
+        return Err(RefNameError::PartEndsWithLock);
     }
     if name.ends_with('.') || name.ends_with('/') {
         return Err(RefNameError::TrailingDotOrSlash);
@@ -209,6 +227,11 @@ mod tests {
             ("na@{me", RefNameError::AtBrace),
             ("@", RefNameError::LoneAt),
             ("name.lock", RefNameError::LockSuffix),
+            ("/name", RefNameError::LeadingSlash),
+            ("feature/.hidden", RefNameError::PartStartsWithDot),
+            ("a.lock/b", RefNameError::PartEndsWithLock),
+            ("feature/..", RefNameError::TrailingDotOrSlash),
+            ("feature/../x", RefNameError::DoubleDot),
         ];
         for (name, expected) in cases {
             assert_eq!(validate_ref_name(name), Err(expected), "{name:?}");

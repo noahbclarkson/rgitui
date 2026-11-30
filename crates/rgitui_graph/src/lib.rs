@@ -3148,8 +3148,8 @@ impl Render for GraphView {
                                         .map(|url| url.to_string());
                                     let (left, top, size) =
                                         graph_avatar_bounds(node_x, row_height, compact_mul);
-                                    // One element per row, as the original
-                                    // overlay was: the avatar itself is placed.
+                                    // One element per row: the avatar itself
+                                    // is placed.
                                     cell.child(
                                         render_author_avatar(
                                             avatar_url,
@@ -4564,7 +4564,7 @@ fn avatar_placement(
 }
 
 /// Saves the graph's node style. Every graph view re-renders from the setting,
-/// as does the Settings window's copy of it.
+/// and the Settings window's page follows it.
 fn set_graph_node_style(style: GraphNodeStyle, cx: &mut App) {
     cx.update_global::<SettingsState, _>(|state, _| {
         if state.settings().graph_node_style == style {

@@ -131,8 +131,6 @@ fn file_view_mode_after_toggle_request(
     }
 }
 
-/// A commit's date and time in the user's own time zone, or `None` for a
-/// timestamp chrono cannot represent.
 /// A file's diff stat in a right-aligned slot wide enough for four-digit
 /// counts, so the change letters before it line up down the list whatever
 /// the numbers are.
@@ -145,6 +143,8 @@ fn diff_stat_slot(additions: usize, deletions: usize) -> gpui::Div {
         .child(DiffStat::new(additions, deletions))
 }
 
+/// A commit's date and time in the user's own time zone, or `None` for a
+/// timestamp chrono cannot represent.
 fn format_absolute_date(timestamp: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(timestamp, 0).map(|dt| {
         dt.with_timezone(&chrono::Local)

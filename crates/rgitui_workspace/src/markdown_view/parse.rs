@@ -100,6 +100,8 @@ pub(crate) struct Table {
 pub(crate) struct ImageRef {
     pub url: String,
     pub alt: String,
+    /// Where the image leads when it sits inside a link, as a badge does.
+    pub link: Option<String>,
 }
 
 /// One run of text — a paragraph, a heading, a table cell — as a flat string
@@ -325,8 +327,17 @@ impl StyleState {
     }
 }
 
+/// How many quotes, lists and list items may sit inside one another. Markdown
+/// sets no limit and a comment can be tens of thousands of `>` long; the
+/// renderer, layout and paint all recurse once per level, so content nested
+/// deeper than anything written by hand joins the deepest level kept.
+const MAX_NESTING: usize = 32;
+
 struct Builder {
     frames: Vec<Frame>,
+    /// Containers opened past [`MAX_NESTING`], which have no frame of their
+    /// own to close.
+    flattened: usize,
     inline: Option<InlineBuilder>,
     style: StyleState,
     code: Option<(Option<String>, String)>,
@@ -340,6 +351,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             frames: vec![Frame::Root(Vec::new())],
+            flattened: 0,
             inline: None,
             style: StyleState::default(),
             code: None,
@@ -412,20 +424,14 @@ impl Builder {
                 self.close_inline();
                 self.inline = Some(InlineBuilder::new(InlineKind::Heading(level as u8)));
             }
-            Tag::BlockQuote(kind) => {
-                self.close_inline();
-                self.frames.push(Frame::Quote {
-                    kind: kind.map(QuoteKind::from),
-                    blocks: Vec::new(),
-                });
-            }
-            Tag::FootnoteDefinition(_) => {
-                self.close_inline();
-                self.frames.push(Frame::Quote {
-                    kind: None,
-                    blocks: Vec::new(),
-                });
-            }
+            Tag::BlockQuote(kind) => self.open_frame(Frame::Quote {
+                kind: kind.map(QuoteKind::from),
+                blocks: Vec::new(),
+            }),
+            Tag::FootnoteDefinition(_) => self.open_frame(Frame::Quote {
+                kind: None,
+                blocks: Vec::new(),
+            }),
             Tag::CodeBlock(kind) => {
                 self.close_inline();
                 let language = match kind {
@@ -439,22 +445,16 @@ impl Builder {
                 self.code = Some((language, String::new()));
             }
             Tag::HtmlBlock => self.close_inline(),
-            Tag::List(start) => {
-                self.close_inline();
-                self.frames.push(Frame::List(List {
-                    ordered: start.is_some(),
-                    start: start.unwrap_or(1),
-                    loose: false,
-                    items: Vec::new(),
-                }));
-            }
-            Tag::Item => {
-                self.close_inline();
-                self.frames.push(Frame::Item(ListItem {
-                    task: None,
-                    blocks: Vec::new(),
-                }));
-            }
+            Tag::List(start) => self.open_frame(Frame::List(List {
+                ordered: start.is_some(),
+                start: start.unwrap_or(1),
+                loose: false,
+                items: Vec::new(),
+            })),
+            Tag::Item => self.open_frame(Frame::Item(ListItem {
+                task: None,
+                blocks: Vec::new(),
+            })),
             Tag::Table(alignments) => {
                 self.close_inline();
                 self.table = Some(TableBuilder {
@@ -498,7 +498,8 @@ impl Builder {
         match tag {
             TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::HtmlBlock => self.close_inline(),
             TagEnd::TableCell => {
-                if let Some(builder) = self.inline.take() {
+                if let Some(mut builder) = self.inline.take() {
+                    builder.trim_end();
                     if let Some(table) = self.table.as_mut() {
                         table.row.push(builder.inline);
                     }
@@ -534,7 +535,11 @@ impl Builder {
             }
             TagEnd::BlockQuote(_) | TagEnd::FootnoteDefinition | TagEnd::List(_) | TagEnd::Item => {
                 self.close_inline();
-                self.close_frame();
+                if self.flattened > 0 {
+                    self.flattened -= 1;
+                } else {
+                    self.close_frame();
+                }
             }
             TagEnd::Emphasis => self.style.emphasis = self.style.emphasis.saturating_sub(1),
             TagEnd::Strong => self.style.strong = self.style.strong.saturating_sub(1),
@@ -593,8 +598,17 @@ impl Builder {
         } else {
             image.alt.clone()
         };
-        let id = self.style.next_link_id;
-        self.style.next_link_id += 1;
+        // Inside a link the image is the link's label: it leads where the
+        // link does, not to its own file.
+        let enclosing = self.style.links.last().cloned();
+        let (id, target) = match &enclosing {
+            Some((id, url)) => (*id, url.as_str()),
+            None => {
+                let id = self.style.next_link_id;
+                self.style.next_link_id += 1;
+                (id, image.url.as_str())
+            }
+        };
         let style = InlineStyle {
             link: true,
             ..self.style.current()
@@ -602,10 +616,11 @@ impl Builder {
         let builder = self
             .inline
             .get_or_insert_with(|| InlineBuilder::new(InlineKind::Implicit));
-        builder.push(&label, style, Some((id, image.url.as_str())));
+        builder.push(&label, style, Some((id, target)));
         builder.images.push(ImageRef {
             url: image.url,
             alt: image.alt,
+            link: enclosing.map(|(_, url)| url),
         });
     }
 
@@ -641,7 +656,7 @@ impl Builder {
             "br" => self.text("\n"),
             // A summary is a line of its own, shown as a lead-in.
             "summary" => {
-                self.close_inline();
+                self.break_for_html_block();
                 adjust(&mut self.style.strong, closing);
             }
             "b" | "strong" => adjust(&mut self.style.strong, closing),
@@ -666,8 +681,34 @@ impl Builder {
             }
             // Block-level tags end the paragraph they interrupt.
             "p" | "div" | "details" | "table" | "tr" | "ul" | "ol" | "li" | "h1" | "h2" | "h3"
-            | "h4" | "h5" | "h6" | "hr" | "blockquote" | "pre" => self.close_inline(),
+            | "h4" | "h5" | "h6" | "hr" | "blockquote" | "pre" => self.break_for_html_block(),
             _ => {}
+        }
+    }
+
+    /// Ends the paragraph a block-level HTML tag interrupts. A table cell has
+    /// no paragraph to end short of ending the cell, which would spill the
+    /// rest of its content out of the table, so there the tag starts a line.
+    fn break_for_html_block(&mut self) {
+        let in_cell = self
+            .inline
+            .as_ref()
+            .is_some_and(|builder| matches!(builder.kind, InlineKind::Cell));
+        if !in_cell {
+            self.close_inline();
+        } else if !self.at_line_start() {
+            self.text("\n");
+        }
+    }
+
+    /// Opens a quote, list or list item, unless that would nest deeper than
+    /// [`MAX_NESTING`]; then its content goes into the container already open.
+    fn open_frame(&mut self, frame: Frame) {
+        self.close_inline();
+        if self.frames.len() > MAX_NESTING {
+            self.flattened += 1;
+        } else {
+            self.frames.push(frame);
         }
     }
 
@@ -1196,6 +1237,7 @@ mod tests {
             vec![Block::Images(vec![ImageRef {
                 url: "https://example.com/a.png".into(),
                 alt: "shot".into(),
+                link: None,
             }])]
         );
     }
@@ -1217,8 +1259,86 @@ mod tests {
             vec![Block::Images(vec![ImageRef {
                 url: "https://example.com/s.png".into(),
                 alt: "Screen shot".into(),
+                link: None,
             }])]
         );
+    }
+
+    #[test]
+    fn an_image_inside_a_link_leads_where_the_link_does() {
+        let badge = parse("[![CI](https://example.com/badge.svg)](https://example.com/run)");
+        assert_eq!(
+            badge.blocks,
+            vec![Block::Images(vec![ImageRef {
+                url: "https://example.com/badge.svg".into(),
+                alt: "CI".into(),
+                link: Some("https://example.com/run".into()),
+            }])]
+        );
+
+        let doc = parse("Status: [![CI](https://example.com/badge.svg)](https://example.com/run)");
+        let inline = paragraph(&doc.blocks[0]);
+        assert_eq!(inline.text, "Status: CI");
+        assert_eq!(inline.link_at(8), Some("https://example.com/run"));
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_flattened_instead_of_followed() {
+        fn depth(blocks: &[Block]) -> usize {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Quote { blocks, .. } => 1 + depth(blocks),
+                    Block::List(list) => {
+                        1 + list
+                            .items
+                            .iter()
+                            .map(|item| depth(&item.blocks))
+                            .max()
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+
+        let quotes = parse(&format!("{} deep", ">".repeat(5_000)));
+        assert!(
+            depth(&quotes.blocks) <= MAX_NESTING,
+            "{}",
+            depth(&quotes.blocks)
+        );
+        let mut innermost = &quotes.blocks;
+        while let Some(Block::Quote { blocks, .. }) = innermost.first() {
+            innermost = blocks;
+        }
+        assert_eq!(paragraph(&innermost[0]).text, "deep");
+
+        let lists = parse(&format!("{}deep", "- ".repeat(2_000)));
+        assert!(
+            depth(&lists.blocks) <= MAX_NESTING,
+            "{}",
+            depth(&lists.blocks)
+        );
+
+        let shallow = parse("> > - still nested");
+        assert_eq!(depth(&shallow.blocks), 3);
+    }
+
+    #[test]
+    fn block_html_inside_a_table_cell_stays_in_the_cell() {
+        let doc = parse("| a | b |\n|---|---|\n| x | <ul><li>one</li><li>two</li></ul> |\n");
+        assert_eq!(doc.blocks.len(), 1, "{:?}", doc.blocks);
+        let Block::Table(table) = &doc.blocks[0] else {
+            panic!("{:?}", doc.blocks[0]);
+        };
+        assert_eq!(table.rows.len(), 1);
+        let cells: Vec<&str> = table.rows[0]
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert_eq!(cells, vec!["x", "one\ntwo"]);
     }
 
     #[test]

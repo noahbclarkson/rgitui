@@ -1006,9 +1006,9 @@ pub struct DiffViewer {
     image_zoom: ImageZoom,
     /// Scroll state of the before and after panes at actual size.
     image_scroll: [gpui::ScrollHandle; 2],
-    /// The offset both panes were last brought to, so a scroll in either can
-    /// be told from the two already agreeing.
-    image_scroll_synced: gpui::Point<gpui::Pixels>,
+    /// Where each pane was left after the last sync, so a scroll in either
+    /// can be told from the two already agreeing.
+    image_scroll_seen: [gpui::Point<gpui::Pixels>; 2],
     /// A drag panning an image: where the pointer went down, and the pane's
     /// scroll offset at that moment.
     image_pan: Option<(gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>)>,
@@ -1299,7 +1299,7 @@ impl DiffViewer {
             image_generation: 0,
             image_zoom: ImageZoom::Fit,
             image_scroll: image_view::image_scroll_handles(),
-            image_scroll_synced: gpui::Point::default(),
+            image_scroll_seen: Default::default(),
             image_pan: None,
             last_request_id: 0,
             markdown_renderer: None,

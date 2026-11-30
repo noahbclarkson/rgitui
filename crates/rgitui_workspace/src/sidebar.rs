@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -117,7 +117,7 @@ pub enum FlatFileItem {
 }
 
 /// Represents a navigable item in the sidebar's flat list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarItem {
     SectionHeader(SidebarSection),
     LocalBranch(usize),  // index into local branches
@@ -130,6 +130,27 @@ enum SidebarItem {
     StagedDir(String),   // collapsed_dirs key for a staged directory row
     UnstagedFile(usize), // index into unstaged files
     UnstagedDir(String), // collapsed_dirs key for an unstaged directory row
+}
+
+/// What the keyboard cursor is on, in terms that outlive a refresh. The
+/// cursor itself is a position in the flat row list, and every refresh
+/// rebuilds that list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CursorAnchor {
+    section: SidebarSection,
+    row: AnchorRow,
+    /// Rows below the section's header, for staying put once the row is gone.
+    offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnchorRow {
+    Header,
+    /// A branch, remote or tag by name, or a directory by its key.
+    Named(String),
+    /// A changed file or a worktree.
+    Path(PathBuf),
+    Stash(git2::Oid),
 }
 
 /// Rows an expanded section keeps when several sections compete for the same
@@ -355,6 +376,9 @@ pub struct Sidebar {
     chevron_turn: Option<(SidebarSection, std::time::Instant)>,
     /// Index into the flat navigable items list for keyboard nav.
     keyboard_index: Option<usize>,
+    /// The row that index stood for when it was last set, so a refresh that
+    /// moves rows moves the cursor with its row.
+    cursor_anchor: Option<CursorAnchor>,
     /// Pre-partitioned local branches (rebuilt in update_branches).
     local_branches: Rc<Vec<BranchInfo>>,
     /// Pre-partitioned remote branches (rebuilt in update_branches).
@@ -545,6 +569,7 @@ impl Sidebar {
             focus_subscriptions: Vec::new(),
             chevron_turn: None,
             keyboard_index: None,
+            cursor_anchor: None,
             local_branches: Rc::default(),
             remote_branches: Rc::default(),
             cached_staged_tree: FileTreeNode::default(),
@@ -611,7 +636,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if self.open_popover == Some(popover) {
-            self.open_popover = None;
+            self.close_popover(window, cx);
         } else {
             self.open_popover = Some(popover);
             if let SidebarPopover::BranchFilter(target) = popover {
@@ -623,6 +648,19 @@ impl Sidebar {
             }
         }
         cx.notify();
+    }
+
+    /// Closes the open popover. The filter popover holds focus in its field,
+    /// which goes away with it; the list takes focus back so the keys that
+    /// opened the filter still reach the sidebar.
+    fn close_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(popover) = self.open_popover.take() else {
+            return false;
+        };
+        if matches!(popover, SidebarPopover::BranchFilter(_)) {
+            self.focus_handle.focus(window, cx);
+        }
+        true
     }
 
     fn dismiss_popover_on_outside_press(&mut self, cx: &mut Context<Self>) {
@@ -746,6 +784,160 @@ impl Sidebar {
         }
 
         self.cached_nav_items = items;
+        self.reanchor_cursor();
+    }
+
+    /// Puts the keyboard cursor on row `index`.
+    fn set_cursor(&mut self, index: usize) {
+        self.keyboard_index = Some(index);
+        self.cursor_anchor = self.anchor_at(index);
+    }
+
+    fn section_header_index(&self, section: SidebarSection) -> Option<usize> {
+        self.cached_nav_items
+            .iter()
+            .position(|item| *item == SidebarItem::SectionHeader(section))
+    }
+
+    fn anchor_at(&self, index: usize) -> Option<CursorAnchor> {
+        let (section, row) = match self.cached_nav_items.get(index)? {
+            SidebarItem::SectionHeader(section) => (*section, AnchorRow::Header),
+            SidebarItem::LocalBranch(i) => (
+                SidebarSection::LocalBranches,
+                AnchorRow::Named(self.local_branches.get(*i)?.name.clone()),
+            ),
+            SidebarItem::Remote(i) => (
+                SidebarSection::Remotes,
+                AnchorRow::Named(self.remotes.get(*i)?.name.clone()),
+            ),
+            SidebarItem::RemoteBranch(i) => (
+                SidebarSection::RemoteBranches,
+                AnchorRow::Named(self.remote_branches.get(*i)?.name.clone()),
+            ),
+            SidebarItem::Tag(i) => (
+                SidebarSection::Tags,
+                AnchorRow::Named(self.tags.get(*i)?.name.clone()),
+            ),
+            SidebarItem::Stash(i) => (
+                SidebarSection::Stashes,
+                AnchorRow::Stash(self.stashes.get(*i)?.oid),
+            ),
+            SidebarItem::Worktree(i) => (
+                SidebarSection::Worktrees,
+                AnchorRow::Path(self.worktrees.get(*i)?.path.clone()),
+            ),
+            SidebarItem::StagedFile(i) => (
+                SidebarSection::StagedChanges,
+                AnchorRow::Path(self.staged.get(*i)?.path.clone()),
+            ),
+            SidebarItem::StagedDir(key) => {
+                (SidebarSection::StagedChanges, AnchorRow::Named(key.clone()))
+            }
+            SidebarItem::UnstagedFile(i) => (
+                SidebarSection::UnstagedChanges,
+                AnchorRow::Path(self.unstaged.get(*i)?.path.clone()),
+            ),
+            SidebarItem::UnstagedDir(key) => (
+                SidebarSection::UnstagedChanges,
+                AnchorRow::Named(key.clone()),
+            ),
+        };
+        let header = self.section_header_index(section)?;
+        Some(CursorAnchor {
+            section,
+            row,
+            offset: index.saturating_sub(header),
+        })
+    }
+
+    /// Whether `item` is the row `anchor` was taken from.
+    fn is_anchored_row(&self, item: &SidebarItem, anchor: &CursorAnchor) -> bool {
+        let named =
+            |name: &str| matches!(&anchor.row, AnchorRow::Named(anchored) if anchored == name);
+        let at_path =
+            |path: &Path| matches!(&anchor.row, AnchorRow::Path(anchored) if anchored == path);
+        match item {
+            SidebarItem::SectionHeader(section) => {
+                *section == anchor.section && anchor.row == AnchorRow::Header
+            }
+            SidebarItem::LocalBranch(i) => {
+                anchor.section == SidebarSection::LocalBranches
+                    && self
+                        .local_branches
+                        .get(*i)
+                        .is_some_and(|branch| named(&branch.name))
+            }
+            SidebarItem::Remote(i) => {
+                anchor.section == SidebarSection::Remotes
+                    && self
+                        .remotes
+                        .get(*i)
+                        .is_some_and(|remote| named(&remote.name))
+            }
+            SidebarItem::RemoteBranch(i) => {
+                anchor.section == SidebarSection::RemoteBranches
+                    && self
+                        .remote_branches
+                        .get(*i)
+                        .is_some_and(|branch| named(&branch.name))
+            }
+            SidebarItem::Tag(i) => {
+                anchor.section == SidebarSection::Tags
+                    && self.tags.get(*i).is_some_and(|tag| named(&tag.name))
+            }
+            SidebarItem::Stash(i) => self
+                .stashes
+                .get(*i)
+                .is_some_and(|stash| anchor.row == AnchorRow::Stash(stash.oid)),
+            SidebarItem::Worktree(i) => {
+                anchor.section == SidebarSection::Worktrees
+                    && self
+                        .worktrees
+                        .get(*i)
+                        .is_some_and(|worktree| at_path(&worktree.path))
+            }
+            SidebarItem::StagedFile(i) => {
+                anchor.section == SidebarSection::StagedChanges
+                    && self.staged.get(*i).is_some_and(|file| at_path(&file.path))
+            }
+            SidebarItem::StagedDir(key) => {
+                anchor.section == SidebarSection::StagedChanges && named(key)
+            }
+            SidebarItem::UnstagedFile(i) => {
+                anchor.section == SidebarSection::UnstagedChanges
+                    && self
+                        .unstaged
+                        .get(*i)
+                        .is_some_and(|file| at_path(&file.path))
+            }
+            SidebarItem::UnstagedDir(key) => {
+                anchor.section == SidebarSection::UnstagedChanges && named(key)
+            }
+        }
+    }
+
+    /// Moves the cursor to wherever its row went in the rebuilt list. A row
+    /// that is gone (staged, deleted, filtered out) leaves the cursor the same
+    /// distance below its section's header, on whatever took its place, so
+    /// staging one file after another walks down the list.
+    fn reanchor_cursor(&mut self) {
+        let Some(anchor) = self.cursor_anchor.take() else {
+            return;
+        };
+        let index = self
+            .cached_nav_items
+            .iter()
+            .position(|item| self.is_anchored_row(item, &anchor))
+            .or_else(|| {
+                let header = self.section_header_index(anchor.section)?;
+                let rows = self.cached_nav_items[header + 1..]
+                    .iter()
+                    .take_while(|item| !matches!(item, SidebarItem::SectionHeader(_)))
+                    .count();
+                Some(header + anchor.offset.min(rows))
+            });
+        self.keyboard_index = index;
+        self.cursor_anchor = index.and_then(|index| self.anchor_at(index));
     }
 
     /// Keep keyboard movement useful now that large sections have independent
@@ -867,7 +1059,7 @@ impl Sidebar {
         let last = self.cached_nav_items.len().saturating_sub(1);
         match cmd {
             CommandId::Cancel => {
-                if self.open_popover.take().is_some() {
+                if self.row_menu.take().is_some() || self.close_popover(window, cx) {
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -895,7 +1087,7 @@ impl Sidebar {
 
     /// Moves the keyboard selection and scrolls it into view.
     fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        self.keyboard_index = Some(row);
+        self.set_cursor(row);
         self.scroll_keyboard_row_into_view();
         cx.notify();
     }
@@ -1070,6 +1262,17 @@ impl Sidebar {
         self.flattened_stashes = Rc::new((0..stashes.len()).collect());
         self.stashes = Rc::new(stashes);
         self.selected_stash = None;
+        // An open stash menu names its stash by position, and positions have
+        // just changed: Pop from it would take whichever stash is there now.
+        if matches!(
+            self.row_menu,
+            Some(RowMenuState {
+                target: RowMenuTarget::Stash(_),
+                ..
+            })
+        ) {
+            self.row_menu = None;
+        }
         self.rebuild_nav_items();
 
         cx.notify();
@@ -2328,7 +2531,7 @@ impl Sidebar {
         sidebar
             .update(cx, |this, cx| {
                 if this.keyboard_index != Some(nav_index) {
-                    this.keyboard_index = Some(nav_index);
+                    this.set_cursor(nav_index);
                     cx.notify();
                 }
             })
@@ -2369,7 +2572,7 @@ impl Sidebar {
         style
             .row(id, px(ROW_INSET), false, cursor)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.keyboard_index = Some(nav_index);
+                this.set_cursor(nav_index);
                 this.toggle_section(section, cx);
             }))
             .child(row_glyph(Some(chevron)))
@@ -4715,10 +4918,10 @@ mod tests {
 mod popover_view_tests {
     use gpui::prelude::*;
     use gpui::{div, point, px, Context, Entity, MouseButton, Render, Window};
-    use rgitui_git::{FileChangeKind, FileStatus};
+    use rgitui_git::{FileChangeKind, FileStatus, StashEntry};
     use rgitui_test_support::ViewTest;
 
-    use super::{ChangeList, RowMenuTarget, Sidebar, SidebarPopover};
+    use super::{ChangeList, RowMenuTarget, Sidebar, SidebarItem, SidebarPopover};
 
     const SIDEBAR_WIDTH: f32 = 400.0;
 
@@ -4835,6 +5038,98 @@ mod popover_view_tests {
         });
         assert_eq!(cursor, Some(8));
         assert_eq!(selected.map(|(_, staged)| staged), Some(true));
+    }
+
+    fn status(path: &str) -> FileStatus {
+        FileStatus {
+            path: path.into(),
+            kind: FileChangeKind::Modified,
+            old_path: None,
+            additions: 1,
+            deletions: 0,
+        }
+    }
+
+    /// The path of the unstaged file under the keyboard cursor.
+    fn cursor_file(host: &ViewTest<Host>) -> Option<String> {
+        host.read(|host, cx| {
+            let sidebar = host.sidebar.read(cx);
+            match sidebar.selected_nav_item()? {
+                SidebarItem::UnstagedFile(i) => {
+                    Some(sidebar.unstaged.get(i)?.path.display().to_string())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn put_cursor_on_unstaged(host: &mut ViewTest<Host>, path: &str) {
+        host.update(|host, _, cx| {
+            host.sidebar.update(cx, |sidebar, _| {
+                let index = sidebar
+                    .cached_nav_items
+                    .iter()
+                    .position(|item| match item {
+                        SidebarItem::UnstagedFile(i) => {
+                            sidebar.unstaged[*i].path == std::path::Path::new(path)
+                        }
+                        _ => false,
+                    })
+                    .expect("the file has a row");
+                sidebar.set_cursor(index);
+            });
+        });
+    }
+
+    fn set_unstaged(host: &mut ViewTest<Host>, paths: &[&str]) {
+        let files: Vec<FileStatus> = paths.iter().map(|path| status(path)).collect();
+        host.update(|host, _, cx| {
+            host.sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_status(Vec::new(), files, cx)
+            });
+        });
+    }
+
+    #[test]
+    fn the_keyboard_cursor_follows_its_file_through_a_refresh() {
+        let mut host = ViewTest::open(Host::new);
+        set_unstaged(&mut host, &["m.rs", "z.rs"]);
+        put_cursor_on_unstaged(&mut host, "z.rs");
+
+        set_unstaged(&mut host, &["a.rs", "m.rs", "z.rs"]);
+
+        assert_eq!(cursor_file(&host).as_deref(), Some("z.rs"));
+    }
+
+    #[test]
+    fn the_cursor_stays_in_place_when_its_file_leaves_the_list() {
+        let mut host = ViewTest::open(Host::new);
+        set_unstaged(&mut host, &["a.rs", "b.rs", "c.rs"]);
+        put_cursor_on_unstaged(&mut host, "b.rs");
+
+        set_unstaged(&mut host, &["a.rs", "c.rs"]);
+        assert_eq!(cursor_file(&host).as_deref(), Some("c.rs"));
+
+        set_unstaged(&mut host, &["a.rs"]);
+        assert_eq!(cursor_file(&host).as_deref(), Some("a.rs"));
+    }
+
+    #[test]
+    fn a_stash_menu_closes_when_the_stash_list_changes() {
+        let mut host = ViewTest::open(Host::new);
+        let stash = |index: usize, id: u8| StashEntry {
+            index,
+            message: format!("WIP {id}"),
+            oid: git2::Oid::from_bytes(&[id; 20]).expect("an oid"),
+        };
+        host.update(|host, _, cx| {
+            host.sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_stashes(vec![stash(0, 1)], cx);
+                sidebar.show_row_menu(RowMenuTarget::Stash(0), point(px(40.), px(200.)), cx);
+                sidebar.update_stashes(vec![stash(0, 2), stash(1, 1)], cx);
+                assert!(sidebar.row_menu.is_none());
+            });
+        });
     }
 
     #[test]

@@ -609,6 +609,7 @@ impl DiffViewer {
                 let rows = builder.snapshot();
                 (builder, rows)
             });
+            let mut first_batch = true;
             loop {
                 let (mut builder, rows) = step.await;
                 let done = builder.is_done();
@@ -617,7 +618,7 @@ impl DiffViewer {
                         if this.file_generation != generation {
                             return false;
                         }
-                        this.install_file_rows(rows, old_side, cx);
+                        this.install_file_rows(rows, old_side, first_batch, cx);
                         if done {
                             this.file_built_from = Some(built_from);
                             this.file_building = None;
@@ -630,6 +631,7 @@ impl DiffViewer {
                 if done || !current {
                     break;
                 }
+                first_batch = false;
                 step = executor.spawn(async move {
                     builder.advance(HIGHLIGHT_BATCH_LINES);
                     let rows = builder.snapshot();
@@ -640,15 +642,26 @@ impl DiffViewer {
         .detach();
     }
 
-    fn install_file_rows(&mut self, rows: FileRows, old_side: bool, cx: &mut Context<Self>) {
+    /// Installs the rows of a build. Its first batch lists every line; the
+    /// batches after it only add colour to the same lines, so they leave the
+    /// list, the cursor and a selection made in the meantime as they are.
+    fn install_file_rows(
+        &mut self,
+        rows: FileRows,
+        old_side: bool,
+        first_batch: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.file = rows;
         self.file_issue = None;
         self.file_shows_old_side = old_side;
         if self.row_set() == RowSet::File {
-            self.sync_wrap_list_state();
-            self.highlighted_row = crate::clamp_row(self.highlighted_row, self.file.rows.len());
-            self.selected_lines = None;
-            self.selection_anchor = None;
+            if first_batch {
+                self.sync_wrap_list_state();
+                self.highlighted_row = crate::clamp_row(self.highlighted_row, self.file.rows.len());
+                self.selected_lines = None;
+                self.selection_anchor = None;
+            }
             self.apply_pending_file_anchor(cx);
         }
         cx.notify();
