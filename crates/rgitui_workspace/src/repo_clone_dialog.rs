@@ -2,15 +2,16 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, Render, Window,
+    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
+    SharedString, Window,
 };
 use rgitui_i18n::{key, t};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::Color;
 use rgitui_ui::{
-    Button, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, IconName, Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
 
-use crate::keymap;
+use crate::dialog_frame::{field, field_note, Dialog, DIALOG_WIDTH_WIDE};
 use crate::CommandId;
 
 #[derive(Debug, Clone)]
@@ -161,7 +162,7 @@ impl RepoCloneDialog {
         let current_url = self.url_editor.read(cx).text().to_string();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let picked = rfd::AsyncFileDialog::new()
-                .set_title("Select Parent Folder")
+                .set_title(t!("clone_dialog.browse_title").to_string())
                 .pick_folder()
                 .await
                 .map(|handle| handle.path().to_path_buf());
@@ -224,168 +225,82 @@ impl Render for RepoCloneDialog {
             self.url_editor.update(cx, |e, cx| e.focus(window, cx));
         }
 
-        let colors = cx.colors().clone();
-        let url = self.url_editor.read(cx).text().trim().to_string();
-        let path = self.path_editor.read(cx).text().trim().to_string();
-        let can_clone = !url.is_empty() && !path.is_empty();
+        let can_clone = !self.url_editor.read(cx).text().trim().is_empty()
+            && !self.path_editor.read(cx).text().trim().is_empty();
+        let tab_order = vec![
+            self.url_editor.focus_handle(cx),
+            self.path_editor.focus_handle(cx),
+        ];
 
-        let accent_color = Color::Accent.color(cx);
-        let icon_bg = gpui::Hsla {
-            a: 0.12,
-            ..accent_color
+        let path_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(self.path_editor.clone()))
+            .child(
+                Button::new("browse-path", t!("common.browse"))
+                    .style(ButtonStyle::Subtle)
+                    .icon(IconName::Folder)
+                    .disabled(self.cloning)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.browse_path(cx);
+                    })),
+            );
+
+        // While the clone runs the dialog stays open and says so in place; a
+        // failure lands in the same slot, so the user fixes the URL or the
+        // path and presses Enter again without retyping anything.
+        let status = if self.cloning {
+            div()
+                .min_h(px(18.))
+                .child(
+                    Spinner::new()
+                        .size(SpinnerSize::Small)
+                        .label(t!("clone_dialog.cloning")),
+                )
+                .into_any_element()
+        } else {
+            field_note(
+                (!can_clone).then(|| t!("clone_dialog.hint")),
+                self.error.clone().map(SharedString::from),
+            )
+            .into_any_element()
         };
 
-        let mut modal = div()
-            .id("repo-clone-dialog-modal")
-            .track_focus(&self.focus_handle)
-            .map(|el| {
-                keymap::bind_actions(el, "RepoCloneDialog", &["Menu"], cx, Self::dispatch_command)
-            })
-            .v_flex()
-            .w(px(500.))
-            .elevation_3(cx)
-            .p(px(20.))
-            .gap(px(16.))
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            });
-
-        modal = modal.child(
-            div()
-                .h_flex()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .rounded(px(10.))
-                        .bg(icon_bg)
-                        .child(
-                            Icon::new(IconName::GitBranch)
-                                .size(IconSize::Medium)
-                                .color(Color::Accent),
-                        ),
-                )
-                .child(
-                    Label::new(t!("clone_dialog.title"))
-                        .size(LabelSize::Large)
-                        .weight(FontWeight::BOLD),
-                ),
-        );
-
-        modal = modal.child(
-            div()
-                .v_flex()
-                .gap(px(6.))
-                .child(
-                    Label::new(t!("clone_dialog.url"))
-                        .size(LabelSize::Small)
-                        .weight(FontWeight::MEDIUM)
-                        .color(Color::Muted),
-                )
-                .child(self.url_editor.clone()),
-        );
-
-        modal = modal.child(
-            div()
-                .v_flex()
-                .gap(px(6.))
-                .child(
-                    Label::new(t!("clone_dialog.path"))
-                        .size(LabelSize::Small)
-                        .weight(FontWeight::MEDIUM)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(div().flex_1().child(self.path_editor.clone()))
-                        .child(
-                            Button::new("browse-path", t!("common.browse"))
-                                .style(ButtonStyle::Subtle)
-                                .icon(IconName::Folder)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.browse_path(cx);
-                                })),
-                        ),
-                ),
-        );
-
-        if !can_clone {
-            modal = modal.child(
-                Label::new(t!("clone_dialog.hint"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Placeholder),
-            );
-        }
-
-        if let Some(error) = &self.error {
-            modal = modal.child(
-                Label::new(error.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Error),
-            );
-        }
-
-        modal = modal.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(colors.border_variant)
-                .h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    Button::new("cancel", t!("common.cancel"))
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.hide(cx);
-                        })),
-                )
-                .child(
-                    Button::new(
-                        "clone",
-                        if self.cloning {
-                            t!("clone_dialog.cloning")
-                        } else {
-                            t!("common.clone")
-                        },
-                    )
+        Dialog::new("repo-clone-dialog", t!("clone_dialog.title"))
+            .icon(IconName::ArrowDown)
+            .width(DIALOG_WIDTH_WIDE)
+            .tab_order(tab_order)
+            .child(field(t!("clone_dialog.url"), self.url_editor.clone()))
+            .child(field(t!("clone_dialog.path"), path_row))
+            .child(status)
+            .button(
+                Button::new("cancel", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.hide(cx);
+                    })),
+            )
+            .button(
+                Button::new("clone", t!("common.clone"))
+                    .size(ButtonSize::Default)
                     .style(ButtonStyle::Filled)
                     .color(Color::Accent)
                     .disabled(!can_clone || self.cloning)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.clone_repo(cx);
                     })),
-                ),
-        );
-
-        div()
-            .id("repo-clone-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.5,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.hide(cx);
-            }))
-            .child(modal)
-            .into_any_element()
+            )
+            .render(
+                &self.focus_handle,
+                "RepoCloneDialog",
+                &["Menu"],
+                Self::dispatch_command,
+                Self::hide,
+                cx,
+            )
     }
 }
 

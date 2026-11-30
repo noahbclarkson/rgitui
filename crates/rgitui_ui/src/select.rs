@@ -297,7 +297,9 @@ impl Render for Select {
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .h(px(30.))
+            // Same height, padding and radius as `TextInput`, so a select and
+            // a text field side by side in a form line up.
+            .h(px(32.))
             .px(px(10.))
             .rounded(px(6.))
             .border_1()
@@ -343,7 +345,8 @@ impl Render for Select {
         if !self.disabled {
             trigger = trigger
                 .cursor_pointer()
-                .hover(|style| style.border_color(colors.border_focused))
+                // A hovered select must not look focused; see `TextInput`.
+                .hover(|style| style.border_color(colors.border_focused.opacity(0.5)))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.toggle(cx);
@@ -366,11 +369,7 @@ impl Render for Select {
             .min_w(px(200.))
             .max_h(px(280.))
             .overflow_y_scroll()
-            .py(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
+            .p_1()
             .elevation_2(cx);
 
         for (index, option) in self.options.iter().enumerate() {
@@ -387,12 +386,11 @@ impl Render for Select {
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .mx(px(4.))
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(px(4.))
+                .rounded_sm()
                 .when(is_highlighted && !disabled, |el| {
-                    el.bg(colors.element_selected)
+                    el.bg(colors.ghost_element_selected)
                 })
                 .when_some(option.icon, |el, icon| {
                     el.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
@@ -429,13 +427,16 @@ impl Render for Select {
                 });
 
             if !disabled {
-                row = row
-                    .cursor_pointer()
-                    .hover(|style| style.bg(colors.ghost_element_hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                // The highlighted row keeps its background under the pointer.
+                if !is_highlighted {
+                    row = row.hover(|style| style.bg(colors.ghost_element_hover));
+                }
+                row = row.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.commit(index, cx);
-                    }));
+                    },
+                ));
             }
 
             menu = menu.child(row);
@@ -444,7 +445,7 @@ impl Render for Select {
         container.child(deferred(
             anchored()
                 .snap_to_window_with_margin(px(8.))
-                .child(div().absolute().top(px(34.)).child(menu)),
+                .child(div().absolute().top(px(36.)).child(menu)),
         ))
     }
 }

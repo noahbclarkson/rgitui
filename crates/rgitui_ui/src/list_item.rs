@@ -30,6 +30,7 @@ pub struct ListItem {
     id: ElementId,
     disabled: bool,
     selected: bool,
+    focused: bool,
     spacing: ListItemSpacing,
     density: f32,
     indent_level: usize,
@@ -47,6 +48,7 @@ impl ListItem {
             id: id.into(),
             disabled: false,
             selected: false,
+            focused: false,
             spacing: ListItemSpacing::Default,
             density: 1.0,
             indent_level: 0,
@@ -78,6 +80,14 @@ impl ListItem {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Mark the row that keyboard input acts on, while its list has focus. It
+    /// gets the focus outline; selection alone is shown by the background, so
+    /// the user can tell which list their keystrokes go to.
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
         self
     }
 
@@ -123,12 +133,14 @@ impl RenderOnce for ListItem {
         let indent_px = self.indent_level as f32 * self.indent_step;
 
         let bg = if self.selected {
-            colors.element_selected
+            colors.ghost_element_selected
         } else {
             colors.ghost_element_background
         };
 
-        let border_color = if self.selected {
+        // The border is always present so the focus outline never shifts the
+        // row's content; it is only coloured on the keyboard-focused row.
+        let border_color = if self.focused && !self.disabled {
             colors.border_focused
         } else {
             colors.border_transparent
@@ -140,22 +152,24 @@ impl RenderOnce for ListItem {
             .h_flex()
             .h(height)
             .w_full()
-            .px_2()
+            .px_1p5()
             .gap_1()
-            .rounded_md()
+            .rounded_sm()
             .bg(bg)
             .border_1()
             .border_color(border_color);
 
         if indent_px > 0.0 {
-            row = row.pl(px(indent_px + 8.0));
+            row = row.pl(px(indent_px + 6.0));
         }
 
-        if !self.disabled {
+        if !self.disabled && !self.selected {
             row = row
                 .cursor(CursorStyle::PointingHand)
                 .hover(|s| s.bg(colors.ghost_element_hover))
                 .active(|s| s.bg(colors.ghost_element_active));
+        } else if !self.disabled {
+            row = row.cursor(CursorStyle::PointingHand);
         }
 
         if let Some(on_click) = self.on_click {

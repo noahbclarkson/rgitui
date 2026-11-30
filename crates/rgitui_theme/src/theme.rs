@@ -222,6 +222,10 @@ impl ElevationIndex {
         }
     }
 
+    /// Shadows for this level, after Zed's `ElevationIndex::shadow`
+    /// (`crates/ui/src/styles/elevation.rs`, dark-theme values). Surfaces
+    /// that sit in the layout cast none; only floating layers do, and a
+    /// modal's is deep enough to separate it from a popover beneath it.
     pub fn shadow(&self) -> Vec<BoxShadow> {
         let black = |a: f32| Hsla {
             h: 0.0,
@@ -229,53 +233,21 @@ impl ElevationIndex {
             l: 0.0,
             a,
         };
+        let shadow = |y: f32, blur: f32, alpha: f32| BoxShadow {
+            color: black(alpha),
+            offset: point(px(0.), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+            inset: false,
+        };
         match self {
-            ElevationIndex::Background => vec![],
-            ElevationIndex::Surface => vec![BoxShadow {
-                color: black(0.05),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            }],
-            ElevationIndex::ElevatedSurface => vec![
-                BoxShadow {
-                    color: black(0.08),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: black(0.04),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ],
+            ElevationIndex::Background | ElevationIndex::Surface => vec![],
+            ElevationIndex::ElevatedSurface => vec![shadow(2., 3., 0.12), shadow(1., 0., 0.06)],
             ElevationIndex::ModalSurface => vec![
-                BoxShadow {
-                    color: black(0.12),
-                    offset: point(px(0.), px(4.)),
-                    blur_radius: px(8.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: black(0.08),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(4.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: black(0.06),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(16.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
+                shadow(2., 3., 0.12),
+                shadow(3., 6., 0.08),
+                shadow(6., 12., 0.04),
+                shadow(20., 25., 0.12),
             ],
         }
     }

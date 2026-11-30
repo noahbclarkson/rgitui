@@ -404,7 +404,9 @@ fn main() {
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("rgitui".into()),
-                appears_transparent: false,
+                // Where the workspace title bar doubles as the caption, the
+                // system one is hidden rather than stacked on top of it.
+                appears_transparent: rgitui_workspace::CLIENT_CAPTION,
                 ..Default::default()
             }),
             window_min_size: Some(Size {

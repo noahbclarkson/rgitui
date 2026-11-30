@@ -392,8 +392,6 @@ impl Render for SplashScreen {
         let subtitle_t = ((elapsed.as_secs_f32() - 0.3).max(0.0) / 0.5).min(1.0);
 
         let colors = cx.colors();
-        // The splash can paint before settings finish loading, so fall
-        // back to English rather than requiring the global.
         let text_color = colors.text;
         let muted = colors.text_muted;
         let accent = colors.text_accent;
@@ -452,7 +450,6 @@ impl Render for SplashScreen {
             .bg(surface)
             .border_1()
             .border_color(border)
-            .rounded_b(px(8.))
             .v_flex()
             .items_center()
             .justify_center()

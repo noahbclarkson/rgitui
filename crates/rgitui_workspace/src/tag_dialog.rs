@@ -1,15 +1,11 @@
 use gpui::prelude::*;
-use gpui::{
-    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, SharedString, Window,
-};
+use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::t;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput,
-    TextInputEvent,
-};
+use rgitui_theme::Color;
+use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
-use crate::keymap;
+use crate::dialog_frame::{context_line, field, field_note, Dialog};
+use crate::ref_name::{self, NameProblem, RefKind};
 use crate::CommandId;
 
 /// Events emitted by the tag creation dialog.
@@ -24,7 +20,11 @@ pub struct TagDialog {
     editor: Entity<TextInput>,
     target_oid: Option<git2::Oid>,
     target_sha_short: String,
-    error_message: Option<String>,
+    error: Option<NameProblem>,
+    /// Names already used by refs of this kind in the repository, so a
+    /// clash is caught in the dialog rather than reported by git after it
+    /// closes.
+    taken: Vec<String>,
     visible: bool,
     /// Set when the dialog is shown so the next render focuses the tag-name
     /// field. Lets us focus from call sites that have no `Window` (commit
@@ -40,6 +40,8 @@ impl TagDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
+            // An example of the expected shape, not prose: the same in every
+            // language.
             ti.set_placeholder("v1.0.0");
             ti
         });
@@ -51,11 +53,7 @@ impl TagDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error_message = if text.is_empty() {
-                        None
-                    } else {
-                        Self::validate_tag_name(text)
-                    };
+                    this.error = ref_name::live_problem(text, RefKind::Tag, &this.taken);
                     cx.notify();
                 }
             },
@@ -66,7 +64,8 @@ impl TagDialog {
             editor,
             target_oid: None,
             target_sha_short: String::new(),
-            error_message: None,
+            error: None,
+            taken: Vec::new(),
             visible: false,
             pending_focus: false,
             focus_handle: cx.focus_handle(),
@@ -74,11 +73,17 @@ impl TagDialog {
     }
 
     /// Show the dialog for creating a tag at the given commit.
-    pub fn show_visible(&mut self, target_oid: git2::Oid, cx: &mut Context<Self>) {
+    pub fn show_visible(
+        &mut self,
+        target_oid: git2::Oid,
+        taken: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.taken = taken;
         self.visible = true;
         self.pending_focus = true;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.error = None;
         self.target_sha_short = target_oid.to_string()[..7].to_string();
         self.target_oid = Some(target_oid);
         cx.notify();
@@ -87,7 +92,7 @@ impl TagDialog {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.error = None;
         self.target_oid = None;
         cx.emit(TagDialogEvent::Dismissed);
         cx.notify();
@@ -97,47 +102,10 @@ impl TagDialog {
         self.visible
     }
 
-    fn validate_tag_name(name: &str) -> Option<String> {
-        if name.is_empty() {
-            return Some("Tag name cannot be empty".to_string());
-        }
-        if name.contains(' ') {
-            return Some("Tag name cannot contain spaces".to_string());
-        }
-        if name.starts_with('.') || name.starts_with('-') {
-            return Some("Tag name cannot start with '.' or '-'".to_string());
-        }
-        if name.ends_with('.') || name.ends_with('/') {
-            return Some("Tag name cannot end with '.' or '/'".to_string());
-        }
-        if name.contains("..") {
-            return Some("Tag name cannot contain '..'".to_string());
-        }
-        if name.contains('~') || name.contains('^') || name.contains(':') || name.contains('\\') {
-            return Some("Tag name cannot contain '~', '^', ':', or '\\'".to_string());
-        }
-        if name.contains('?') || name.contains('*') || name.contains('[') {
-            return Some("Tag name cannot contain glob characters".to_string());
-        }
-        if name.contains('\x7f') || name.chars().any(|c| c.is_control()) {
-            return Some("Tag name cannot contain control characters".to_string());
-        }
-        if name.contains("@{") {
-            return Some("Tag name cannot contain '@{'".to_string());
-        }
-        if name.contains("//") {
-            return Some("Tag name cannot contain consecutive slashes".to_string());
-        }
-        if name.ends_with(".lock") {
-            return Some("Tag name cannot end with '.lock'".to_string());
-        }
-        None
-    }
-
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let tag_name = self.editor.read(cx).text().to_string();
-        if let Some(err) = Self::validate_tag_name(&tag_name) {
-            self.error_message = Some(err);
+        if let Err(error) = ref_name::check_name(&tag_name, RefKind::Tag, &self.taken) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
@@ -145,7 +113,7 @@ impl TagDialog {
         if let Some(oid) = self.target_oid {
             self.visible = false;
             self.editor.update(cx, |e, cx| e.clear(cx));
-            self.error_message = None;
+            self.error = None;
             self.target_oid = None;
             cx.emit(TagDialogEvent::CreateTag {
                 name: tag_name,
@@ -178,408 +146,47 @@ impl Render for TagDialog {
             self.editor.update(cx, |e, cx| e.focus(window, cx));
         }
 
-        let colors = cx.colors().clone();
-        let tag_name = self.editor.read(cx).text().to_string();
+        let can_create = !self.editor.read(cx).is_empty() && self.error.is_none();
 
-        let has_error = self.error_message.is_some();
-        let can_create = !tag_name.is_empty() && !has_error;
-
-        let accent_color = Color::Accent.color(cx);
-        let icon_bg = gpui::Hsla {
-            a: 0.12,
-            ..accent_color
-        };
-
-        let target_sha: SharedString = self.target_sha_short.clone().into();
-
-        let mut modal = div()
-            .id("tag-dialog-modal")
-            .track_focus(&self.focus_handle)
-            .map(|el| keymap::bind_actions(el, "TagDialog", &["Menu"], cx, Self::dispatch_command))
-            .v_flex()
-            .w(px(440.))
-            .elevation_3(cx)
-            .p(px(20.))
-            .gap(px(16.))
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            });
-
-        modal = modal.child(
-            div()
-                .h_flex()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .rounded(px(10.))
-                        .bg(icon_bg)
-                        .child(
-                            Icon::new(IconName::Tag)
-                                .size(IconSize::Medium)
-                                .color(Color::Accent),
-                        ),
-                )
-                .child(
-                    Label::new(t!("tag_dialog.title"))
-                        .size(LabelSize::Large)
-                        .weight(gpui::FontWeight::BOLD),
-                ),
-        );
-
-        modal = modal.child(
-            div()
-                .v_flex()
-                .gap(px(6.))
-                .child(
-                    Label::new(t!("tag_dialog.name"))
-                        .size(LabelSize::Small)
-                        .weight(gpui::FontWeight::MEDIUM)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::Tag)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(div().flex_1().child(self.editor.clone())),
-                ),
-        );
-
-        modal = modal.child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    Label::new(t!("tag_dialog.at_commit"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .h(px(22.))
-                        .px(px(8.))
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .bg(colors.ghost_element_selected)
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::GitCommit)
-                                .size(IconSize::XSmall)
-                                .color(Color::Accent),
-                        )
-                        .child(
-                            Label::new(target_sha)
-                                .size(LabelSize::XSmall)
-                                .weight(gpui::FontWeight::MEDIUM)
-                                .color(Color::Accent),
-                        ),
-                ),
-        );
-
-        if let Some(ref err) = self.error_message {
-            modal = modal.child(
-                div()
-                    .h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::XSmall)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        Label::new(SharedString::from(err.clone()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Error),
-                    ),
-            );
-        }
-
-        modal = modal.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(colors.border_variant)
-                .v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    Label::new(t!("common.create_hint"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .flex_nowrap()
-                        .justify_end()
-                        .w_full()
-                        .child(
-                            Button::new("cancel-tag", t!("common.cancel"))
-                                .size(ButtonSize::Default)
-                                .style(ButtonStyle::Subtle)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.dismiss(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("create-tag", t!("tag_dialog.title"))
-                                .icon(IconName::Tag)
-                                .size(ButtonSize::Default)
-                                .style(ButtonStyle::Filled)
-                                .color(Color::Accent)
-                                .disabled(!can_create)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.try_create(cx);
-                                })),
-                        ),
-                ),
-        );
-
-        div()
-            .id("tag-dialog-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.5,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss(cx);
-            }))
-            .child(modal)
-            .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── valid names ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_accepts_simple_name() {
-        assert!(TagDialog::validate_tag_name("v1.0.0").is_none());
-    }
-
-    #[test]
-    fn validate_tag_name_accepts_version_tag() {
-        assert!(TagDialog::validate_tag_name("1.2.3").is_none());
-    }
-
-    #[test]
-    fn validate_tag_name_accepts_release_name() {
-        assert!(TagDialog::validate_tag_name("release-candidate").is_none());
-    }
-
-    #[test]
-    fn validate_tag_name_accepts_underscore() {
-        assert!(TagDialog::validate_tag_name("tag_name").is_none());
-    }
-
-    #[test]
-    fn validate_tag_name_accepts_single_char() {
-        assert!(TagDialog::validate_tag_name("v").is_none());
-    }
-
-    #[test]
-    fn validate_tag_name_accepts_dot_separated() {
-        assert!(TagDialog::validate_tag_name("foo.bar").is_none());
-    }
-
-    // ── empty ────────────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_empty() {
-        assert_eq!(
-            TagDialog::validate_tag_name(""),
-            Some("Tag name cannot be empty".to_string())
-        );
-    }
-
-    // ── spaces ───────────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_spaces() {
-        assert_eq!(
-            TagDialog::validate_tag_name("tag name"),
-            Some("Tag name cannot contain spaces".to_string())
-        );
-    }
-
-    // ── leading dot / dash ───────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_leading_dot() {
-        assert_eq!(
-            TagDialog::validate_tag_name(".name"),
-            Some("Tag name cannot start with '.' or '-'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_leading_dash() {
-        assert_eq!(
-            TagDialog::validate_tag_name("-name"),
-            Some("Tag name cannot start with '.' or '-'".to_string())
-        );
-    }
-
-    // ── trailing dot / slash ─────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_trailing_dot() {
-        assert_eq!(
-            TagDialog::validate_tag_name("name."),
-            Some("Tag name cannot end with '.' or '/'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_trailing_slash() {
-        assert_eq!(
-            TagDialog::validate_tag_name("name/"),
-            Some("Tag name cannot end with '.' or '/'".to_string())
-        );
-    }
-
-    // ── double dots ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_double_dots() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na..me"),
-            Some("Tag name cannot contain '..'".to_string())
-        );
-    }
-
-    // ── double slashes ──────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_double_slashes() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na//me"),
-            Some("Tag name cannot contain consecutive slashes".to_string())
-        );
-    }
-
-    // ── git ref characters ──────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_tilde() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na~me"),
-            Some("Tag name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_caret() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na^me"),
-            Some("Tag name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_colon() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na:me"),
-            Some("Tag name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_backslash() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na\\me"),
-            Some("Tag name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    // ── glob characters ─────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_question_mark() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na?me"),
-            Some("Tag name cannot contain glob characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_asterisk() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na*me"),
-            Some("Tag name cannot contain glob characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_bracket() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na[me"),
-            Some("Tag name cannot contain glob characters".to_string())
-        );
-    }
-
-    // ── control characters ──────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_del_char() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na\x7fme"),
-            Some("Tag name cannot contain control characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_tag_name_rejects_embedded_null() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na\0me"),
-            Some("Tag name cannot contain control characters".to_string())
-        );
-    }
-
-    // ── @{-syntax ───────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_at_curly() {
-        assert_eq!(
-            TagDialog::validate_tag_name("na@{me"),
-            Some("Tag name cannot contain '@{'".to_string())
-        );
-    }
-
-    // ── .lock suffix ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_tag_name_rejects_lock_suffix() {
-        assert_eq!(
-            TagDialog::validate_tag_name("name.lock"),
-            Some("Tag name cannot end with '.lock'".to_string())
-        );
+        Dialog::new("tag-dialog", t!("tag_dialog.title"))
+            .icon(IconName::Tag)
+            .child(
+                field(t!("tag_dialog.name"), self.editor.clone()).child(field_note(
+                    None,
+                    self.error.as_ref().map(NameProblem::message),
+                )),
+            )
+            .child(context_line(
+                t!("tag_dialog.at_commit"),
+                IconName::GitCommit,
+                self.target_sha_short.clone(),
+            ))
+            .button(
+                Button::new("cancel-tag", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dismiss(cx);
+                    })),
+            )
+            .button(
+                Button::new("create-tag", t!("tag_dialog.title"))
+                    .icon(IconName::Tag)
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Filled)
+                    .color(Color::Accent)
+                    .disabled(!can_create)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.try_create(cx);
+                    })),
+            )
+            .render(
+                &self.focus_handle,
+                "TagDialog",
+                &["Menu"],
+                Self::dispatch_command,
+                Self::dismiss,
+                cx,
+            )
     }
 }

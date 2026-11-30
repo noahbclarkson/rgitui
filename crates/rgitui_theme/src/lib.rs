@@ -1,4 +1,5 @@
 mod colors;
+pub mod contrast;
 pub mod json_theme;
 mod theme;
 

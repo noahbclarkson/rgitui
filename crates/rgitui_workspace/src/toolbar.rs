@@ -5,8 +5,8 @@ use rgitui_i18n::{key, t};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Badge, Button, Icon, IconButton, IconName, IconSize, Indicator, Label, LabelSize, Tooltip,
-    VerticalDivider,
+    Button, ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize, Spinner,
+    SpinnerSize, Tooltip, VerticalDivider,
 };
 
 use crate::keymap;
@@ -145,18 +145,23 @@ impl Toolbar {
         }
     }
 
-    // TODO(audit) QUAL-11: the network-operation buttons (fetch/pull/push) stay
-    // hand-rolled because the shared `Button` cannot express their behavior: it has
-    // no child API for the inline ahead/behind `Badge`, and it forces a disabled
-    // icon color, so the non-interactive `Color::Accent` "loading" affordance is
-    // not reproducible. Consolidating them needs loading + child support on the
-    // shared `Button`, which lives in `rgitui_ui::button`.
-    fn icon_button(
-        &self,
+    /// A fetch, pull or push button.
+    ///
+    /// Hand-rolled rather than a [`Button`] because it carries the ahead/behind
+    /// count beside its label and swaps its icon for a spinner while its
+    /// operation runs, neither of which `Button` can express. It is sized and
+    /// spaced like a default `Button` so the toolbar reads as one row.
+    ///
+    /// While the operation runs, or while the button is disabled, it has no
+    /// click handler: a second press during a fetch used to queue a second
+    /// fetch behind the first.
+    fn network_button(
         id: &'static str,
         icon: IconName,
         label: SharedString,
+        count: Option<usize>,
         state: ToolbarButtonState,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let disabled = state.disabled;
@@ -165,18 +170,7 @@ impl Toolbar {
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
 
-        let is_inactive = disabled || loading;
-
-        let icon_color = if loading {
-            Color::Accent
-        } else if disabled {
-            Color::Disabled
-        } else {
-            Color::Default
-        };
-        let text_color = if loading {
-            Color::Muted
-        } else if disabled {
+        let text_color = if disabled && !loading {
             Color::Disabled
         } else {
             Color::Default
@@ -188,126 +182,117 @@ impl Toolbar {
         div()
             .id(id)
             .h_flex()
-            .h(px(26.))
-            .px(px(6.))
-            .gap(px(4.))
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .when(disabled && !loading, |el| el.opacity(0.5))
-            .when(!is_inactive, move |el| {
-                el.hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
-                    .cursor_pointer()
+            .h(ButtonSize::Default.height())
+            .px(px(8.))
+            .gap_1()
+            .rounded_md()
+            .map(|el| {
+                if loading {
+                    el.child(Spinner::new().size(SpinnerSize::Small))
+                } else {
+                    el.child(Icon::new(icon).size(IconSize::Small).color(text_color))
+                }
+            })
+            .child(Label::new(label).size(LabelSize::Small).color(text_color))
+            .when_some(count.filter(|_| !loading), |el, count| {
+                el.child(
+                    Label::new(SharedString::from(count.to_string()))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .map(|el| {
+                if loading {
+                    el
+                } else if disabled {
+                    el.opacity(0.5).cursor_not_allowed()
+                } else {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(active_bg))
+                        .on_click(on_click)
+                }
             })
             .tooltip(move |window, cx| tooltip_fn(window, cx))
-            .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
-            .child(Label::new(label).size(LabelSize::XSmall).color(text_color))
     }
 
     fn render_left_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let fetch_label = if self.is_fetching {
-            t!("toolbar.fetching")
-        } else {
-            t!("toolbar.fetch")
+        // The labels stay put while an operation runs, so nothing to their
+        // right shifts; the spinner and the tooltip say it is running.
+        let in_progress = |running: bool, idle: &'static str, busy: &'static str| {
+            if running {
+                busy
+            } else {
+                idle
+            }
         };
-        let pull_label = if self.is_pulling {
-            t!("toolbar.pulling")
-        } else {
-            t!("toolbar.pull")
-        };
-        let push_label = if self.is_pushing {
-            t!("toolbar.pushing")
-        } else {
-            t!("toolbar.push")
-        };
+
+        let fetch = Self::network_button(
+            "tb-fetch",
+            IconName::Refresh,
+            t!("toolbar.fetch"),
+            None,
+            ToolbarButtonState {
+                disabled: false,
+                loading: self.is_fetching,
+                tooltip_text: in_progress(
+                    self.is_fetching,
+                    key!("common.fetch_remote.tooltip"),
+                    key!("toolbar.fetching"),
+                ),
+                command: Some(CommandId::Fetch),
+            },
+            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Fetch)),
+            cx,
+        );
+        let pull = Self::network_button(
+            "tb-pull",
+            IconName::ArrowDown,
+            t!("toolbar.pull"),
+            (self.behind > 0).then_some(self.behind),
+            ToolbarButtonState {
+                disabled: !self.can_pull,
+                loading: self.is_pulling,
+                tooltip_text: in_progress(
+                    self.is_pulling,
+                    key!("common.pull_remote.tooltip"),
+                    key!("toolbar.pulling"),
+                ),
+                command: Some(CommandId::Pull),
+            },
+            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Pull)),
+            cx,
+        );
+        let push = Self::network_button(
+            "tb-push",
+            IconName::ArrowUp,
+            t!("toolbar.push"),
+            (self.ahead > 0).then_some(self.ahead),
+            ToolbarButtonState {
+                disabled: !self.can_push,
+                loading: self.is_pushing,
+                tooltip_text: in_progress(
+                    self.is_pushing,
+                    key!("common.push_remote.tooltip"),
+                    key!("toolbar.pushing"),
+                ),
+                command: Some(CommandId::Push),
+            },
+            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Push)),
+            cx,
+        );
 
         div()
             .h_flex()
-            .items_center()
             .gap(px(2.))
             // Network operations group
             .child(
                 div()
                     .h_flex()
-                    .items_center()
                     .gap(px(2.))
-                    .child(
-                        self.icon_button(
-                            "tb-fetch",
-                            IconName::Refresh,
-                            fetch_label,
-                            ToolbarButtonState {
-                                disabled: self.is_fetching,
-                                loading: self.is_fetching,
-                                tooltip_text: key!("common.fetch_remote.tooltip"),
-                                command: Some(CommandId::Fetch),
-                            },
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Fetch)),
-                        ),
-                    )
-                    .child({
-                        let mut btn = self
-                            .icon_button(
-                                "tb-pull",
-                                IconName::ArrowDown,
-                                pull_label,
-                                ToolbarButtonState {
-                                    disabled: !self.can_pull,
-                                    loading: self.is_pulling,
-                                    tooltip_text: key!("common.pull_remote.tooltip"),
-                                    command: Some(CommandId::Pull),
-                                },
-                                cx,
-                            )
-                            .on_click(
-                                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Pull)),
-                            );
-                        if self.behind > 0 && !self.is_pulling {
-                            btn = btn.child(
-                                Badge::new(SharedString::from(self.behind.to_string()))
-                                    .color(Color::Info),
-                            );
-                        }
-                        btn
-                    })
-                    .child({
-                        let mut btn = self
-                            .icon_button(
-                                "tb-push",
-                                IconName::ArrowUp,
-                                push_label,
-                                ToolbarButtonState {
-                                    disabled: !self.can_push,
-                                    loading: self.is_pushing,
-                                    tooltip_text: key!("common.push_remote.tooltip"),
-                                    command: Some(CommandId::Push),
-                                },
-                                cx,
-                            )
-                            .on_click(
-                                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Push)),
-                            );
-                        if self.ahead > 0 && !self.is_pushing {
-                            btn = btn.child(
-                                Badge::new(SharedString::from(self.ahead.to_string()))
-                                    .color(Color::Success),
-                            );
-                        }
-                        btn
-                    })
-                    .when(self.ahead > 0 && self.behind == 0, |el| {
-                        el.child(Indicator::dot(Color::Success))
-                    })
-                    .when(self.behind > 0 && self.ahead == 0, |el| {
-                        el.child(Indicator::dot(Color::Warning))
-                    })
-                    .when(self.ahead > 0 && self.behind > 0, |el| {
-                        el.child(Indicator::dot(Color::Info))
-                    }),
+                    .child(fetch)
+                    .child(pull)
+                    .child(push),
             )
             .child(VerticalDivider::new())
             // Branch operations group
@@ -315,7 +300,7 @@ impl Toolbar {
                 Button::new("tb-branch", t!("toolbar.branch"))
                     .icon(IconName::GitBranch)
                     .tooltip_fn(keymap::command_tooltip(
-                        "Create new branch",
+                        t!("toolbar.branch.tooltip"),
                         CommandId::CreateBranch,
                     ))
                     .on_click(
@@ -327,14 +312,17 @@ impl Toolbar {
             .child(
                 div()
                     .h_flex()
-                    .items_center()
                     .gap(px(2.))
                     .child(
                         Button::new("tb-stash", t!("toolbar.stash"))
                             .icon(IconName::Stash)
                             .disabled(!self.has_changes)
                             .tooltip_fn(keymap::command_tooltip(
-                                "Stash working changes",
+                                if self.has_changes {
+                                    t!("toolbar.stash.tooltip")
+                                } else {
+                                    t!("toolbar.stash.nothing.tooltip")
+                                },
                                 CommandId::StashSave,
                             ))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -346,7 +334,11 @@ impl Toolbar {
                             .icon(IconName::Undo)
                             .disabled(!self.has_stashes)
                             .tooltip_fn(keymap::command_tooltip(
-                                "Pop top stash entry",
+                                if self.has_stashes {
+                                    t!("toolbar.pop.tooltip")
+                                } else {
+                                    t!("toolbar.pop.nothing.tooltip")
+                                },
                                 CommandId::StashPop,
                             ))
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -361,7 +353,11 @@ impl Toolbar {
                     .icon(IconName::GitPullRequest)
                     .disabled(!self.has_github_token)
                     .tooltip_fn(keymap::command_tooltip(
-                        t!("toolbar.create_pr.tooltip"),
+                        if self.has_github_token {
+                            t!("toolbar.create_pr.tooltip")
+                        } else {
+                            t!("toolbar.create_pr.signed_out.tooltip")
+                        },
                         CommandId::CreatePr,
                     ))
                     .on_click(
@@ -373,13 +369,11 @@ impl Toolbar {
     fn render_right_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .h_flex()
-            .items_center()
             .gap(px(2.))
             // External tools group
             .child(
                 div()
                     .h_flex()
-                    .items_center()
                     .gap(px(2.))
                     .child(
                         IconButton::new("tb-explorer", IconName::Folder)
@@ -411,7 +405,6 @@ impl Toolbar {
             .child(
                 div()
                     .h_flex()
-                    .items_center()
                     .gap(px(2.))
                     .child(
                         IconButton::new("tb-search", IconName::Search)
@@ -465,7 +458,6 @@ impl Render for Toolbar {
             .w_full()
             .h(px(toolbar_h))
             .px(px(8.))
-            .items_center()
             .justify_between()
             .bg(toolbar_bg)
             .border_b_1()

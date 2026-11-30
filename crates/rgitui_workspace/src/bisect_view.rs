@@ -4,19 +4,17 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    InteractiveElement, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Render,
-    ScrollStrategy, SharedString, Styled, UniformListScrollHandle, WeakEntity, Window,
+    InteractiveElement, ListSizingBehavior, ParentElement, Render, ScrollStrategy, SharedString,
+    Styled, UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{BisectDecision, BisectLogEntry};
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Tooltip};
+use rgitui_ui::{EmptyState, Label, LabelSize, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
-
-const BISECT_ICON: IconName = IconName::GitMerge;
 
 /// Events emitted by the bisect view.
 #[derive(Debug, Clone)]
@@ -140,36 +138,19 @@ impl BisectView {
         let colors = cx.colors();
         let (good, bad, skip, start) = self.decision_counts();
 
-        // Estimate remaining steps: binary search over (bad - good - skip) range.
-        // After k steps, range is halved. log2(range) steps remain.
-        let range = good.max(bad).saturating_sub(1);
-        let remaining = if range > 0 {
-            (range as f64).log2().ceil() as usize
-        } else {
-            0
-        };
-
+        // Each count keeps its status colour only once it is non-zero, so the
+        // header carries colour when there is something to see.
         div()
             .h_flex()
             .w_full()
             .h(px(34.))
-            .px(px(10.))
-            .gap(px(8.))
-            .items_center()
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
             .bg(colors.toolbar_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(
-                Icon::new(BISECT_ICON)
-                    .size(IconSize::XSmall)
-                    .color(Color::Accent),
-            )
-            .child(
-                Label::new(t!("bisect.title"))
-                    .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Default),
-            )
+            .child(Label::new(t!("bisect.title")).size(LabelSize::Small))
             .when(start > 0, |el| {
                 el.child(
                     Label::new(t!("bisect.started"))
@@ -178,13 +159,11 @@ impl BisectView {
                 )
             })
             .child(div().flex_1())
-            // Bad count
             .child(
                 Label::new(t!("bisect.bad", count = bad))
                     .size(LabelSize::XSmall)
                     .color(if bad > 0 { Color::Error } else { Color::Muted }),
             )
-            // Good count
             .child(
                 Label::new(t!("bisect.good", count = good))
                     .size(LabelSize::XSmall)
@@ -194,7 +173,6 @@ impl BisectView {
                         Color::Muted
                     }),
             )
-            // Skip count
             .when(skip > 0, |el| {
                 el.child(
                     Label::new(t!("bisect.skip", count = skip))
@@ -202,58 +180,24 @@ impl BisectView {
                         .color(Color::Warning),
                 )
             })
-            // Remaining steps
-            .when(remaining > 0, |el| {
+            .when(count > 0, |el| {
                 el.child(
-                    Label::new(tp!("bisect.steps_left", remaining))
+                    Label::new(tp!("bisect.entries", count))
                         .size(LabelSize::XSmall)
-                        .color(Color::Accent),
+                        .color(Color::Muted),
                 )
             })
-            // Entry count
-            .child(
-                Label::new(tp!("bisect.entries", count))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Placeholder),
-            )
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let editor_bg = cx.colors().editor_background;
-        let ghost_bg = cx.colors().ghost_element_background;
         div()
             .id("bisect-view")
             .v_flex()
             .size_full()
             .bg(editor_bg)
             .child(self.render_header(cx, 0))
-            .child(
-                div().flex_1().flex().items_center().justify_center().child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(ghost_bg)
-                        .child(
-                            Icon::new(BISECT_ICON)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(t!("bisect.empty"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("bisect.empty_hint"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                ),
-            )
+            .child(EmptyState::new(t!("bisect.empty")).description(t!("bisect.empty_hint")))
             .into_any_element()
     }
 }
@@ -273,11 +217,9 @@ impl Render for BisectView {
         let highlighted_row = self.highlighted_row;
 
         let editor_bg = cx.colors().editor_background;
-        let text_color = cx.colors().text;
         let text_muted = cx.colors().text_muted;
-        let border_variant = cx.colors().border_variant;
-        let text_accent = cx.colors().text_accent;
-        let highlight_bg = cx.colors().ghost_element_active;
+        let hover_bg = cx.colors().ghost_element_hover;
+        let highlight_bg = cx.colors().ghost_element_selected;
         let error_hsla = cx.status().error;
         let success_hsla = cx.status().success;
         let warning_hsla = cx.status().warning;
@@ -297,7 +239,8 @@ impl Render for BisectView {
                             editor_bg
                         };
 
-                        let sha_display: SharedString = entry.sha.clone().into();
+                        let sha_display: SharedString =
+                            entry.sha[..entry.sha.len().min(7)].to_string().into();
 
                         let decision_display = match entry.decision {
                             BisectDecision::Start => t!("bisect.decision.start"),
@@ -313,100 +256,63 @@ impl Render for BisectView {
                             BisectDecision::Skip => warning_hsla,
                         };
 
-                        let subject_str = entry
-                            .subject
-                            .clone()
-                            .unwrap_or_else(|| "(no subject)".to_string());
-                        let subject_display: SharedString = subject_str.clone().into();
-
-                        let tooltip_text: SharedString = format!(
-                            "{} — {}\n{}",
-                            &entry.sha[..entry.sha.len().min(7)],
-                            decision_display,
-                            subject_str,
-                        )
-                        .into();
+                        let subject_display: SharedString =
+                            entry.subject.clone().unwrap_or_default().into();
+                        let tooltip_text: SharedString = t!(
+                            "bisect.entry.tooltip",
+                            sha = entry.sha[..entry.sha.len().min(7)].to_string(),
+                            decision = decision_display.clone(),
+                            subject = subject_display.clone()
+                        );
 
                         let view_click = view.clone();
-                        let view_entry = view.clone();
                         let entry_sha = entry.sha.clone();
 
+                        // The whole row reveals its commit, as Enter does.
                         div()
                             .id(ElementId::NamedInteger("bisect-entry".into(), i as u64))
                             .h_flex()
                             .h(px(row_height))
                             .w_full()
+                            .px_3()
+                            .gap_3()
                             .bg(effective_bg)
-                            .border_b_1()
-                            .border_color(border_variant)
+                            .when(!is_highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
-                                    view_click
-                                        .update(cx, |this, cx| {
-                                            this.highlighted_row = Some(i);
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                },
-                            )
-                            // SHA column
+                            .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                let sha = entry_sha.clone();
+                                view_click
+                                    .update(cx, |this, cx| {
+                                        this.highlighted_row = Some(i);
+                                        cx.emit(BisectViewEvent::CommitSelected(sha));
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })
                             .child(
                                 div()
-                                    .id(ElementId::NamedInteger("bisect-sha".into(), i as u64))
-                                    .w(px(80.))
+                                    .w(px(64.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .pl(px(8.))
+                                    .font_family("Lilex")
                                     .text_xs()
-                                    .text_color(text_accent)
-                                    .cursor_pointer()
-                                    .on_click({
-                                        let sha = entry_sha.clone();
-                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                            view_entry
-                                                .update(cx, |_, cx| {
-                                                    cx.emit(BisectViewEvent::CommitSelected(
-                                                        sha.clone(),
-                                                    ));
-                                                })
-                                                .ok();
-                                        }
-                                    })
+                                    .text_color(text_muted)
                                     .child(sha_display),
                             )
-                            // Decision column
                             .child(
                                 div()
-                                    .w(px(60.))
+                                    .w(px(56.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(6.))
                                     .text_xs()
                                     .text_color(decision_color)
-                                    .font_weight(gpui::FontWeight::BOLD)
                                     .child(decision_display),
                             )
-                            // Subject column
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_color)
-                                    .overflow_x_hidden()
-                                    .child(subject_display),
+                                div().flex_1().min_w_0().child(
+                                    Label::new(subject_display)
+                                        .size(LabelSize::XSmall)
+                                        .truncate(),
+                                ),
                             )
                             .into_any_element()
                     })

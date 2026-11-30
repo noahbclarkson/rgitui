@@ -294,6 +294,13 @@ commands! {
         PrevHunk "[" [hidden];
         /// Cycle the diff viewer's display mode.
         ToggleDiffDisplayMode "d" [hidden];
+        // `b` and `h` mirror the blame and history views' own `b`/`h`/`d`, so
+        // the three tabs of the bottom panel reach each other by the same keys.
+        // The conflict resolver keeps `b` for "use both".
+        /// Blame the file shown in the diff.
+        DiffShowBlame "b" in "DiffViewer && !ConflictResolver && !modal && !TextInput" [hidden];
+        /// Show the commit history of the file shown in the diff.
+        DiffShowHistory "h" in "DiffViewer && !ConflictResolver && !modal && !TextInput" [hidden];
         /// Toggle line-level selection in the diff viewer.
         TogglePartialSelection "p" [hidden];
         /// Stage the hunks or lines under the diff selection.
@@ -371,6 +378,17 @@ commands! {
         HistoryShowDiff ["escape" in "FileHistoryView && !modal", "d"] [hidden];
         /// Blame the file whose history is shown.
         HistoryShowBlame "b" [hidden];
+    }
+
+    view ReflogView in reflog context "ReflogView && !modal && !TextInput" {
+        /// Copy the selected reflog entry's commit SHA.
+        ReflogCopySha "y" [hidden];
+        /// Check out the selected reflog entry's commit.
+        ReflogCheckout "c" [hidden];
+        /// Reset the current branch to the selected reflog entry, keeping changes staged.
+        ReflogResetSoft "r" [hidden];
+        /// Reset the current branch to the selected reflog entry, discarding changes.
+        ReflogResetHard "shift-r" [hidden];
     }
 
     view InteractiveRebase in rebase context "InteractiveRebase && !TextInput" {
@@ -977,12 +995,26 @@ mod tests {
                 ],
             ),
             ("p", &["diff::TogglePartialSelection", "rebase::RebasePick"]),
-            ("b", &["history::HistoryShowBlame", "diff::ConflictUseBoth"]),
-            ("h", &["blame::BlameShowHistory"]),
+            (
+                "b",
+                &[
+                    "history::HistoryShowBlame",
+                    "diff::ConflictUseBoth",
+                    "diff::DiffShowBlame",
+                ],
+            ),
+            ("h", &["blame::BlameShowHistory", "diff::DiffShowHistory"]),
             // The rebase editor's `r` sits behind `modal`, so it never meets a
             // `DiffViewer && !modal` binding.
             ("a", &["diff::ApplySelection"]),
-            ("r", &["diff::RevertSelection", "rebase::RebaseReword"]),
+            (
+                "r",
+                &[
+                    "diff::RevertSelection",
+                    "rebase::RebaseReword",
+                    "reflog::ReflogResetSoft",
+                ],
+            ),
         ];
 
         for (keystrokes, actions) in expected {

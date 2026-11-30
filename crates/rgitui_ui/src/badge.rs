@@ -1,17 +1,22 @@
 use gpui::prelude::*;
 use gpui::{div, px, App, Hsla, SharedString, Window};
-use rgitui_theme::{Color, StyledExt};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
-use crate::{Label, LabelSize};
+use crate::{Icon, IconName, IconSize, Label, LabelSize};
 
-/// A small badge/chip for displaying tags, status labels, branch names, etc.
+/// A small chip for a value that *is* data — a branch, tag or remote ref.
+///
+/// Not for counts or states that a plain muted label can carry; a row of
+/// pills competes with the content it annotates.
 #[derive(IntoElement)]
 pub struct Badge {
     text: SharedString,
     color: Color,
     italic: bool,
     bold: bool,
+    muted: bool,
     prefix: Option<SharedString>,
+    icon: Option<IconName>,
     compact: bool,
 }
 
@@ -22,7 +27,9 @@ impl Badge {
             color: Color::Accent,
             italic: false,
             bold: false,
+            muted: false,
             prefix: None,
+            icon: None,
             compact: false,
         }
     }
@@ -42,8 +49,22 @@ impl Badge {
         self
     }
 
+    /// A neutral chip: default text on the quiet element background, for a
+    /// ref that should be findable but not draw the eye.
+    pub fn muted(mut self) -> Self {
+        self.muted = true;
+        self
+    }
+
     pub fn prefix(mut self, prefix: impl Into<SharedString>) -> Self {
         self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// A leading 12px icon saying what kind of value this is (local branch,
+    /// remote branch, tag), so the kind does not rest on colour alone.
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -55,56 +76,52 @@ impl Badge {
 }
 
 impl RenderOnce for Badge {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let text_color = self.color.color(_cx);
-        let bg = Hsla {
-            a: 0.15,
-            ..text_color
-        };
-        let border = Hsla {
-            a: 0.3,
-            ..text_color
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (color, bg) = if self.muted {
+            (Color::Muted, cx.colors().ghost_element_hover)
+        } else {
+            let text_color = self.color.color(cx);
+            (
+                self.color,
+                Hsla {
+                    a: 0.15,
+                    ..text_color
+                },
+            )
         };
 
+        // The tint already marks the chip; regular weight keeps a row of refs
+        // from shouting over the commit message beside it.
         let weight = if self.bold {
             gpui::FontWeight::BOLD
         } else {
-            gpui::FontWeight::SEMIBOLD
+            gpui::FontWeight::MEDIUM
         };
 
         let mut label = Label::new(self.text)
             .size(LabelSize::XSmall)
             .weight(weight)
-            .color(self.color)
+            .color(color)
             .truncate();
 
         if self.italic {
             label = label.italic();
         }
 
-        let container = div()
+        div()
             .h_flex()
             .gap(px(2.))
-            .px(if self.compact { px(5.) } else { px(6.) })
-            .py(px(1.))
+            .px(if self.compact { px(4.) } else { px(6.) })
             .h(if self.compact { px(18.) } else { px(20.) })
-            .items_center()
-            .rounded(if self.compact { px(5.) } else { px(6.) })
+            .rounded_sm()
             .bg(bg)
-            .border_1()
-            .border_color(border)
-            .overflow_x_hidden();
-
-        let container = if let Some(prefix_text) = self.prefix {
-            container.child(
-                Label::new(prefix_text)
-                    .size(LabelSize::XSmall)
-                    .color(self.color),
-            )
-        } else {
-            container
-        };
-
-        container.child(label)
+            .overflow_x_hidden()
+            .when_some(self.icon, |chip, icon| {
+                chip.child(Icon::new(icon).size(IconSize::XSmall).color(color))
+            })
+            .when_some(self.prefix, |chip, prefix| {
+                chip.child(Label::new(prefix).size(LabelSize::XSmall).color(color))
+            })
+            .child(label)
     }
 }

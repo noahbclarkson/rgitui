@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rems, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText, Window,
+    div, px, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rgitui_theme::{ActiveTheme, StyledExt};
@@ -31,6 +32,10 @@ enum MarkdownBlock {
         start: u64,
         items: Vec<Vec<MarkdownBlock>>,
     },
+    /// A table's rows of cells, the first row being the header.
+    Table {
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+    },
     HorizontalRule,
 }
 
@@ -41,6 +46,7 @@ enum InlineSpan {
     Italic(String),
     BoldItalic(String),
     Code(String),
+    Strikethrough(String),
     Link { text: String },
 }
 
@@ -56,6 +62,11 @@ struct ParseState {
     blockquote_blocks: Vec<Vec<MarkdownBlock>>,
     list_stack: Vec<ListState>,
     in_link: bool,
+    strikethrough: bool,
+    /// Rows of the table being parsed, and the cells of its current row.
+    table_rows: Vec<Vec<Vec<InlineSpan>>>,
+    table_row: Vec<Vec<InlineSpan>>,
+    in_table_cell: bool,
 }
 
 struct ListState {
@@ -133,6 +144,10 @@ fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
         blockquote_blocks: Vec::new(),
         list_stack: Vec::new(),
         in_link: false,
+        strikethrough: false,
+        table_rows: Vec::new(),
+        table_row: Vec::new(),
+        in_table_cell: false,
     };
 
     for event in parser {
@@ -177,6 +192,17 @@ fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
                 }
             }
             Event::Start(Tag::List(first_item)) => {
+                // A list nested in an item follows the item's own text. Settle
+                // that text into a paragraph first, or it would be emitted when
+                // the item ends — after the nested list instead of before it.
+                if let Some(parent) = state.list_stack.last_mut() {
+                    let spans = std::mem::take(&mut parent.current_item_spans);
+                    if !spans.is_empty() {
+                        parent
+                            .current_item_blocks
+                            .push(MarkdownBlock::Paragraph { spans });
+                    }
+                }
                 let ordered = first_item.is_some();
                 let start = first_item.unwrap_or(0);
                 state.list_stack.push(ListState {
@@ -234,22 +260,56 @@ fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
             Event::End(TagEnd::Link) => {
                 state.in_link = false;
             }
+            Event::Start(Tag::Strikethrough) => {
+                state.strikethrough = true;
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                state.strikethrough = false;
+            }
+            Event::Start(Tag::Table(_)) => {
+                state.table_rows.clear();
+            }
+            Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => {
+                state.table_row.clear();
+            }
+            Event::Start(Tag::TableCell) => {
+                state.in_table_cell = true;
+                state.inline_spans.clear();
+            }
+            Event::End(TagEnd::TableCell) => {
+                state.in_table_cell = false;
+                let cell = std::mem::take(&mut state.inline_spans);
+                state.table_row.push(cell);
+            }
+            Event::End(TagEnd::TableHead) | Event::End(TagEnd::TableRow) => {
+                let row = std::mem::take(&mut state.table_row);
+                state.table_rows.push(row);
+            }
+            Event::End(TagEnd::Table) => {
+                let rows = std::mem::take(&mut state.table_rows);
+                push_block(&mut state, MarkdownBlock::Table { rows });
+            }
             Event::Text(text) => {
                 if state.in_code_block {
                     state.code_block_content.push_str(&text);
+                } else if state.in_table_cell {
+                    let span = make_span(&text, &state);
+                    state.inline_spans.push(span);
                 } else if !state.list_stack.is_empty() {
-                    let span = make_span(&text, state.bold, state.italic, state.in_link);
+                    let span = make_span(&text, &state);
                     if let Some(list) = state.list_stack.last_mut() {
                         list.current_item_spans.push(span);
                     }
                 } else {
-                    let span = make_span(&text, state.bold, state.italic, state.in_link);
+                    let span = make_span(&text, &state);
                     state.inline_spans.push(span);
                 }
             }
             Event::Code(text) => {
                 let span = InlineSpan::Code(text.to_string());
-                if !state.list_stack.is_empty() {
+                if state.in_table_cell {
+                    state.inline_spans.push(span);
+                } else if !state.list_stack.is_empty() {
                     if let Some(list) = state.list_stack.last_mut() {
                         list.current_item_spans.push(span);
                     }
@@ -258,7 +318,14 @@ fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
-                let span = InlineSpan::Text(" ".to_string());
+                // A soft break is a line wrap in the source and reads as a
+                // space; a hard break is an explicit new line.
+                let text = if matches!(event, Event::HardBreak) {
+                    "\n"
+                } else {
+                    " "
+                };
+                let span = InlineSpan::Text(text.to_string());
                 if !state.list_stack.is_empty() {
                     if let Some(list) = state.list_stack.last_mut() {
                         list.current_item_spans.push(span);
@@ -282,11 +349,14 @@ fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
     state.blocks
 }
 
-fn make_span(text: &str, bold: bool, italic: bool, is_link: bool) -> InlineSpan {
-    if is_link {
+fn make_span(text: &str, state: &ParseState) -> InlineSpan {
+    let (bold, italic) = (state.bold, state.italic);
+    if state.in_link {
         InlineSpan::Link {
             text: text.to_string(),
         }
+    } else if state.strikethrough {
+        InlineSpan::Strikethrough(text.to_string())
     } else if bold && italic {
         InlineSpan::BoldItalic(text.to_string())
     } else if bold {
@@ -312,7 +382,7 @@ fn push_block(state: &mut ParseState, block: MarkdownBlock) {
     state.blocks.push(block);
 }
 
-fn render_inline_spans(spans: &[InlineSpan], window: &Window, cx: &gpui::App) -> impl IntoElement {
+fn render_inline_spans(spans: &[InlineSpan], cx: &gpui::App) -> impl IntoElement {
     let colors = cx.colors();
     let mut full_text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -367,12 +437,30 @@ fn render_inline_spans(spans: &[InlineSpan], window: &Window, cx: &gpui::App) ->
                     },
                 ));
             }
+            InlineSpan::Strikethrough(t) => {
+                full_text.push_str(t);
+                highlights.push((
+                    start..full_text.len(),
+                    HighlightStyle {
+                        strikethrough: Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
             InlineSpan::Link { text } => {
                 full_text.push_str(text);
                 highlights.push((
                     start..full_text.len(),
                     HighlightStyle {
                         color: Some(colors.text_accent),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: None,
+                            wavy: false,
+                        }),
                         ..Default::default()
                     },
                 ));
@@ -384,58 +472,79 @@ fn render_inline_spans(spans: &[InlineSpan], window: &Window, cx: &gpui::App) ->
         return div().into_any_element();
     }
 
-    let mut text_style = window.text_style();
-    text_style.color = colors.text_muted;
-
-    if highlights.is_empty() {
-        div()
-            .child(StyledText::new(SharedString::from(full_text)))
-            .into_any_element()
-    } else {
-        div()
-            .child(
-                StyledText::new(SharedString::from(full_text))
-                    .with_default_highlights(&text_style, highlights),
-            )
-            .into_any_element()
-    }
+    // Highlights are resolved against the style inherited where the text is
+    // laid out, so unstyled runs take the surrounding colour and font whether
+    // or not the paragraph has any emphasis in it.
+    div()
+        .child(StyledText::new(SharedString::from(full_text)).with_highlights(highlights))
+        .into_any_element()
 }
 
-fn render_block(block: &MarkdownBlock, window: &Window, cx: &gpui::App) -> gpui::AnyElement {
+fn render_block(block: &MarkdownBlock, cx: &gpui::App) -> gpui::AnyElement {
     let colors = cx.colors();
 
     match block {
         MarkdownBlock::Heading { level, spans } => {
+            // Body text is 12px, so the top two levels step up to 14px and the
+            // rest stay at body size, told apart by weight alone.
             let text = spans_to_plain_text(spans);
             let label = match level {
                 1 => Label::new(text)
                     .size(LabelSize::Small)
                     .weight(FontWeight::BOLD),
                 2 => Label::new(text)
-                    .size(LabelSize::XSmall)
-                    .weight(FontWeight::BOLD),
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::SEMIBOLD),
                 _ => Label::new(text)
                     .size(LabelSize::XSmall)
                     .weight(FontWeight::SEMIBOLD),
             };
-            div().pb(px(1.)).child(label).into_any_element()
+            div().pt_1().child(label).into_any_element()
         }
         MarkdownBlock::Paragraph { spans } => div()
             .text_xs()
-            .child(render_inline_spans(spans, window, cx))
+            .child(render_inline_spans(spans, cx))
             .into_any_element(),
         MarkdownBlock::CodeBlock { code } => {
             let code_text: SharedString = code.clone().into();
             div()
                 .w_full()
                 .bg(colors.editor_background)
-                .rounded(px(3.))
-                .p(px(6.))
+                .rounded_sm()
+                .px_2()
+                .py_1p5()
                 .font_family("Lilex")
-                .text_size(rems(0.65))
+                .text_xs()
                 .text_color(colors.text)
                 .child(code_text)
                 .into_any_element()
+        }
+        MarkdownBlock::Table { rows } => {
+            let mut table = div()
+                .v_flex()
+                .w_full()
+                .border_1()
+                .border_color(colors.border_variant)
+                .rounded_sm()
+                .text_xs();
+            for (row_ix, row) in rows.iter().enumerate() {
+                let mut row_el = div().flex().flex_row().w_full().when(row_ix > 0, |el| {
+                    el.border_t_1().border_color(colors.border_variant)
+                });
+                for cell in row {
+                    row_el = row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .when(row_ix == 0, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .child(render_inline_spans(cell, cx)),
+                    );
+                }
+                table = table.child(row_el);
+            }
+            table.into_any_element()
         }
         MarkdownBlock::BlockQuote { blocks } => {
             let mut container = div()
@@ -446,7 +555,7 @@ fn render_block(block: &MarkdownBlock, window: &Window, cx: &gpui::App) -> gpui:
                 .pl(px(12.))
                 .text_color(colors.text_muted);
             for b in blocks {
-                container = container.child(render_block(b, window, cx));
+                container = container.child(render_block(b, cx));
             }
             container.into_any_element()
         }
@@ -464,7 +573,7 @@ fn render_block(block: &MarkdownBlock, window: &Window, cx: &gpui::App) -> gpui:
                 };
                 let mut item_content = div().v_flex().gap(px(2.)).flex_1().min_w_0();
                 for b in item_blocks {
-                    item_content = item_content.child(render_block(b, window, cx));
+                    item_content = item_content.child(render_block(b, cx));
                 }
                 list_container = list_container.child(
                     div()
@@ -501,14 +610,17 @@ fn spans_to_plain_text(spans: &[InlineSpan]) -> SharedString {
             | InlineSpan::Bold(t)
             | InlineSpan::Italic(t)
             | InlineSpan::BoldItalic(t)
-            | InlineSpan::Code(t) => text.push_str(t),
+            | InlineSpan::Code(t)
+            | InlineSpan::Strikethrough(t) => text.push_str(t),
             InlineSpan::Link { text: t } => text.push_str(t),
         }
     }
     text.into()
 }
 
-pub fn render_markdown(text: &str, window: &Window, cx: &gpui::App) -> gpui::AnyElement {
+/// Render `text` as Markdown. Text styling is inherited from where the result
+/// is placed, so the caller sets the colour and the block takes it.
+pub fn render_markdown(text: &str, cx: &gpui::App) -> gpui::AnyElement {
     if text.is_empty() {
         return div().into_any_element();
     }
@@ -518,7 +630,7 @@ pub fn render_markdown(text: &str, window: &Window, cx: &gpui::App) -> gpui::Any
     }
     let mut container = div().v_flex().gap(px(6.));
     for block in blocks.iter() {
-        container = container.child(render_block(block, window, cx));
+        container = container.child(render_block(block, cx));
     }
     container.into_any_element()
 }
@@ -702,15 +814,35 @@ mod tests {
 
     #[test]
     fn parse_markdown_strikethrough() {
-        // Strikethrough events are not explicitly handled in the parser,
-        // so ~~strike~~ becomes plain text "strike" (markers stripped by pulldown_cmark
-        // when ENABLE_STRIKETHROUGH is set but no handler exists).
-        let blocks = parse_markdown("~~strike~~");
+        let blocks = parse_markdown("~~strike~~ kept");
         let MarkdownBlock::Paragraph { spans } = &blocks[0] else {
             panic!("expected Paragraph");
         };
-        // strikethrough is not handled, falls through to default; text is emitted as-is
-        assert!(!spans.is_empty());
+        assert!(matches!(&spans[0], InlineSpan::Strikethrough(t) if t == "strike"));
+        assert!(matches!(&spans[1], InlineSpan::Text(t) if t == " kept"));
+    }
+
+    #[test]
+    fn a_nested_list_follows_its_parent_item_text() {
+        let blocks = parse_markdown("- parent\n  - child");
+        let MarkdownBlock::List { items, .. } = &blocks[0] else {
+            panic!("expected List");
+        };
+        let item = &items[0];
+        assert!(
+            matches!(&item[0], MarkdownBlock::Paragraph { spans } if spans_to_plain_text(spans) == "parent"),
+            "the item's own text comes first: {item:?}"
+        );
+        assert!(matches!(&item[1], MarkdownBlock::List { .. }));
+    }
+
+    #[test]
+    fn a_hard_break_is_a_new_line_and_a_soft_break_a_space() {
+        let blocks = parse_markdown("one  \ntwo\nthree");
+        let MarkdownBlock::Paragraph { spans } = &blocks[0] else {
+            panic!("expected Paragraph");
+        };
+        assert_eq!(spans_to_plain_text(spans), "one\ntwo three");
     }
 
     #[test]
@@ -726,9 +858,19 @@ mod tests {
 
     #[test]
     fn parse_markdown_table() {
-        let blocks = parse_markdown("| a | b |\n|---|---|\n| 1 | 2 |");
-        // Tables are supported via ENABLE_TABLES
-        assert!(!blocks.is_empty());
+        let blocks = parse_markdown("| a | b |\n|---|---|\n| 1 | `2` |");
+        let [MarkdownBlock::Table { rows }] = blocks.as_slice() else {
+            panic!("expected one Table, got {blocks:?}");
+        };
+        let text: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| spans_to_plain_text(cell).to_string())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(text, vec![vec!["a", "b"], vec!["1", "2"]]);
     }
 
     // --- spans_to_plain_text tests ---

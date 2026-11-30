@@ -1,22 +1,33 @@
 //! Global content search panel — Ctrl+Shift+F to open.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Render,
-    ScrollHandle, SharedString, Window,
+    div, px, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    HighlightStyle, ListSizingBehavior, Render, ScrollStrategy, SharedString, StyledText,
+    UniformListScrollHandle, Window,
 };
 use rgitui_git::SearchResult;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, TextInput, TextInputEvent};
+use rgitui_ui::{
+    EmptyState, Icon, IconName, IconSize, Label, LabelSize, Spinner, TextInput, TextInputEvent,
+    Tooltip,
+};
 
 use crate::keymap;
 use crate::CommandId;
 
-const SEARCH_RESULT_ROW_HEIGHT: f32 = 28.0;
-const SEARCH_RESULTS_PAGE_SIZE: usize = 250;
+const SEARCH_ROW_HEIGHT: f32 = 24.0;
+/// The most of a matching line shown in a result row. A minified file can put
+/// tens of kilobytes on one line, and shaping all of it for a row that shows a
+/// few hundred characters is wasted work.
+const EXCERPT_MAX_BYTES: usize = 400;
+/// How much text to keep in front of the first match when the line is cut,
+/// so the match lands near the start of the row instead of off its end.
+const EXCERPT_LEAD_BYTES: usize = 32;
 
 /// Events emitted by the global search view.
 #[derive(Debug, Clone)]
@@ -26,7 +37,7 @@ pub enum GlobalSearchViewEvent {
         query: String,
         generation: u64,
     },
-    /// User clicked a search result.
+    /// User opened a search result.
     ResultSelected {
         path: String,
         line_number: usize,
@@ -34,24 +45,113 @@ pub enum GlobalSearchViewEvent {
     Dismissed,
 }
 
+/// One row of the result list: a file heading its matches, or one match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SearchRow {
+    File {
+        name: SharedString,
+        directory: SharedString,
+        matches: usize,
+    },
+    /// Index into the result list.
+    Match(usize),
+}
+
+/// Results grouped under one heading row per file, in the order `git grep`
+/// reported them (which already groups a file's matches together), plus the
+/// row each result landed on.
+fn group_results(results: &[SearchResult]) -> (Vec<SearchRow>, Vec<usize>) {
+    let mut rows = Vec::with_capacity(results.len() + results.len() / 4 + 1);
+    let mut result_rows = Vec::with_capacity(results.len());
+    let mut current_file: Option<(usize, &std::path::Path)> = None;
+    for (ix, result) in results.iter().enumerate() {
+        let same_file = current_file.is_some_and(|(_, path)| path == result.path.as_path());
+        if !same_file {
+            let path = result.path.to_string_lossy();
+            let (name, directory) = match path.rfind(['/', '\\']) {
+                Some(split) => (&path[split + 1..], &path[..split]),
+                None => (&path[..], ""),
+            };
+            rows.push(SearchRow::File {
+                name: name.to_string().into(),
+                directory: directory.to_string().into(),
+                matches: 0,
+            });
+            current_file = Some((rows.len() - 1, result.path.as_path()));
+        }
+        if let Some((header, _)) = current_file {
+            if let SearchRow::File { matches, .. } = &mut rows[header] {
+                *matches += 1;
+            }
+        }
+        result_rows.push(rows.len());
+        rows.push(SearchRow::Match(ix));
+    }
+    (rows, result_rows)
+}
+
+/// Whether `query` means the same thing as a literal string to `git grep`'s
+/// default basic regular expressions, so its occurrences can be highlighted by
+/// plain substring search.
+fn query_is_literal(query: &str) -> bool {
+    !query.is_empty()
+        && !query
+            .chars()
+            .any(|ch| matches!(ch, '.' | '*' | '[' | ']' | '^' | '$' | '\\'))
+}
+
+/// The part of `content` to show for a match and the byte ranges of `query`
+/// within it. Leading indentation is dropped, and a long line is cut so the
+/// first match stays in view.
+fn match_excerpt(content: &str, query: Option<&str>) -> (String, Vec<Range<usize>>) {
+    let trimmed = content.trim_start();
+    let first_match = query.and_then(|query| trimmed.find(query));
+    let mut start = match first_match {
+        Some(at) if at > EXCERPT_LEAD_BYTES => at - EXCERPT_LEAD_BYTES,
+        _ => 0,
+    };
+    while !trimmed.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + EXCERPT_MAX_BYTES).min(trimmed.len());
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < trimmed.len() { "…" } else { "" };
+    let text = format!("{prefix}{}{suffix}", &trimmed[start..end]);
+    let ranges = match query {
+        Some(query) => text
+            .match_indices(query)
+            .map(|(at, found)| at..at + found.len())
+            .collect(),
+        None => Vec::new(),
+    };
+    (text, ranges)
+}
+
 /// Global content search panel.
 pub struct GlobalSearchView {
     /// Search query.
     query: String,
+    /// The query the results on screen answer, kept apart from `query` so
+    /// highlighting never uses text typed after the search ran.
+    searched_query: String,
     /// All results from the last search.
     results: Arc<Vec<SearchResult>>,
-    /// Currently highlighted row index.
-    highlighted_row: Option<usize>,
-    /// Number of result rows currently materialized in the view. Search can
-    /// return many thousands of matches, so expand concrete rows in bounded
-    /// pages instead of rebuilding the entire result set every frame.
-    visible_result_count: usize,
+    /// The results grouped by file for display.
+    rows: Arc<Vec<SearchRow>>,
+    /// The row each result is shown on.
+    result_rows: Vec<usize>,
+    /// Number of files the results span.
+    file_count: usize,
+    /// The highlighted result, as an index into `results`.
+    highlighted_result: Option<usize>,
     /// Whether a search is currently in-flight.
     loading: bool,
     /// Error message if the last search failed.
     error: Option<String>,
-    /// Scroll handle for the results list.
-    scroll_handle: ScrollHandle,
+    scroll_handle: UniformListScrollHandle,
     /// Focus handle for keyboard navigation.
     focus_handle: FocusHandle,
     /// Text input entity for the query field.
@@ -66,18 +166,11 @@ fn request_is_current(current: u64, completed: u64) -> bool {
     current == completed
 }
 
-fn initial_visible_result_count(total: usize) -> usize {
-    total.min(SEARCH_RESULTS_PAGE_SIZE)
-}
-
-fn expanded_visible_result_count(current: usize, total: usize) -> usize {
-    current.saturating_add(SEARCH_RESULTS_PAGE_SIZE).min(total)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchContentState {
     Error,
     Prompt,
+    Searching,
     NoResults,
     Results,
 }
@@ -90,12 +183,14 @@ fn search_content_state(
 ) -> SearchContentState {
     if has_error {
         SearchContentState::Error
-    } else if query.is_empty() && result_count == 0 && !loading {
-        SearchContentState::Prompt
-    } else if result_count == 0 && !loading {
-        SearchContentState::NoResults
-    } else {
+    } else if result_count > 0 {
         SearchContentState::Results
+    } else if loading {
+        SearchContentState::Searching
+    } else if query.is_empty() {
+        SearchContentState::Prompt
+    } else {
+        SearchContentState::NoResults
     }
 }
 
@@ -117,9 +212,7 @@ impl GlobalSearchView {
                 TextInputEvent::Changed(text) => {
                     this.query = text.clone();
                     this.search_generation = this.search_generation.wrapping_add(1);
-                    this.results = Arc::new(Vec::new());
-                    this.highlighted_row = None;
-                    this.visible_result_count = 0;
+                    this.reset_results();
                     this.loading = false;
                     this.error = None;
                     cx.notify();
@@ -128,10 +221,9 @@ impl GlobalSearchView {
                     if !this.query.trim().is_empty() {
                         this.search_generation = this.search_generation.wrapping_add(1);
                         this.loading = true;
-                        this.results = Arc::new(Vec::new());
-                        this.highlighted_row = None;
-                        this.visible_result_count = 0;
+                        this.reset_results();
                         this.error = None;
+                        this.searched_query = this.query.clone();
                         cx.emit(GlobalSearchViewEvent::SearchSubmit {
                             query: this.query.clone(),
                             generation: this.search_generation,
@@ -146,17 +238,28 @@ impl GlobalSearchView {
 
         Self {
             query: String::new(),
+            searched_query: String::new(),
             results: Arc::new(Vec::new()),
-            highlighted_row: None,
-            visible_result_count: 0,
+            rows: Arc::new(Vec::new()),
+            result_rows: Vec::new(),
+            file_count: 0,
+            highlighted_result: None,
             loading: false,
             error: None,
-            scroll_handle: ScrollHandle::new(),
+            scroll_handle: UniformListScrollHandle::new(),
             focus_handle,
             query_input,
             visible: false,
             search_generation: 0,
         }
+    }
+
+    fn reset_results(&mut self) {
+        self.results = Arc::new(Vec::new());
+        self.rows = Arc::new(Vec::new());
+        self.result_rows.clear();
+        self.file_count = 0;
+        self.highlighted_result = None;
     }
 
     /// Show the search panel and focus the input.
@@ -167,19 +270,27 @@ impl GlobalSearchView {
         cx.notify();
     }
 
-    /// Show and reset the panel when no `Window` is available (for example,
-    /// when invoked through the command palette). The user can then focus the
+    /// Show the panel when no `Window` is available (for example, when invoked
+    /// through the command palette). The user can then focus the
     /// already-visible input normally.
+    ///
+    /// The last query and its results are kept: opening a result hides the
+    /// panel, and coming back to it should continue down the same list rather
+    /// than start over.
     pub fn show_without_focus(&mut self, cx: &mut Context<Self>) {
         self.visible = true;
-        self.clear(cx);
+        cx.notify();
     }
 
     /// Hide the search panel.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.loading = false;
+        if self.loading {
+            // The search still running is abandoned; its results would arrive
+            // for a panel that no longer shows a search in progress.
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.loading = false;
+        }
         cx.notify();
     }
 
@@ -193,9 +304,7 @@ impl GlobalSearchView {
         if self.visible {
             self.hide(cx);
         } else {
-            self.visible = true;
-            self.clear(cx);
-            cx.notify();
+            self.show_without_focus(cx);
         }
     }
 
@@ -216,12 +325,15 @@ impl GlobalSearchView {
         if !request_is_current(self.search_generation, generation) {
             return;
         }
+        let (rows, result_rows) = group_results(&results);
+        self.file_count = rows.len() - result_rows.len();
+        self.rows = Arc::new(rows);
+        self.result_rows = result_rows;
         self.results = Arc::new(results);
-        self.visible_result_count = initial_visible_result_count(self.results.len());
         self.loading = false;
         self.error = None;
-        self.highlighted_row = None;
-        self.scroll_handle.scroll_to_item(0);
+        self.highlighted_result = None;
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -244,13 +356,12 @@ impl GlobalSearchView {
     /// Clear results and reset state.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.results = Arc::new(Vec::new());
+        self.reset_results();
         self.query.clear();
+        self.searched_query.clear();
         self.query_input.update(cx, |input, cx| input.clear(cx));
         self.loading = false;
         self.error = None;
-        self.highlighted_row = None;
-        self.visible_result_count = 0;
         cx.notify();
     }
 
@@ -259,19 +370,17 @@ impl GlobalSearchView {
         self.focus_handle.is_focused(window)
     }
 
-    /// Handle a result row click — select it and emit ResultSelected.
-    pub fn select_result(&mut self, result: SearchResult, cx: &mut Context<Self>) {
-        if let Some(idx) = self
-            .results
-            .iter()
-            .position(|r| r.line_number == result.line_number && r.path == result.path)
-        {
-            self.highlighted_row = Some(idx);
-            cx.emit(GlobalSearchViewEvent::ResultSelected {
-                path: result.path.to_string_lossy().to_string(),
-                line_number: result.line_number,
-            });
-        }
+    /// Highlight result `index` and open it.
+    fn open_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(result) = self.results.get(index) else {
+            return;
+        };
+        self.highlighted_result = Some(index);
+        cx.emit(GlobalSearchViewEvent::ResultSelected {
+            path: result.path.to_string_lossy().to_string(),
+            line_number: result.line_number,
+        });
+        cx.notify();
     }
 
     /// Runs a keyboard command scoped to the shared `List` group.
@@ -283,46 +392,39 @@ impl GlobalSearchView {
 
         match cmd {
             CommandId::Cancel => cx.emit(GlobalSearchViewEvent::Dismissed),
-            CommandId::Confirm => match self.highlighted_row.and_then(|r| self.results.get(r)) {
-                Some(result) => cx.emit(GlobalSearchViewEvent::ResultSelected {
-                    path: result.path.to_string_lossy().to_string(),
-                    line_number: result.line_number,
-                }),
-                None => cx.propagate(),
+            CommandId::Confirm => match self.highlighted_result {
+                Some(index) if index < count => self.open_result(index, cx),
+                _ => cx.propagate(),
             },
             _ if count == 0 => {}
             CommandId::SelectNext => {
                 let next = self
-                    .highlighted_row
-                    .map_or(0, |row| (row + 1).min(count - 1));
-                // Walking past the rendered page is an explicit request for more.
-                if next >= self.visible_result_count {
-                    self.visible_result_count =
-                        expanded_visible_result_count(self.visible_result_count, count);
-                }
-                self.highlight_row(next, cx);
+                    .highlighted_result
+                    .map_or(0, |ix| (ix + 1).min(count - 1));
+                self.highlight_result(next, cx);
             }
             CommandId::SelectPrev => {
-                let prev = self.highlighted_row.map_or(0, |row| row.saturating_sub(1));
-                self.highlight_row(prev, cx);
+                let prev = self.highlighted_result.map_or(0, |ix| ix.saturating_sub(1));
+                self.highlight_result(prev, cx);
             }
-            CommandId::SelectFirst => self.highlight_row(0, cx),
-            CommandId::SelectLast => {
-                // Jumping to the final match is an explicit request to
-                // materialize the remaining pages.
-                self.visible_result_count = count;
-                self.highlight_row(count - 1, cx);
-            }
+            CommandId::SelectFirst => self.highlight_result(0, cx),
+            CommandId::SelectLast => self.highlight_result(count - 1, cx),
             // A command this view does not own falls through to the next handler
             // out, and finally to the focused text field.
             _ => cx.propagate(),
         }
     }
 
-    /// Moves the keyboard highlight and scrolls it into view.
-    fn highlight_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        self.highlighted_row = Some(row);
-        self.scroll_handle.scroll_to_item(row);
+    /// Moves the keyboard highlight and scrolls its row into view. The first
+    /// result scrolls to the very top, so its file's heading shows with it.
+    fn highlight_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.highlighted_result = Some(index);
+        if index == 0 {
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        } else if let Some(&row) = self.result_rows.get(index) {
+            self.scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 }
@@ -333,12 +435,13 @@ impl Render for GlobalSearchView {
             return div().id("global-search-view").into_any_element();
         }
 
-        let colors = cx.colors().clone();
-        let query = self.query.clone();
-        let loading = self.loading;
-        let error = self.error.clone();
-        let result_count = self.results.len();
-        let content_state = search_content_state(&query, loading, error.is_some(), result_count);
+        let colors = cx.colors();
+        let content_state = search_content_state(
+            &self.query,
+            self.loading,
+            self.error.is_some(),
+            self.results.len(),
+        );
 
         let root = div()
             .id("global-search-view")
@@ -357,12 +460,12 @@ impl Render for GlobalSearchView {
                     Self::dispatch_command,
                 )
             })
-            .child(self.render_toolbar(result_count, loading, cx));
+            .child(self.render_toolbar(content_state, cx));
 
         if content_state == SearchContentState::Results {
             root.child(self.render_results(cx)).into_any_element()
         } else {
-            root.child(self.render_status_content(&query, error, content_state, cx))
+            root.child(self.render_status_content(content_state))
                 .into_any_element()
         }
     }
@@ -371,272 +474,234 @@ impl Render for GlobalSearchView {
 impl GlobalSearchView {
     fn render_toolbar(
         &self,
-        result_count: usize,
-        loading: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.colors();
-
-        div()
-            .id("global-search-toolbar")
-            .h(px(42.))
-            .px(px(10.))
-            .gap(px(8.))
-            .flex()
-            .items_center()
-            .bg(colors.toolbar_background)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child({
-                if loading {
-                    Icon::new(IconName::Clock)
-                        .size(IconSize::XSmall)
-                        .color(Color::Accent)
-                } else {
-                    Icon::new(IconName::Search)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted)
-                }
-            })
-            .child({
-                div()
-                    .flex_grow(1.0)
-                    .h_flex()
-                    .items_center()
-                    .child(self.query_input.clone())
-            })
-            .child(
-                Label::new(tp!("search.results", result_count))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            )
-    }
-
-    fn render_status_content(
-        &self,
-        query: &str,
-        error: Option<String>,
         content_state: SearchContentState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.colors();
 
-        if content_state == SearchContentState::Error {
-            let err = error.expect("error content state requires an error message");
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
+        let summary = match content_state {
+            SearchContentState::Results => div()
+                .h_flex()
+                .flex_shrink_0()
+                .gap_2()
                 .child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(IconName::XCircle)
-                                .size(IconSize::Large)
-                                .color(Color::Error),
-                        )
-                        .child(Label::new(err).size(LabelSize::Small).color(Color::Error)),
+                    Label::new(tp!("search.results", self.results.len()))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
                 )
-                .into_any_element();
-        }
-
-        if content_state == SearchContentState::Prompt {
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
                 .child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(t!("search.empty"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("search.hint"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                )
-                .into_any_element();
-        }
+                    Label::new(tp!("search.files", self.file_count))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Placeholder),
+                ),
+            _ => div(),
+        };
 
-        if content_state == SearchContentState::NoResults {
-            return div()
-                .flex_1()
-                .flex()
+        div()
+            .id("global-search-toolbar")
+            .h_flex()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .bg(colors.toolbar_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                Icon::new(IconName::Search)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(div().flex_1().min_w_0().child(self.query_input.clone()))
+            .child(summary)
+    }
+
+    fn render_status_content(&self, content_state: SearchContentState) -> impl IntoElement {
+        let content = match content_state {
+            SearchContentState::Error => div()
+                .v_flex()
+                .gap_1()
                 .items_center()
-                .justify_center()
                 .child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(IconName::File)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(format!("No results for \"{}\"", query))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
+                    Icon::new(IconName::XCircle)
+                        .size(IconSize::Medium)
+                        .color(Color::Error),
                 )
-                .into_any_element();
-        }
-
-        unreachable!("results are attached directly by GlobalSearchView::render")
+                .child(
+                    Label::new(self.error.clone().unwrap_or_default())
+                        .size(LabelSize::Small)
+                        .color(Color::Error),
+                )
+                .into_any_element(),
+            SearchContentState::Searching => Spinner::new()
+                .label(t!("search.searching"))
+                .into_any_element(),
+            SearchContentState::NoResults => {
+                EmptyState::new(t!("search.no_results", query = self.searched_query.clone()))
+                    .into_any_element()
+            }
+            SearchContentState::Prompt | SearchContentState::Results => {
+                EmptyState::new(t!("search.empty"))
+                    .description(t!("search.hint"))
+                    .into_any_element()
+            }
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_center()
+            .child(content)
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors();
         let results = self.results.clone();
-        let highlighted_row = self.highlighted_row;
-        let text_muted = colors.text_muted;
-        let text_accent = colors.text_accent;
-        let ghost_element_hover = colors.ghost_element_hover;
-        let ghost_element_selected = colors.ghost_element_selected;
-        let editor_bg = colors.editor_background;
-        let visible_result_count = self.visible_result_count.min(results.len());
-
-        let view = cx.entity().clone();
-        let view_for_rows = view.clone();
-
-        let rows = results
+        let rows = self.rows.clone();
+        let highlighted_row = self
+            .highlighted_result
+            .and_then(|index| self.result_rows.get(index).copied());
+        let text_color = colors.text;
+        let line_number_color = colors.text_placeholder;
+        let hover_bg = colors.ghost_element_hover;
+        let selected_bg = colors.ghost_element_selected;
+        let match_bg = gpui::Hsla {
+            a: 0.25,
+            ..colors.text_accent
+        };
+        let literal_query =
+            query_is_literal(&self.searched_query).then(|| self.searched_query.clone());
+        let line_number_width = results
             .iter()
-            .take(visible_result_count)
-            .cloned()
-            .enumerate()
-            .map(move |(i, result)| {
-                let is_selected = highlighted_row == Some(i);
-                let path_str: SharedString = result.path.to_string_lossy().into_owned().into();
-                let content_str: SharedString = result.content.clone().into();
-                let line_str: SharedString = result.line_number.to_string().into();
-                let result_for_click = result.clone();
+            .map(|result| result.line_number)
+            .max()
+            .map_or(1, |max| max.to_string().len());
+        let view = cx.entity().downgrade();
 
-                let bg = if is_selected {
-                    ghost_element_selected
-                } else {
-                    editor_bg
-                };
-
-                div()
-                    .id(ElementId::Integer(i as u64))
-                    .h_flex()
-                    .w_full()
-                    .h(px(SEARCH_RESULT_ROW_HEIGHT))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .bg(bg)
-                    .hover(|s| s.bg(ghost_element_hover))
-                    .cursor_pointer()
-                    .on_click({
-                        let view = view_for_rows.clone();
-                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            view.update(cx, |this, cx| {
-                                this.select_result(result_for_click.clone(), cx);
+        let list = uniform_list(
+            "global-search-results",
+            rows.len(),
+            move |range: Range<usize>, window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|row_ix| match &rows[row_ix] {
+                        SearchRow::File {
+                            name,
+                            directory,
+                            matches,
+                        } => div()
+                            .id(ElementId::NamedInteger("search-file".into(), row_ix as u64))
+                            .h_flex()
+                            .w_full()
+                            .h(px(SEARCH_ROW_HEIGHT))
+                            .px_2()
+                            .gap_1p5()
+                            .tooltip(Tooltip::text(if directory.is_empty() {
+                                name.clone()
+                            } else {
+                                SharedString::from(format!("{directory}/{name}"))
+                            }))
+                            .child(
+                                Icon::new(IconName::File)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(Label::new(name.clone()).size(LabelSize::Small)),
+                            )
+                            .child(
+                                div().min_w_0().child(
+                                    Label::new(directory.clone())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Label::new(SharedString::from(matches.to_string()))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            )
+                            .into_any_element(),
+                        SearchRow::Match(result_ix) => {
+                            let result_ix = *result_ix;
+                            let result = &results[result_ix];
+                            let (excerpt, ranges) =
+                                match_excerpt(&result.content, literal_query.as_deref());
+                            let highlights = ranges.into_iter().map(|range| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        background_color: Some(match_bg),
+                                        ..Default::default()
+                                    },
+                                )
                             });
+                            let mut text_style = window.text_style();
+                            text_style.color = text_color;
+                            text_style.font_family = "Lilex".into();
+                            let content = StyledText::new(excerpt)
+                                .with_default_highlights(&text_style, highlights);
+                            let line_number = format!(
+                                "{:>width$}",
+                                result.line_number,
+                                width = line_number_width
+                            );
+                            let view = view.clone();
+                            div()
+                                .id(ElementId::NamedInteger(
+                                    "search-match".into(),
+                                    row_ix as u64,
+                                ))
+                                .h_flex()
+                                .w_full()
+                                .h(px(SEARCH_ROW_HEIGHT))
+                                // Indented under the file's name, past its icon.
+                                .pl(px(26.))
+                                .pr_2()
+                                .gap_2()
+                                .cursor_pointer()
+                                .when(highlighted_row == Some(row_ix), |row| row.bg(selected_bg))
+                                .hover(move |style| style.bg(hover_bg))
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    view.update(cx, |this, cx| this.open_result(result_ix, cx))
+                                        .ok();
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_family("Lilex")
+                                        .text_color(line_number_color)
+                                        .child(SharedString::from(line_number)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_xs()
+                                        .font_family("Lilex")
+                                        .child(content),
+                                )
+                                .into_any_element()
                         }
                     })
-                    .children([
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(text_accent)
-                            .child(Label::new(path_str).size(LabelSize::XSmall)),
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(text_muted)
-                            .mx(px(4.))
-                            .child(Label::new(":").size(LabelSize::XSmall)),
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(text_accent)
-                            .child(Label::new(line_str).size(LabelSize::XSmall)),
-                        div()
-                            .flex_shrink_0()
-                            .mx(px(6.))
-                            .text_xs()
-                            .text_color(text_muted)
-                            .child(Label::new("|").size(LabelSize::XSmall)),
-                        div()
-                            .flex_grow(1.0)
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(text_muted)
-                            .child(Label::new(content_str).size(LabelSize::XSmall)),
-                    ])
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
+                    .collect()
+            },
+        )
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .flex_grow(1.0)
+        .track_scroll(&self.scroll_handle);
 
-        let has_more = visible_result_count < results.len();
-        let remaining = results.len().saturating_sub(visible_result_count);
-        let view_for_more = view.clone();
-
-        div()
-            .id("global-search-results")
-            .v_flex()
-            .flex_grow(1.0)
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .children(rows)
-            .when(has_more, |list| {
-                list.child(
-                    div()
-                        .id("global-search-load-more")
-                        .h_flex()
-                        .w_full()
-                        .h(px(SEARCH_RESULT_ROW_HEIGHT))
-                        .items_center()
-                        .justify_center()
-                        .bg(editor_bg)
-                        .hover(|style| style.bg(ghost_element_hover))
-                        .cursor_pointer()
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            view_for_more.update(cx, |this, cx| {
-                                this.visible_result_count = expanded_visible_result_count(
-                                    this.visible_result_count,
-                                    this.results.len(),
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Label::new(format!("Load more results ({remaining} remaining)"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Accent),
-                        ),
-                )
-            })
+        div().v_flex().flex_1().min_h_0().py_1().child(list)
     }
 }
 
@@ -668,23 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn search_result_struct() {
-        let r = search_result("src/main.rs", 42, "fn main() {");
-        assert_eq!(r.path, PathBuf::from("src/main.rs"));
-        assert_eq!(r.line_number, 42);
-        assert_eq!(r.content, "fn main() {");
-    }
-
-    #[test]
-    fn results_clone() {
-        let r = search_result("foo.txt", 1, "hello");
-        let r2 = r.clone();
-        assert_eq!(r.path, r2.path);
-        assert_eq!(r.line_number, r2.line_number);
-        assert_eq!(r.content, r2.content);
-    }
-
-    #[test]
     fn stale_search_generation_is_rejected() {
         assert!(request_is_current(7, 7));
         assert!(!request_is_current(8, 7));
@@ -699,26 +747,86 @@ mod tests {
     }
 
     #[test]
-    fn loading_without_results_keeps_the_list_content_state() {
+    fn a_search_in_flight_says_so_until_results_arrive() {
         assert_eq!(
             search_content_state("rgitui", true, false, 0),
-            SearchContentState::Results
+            SearchContentState::Searching
+        );
+        assert_eq!(
+            search_content_state("rgitui", false, false, 0),
+            SearchContentState::NoResults
+        );
+        assert_eq!(
+            search_content_state("", false, false, 0),
+            SearchContentState::Prompt
+        );
+        assert_eq!(
+            search_content_state("rgitui", true, true, 0),
+            SearchContentState::Error
         );
     }
 
     #[test]
-    fn result_materialization_is_bounded_and_expands_by_page() {
-        assert_eq!(initial_visible_result_count(0), 0);
-        assert_eq!(initial_visible_result_count(42), 42);
+    fn results_are_grouped_under_one_heading_per_file() {
+        let results = vec![
+            search_result("src/a.rs", 3, "a"),
+            search_result("src/a.rs", 9, "b"),
+            search_result("README.md", 1, "c"),
+        ];
+        let (rows, result_rows) = group_results(&results);
         assert_eq!(
-            initial_visible_result_count(10_000),
-            SEARCH_RESULTS_PAGE_SIZE
+            rows,
+            vec![
+                SearchRow::File {
+                    name: "a.rs".into(),
+                    directory: "src".into(),
+                    matches: 2,
+                },
+                SearchRow::Match(0),
+                SearchRow::Match(1),
+                SearchRow::File {
+                    name: "README.md".into(),
+                    directory: "".into(),
+                    matches: 1,
+                },
+                SearchRow::Match(2),
+            ]
         );
-        assert_eq!(expanded_visible_result_count(250, 10_000), 500);
-        assert_eq!(expanded_visible_result_count(9_900, 10_000), 10_000);
-        assert_eq!(
-            expanded_visible_result_count(usize::MAX, usize::MAX),
-            usize::MAX
-        );
+        assert_eq!(result_rows, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn regex_queries_are_not_highlighted_as_literals() {
+        assert!(query_is_literal("set_diff"));
+        assert!(query_is_literal("fn main("));
+        assert!(!query_is_literal("foo.*bar"));
+        assert!(!query_is_literal("^use"));
+        assert!(!query_is_literal(""));
+    }
+
+    #[test]
+    fn excerpt_drops_indentation_and_marks_every_occurrence() {
+        let (text, ranges) = match_excerpt("    let diff = diff + 1;", Some("diff"));
+        assert_eq!(text, "let diff = diff + 1;");
+        assert_eq!(ranges, vec![4..8, 11..15]);
+    }
+
+    #[test]
+    fn excerpt_of_a_long_line_keeps_the_match_in_view() {
+        let line = format!("{}needle{}", "x".repeat(1000), "y".repeat(1000));
+        let (text, ranges) = match_excerpt(&line, Some("needle"));
+        assert!(text.starts_with('…'));
+        assert!(text.ends_with('…'));
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].start < 64, "match at {:?}", ranges[0]);
+        assert_eq!(&text[ranges[0].clone()], "needle");
+    }
+
+    #[test]
+    fn excerpt_never_splits_a_character() {
+        let line = "é".repeat(500);
+        let (text, ranges) = match_excerpt(&line, None);
+        assert!(ranges.is_empty());
+        assert!(text.ends_with('…'));
     }
 }

@@ -453,6 +453,14 @@
           "description": "Cycle the diff viewer's display mode. Command id: `toggle_diff_display_mode`."
         },
         {
+          "const": "diff::DiffShowBlame",
+          "description": "Blame the file shown in the diff. Command id: `diff_show_blame`."
+        },
+        {
+          "const": "diff::DiffShowHistory",
+          "description": "Show the commit history of the file shown in the diff. Command id: `diff_show_history`."
+        },
+        {
           "const": "diff::TogglePartialSelection",
           "description": "Toggle line-level selection in the diff viewer. Command id: `toggle_partial_selection`."
         },
@@ -567,6 +575,22 @@
         {
           "const": "history::HistoryShowBlame",
           "description": "Blame the file whose history is shown. Command id: `history_show_blame`."
+        },
+        {
+          "const": "reflog::ReflogCopySha",
+          "description": "Copy the selected reflog entry's commit SHA. Command id: `reflog_copy_sha`."
+        },
+        {
+          "const": "reflog::ReflogCheckout",
+          "description": "Check out the selected reflog entry's commit. Command id: `reflog_checkout`."
+        },
+        {
+          "const": "reflog::ReflogResetSoft",
+          "description": "Reset the current branch to the selected reflog entry, keeping changes staged. Command id: `reflog_reset_soft`."
+        },
+        {
+          "const": "reflog::ReflogResetHard",
+          "description": "Reset the current branch to the selected reflog entry, discarding changes. Command id: `reflog_reset_hard`."
         },
         {
           "const": "rebase::RebaseMoveUp",

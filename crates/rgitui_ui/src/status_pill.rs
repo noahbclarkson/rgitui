@@ -1,5 +1,6 @@
 use gpui::prelude::*;
 use gpui::{div, px, App, ClickEvent, ElementId, FontWeight, SharedString, Window};
+use rgitui_i18n::t;
 use rgitui_theme::Color;
 
 use crate::{
@@ -40,12 +41,12 @@ impl ConnectionState {
     }
 
     /// The default label, used when the caller does not supply its own.
-    pub fn default_label(self) -> &'static str {
+    pub fn default_label(self) -> SharedString {
         match self {
-            ConnectionState::Unconfigured => "No key",
-            ConnectionState::Testing => "Testing",
-            ConnectionState::Connected => "Connected",
-            ConnectionState::Failed => "Failed",
+            ConnectionState::Unconfigured => t!("settings.ai.status.no_key"),
+            ConnectionState::Testing => t!("settings.ai.status.testing"),
+            ConnectionState::Connected => t!("settings.ai.status.connected"),
+            ConnectionState::Failed => t!("settings.ai.status.failed"),
         }
     }
 }

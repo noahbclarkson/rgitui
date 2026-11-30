@@ -80,7 +80,6 @@ impl RenderOnce for Disclosure {
             .child(
                 Label::new(self.label)
                     .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD)
                     .color(Color::Muted),
             );
 

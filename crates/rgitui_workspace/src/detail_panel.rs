@@ -10,15 +10,14 @@ use gpui::{
 };
 use rgitui_diff::DiffSource;
 use rgitui_git::{
-    compact_ref_labels, BranchInfo, CommitDiff, CommitInfo, FileChangeKind, FileDiff, RefLabel,
-    Signature,
+    BranchInfo, CommitDiff, CommitInfo, FileChangeKind, FileDiff, RefLabel, Signature,
 };
-use rgitui_i18n::{key, t};
+use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, ButtonSize, ButtonStyle, DiffStat, Icon, IconButton, IconName, IconSize,
-    Label, LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
+    AvatarCache, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon, IconButton, IconName,
+    IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -130,12 +129,26 @@ fn file_view_mode_after_toggle_request(
     }
 }
 
-fn format_absolute_date(timestamp: i64) -> String {
-    let dt = chrono::DateTime::from_timestamp(timestamp, 0);
-    match dt {
-        Some(dt) => dt.format("%b %d, %Y %H:%M").to_string(),
-        None => "Unknown date".to_string(),
-    }
+/// A commit's date and time in the user's own time zone, or `None` for a
+/// timestamp chrono cannot represent.
+/// A file's diff stat in a right-aligned slot wide enough for four-digit
+/// counts, so the change letters before it line up down the list whatever
+/// the numbers are.
+fn diff_stat_slot(additions: usize, deletions: usize) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .min_w(px(112.))
+        .child(DiffStat::new(additions, deletions))
+}
+
+fn format_absolute_date(timestamp: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(timestamp, 0).map(|dt| {
+        dt.with_timezone(&chrono::Local)
+            .format("%b %-d, %Y %H:%M")
+            .to_string()
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +157,6 @@ pub enum DetailPanelEvent {
     /// the content so the diff viewer never has to infer it — the panel only
     /// ever lists files from a commit or a stash, never from the working tree.
     FileSelected(FileDiff, String, DiffSource),
-    CopySha(String),
     CherryPick(String),
     NavigatePrevCommit,
     NavigateNextCommit,
@@ -368,14 +380,7 @@ fn build_cached_file_tree(files: &[FileDiff]) -> CachedFileDiffTree {
             let dir_path: SharedString = file
                 .path
                 .parent()
-                .map(|p| {
-                    let s = p.display().to_string();
-                    if s.is_empty() {
-                        s
-                    } else {
-                        format!("{}/", s)
-                    }
-                })
+                .map(|p| p.display().to_string())
                 .unwrap_or_default()
                 .into();
             CachedFlatRow {
@@ -449,8 +454,39 @@ impl FilteredFiles {
     }
 }
 
+/// What the panel shows while a worktree's pending-changes row is selected in
+/// the graph: a commit's details would be untrue, and "no commit selected"
+/// reads as though the click did nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkingTreeSummary {
+    path: std::path::PathBuf,
+    staged: usize,
+    unstaged: usize,
+}
+
+impl WorkingTreeSummary {
+    /// The summary for `path` from a refreshed worktree list, or `None` when
+    /// its status is not known.
+    fn from_worktrees(
+        path: &std::path::Path,
+        worktrees: &[rgitui_git::WorktreeInfo],
+    ) -> Option<Self> {
+        let status = worktrees
+            .iter()
+            .find(|worktree| worktree.path == path)?
+            .status
+            .as_ref()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            staged: status.staged.len(),
+            unstaged: status.unstaged.len(),
+        })
+    }
+}
+
 pub struct DetailPanel {
     commit: Option<CommitInfo>,
+    working_tree: Option<WorkingTreeSummary>,
     commit_diff: Option<Arc<CommitDiff>>,
     /// Provenance of `commit_diff`'s files — a commit or a stash. Set alongside
     /// the diff so file selections can report it without guessing.
@@ -473,7 +509,6 @@ pub struct DetailPanel {
     file_view_mode: FileViewMode,
     collapsed_dirs: HashSet<String>,
     file_scroll: UniformListScrollHandle,
-    description_expanded: bool,
     contained_in: Vec<BranchInfo>,
     contained_in_loading: bool,
 }
@@ -501,6 +536,7 @@ impl DetailPanel {
 
         Self {
             commit: None,
+            working_tree: None,
             commit_diff: None,
             diff_source: None,
             cached_file_tree: None,
@@ -514,7 +550,6 @@ impl DetailPanel {
             file_view_mode: FileViewMode::default(),
             collapsed_dirs: HashSet::new(),
             file_scroll: UniformListScrollHandle::new(),
-            description_expanded: false,
             contained_in: Vec::new(),
             contained_in_loading: false,
         }
@@ -738,6 +773,7 @@ impl DetailPanel {
         }
         self.cached_file_tree = Some(cached_file_tree);
         self.commit = Some(commit);
+        self.working_tree = None;
         self.commit_diff = Some(diff);
         self.diff_source = Some(source);
         self.selected_file_index = None;
@@ -746,7 +782,6 @@ impl DetailPanel {
         self.collapsed_dirs.clear();
         self.file_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.rebuild_visible_tree_rows();
-        self.description_expanded = false;
         self.contained_in.clear();
         self.contained_in_loading = false;
         cx.notify();
@@ -755,6 +790,7 @@ impl DetailPanel {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         log::debug!("DetailPanel::clear");
         self.commit = None;
+        self.working_tree = None;
         self.commit_diff = None;
         self.diff_source = None;
         self.cached_file_tree = None;
@@ -763,10 +799,44 @@ impl DetailPanel {
         self.file_search_query = None;
         self.file_search_active = false;
         self.collapsed_dirs.clear();
-        self.description_expanded = false;
         self.contained_in.clear();
         self.contained_in_loading = false;
         cx.notify();
+    }
+
+    /// Shows the pending changes of the worktree at `path` in place of a
+    /// commit, if its status is known. Called after the graph's working-tree
+    /// row was selected, which clears the panel first.
+    pub fn show_working_tree(
+        &mut self,
+        path: &std::path::Path,
+        worktrees: &[rgitui_git::WorktreeInfo],
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit.is_some() {
+            return;
+        }
+        let summary = WorkingTreeSummary::from_worktrees(path, worktrees);
+        if self.working_tree != summary {
+            self.working_tree = summary;
+            cx.notify();
+        }
+    }
+
+    /// Keeps a shown working-tree summary in step with a refresh, so staging
+    /// a file does not leave the counts behind.
+    pub fn refresh_working_tree(
+        &mut self,
+        worktrees: &[rgitui_git::WorktreeInfo],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self
+            .working_tree
+            .as_ref()
+            .map(|summary| summary.path.clone())
+        {
+            self.show_working_tree(&path, worktrees, cx);
+        }
     }
 
     pub fn set_contained_in(&mut self, branches: Vec<BranchInfo>, cx: &mut Context<Self>) {
@@ -811,11 +881,10 @@ impl DetailPanel {
         FilteredFiles::Matched(scored.into_iter().map(|(_, i)| i).collect())
     }
 
-    fn render_section_header(&self, label: &str) -> impl IntoElement {
-        Label::new(SharedString::from(label.to_string()))
+    fn render_section_header(&self, label: SharedString) -> impl IntoElement {
+        Label::new(label)
             .size(LabelSize::XSmall)
             .color(Color::Muted)
-            .weight(gpui::FontWeight::SEMIBOLD)
     }
 
     fn render_co_authors(
@@ -824,13 +893,13 @@ impl DetailPanel {
         colors: &rgitui_theme::ThemeColors,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let avatar_bg = colors.border_focused;
-        let avatar_text_color = colors.background;
+        let avatar_bg = colors.element_background;
+        let avatar_text_color = colors.text_muted;
 
         let mut section = div()
             .v_flex()
-            .gap(px(4.))
-            .child(self.render_section_header("Co-authors"));
+            .gap_1()
+            .child(self.render_section_header(t!("detail.co_authors")));
 
         let mut seen = HashSet::new();
         for co_author in co_authors.iter().filter(|co_author| {
@@ -865,11 +934,7 @@ impl DetailPanel {
                     .gap(px(6.))
                     .items_center()
                     .child(avatar_circle)
-                    .child(
-                        Label::new(co_name)
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD),
-                    )
+                    .child(Label::new(co_name).size(LabelSize::XSmall))
                     .child(
                         Label::new(co_email)
                             .size(LabelSize::XSmall)
@@ -1015,25 +1080,32 @@ impl DetailPanel {
                                     .size(IconSize::XSmall)
                                     .color(row.icon_color),
                             )
+                            // The file name leads and keeps its width; the
+                            // directory follows, muted, and is what truncates.
                             .child(
                                 div()
                                     .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(2.))
+                                    .gap_1p5()
                                     .overflow_hidden()
+                                    .child(
+                                        div().flex_none().max_w(gpui::relative(0.8)).child(
+                                            Label::new(row.file_name.clone())
+                                                .size(LabelSize::XSmall)
+                                                .truncate(),
+                                        ),
+                                    )
                                     .when(!dir_path.is_empty(), |el| {
                                         el.child(
-                                            Label::new(dir_path)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
+                                            div().flex_1().min_w_0().child(
+                                                Label::new(dir_path)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted)
+                                                    .truncate(),
+                                            ),
                                         )
-                                    })
-                                    .child(
-                                        Label::new(row.file_name.clone())
-                                            .size(LabelSize::XSmall)
-                                            .truncate(),
-                                    ),
+                                    }),
                             )
                             .child(
                                 div()
@@ -1050,7 +1122,7 @@ impl DetailPanel {
                                             .weight(gpui::FontWeight::BOLD),
                                     ),
                             )
-                            .child(DiffStat::new(row.additions, row.deletions))
+                            .child(diff_stat_slot(row.additions, row.deletions))
                             .into_any_element()
                     })
                     .collect()
@@ -1230,7 +1302,7 @@ impl DetailPanel {
                                                     .weight(gpui::FontWeight::BOLD),
                                             ),
                                     )
-                                    .child(DiffStat::new(file.additions, file.deletions))
+                                    .child(diff_stat_slot(file.additions, file.deletions))
                                     .into_any_element()
                             }
                         }
@@ -1261,78 +1333,36 @@ impl DetailPanel {
 }
 
 impl Render for DetailPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let compact = &cx.global::<SettingsState>().settings().compactness;
 
-        // Compactness-scaled spacing values for header and message cards
-        let header_pad_h = px(compact.spacing(12.0));
-        let header_pad_v = px(compact.spacing(14.0));
-        let header_gap = px(compact.spacing(10.0));
-        let msg_pad_h = px(compact.spacing(10.0));
-        let msg_pad_v = px(compact.spacing(10.0));
-        let msg_gap = px(compact.spacing(6.0));
+        // Compactness-scaled spacing for the metadata block.
+        let section_pad_h = px(compact.spacing(12.0));
+        let section_pad_v = px(compact.spacing(12.0));
+        let section_gap = px(compact.spacing(10.0));
         let avatar_size = px(compact.spacing(24.0));
 
+        // The tab above this panel already says "Details", so the empty state
+        // is a single quiet line where the content would start, not a header
+        // plus a card.
         let Some(commit) = &self.commit else {
             return div()
                 .id("detail-panel")
                 .v_flex()
                 .size_full()
                 .bg(colors.panel_background)
-                .child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .h(px(32.))
-                        .px(px(10.))
-                        .gap(px(4.))
-                        .items_center()
-                        .bg(colors.toolbar_background)
-                        .border_b_1()
-                        .border_color(colors.border_variant)
-                        .child(
-                            Icon::new(IconName::GitCommit)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("common.details"))
-                                .size(LabelSize::Small)
-                                .weight(gpui::FontWeight::SEMIBOLD)
-                                .color(Color::Default),
-                        ),
-                )
-                .child(
-                    div().flex_1().flex().items_center().justify_center().child(
-                        div()
-                            .v_flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .px(px(24.))
-                            .py(px(20.))
-                            .rounded(px(8.))
-                            .bg(colors.surface_background)
-                            .border_1()
-                            .border_color(colors.border_variant)
-                            .child(
-                                Icon::new(IconName::GitCommit)
-                                    .size(IconSize::Large)
-                                    .color(Color::Placeholder),
-                            )
-                            .child(
-                                Label::new(t!("detail.empty.title"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .weight(gpui::FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("detail.empty.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Placeholder),
-                            ),
-                    ),
-                )
+                .child(match &self.working_tree {
+                    Some(summary) => {
+                        EmptyState::new(t!("detail.working_tree.title")).description(t!(
+                            "detail.working_tree.summary",
+                            staged = summary.staged,
+                            unstaged = summary.unstaged
+                        ))
+                    }
+                    None => EmptyState::new(t!("detail.empty.title"))
+                        .description(t!("detail.empty.description")),
+                })
                 .into_any_element();
         };
 
@@ -1343,20 +1373,16 @@ impl Render for DetailPanel {
         let author_name: SharedString = commit.author.name.clone().into();
         let author_email: SharedString = commit.author.email.clone().into();
         let relative_time = crate::time::format_relative_time_full(commit.time.timestamp());
-        let absolute_date = format_absolute_date(commit.time.timestamp());
-        let date: SharedString = format!("{} ({})", absolute_date, relative_time).into();
-        let refs = compact_ref_labels(&commit.refs);
-
-        let (summary, description) = {
-            let msg = &commit.message;
-            match msg.find('\n') {
-                Some(idx) => (
-                    msg[..idx].trim().to_string(),
-                    msg[idx + 1..].trim().to_string(),
-                ),
-                None => (msg.trim().to_string(), String::new()),
-            }
+        let date: SharedString = match format_absolute_date(commit.time.timestamp()) {
+            Some(absolute) => t!(
+                "detail.date_with_relative",
+                date = absolute,
+                relative = relative_time
+            ),
+            None => relative_time,
         };
+
+        let (summary, description) = crate::commit_panel::split_message(&commit.message);
         let summary: SharedString = summary.into();
 
         let initials: SharedString = commit
@@ -1385,196 +1411,129 @@ impl Render for DetailPanel {
             .size_full()
             .bg(colors.panel_background);
 
-        // Toolbar
-        panel = panel.child(
-            div()
-                .h_flex()
-                .w_full()
-                .h(px(32.))
-                .px(px(8.))
-                .gap(px(4.))
-                .items_center()
-                .bg(colors.surface_background)
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(
-                    Icon::new(IconName::GitCommit)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .child(
-                    Label::new(t!("common.details"))
-                        .size(LabelSize::Small)
-                        .weight(gpui::FontWeight::SEMIBOLD)
-                        .color(Color::Default),
-                )
-                .child(div().flex_1())
-                .child({
-                    let file_count = self.file_count();
-                    let is_searching =
-                        is_file_searching(self.file_search_active, &self.file_search_query);
-                    let toggle_disabled = !can_toggle_file_view(file_count, is_searching);
-                    let toggle_tooltip =
-                        file_view_toggle_tooltip(file_count, is_searching, self.file_view_mode);
-
-                    IconButton::new("view-mode-toggle", self.file_view_mode.toggle_icon())
-                        .size(ButtonSize::Compact)
-                        .disabled(toggle_disabled)
-                        .tooltip(toggle_tooltip)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.request_file_view_mode_toggle(cx);
-                        }))
-                }),
-        );
-
         let mut content = div()
             .id("detail-content")
             .v_flex()
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
-            .px_2()
-            .py_3()
-            .gap_3();
+            .overflow_hidden();
 
         // Metadata has its own bounded scroll region. This prevents wheel input
         // over the changed-files list from also moving the commit details above.
+        // One flat surface with a divider before the message — no cards: the
+        // panel is already a surface.
         let mut metadata = div()
             .id("detail-metadata")
             .v_flex()
             .w_full()
             .max_h(gpui::relative(0.62))
             .overflow_y_scroll()
-            .gap_3()
+            .px(section_pad_h)
+            .py(section_pad_v)
+            .gap(section_gap)
             .flex_shrink_0();
 
-        // -- Header Card: Author + SHA + Refs --
-        // Everything above the file list keeps its full height; the list is the
-        // one child that gives up space when the panel is short.
-        let mut header_card = div()
-            .v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px(header_pad_h)
-            .py(header_pad_v)
-            .gap(header_gap)
-            .bg(colors.elevated_surface_background)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border_variant);
-
-        // Author row: avatar + name/email + timestamp
+        // -- Author, SHA and date --
         let avatar_url = cx
             .try_global::<AvatarCache>()
             .and_then(|cache| cache.avatar_url(&commit.author.email))
             .map(|s| s.to_string());
-        let avatar_bg = colors.border_focused;
-        let avatar_text_color = colors.background;
         let avatar_circle = self.render_avatar(
             avatar_url,
             initials,
-            avatar_bg,
-            avatar_text_color,
+            colors.element_background,
+            colors.text_muted,
             avatar_size,
         );
 
-        // SHA copy button
-        let sha_copy_clone = sha_for_copy.clone();
+        // The short SHA is itself the copy button: one target, the icon
+        // confirming the copy in place.
         let sha_copied = self.is_copied("sha");
-        let sha_icon = if sha_copied {
-            IconName::Check
-        } else {
-            IconName::Copy
-        };
-
         let sha_button = div()
-            .h_flex()
-            .gap_1()
+            .id("copy-sha-btn")
+            .flex()
+            .flex_row()
+            .flex_none()
             .items_center()
-            .px(px(6.))
-            .py(px(2.))
-            .bg(colors.surface_background)
-            .rounded(px(4.))
-            .border_1()
-            .border_color(colors.border_variant)
+            .gap_1()
+            .h_6()
+            .px_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(colors.ghost_element_hover))
+            .active(|s| s.bg(colors.ghost_element_active))
+            .tooltip(keymap::command_tooltip(
+                t!("detail.copy_sha.tooltip"),
+                CommandId::CopyCommitSha,
+            ))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(sha_for_copy.to_string()));
+                this.mark_copied("sha", cx);
+            }))
             .child(
                 div()
                     .font_family("Lilex")
                     .text_xs()
-                    .text_color(colors.text_accent)
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(colors.text_muted)
                     .child(short_sha),
             )
             .child(
-                IconButton::new("copy-sha-btn", sha_icon)
-                    .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Transparent)
-                    .tooltip(t!("detail.copy_sha.tooltip"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            sha_copy_clone.to_string(),
-                        ));
-                        cx.emit(DetailPanelEvent::CopySha(sha_copy_clone.to_string()));
-                        this.mark_copied("sha", cx);
-                    })),
-            )
-            .when(sha_copied, |el| {
-                el.child(
-                    Label::new(t!("detail.copied"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Success),
-                )
-            });
+                Icon::new(if sha_copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                })
+                .size(IconSize::XSmall)
+                .color(if sha_copied {
+                    Color::Success
+                } else {
+                    Color::Muted
+                }),
+            );
 
-        header_card = header_card.child(
+        metadata = metadata.child(
             div()
-                .v_flex()
+                .flex()
+                .flex_row()
                 .w_full()
-                .gap(px(4.))
+                .gap(px(10.))
+                .items_start()
+                .child(avatar_circle)
                 .child(
                     div()
-                        .h_flex()
-                        .gap(px(10.))
-                        .items_center()
-                        .child(avatar_circle)
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
                         .child(
-                            div().flex_1().min_w_0().overflow_hidden().child(
-                                Label::new(author_name)
-                                    .size(LabelSize::Small)
-                                    .weight(gpui::FontWeight::BOLD)
-                                    .truncate(),
-                            ),
+                            div()
+                                .h_flex()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(div().min_w_0().child(
+                                    Label::new(author_name).size(LabelSize::Small).truncate(),
+                                ))
+                                .when(commit.is_signed, |el| {
+                                    el.child(
+                                        div()
+                                            .id("signed-commit")
+                                            .flex_none()
+                                            .tooltip(Tooltip::text(t!("detail.gpg.tooltip")))
+                                            .child(
+                                                Icon::new(IconName::Lock)
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Muted),
+                                            ),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .child(sha_button),
                         )
-                        .when(commit.is_signed, |el| {
-                            el.child(
-                                div()
-                                    .id("signed-commit")
-                                    .flex_shrink_0()
-                                    .tooltip(Tooltip::text(t!("detail.gpg.tooltip")))
-                                    .child(
-                                        Icon::new(IconName::Lock)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Success),
-                                    ),
-                            )
-                        })
-                        .child(sha_button),
-                )
-                .child(
-                    Label::new(author_email)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate(),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
                         .child(
-                            Icon::new(IconName::Clock)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
+                            Label::new(author_email)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
                         )
                         .child(
                             Label::new(date)
@@ -1585,261 +1544,161 @@ impl Render for DetailPanel {
                 ),
         );
 
-        // Ref badges: branches and tags
-        if !refs.is_empty() {
-            let mut refs_row = div().h_flex().gap(px(4.)).flex_wrap();
-            for (ref_index, compact_ref) in refs.iter().enumerate() {
-                let ref_label = &compact_ref.label;
-                let badge_color = match ref_label {
-                    RefLabel::Head => Color::Warning,
-                    RefLabel::LocalBranch(_) => Color::Success,
-                    RefLabel::RemoteBranch(_) => Color::Info,
-                    RefLabel::Tag(_) => Color::Accent,
-                };
-                let name: SharedString = ref_label.display_name().to_string().into();
-                let is_tag = matches!(ref_label, RefLabel::Tag(_));
-                let badge = Badge::new(name)
-                    .color(badge_color)
-                    .bold()
-                    .compact()
-                    .when(!compact_ref.remotes.is_empty(), |badge| badge.prefix("↑"));
-                let remote_tooltip = (!compact_ref.remotes.is_empty())
-                    .then(|| Tooltip::text(format!("Also on {}", compact_ref.remotes.join(", "))));
-                if is_tag {
-                    refs_row = refs_row.child(
-                        div()
-                            .h_flex()
-                            .gap(px(2.))
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::Tag)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Accent),
-                            )
-                            .child(badge),
-                    );
-                } else {
-                    refs_row = refs_row.child(
-                        div()
-                            .id(ElementId::NamedInteger(
-                                "detail-ref-badge".into(),
-                                ref_index as u64,
-                            ))
-                            .flex_shrink_0()
-                            .when_some(remote_tooltip, |el, tooltip| el.tooltip(tooltip))
-                            .child(badge),
-                    );
-                }
-            }
-            header_card = header_card.child(refs_row);
+        // -- Refs: the graph's chips, every one of them --
+        if !commit.refs.is_empty() {
+            // An attached HEAD always shares its commit with the branch it is
+            // on, so HEAD with no local branch beside it is a detached HEAD.
+            let head_detached = commit.refs.contains(&RefLabel::Head)
+                && !commit
+                    .refs
+                    .iter()
+                    .any(|r| matches!(r, RefLabel::LocalBranch(_)));
+            metadata = metadata.child(div().h_flex().flex_wrap().gap_1().children(
+                rgitui_graph::ref_chips(
+                    "detail-ref",
+                    &commit.refs,
+                    None,
+                    head_detached,
+                    colors.text_accent,
+                    cx.status().warning,
+                    t!("graph.head_detached"),
+                ),
+            ));
         }
 
         // Co-authors
         if !commit.co_authors.is_empty() {
-            header_card =
-                header_card.child(self.render_co_authors(&commit.co_authors, &colors, cx));
+            metadata = metadata.child(self.render_co_authors(&commit.co_authors, &colors, cx));
         }
 
         // Contained in — branches that have this commit as an ancestor (i.e. "merged into").
         // Exclude branches already shown as direct refs to avoid redundancy.
-        let refs_names: std::collections::HashSet<_> = commit
+        let refs_names: HashSet<&str> = commit
             .refs
             .iter()
-            .filter_map(|r| {
-                if let RefLabel::LocalBranch(name) = r {
-                    Some(name.as_str())
-                } else {
-                    None
-                }
+            .filter_map(|r| match r {
+                RefLabel::LocalBranch(name) => Some(name.as_str()),
+                _ => None,
             })
             .collect();
-        let contained_filtered: Vec<_> = self
+        let contained_labels: Vec<RefLabel> = self
             .contained_in
             .iter()
             .filter(|b| !refs_names.contains(b.name.as_str()))
+            .map(|b| RefLabel::LocalBranch(b.name.clone()))
             .collect();
 
         if self.contained_in_loading {
-            header_card = header_card.child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Refresh)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("detail.finding_branches"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            );
-        } else if !contained_filtered.is_empty() {
-            let mut contained_row = div().v_flex().gap(px(4.));
-            contained_row = contained_row.child(
-                Label::new(t!("detail.contained_in"))
+            metadata = metadata.child(
+                Label::new(t!("detail.finding_branches"))
                     .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .weight(gpui::FontWeight::SEMIBOLD),
+                    .color(Color::Muted),
             );
-            let mut badges = div().h_flex().gap_1().flex_wrap();
-            for branch in &contained_filtered {
-                let branch_name: SharedString = branch.name.clone().into();
-                badges = badges.child(
-                    Badge::new(branch_name)
-                        .color(if branch.is_head {
-                            Color::Warning
-                        } else {
-                            Color::Success
-                        })
-                        .bold(),
+        } else if !contained_labels.is_empty() {
+            metadata =
+                metadata.child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(self.render_section_header(t!("detail.contained_in")))
+                        .child(div().h_flex().flex_wrap().gap_1().children(
+                            rgitui_graph::ref_chips(
+                                "detail-contained-in",
+                                &contained_labels,
+                                None,
+                                false,
+                                colors.text_muted,
+                                cx.status().warning,
+                                t!("graph.head_detached"),
+                            ),
+                        )),
                 );
-            }
-            contained_row = contained_row.child(badges);
-            header_card = header_card.child(contained_row);
         }
 
-        metadata = metadata.child(header_card);
-
-        // -- Commit Message Section --
-        let mut message_card = div()
-            .v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px(msg_pad_h)
-            .py(msg_pad_v)
-            .gap(msg_gap)
-            .bg(colors.elevated_surface_background)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border_variant);
-
-        // Subject line with cherry-pick button
+        // -- Message: the subject wraps rather than truncating, since it is
+        // what this panel is for, and the body shows in full below it. --
         let summary_for_copy = summary.clone();
         let summary_copied = self.is_copied("summary");
-        message_card = message_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .id("summary-copy")
-                        .h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                summary_for_copy.to_string(),
-                            ));
-                            this.mark_copied("summary", cx);
-                        }))
-                        .overflow_hidden()
-                        .child(
-                            Label::new(summary.clone())
-                                .size(LabelSize::Small)
-                                .weight(gpui::FontWeight::BOLD)
-                                .truncate(),
-                        )
-                        .when(summary_copied, |el| {
-                            el.child(
-                                Label::new(t!("detail.copied"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Success),
-                            )
-                        }),
-                )
-                .child(
-                    IconButton::new("cherry-pick-btn", IconName::GitCommit)
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Transparent)
-                        .tooltip(t!("detail.cherry_pick.tooltip"))
-                        .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
-                            cx.emit(DetailPanelEvent::CherryPick(sha_for_cherry.to_string()));
-                        })),
-                ),
-        );
+        let mut message = div()
+            .v_flex()
+            .w_full()
+            .gap_2()
+            .pt(section_gap)
+            .border_t_1()
+            .border_color(colors.border_variant)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("summary-copy")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(t!("detail.copy_summary.tooltip")))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    summary_for_copy.to_string(),
+                                ));
+                                this.mark_copied("summary", cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if summary_copied {
+                                        colors.text_muted
+                                    } else {
+                                        colors.text
+                                    })
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(summary.clone()),
+                            ),
+                    )
+                    .child(
+                        IconButton::new("cherry-pick-btn", IconName::GitCommit)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Transparent)
+                            .color(Color::Muted)
+                            .tooltip(t!("detail.cherry_pick.tooltip"))
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                cx.emit(DetailPanelEvent::CherryPick(sha_for_cherry.to_string()));
+                            })),
+                    ),
+            );
 
-        // Collapsible description body
         if !description.is_empty() {
             let desc_for_copy = description.clone();
-            let desc_copied = self.is_copied("description");
-            let is_expanded = self.description_expanded;
-            let chevron_icon = if is_expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            };
-
-            // Toggle header row
-            message_card = message_card
-                .child(div().w_full().h(px(1.)).bg(colors.border_variant))
-                .child(
-                    div()
-                        .id("description-toggle")
-                        .h_flex()
-                        .w_full()
-                        .gap(px(4.))
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.description_expanded = !this.description_expanded;
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(chevron_icon)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("common.description"))
-                                .size(LabelSize::XSmall)
-                                .weight(gpui::FontWeight::SEMIBOLD)
-                                .color(Color::Muted),
-                        ),
-                );
-
-            // Expanded content
-            if is_expanded {
-                message_card = message_card.child(
-                    div()
-                        .id("description-copy")
-                        .v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(4.))
-                        .text_xs()
-                        .text_color(colors.text_muted)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(desc_for_copy.clone()));
-                            this.mark_copied("description", cx);
-                        }))
-                        // TODO(audit): PERF-17 cache parsed description blocks keyed on the
-                        // commit message — requires markdown_view to expose MarkdownBlock and a
-                        // parse/render-from-blocks API, which lives in another file.
-                        .child(render_markdown(&description, window, cx))
-                        .when(desc_copied, |el| {
-                            el.child(
-                                Label::new(t!("detail.copied"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Success),
-                            )
-                        }),
-                );
-            }
+            message = message.child(
+                div()
+                    .id("description-copy")
+                    .v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(colors.text_muted)
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text(t!("detail.copy_body.tooltip")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(desc_for_copy.clone()));
+                        this.mark_copied("description", cx);
+                    }))
+                    .child(render_markdown(&description, cx)),
+            );
+        }
+        if summary_copied || self.is_copied("description") {
+            message = message.child(
+                Label::new(t!("detail.copied"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Success),
+            );
         }
 
-        metadata = metadata.child(message_card);
+        metadata = metadata.child(message);
         content = content.child(metadata);
 
         // -- Changed Files Section --
@@ -1850,136 +1709,108 @@ impl Render for DetailPanel {
             let query_str = self.file_search_query.clone().unwrap_or_default();
 
             let file_count_text: SharedString = if is_searching && !query_str.is_empty() {
-                let shown = filtered.len();
-                let total = total_file_count;
-                format!(
-                    "{} / {} file{} changed",
-                    shown,
-                    total,
-                    if total == 1 { "" } else { "s" }
+                t!(
+                    "detail.files_matching",
+                    shown = filtered.len(),
+                    total = total_file_count
                 )
-                .into()
             } else {
-                format!(
-                    "{} file{} changed",
-                    total_file_count,
-                    if total_file_count == 1 { "" } else { "s" },
-                )
-                .into()
+                tp!("detail.files_changed", total_file_count)
             };
 
-            let total_additions = diff.total_additions;
-            let total_deletions = diff.total_deletions;
+            let toggle_disabled = !can_toggle_file_view(total_file_count, is_searching);
+            let toggle_tooltip =
+                file_view_toggle_tooltip(total_file_count, is_searching, self.file_view_mode);
+            let view_toggle =
+                IconButton::new("view-mode-toggle", self.file_view_mode.toggle_icon())
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .disabled(toggle_disabled)
+                    .tooltip(toggle_tooltip)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.request_file_view_mode_toggle(cx);
+                    }));
 
-            // Build the header with optional search input
-            let header_children = |cx: &mut Context<Self>| -> Vec<gpui::AnyElement> {
-                let mut children: Vec<gpui::AnyElement> = vec![
-                    Icon::new(IconName::File)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted)
-                        .into_any_element(),
-                    Label::new(file_count_text.clone())
-                        .size(LabelSize::XSmall)
-                        .weight(gpui::FontWeight::SEMIBOLD)
-                        .color(Color::Muted)
-                        .into_any_element(),
-                ];
-
-                if is_searching {
-                    let search_input: gpui::AnyElement = div()
-                        .flex_1()
-                        .h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(24.))
-                                .overflow_hidden()
-                                .child(self.file_search_editor.clone()),
-                        )
-                        .child(
-                            IconButton::new("clear-search", IconName::X)
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Transparent)
-                                .tooltip(t!("detail.clear_search.tooltip"))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.clear_file_search(cx);
-                                }))
-                                .into_any_element(),
-                        )
-                        .into_any_element();
-                    children.push(search_input);
-                } else {
-                    children.push(div().flex_1().into_any_element());
-                }
-
-                // Diff stat
-                let diff_stat: gpui::AnyElement =
-                    DiffStat::new(total_additions, total_deletions).into_any_element();
-                children.push(diff_stat);
-
-                children
-            };
-
-            let header_children = header_children(cx);
             let mut header = div()
                 .h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .h(px(28.))
-                .px(px(10.))
-                .gap_2()
-                .items_center()
-                .bg(colors.surface_background)
+                .h_8()
+                .pl(section_pad_h)
+                .pr_1()
+                .gap_1()
                 .border_y_1()
                 .border_color(colors.border_variant);
 
-            for child in header_children {
-                header = header.child(child);
-            }
-            content = content.child(header);
-
-            // Show search hint when not searching and there are files
-            if !is_searching && total_file_count > 0 {
-                content = content.child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .flex_shrink_0()
-                        .h(px(22.))
-                        .px_2()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Label::new(t!("detail.search_files_hint"))
+            if is_searching {
+                header = header
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(24.))
+                            .overflow_hidden()
+                            .child(self.file_search_editor.clone()),
+                    )
+                    .child(
+                        Label::new(file_count_text)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        IconButton::new("clear-search", IconName::X)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .tooltip(t!("detail.clear_search.tooltip"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.clear_file_search(cx);
+                            })),
+                    );
+            } else {
+                header = header
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(file_count_text)
                                 .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .child(div().flex_1()),
-                );
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(DiffStat::new(diff.total_additions, diff.total_deletions))
+                    .child(div().w_1())
+                    .child(
+                        IconButton::new("filter-files", IconName::Search)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .disabled(total_file_count == 0)
+                            .tooltip_fn(keymap::command_tooltip(
+                                t!("detail.filter_files.tooltip"),
+                                CommandId::FileSearch,
+                            ))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.dispatch_command(CommandId::FileSearch, window, cx);
+                            })),
+                    );
             }
+            content = content.child(header.child(view_toggle));
 
             // Show "no results" when search has no matches
             if is_searching && !query_str.is_empty() && filtered.is_empty() {
                 content = content.child(
                     div()
-                        .h_flex()
                         .w_full()
                         .flex_shrink_0()
-                        .py_4()
-                        .items_center()
-                        .justify_center()
+                        .px(section_pad_h)
+                        .py_3()
                         .child(
-                            Label::new(format!("No files match \"{}\"", query_str))
+                            Label::new(t!("detail.no_files_match", query = query_str.clone()))
                                 .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
+                                .color(Color::Muted),
                         ),
                 );
             }
@@ -2192,25 +2023,33 @@ mod tests {
 
     // --- format_absolute_date tests ---
 
+    // Dates are shown in the local time zone, so these sit mid-year, where no
+    // time zone can move them into another year.
+
     #[test]
     fn test_format_absolute_date_valid() {
-        let ts = 1704067200; // 2024-01-01 00:00:00 UTC
-        let result = format_absolute_date(ts);
+        let ts = 1719835200; // 2024-07-01 12:00:00 UTC
+        let result = format_absolute_date(ts).unwrap();
         assert!(result.contains("2024"));
+        assert!(result.contains("Jul"));
     }
 
     #[test]
-    fn test_format_absolute_date_zero() {
-        // timestamp 0 is 1970-01-01 00:00:00 UTC — valid epoch, not unknown
-        let result = format_absolute_date(0);
+    fn test_format_absolute_date_zero_offset_epoch_year() {
+        let result = format_absolute_date(15_638_400).unwrap(); // 1970-07-01
         assert!(result.contains("1970"));
     }
 
     #[test]
     fn test_format_absolute_date_before_epoch() {
         // negative timestamps before epoch 0 are valid in chrono
-        let result = format_absolute_date(-86400);
+        let result = format_absolute_date(-15_811_200).unwrap(); // 1969-07-01
         assert!(result.contains("1969"));
+    }
+
+    #[test]
+    fn test_format_absolute_date_out_of_range_is_none() {
+        assert!(format_absolute_date(i64::MAX).is_none());
     }
 
     // --- file_change_icon tests ---
@@ -2456,7 +2295,7 @@ mod tests {
         let row = &cached.flat_rows[0];
         assert_eq!(row.file_index, 0);
         assert_eq!(row.file_name.as_str(), "main.rs");
-        assert_eq!(row.dir_path.as_str(), "src/");
+        assert_eq!(row.dir_path.as_str(), "src");
         assert_eq!(row.additions, 10);
         assert_eq!(row.deletions, 5);
     }
@@ -2480,7 +2319,7 @@ mod tests {
         let cached = build_cached_file_tree(&files);
         let row = &cached.flat_rows[0];
         assert_eq!(row.file_name.as_str(), "panel.rs");
-        assert_eq!(row.dir_path.as_str(), "crates/rgitui_workspace/src/");
+        assert_eq!(row.dir_path.as_str(), "crates/rgitui_workspace/src");
     }
 
     #[test]
@@ -2533,7 +2372,7 @@ mod tests {
         assert_eq!(row.file_name.as_str(), "file.rs");
         assert_eq!(
             row.dir_path.as_str(),
-            "very/deeply/nested/directory/structure/"
+            "very/deeply/nested/directory/structure"
         );
     }
 

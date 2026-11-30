@@ -111,15 +111,9 @@ impl StyledRow for SideBySideRow {
 }
 
 impl StyledRow for ThreeWayRow {
-    fn header_bytes(&self, census: &mut Census) -> usize {
-        match self {
-            ThreeWayRow::HunkHeader {
-                header,
-                context_name,
-                ..
-            } => header.heap_size(census) + context_name.heap_size(census),
-            ThreeWayRow::Triple { .. } => 0,
-        }
+    /// A conflict header owns no strings: its text is built when drawn.
+    fn header_bytes(&self, _census: &mut Census) -> usize {
+        0
     }
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {

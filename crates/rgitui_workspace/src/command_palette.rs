@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    FontWeight, Render, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    div, px, relative, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, FontWeight, HighlightStyle, Render, ScrollStrategy, SharedString, StyledText,
+    UniformListScrollHandle, Window,
 };
+use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, TextInput, TextInputEvent, Tooltip};
+use rgitui_ui::{KeyBinding, Label, LabelSize, TextInput, TextInputEvent};
 
 use crate::keymap;
 
@@ -255,17 +257,35 @@ pub enum CommandPaletteEvent {
     Dismissed,
 }
 
+/// One row of the filtered list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaletteMatch {
+    /// Index into [`CommandPalette::commands`].
+    index: usize,
+    /// Whether the command can run in the current repository state. Rows that
+    /// cannot are listed after the rest, only while searching, with the reason
+    /// in place of their description, so a search for "push" in a repository
+    /// with no remote says why instead of finding nothing.
+    available: bool,
+}
+
+/// How many commands the palette remembers as recently run.
+const RECENT_LIMIT: usize = 8;
+
 pub struct CommandPalette {
     visible: bool,
     query_editor: Entity<TextInput>,
     commands: Vec<PaletteCommand>,
-    /// Each entry is `(command_index, fuzzy_score)`, sorted by score descending.
-    filtered_indices: Vec<(usize, usize)>,
+    filtered: Vec<PaletteMatch>,
     selected_index: usize,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     /// Pre-computed git context for context-sensitive command filtering.
     context: CommandContext,
+    /// Commands run from the palette this session, most recent first. They
+    /// lead the list when the query is empty, as in Zed's palette, so running
+    /// the same command again is Ctrl+Shift+P, Enter.
+    recent: Vec<CommandId>,
 }
 
 impl EventEmitter<CommandPaletteEvent> for CommandPalette {}
@@ -689,15 +709,201 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
     ]
 }
 
+/// Orders the palette rows for `query`, which is already lower-cased.
+///
+/// With no query: every available command, the recently run ones first in the
+/// order they were run, then the rest in the order the palette declares them.
+/// With a query: the available matches best first, then the matches that
+/// cannot run right now, best first, so they never push a runnable command
+/// down.
+fn filter_commands(
+    commands: &[PaletteCommand],
+    context: CommandContext,
+    query: &str,
+    recent: &[CommandId],
+) -> Vec<PaletteMatch> {
+    let available = |command: &PaletteCommand| (command.predicate)(context);
+
+    if query.is_empty() {
+        let mut rows: Vec<PaletteMatch> = recent
+            .iter()
+            .filter_map(|id| commands.iter().position(|command| command.id == *id))
+            .filter(|&index| available(&commands[index]))
+            .map(|index| PaletteMatch {
+                index,
+                available: true,
+            })
+            .collect();
+        rows.extend(
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| available(command) && !recent.contains(&command.id))
+                .map(|(index, _)| PaletteMatch {
+                    index,
+                    available: true,
+                }),
+        );
+        return rows;
+    }
+
+    let mut scored: Vec<(PaletteMatch, MatchRank)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            rank_command(command, query).map(|rank| {
+                (
+                    PaletteMatch {
+                        index,
+                        available: available(command),
+                    },
+                    rank,
+                )
+            })
+        })
+        .collect();
+    // Available before unavailable, then the best rank first; the sort is
+    // stable, so equal ranks keep the declared order.
+    scored.sort_by_key(|(row, rank)| (!row.available, std::cmp::Reverse(*rank)));
+    scored.into_iter().map(|(row, _)| row).collect()
+}
+
+/// How well a command matches the query. Compared as a tuple: the tier first,
+/// then the fuzzy score within it.
+type MatchRank = (u8, usize);
+
+/// The name part of a palette label: `"Git: Stash"` is `"Stash"`.
+fn command_name(label: &str) -> &str {
+    label.split_once(": ").map_or(label, |(_, name)| name)
+}
+
+/// Byte offsets in `text` where a word starts.
+fn word_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut previous: Option<char> = None;
+    text.char_indices().filter_map(move |(index, character)| {
+        let starts =
+            previous.is_none_or(|before| !before.is_alphanumeric()) && character.is_alphanumeric();
+        previous = Some(character);
+        starts.then_some(index)
+    })
+}
+
+/// Ranks `command` for `query` (lower-cased), or `None` when it does not match.
+///
+/// A scattered-letter match alone ranked "Workspace: Restore Last" above
+/// "Git: Stash" for "sta". Typed text is nearly always the start of a word in
+/// the name, so the tiers are: the name starts with the query, then a word of
+/// the name does, then the label or id contains it anywhere, then the letters
+/// appear in order.
+fn rank_command(command: &PaletteCommand, query: &str) -> Option<MatchRank> {
+    let label = command.label.to_lowercase();
+    let name = command_name(&label);
+    let id = command.id.as_str().to_lowercase();
+    let category = command.category.to_lowercase();
+    let fuzzy = [label.as_str(), id.as_str(), category.as_str()]
+        .iter()
+        .filter_map(|target| rgitui_ui::fuzzy_score(query, target))
+        .max()?;
+    let tier = if name.starts_with(query) {
+        3
+    } else if word_starts(name).any(|start| name[start..].starts_with(query)) {
+        2
+    } else if label.contains(query) || id.contains(query) {
+        1
+    } else {
+        0
+    };
+    Some((tier, fuzzy))
+}
+
+/// The byte ranges of `target` to highlight for `query`.
+///
+/// When the name part of the label contains the query, that run is
+/// highlighted, preferring one that starts a word, which is what
+/// [`rank_command`] ranked it by. Otherwise each query character takes the
+/// first unused matching character, as [`rgitui_ui::fuzzy_score`] does, with
+/// touching characters merged into one range.
+fn match_ranges(query: &str, target: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let lower = target.to_lowercase();
+    // Byte offsets only carry over while lower-casing keeps every length.
+    if lower.len() == target.len() {
+        let name_start = lower.len() - command_name(&lower).len();
+        let name = &lower[name_start..];
+        let at_word = word_starts(name).find(|&start| name[start..].starts_with(query));
+        if let Some(start) = at_word.or_else(|| name.find(query)) {
+            let start = name_start + start;
+            return std::iter::once(start..start + query.len()).collect();
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut target_chars = target.char_indices();
+    for query_char in query.to_lowercase().chars() {
+        let Some((position, matched)) = target_chars
+            .by_ref()
+            .find(|(_, target_char)| target_char.to_ascii_lowercase() == query_char)
+        else {
+            return Vec::new();
+        };
+        let end = position + matched.len_utf8();
+        match ranges.last_mut() {
+            Some(last) if last.end == position => last.end = end,
+            _ => ranges.push(position..end),
+        }
+    }
+    ranges
+}
+
+/// Why a command cannot run in `context`, in the active language.
+///
+/// Keyed on the availability predicate the command was declared with, which
+/// `palette_predicates_match_the_registry` keeps in step with the registry.
+fn unavailable_reason(
+    predicate: fn(CommandContext) -> bool,
+    context: CommandContext,
+) -> Option<SharedString> {
+    use std::ptr::fn_addr_eq;
+    type Predicate = fn(CommandContext) -> bool;
+    let reasons: [(Predicate, &'static str); 11] = [
+        (has_remotes, key!("palette.unavailable.remotes")),
+        (has_changes, key!("palette.unavailable.changes")),
+        (has_staged, key!("palette.unavailable.staged")),
+        (has_stashes, key!("palette.unavailable.stashes")),
+        (worktree_clean, key!("palette.unavailable.worktree_clean")),
+        (is_bisecting, key!("palette.unavailable.bisecting")),
+        (
+            in_progress_operation,
+            key!("palette.unavailable.in_progress"),
+        ),
+        (has_github_token, key!("palette.unavailable.github")),
+        (
+            has_previous_branch,
+            key!("palette.unavailable.previous_branch"),
+        ),
+        (
+            has_multi_commit_selection,
+            key!("palette.unavailable.multi_selection"),
+        ),
+        (ai_ready, key!("palette.unavailable.ai")),
+    ];
+    if fn_addr_eq(predicate, ai_ready as Predicate) && !context.has_staged {
+        return Some(t!("palette.unavailable.staged"));
+    }
+    reasons
+        .iter()
+        .find(|(candidate, _)| fn_addr_eq(predicate, *candidate))
+        .map(|(_, reason)| rgitui_i18n::translate(reason))
+}
+
 impl CommandPalette {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let commands = palette_commands();
 
-        let filtered_indices: Vec<(usize, usize)> = (0..commands.len()).map(|i| (i, 0)).collect();
-
         let query_editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
-            ti.set_placeholder("Type a command...");
+            ti.set_placeholder_message(key!("palette.placeholder"));
             ti
         });
 
@@ -716,15 +922,17 @@ impl CommandPalette {
         )
         .detach();
 
+        let filtered = filter_commands(&commands, CommandContext::none(), "", &[]);
         Self {
             visible: false,
             query_editor,
             commands,
-            filtered_indices,
+            filtered,
             selected_index: 0,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             context: CommandContext::none(),
+            recent: Vec::new(),
         }
     }
 
@@ -760,65 +968,31 @@ impl CommandPalette {
     }
 
     fn update_filter(&mut self, cx: &mut Context<Self>) {
-        let query = self.query_editor.read(cx).text().to_lowercase();
-
-        // Collect command indices whose predicate passes based on current context.
-        let ctx = self.context;
-        let valid_indices: Vec<usize> = self
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, cmd)| (cmd.predicate)(ctx))
-            .map(|(i, _)| i)
-            .collect();
-
-        if query.is_empty() {
-            self.filtered_indices = valid_indices.into_iter().map(|i| (i, 0)).collect();
-        } else {
-            let mut scored: Vec<(usize, usize)> = valid_indices
-                .iter()
-                .filter_map(|&i| {
-                    let cmd = &self.commands[i];
-                    // Best score across label, id, and category
-                    let label_lc = cmd.label.to_lowercase();
-                    let id_lc = cmd.id.as_str().to_lowercase();
-                    let cat_lc = cmd.category.to_lowercase();
-                    let score = [label_lc.as_str(), id_lc.as_str(), cat_lc.as_str()]
-                        .iter()
-                        .filter_map(|target| rgitui_ui::fuzzy_score(&query, target))
-                        .max();
-                    score.map(|s| (i, s))
-                })
-                .collect();
-            // Sort by score descending (best first)
-            scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            self.filtered_indices = scored;
-        }
+        let query = self.query_editor.read(cx).text().trim().to_lowercase();
+        self.filtered = filter_commands(&self.commands, self.context, &query, &self.recent);
         self.selected_index = 0;
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn select_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(&(idx, _)) = self.filtered_indices.get(self.selected_index) {
-            let cmd_id = self.commands[idx].id;
-            self.visible = false;
-            cx.emit(CommandPaletteEvent::CommandSelected(cmd_id));
-            cx.notify();
+        if let Some(row) = self.filtered.get(self.selected_index).copied() {
+            self.run(row, cx);
         }
     }
 
-    fn category_icon(category: &str) -> IconName {
-        match category {
-            "Git" => IconName::GitBranch,
-            "View" => IconName::Eye,
-            "AI" => IconName::Sparkle,
-            "Preferences" => IconName::Settings,
-            "File" => IconName::Folder,
-            "Workspace" => IconName::Menu,
-            "Help" => IconName::Star,
-            "Edit" => IconName::Undo,
-            _ => IconName::Terminal,
+    /// Runs the command in `row`, or does nothing when it cannot run: its
+    /// reason is already on screen.
+    fn run(&mut self, row: PaletteMatch, cx: &mut Context<Self>) {
+        if !row.available {
+            return;
         }
+        let cmd_id = self.commands[row.index].id;
+        self.recent.retain(|id| *id != cmd_id);
+        self.recent.insert(0, cmd_id);
+        self.recent.truncate(RECENT_LIMIT);
+        self.visible = false;
+        cx.emit(CommandPaletteEvent::CommandSelected(cmd_id));
+        cx.notify();
     }
 
     /// Runs a keyboard command scoped to `CommandPalette` or to the shared
@@ -832,19 +1006,17 @@ impl CommandPalette {
             CommandId::SelectPrev => self.select_row(self.selected_index.saturating_sub(1), cx),
             CommandId::SelectNext => self.select_row(self.selected_index + 1, cx),
             CommandId::SelectFirst => self.select_row(0, cx),
-            CommandId::SelectLast => {
-                self.select_row(self.filtered_indices.len().saturating_sub(1), cx)
-            }
+            CommandId::SelectLast => self.select_row(self.filtered.len().saturating_sub(1), cx),
             _ => cx.propagate(),
         }
     }
 
     /// Moves the highlight, clamped to the filtered list, and scrolls to it.
     fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.filtered_indices.is_empty() {
+        if self.filtered.is_empty() {
             return;
         }
-        let row = row.min(self.filtered_indices.len() - 1);
+        let row = row.min(self.filtered.len() - 1);
         if row == self.selected_index {
             return;
         }
@@ -855,6 +1027,11 @@ impl CommandPalette {
     }
 }
 
+/// Height of one palette row.
+const ROW_HEIGHT: f32 = 32.;
+/// Rows visible before the list scrolls.
+const VISIBLE_ROWS: usize = 10;
+
 impl Render for CommandPalette {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
@@ -862,8 +1039,8 @@ impl Render for CommandPalette {
         }
 
         let colors = cx.colors().clone();
-        let query_is_empty = self.query_editor.read(cx).is_empty();
-        let filtered_count = self.filtered_indices.len();
+        let query = self.query_editor.read(cx).text().trim().to_owned();
+        let filtered_count = self.filtered.len();
 
         let mut modal = div()
             .id("command-palette-modal")
@@ -878,13 +1055,10 @@ impl Render for CommandPalette {
                 )
             })
             .v_flex()
-            .w(px(720.))
-            .max_h(px(500.))
+            .w(px(640.))
+            .max_w(relative(0.9))
             .elevation_3(cx)
             .overflow_hidden()
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            })
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -894,42 +1068,31 @@ impl Render for CommandPalette {
 
         modal = modal.child(
             div()
-                .h_flex()
-                .w_full()
-                .px(px(12.))
-                .py(px(10.))
-                .gap(px(10.))
+                .flex()
+                .flex_row()
                 .items_center()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
                 .border_b_1()
                 .border_color(colors.border_variant)
-                .child(
-                    Icon::new(IconName::Search)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(div().flex_1().min_w_0().child(self.query_editor.clone()))
-                .when(!query_is_empty, |el| {
-                    let count_text: SharedString = format!("{filtered_count} results").into();
-                    el.child(
-                        Label::new(count_text)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                }),
+                .child(div().flex_1().min_w_0().child(self.query_editor.clone())),
         );
 
         if filtered_count > 0 {
             let selected_index = self.selected_index;
             let selected_bg = colors.element_selected;
             let hover_bg = colors.ghost_element_hover;
-            let hint_bg = colors.hint_background;
+            let accent = colors.text_accent;
+            let context = self.context;
 
             let commands: Arc<Vec<PaletteCommand>> = Arc::new(self.commands.clone());
-            let filtered: Arc<Vec<(usize, usize)>> = Arc::new(self.filtered_indices.clone());
+            let filtered: Arc<Vec<PaletteMatch>> = Arc::new(self.filtered.clone());
+            let query: Arc<str> = query.to_lowercase().into();
             let view = cx.weak_entity();
 
-            let visible_items = filtered_count.min(10);
-            let list_height = visible_items as f32 * 36.0 + 4.0;
+            let list_height = filtered_count.min(VISIBLE_ROWS) as f32 * ROW_HEIGHT;
 
             let list = uniform_list(
                 "palette-results",
@@ -940,165 +1103,162 @@ impl Render for CommandPalette {
                     let summary = keymap::summary(cx);
                     range
                         .map(|display_idx| {
-                            let (cmd_idx, _score) = filtered[display_idx];
-                            let cmd = &commands[cmd_idx];
+                            let row = filtered[display_idx];
+                            let cmd = &commands[row.index];
                             let is_selected = display_idx == selected_index;
-
-                            let label: SharedString = cmd.label.into();
                             let cmd_id = cmd.id;
-                            let icon = CommandPalette::category_icon(cmd.category);
-                            let shortcut = summary.display(cmd_id);
-                            let description = cmd.description;
+                            let label: SharedString = cmd.label.into();
 
-                            let view_click = view.clone();
+                            // The query is matched against the label first;
+                            // a hit only on the id or the category is not
+                            // drawn, since those are not on screen.
+                            let highlights: Vec<(Range<usize>, HighlightStyle)> =
+                                match_ranges(&query, cmd.label)
+                                    .into_iter()
+                                    .map(|range| {
+                                        (
+                                            range,
+                                            HighlightStyle {
+                                                color: Some(accent),
+                                                font_weight: Some(FontWeight::SEMIBOLD),
+                                                ..HighlightStyle::default()
+                                            },
+                                        )
+                                    })
+                                    .collect();
 
-                            let tooltip_text: SharedString = match description {
-                                Some(desc) => format!("{} — {}", label, desc).into(),
-                                None => label.clone(),
+                            let secondary: Option<SharedString> = if row.available {
+                                cmd.description.map(SharedString::from)
+                            } else {
+                                unavailable_reason(cmd.predicate, context)
                             };
 
-                            let mut row = div()
+                            let view_click = view.clone();
+                            let mut item = div()
                                 .id(ElementId::NamedInteger(
                                     "palette-cmd".into(),
                                     display_idx as u64,
                                 ))
-                                .h_flex()
-                                .w_full()
-                                .h(px(36.))
-                                .px(px(14.))
-                                .mx(px(4.))
-                                .gap(px(10.))
+                                .flex()
+                                .flex_row()
                                 .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
+                                .w_full()
+                                .h(px(ROW_HEIGHT))
+                                .px_2()
+                                .gap_3()
+                                .rounded(px(4.))
+                                // Hover never restyles the selected row. On the
+                                // frame the palette opens under a resting
+                                // pointer, gpui can still report the previous
+                                // frame's hover against a new row, and a hover
+                                // style there replaced the selection fill, so
+                                // the keyboard selection was invisible until
+                                // the mouse moved.
                                 .when(is_selected, move |el| el.bg(selected_bg))
-                                .hover(move |s| s.bg(hover_bg))
-                                .tooltip(Tooltip::text(tooltip_text))
+                                .when(row.available, |el| el.cursor_pointer())
+                                .when(row.available && !is_selected, |el| {
+                                    el.hover(move |s| s.bg(hover_bg))
+                                })
                                 .on_click(move |_: &ClickEvent, _, cx| {
-                                    view_click
-                                        .update(cx, |this, cx| {
-                                            this.visible = false;
-                                            cx.emit(CommandPaletteEvent::CommandSelected(cmd_id));
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                });
-
-                            row = row.child(Icon::new(icon).size(IconSize::Small).color(
-                                if is_selected {
-                                    Color::Accent
-                                } else {
-                                    Color::Muted
-                                },
-                            ));
-
-                            row = row.child(
-                                div().flex_shrink_0().child(
-                                    Label::new(label)
-                                        .size(LabelSize::Small)
-                                        .when(is_selected, |l| l.weight(FontWeight::MEDIUM)),
-                                ),
-                            );
-
-                            if let Some(desc_text) = description {
-                                row = row.child(
-                                    div().pl(px(8.)).flex_1().min_w_0().child(
-                                        Label::new(SharedString::from(desc_text))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .truncate(),
-                                    ),
-                                );
-                            } else {
-                                row = row.child(div().flex_1());
-                            }
-
-                            if let Some(shortcut_text) = shortcut {
-                                // A binding the user defined is tinted, matching
-                                // the badge in the shortcut reference.
-                                let hint_color = if summary.is_user_defined(cmd_id) {
-                                    Color::Info
-                                } else {
-                                    Color::Muted
-                                };
-                                row = row.child(
+                                    view_click.update(cx, |this, cx| this.run(row, cx)).ok();
+                                })
+                                .child(
                                     div()
-                                        .h_flex()
-                                        .h(px(22.))
-                                        .px(px(8.))
-                                        .rounded(px(4.))
-                                        .bg(hint_bg)
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            Label::new(SharedString::from(shortcut_text))
+                                        .flex_none()
+                                        .text_sm()
+                                        .whitespace_nowrap()
+                                        .text_color(if row.available {
+                                            colors.text
+                                        } else {
+                                            colors.text_disabled
+                                        })
+                                        .child(StyledText::new(label).with_highlights(highlights)),
+                                )
+                                .child(div().flex_1().min_w_0().when_some(
+                                    secondary,
+                                    |slot, text| {
+                                        slot.child(
+                                            Label::new(text)
                                                 .size(LabelSize::XSmall)
-                                                .color(hint_color)
-                                                .weight(FontWeight::MEDIUM),
-                                        ),
-                                );
+                                                .color(if row.available {
+                                                    Color::Muted
+                                                } else {
+                                                    Color::Placeholder
+                                                })
+                                                .truncate(),
+                                        )
+                                    },
+                                ));
+
+                            // The first binding only: a row is not the place
+                            // to list every alternative. The shortcuts sheet
+                            // shows them all.
+                            if let Some(binding) = summary
+                                .command(cmd_id)
+                                .and_then(|entry| entry.bindings.first())
+                            {
+                                item = item.child(KeyBinding::new(binding.display.clone()).color(
+                                    if binding.is_user_defined() {
+                                        Color::Info
+                                    } else {
+                                        Color::Muted
+                                    },
+                                ));
                             }
 
-                            row.into_any_element()
+                            item.into_any_element()
                         })
                         .collect()
                 },
             )
             .h(px(list_height))
-            .max_h(px(360.))
             .track_scroll(&self.scroll_handle);
 
-            modal = modal.child(div().py(px(4.)).child(list));
+            modal = modal.child(div().p_1().child(list));
         } else {
             modal = modal.child(
-                div()
-                    .id("palette-empty")
-                    .w_full()
-                    .py(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .v_flex()
-                    .gap(px(8.))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        Label::new("No matching commands")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
+                div().id("palette-empty").w_full().px_4().py_3().child(
+                    Label::new(t!("palette.no_match", query = query.clone()))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
             );
         }
 
         modal = modal.child(
             div()
-                .h_flex()
-                .w_full()
-                .px(px(14.))
-                .py(px(8.))
-                .gap(px(18.))
+                .flex()
+                .flex_row()
                 .items_center()
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .gap_4()
                 .border_t_1()
                 .border_color(colors.border_variant)
-                .bg(colors.surface_background)
                 .child(
-                    Label::new("\u{2191}\u{2193} navigate")
+                    Label::new(t!("palette.hint.navigate"))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),
                 )
                 .child(
-                    Label::new("\u{23ce} select")
+                    Label::new(t!("palette.hint.run"))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),
                 )
                 .child(
-                    Label::new("esc dismiss")
+                    Label::new(t!("palette.hint.dismiss"))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),
-                ),
+                )
+                .when(!query.is_empty() && filtered_count > 0, |footer| {
+                    let available = self.filtered.iter().filter(|row| row.available).count();
+                    footer.child(div().flex_1()).child(
+                        Label::new(tp!("palette.result_count", available))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                }),
         );
 
         div()
@@ -1111,16 +1271,12 @@ impl Render for CommandPalette {
             .flex()
             .items_start()
             .justify_center()
-            .pt(px(80.))
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.4,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss(cx);
-            }))
+            .pt(relative(0.12))
+            .bg(crate::dialog_frame::backdrop(colors.background))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.dismiss(cx)),
+            )
             .child(modal)
             .into_any_element()
     }
@@ -1351,5 +1507,113 @@ mod tests {
         .with_predicate(super::has_stashes);
         // The command was constructed — verify no panic on creation
         assert_eq!(cmd.label, "Git: Pop Stash");
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn context_without_remotes() -> CommandContext {
+        CommandContext {
+            has_changes: true,
+            has_staged: true,
+            ..CommandContext::none()
+        }
+    }
+
+    #[test]
+    fn recently_run_commands_lead_an_empty_query() {
+        let commands = palette_commands();
+        let context = context_without_remotes();
+        let rows = filter_commands(&commands, context, "", &[CommandId::StageAll]);
+        assert_eq!(commands[rows[0].index].id, CommandId::StageAll);
+        assert!(rows.iter().all(|row| row.available));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| commands[row.index].id == CommandId::StageAll)
+                .count(),
+            1,
+            "a recent command is listed once"
+        );
+    }
+
+    #[test]
+    fn unavailable_commands_are_hidden_until_searched_for_then_listed_last() {
+        let commands = palette_commands();
+        let context = context_without_remotes();
+
+        let browsing = filter_commands(&commands, context, "", &[]);
+        assert!(!browsing
+            .iter()
+            .any(|row| commands[row.index].id == CommandId::Push));
+
+        let searching = filter_commands(&commands, context, "push", &[]);
+        let push = searching
+            .iter()
+            .position(|row| commands[row.index].id == CommandId::Push)
+            .expect("push is found");
+        assert!(!searching[push].available);
+        let first_unavailable = searching
+            .iter()
+            .position(|row| !row.available)
+            .expect("an unavailable row");
+        assert!(searching[first_unavailable..]
+            .iter()
+            .all(|row| !row.available));
+    }
+
+    #[test]
+    fn an_unavailable_command_says_why() {
+        let context = context_without_remotes();
+        assert_eq!(
+            unavailable_reason(has_remotes, context),
+            Some(t!("palette.unavailable.remotes"))
+        );
+        assert_eq!(
+            unavailable_reason(ai_ready, CommandContext::none()),
+            Some(t!("palette.unavailable.staged"))
+        );
+        assert_eq!(
+            unavailable_reason(ai_ready, context),
+            Some(t!("palette.unavailable.ai"))
+        );
+        assert_eq!(unavailable_reason(always_show, context), None);
+    }
+
+    #[test]
+    fn match_ranges_follow_the_scorer_and_merge_neighbours() {
+        assert_eq!(match_ranges("sta", "Git: Stash"), vec![5..8]);
+        assert_eq!(match_ranges("bra", "Git: Create Branch"), vec![12..15]);
+        assert_eq!(match_ranges("gf", "Git: Fetch"), vec![0..1, 5..6]);
+    }
+
+    #[test]
+    fn a_word_that_starts_with_the_query_outranks_scattered_letters() {
+        let commands = palette_commands();
+        let context = CommandContext {
+            has_changes: true,
+            has_stashes: true,
+            ..CommandContext::none()
+        };
+        let rows = filter_commands(&commands, context, "sta", &[]);
+        let first = commands[rows[0].index].label;
+        assert!(
+            command_name(first).to_lowercase().starts_with("sta"),
+            "{first} ranked first for \"sta\""
+        );
+        let restore = rows
+            .iter()
+            .position(|row| commands[row.index].id == CommandId::RestoreLastWorkspace);
+        let stash = rows
+            .iter()
+            .position(|row| commands[row.index].id == CommandId::StashSave)
+            .expect("stash matches");
+        assert!(restore.is_none_or(|restore| stash < restore));
+        assert_eq!(
+            match_ranges("xyz", "Git: Fetch"),
+            Vec::<Range<usize>>::new()
+        );
+        assert_eq!(match_ranges("", "Git: Fetch"), Vec::<Range<usize>>::new());
     }
 }

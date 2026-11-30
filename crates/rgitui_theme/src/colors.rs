@@ -459,15 +459,20 @@ pub fn catppuccin_latte_colors() -> ThemeColors {
     let surface1 = hsla(225.0, 14.0, 77.0, 1.0); // #bcc0cc
     let surface2 = hsla(227.0, 12.0, 71.0, 1.0); // #acb0be
     let overlay0 = hsla(228.0, 11.0, 65.0, 1.0); // #9ca0b0
-    let overlay1 = hsla(227.0, 12.0, 58.0, 1.0); // #8c8fa1
+                                                 // Between overlay2 and subtext0: Catppuccin's overlay1 reads at 2.9:1 on
+                                                 // base, too faint for a placeholder that tells the user what to type.
+    let placeholder = hsla(228.0, 11.0, 50.0, 1.0);
     let subtext0 = hsla(228.0, 14.0, 45.0, 1.0); // #6c6f85
     let text = hsla(234.0, 16.0, 35.0, 1.0); // #4c4f69
     let mauve = hsla(266.0, 85.0, 58.0, 1.0); // #8839ef
     let red = hsla(347.0, 87.0, 44.0, 1.0); // #d20f39
-    let green = hsla(109.0, 58.0, 40.0, 1.0); // #40a02b
-    let yellow = hsla(35.0, 77.0, 49.0, 1.0); // #df8e1d
+                                            // Green, yellow and peach are darkened from the Catppuccin palette
+                                            // (#40a02b, #df8e1d, #fe640b): they colour file names and messages, and
+                                            // the originals read at 2.3-2.9:1 on base.
+    let green = hsla(109.0, 58.0, 33.0, 1.0);
+    let yellow = hsla(35.0, 80.0, 38.0, 1.0);
     let blue = hsla(220.0, 91.0, 54.0, 1.0); // #1e66f5
-    let peach = hsla(22.0, 99.0, 52.0, 1.0); // #fe640b
+    let peach = hsla(22.0, 95.0, 42.0, 1.0);
     let teal = hsla(183.0, 74.0, 35.0, 1.0); // #179299
 
     ThemeColors {
@@ -505,7 +510,7 @@ pub fn catppuccin_latte_colors() -> ThemeColors {
 
         text,
         text_muted: subtext0,
-        text_placeholder: overlay1,
+        text_placeholder: placeholder,
         text_disabled: overlay0,
         text_accent: mauve,
 
@@ -537,8 +542,9 @@ pub fn catppuccin_latte_colors() -> ThemeColors {
 
 pub fn catppuccin_latte_status() -> StatusColors {
     let red = hsla(347.0, 87.0, 44.0, 1.0);
-    let yellow = hsla(35.0, 77.0, 49.0, 1.0);
-    let green = hsla(109.0, 58.0, 40.0, 1.0);
+    // Darkened to match the file-state colours; see `catppuccin_latte_colors`.
+    let yellow = hsla(35.0, 80.0, 38.0, 1.0);
+    let green = hsla(109.0, 58.0, 33.0, 1.0);
     let blue = hsla(220.0, 91.0, 54.0, 1.0);
     let teal = hsla(183.0, 74.0, 35.0, 1.0);
 
@@ -566,6 +572,9 @@ pub fn one_dark_colors() -> ThemeColors {
     let text = hsla(219.0, 14.0, 71.0, 1.0); // #abb2bf
     let text_muted = hsla(220.0, 9.0, 55.0, 1.0); // #7f848e
     let text_dim = hsla(220.0, 9.0, 44.0, 1.0); // #636d83
+                                                // Placeholders tell the user what to type, so they sit above the disabled
+                                                // tone (text_dim reads at 2.4:1 on the elevated surface).
+    let text_placeholder = hsla(220.0, 9.0, 52.0, 1.0);
     let accent = hsla(207.0, 82.0, 66.0, 1.0); // #61afef (blue)
     let red = hsla(355.0, 65.0, 65.0, 1.0); // #e06c75
     let green = hsla(95.0, 38.0, 62.0, 1.0); // #98c379
@@ -609,7 +618,7 @@ pub fn one_dark_colors() -> ThemeColors {
 
         text,
         text_muted,
-        text_placeholder: text_dim,
+        text_placeholder,
         text_disabled: text_dim,
         text_accent: accent,
 
@@ -671,7 +680,8 @@ pub fn github_dark_colors() -> ThemeColors {
     let text = hsla(213.0, 14.0, 80.0, 1.0); // #c9d1d9
     let text_muted = hsla(212.0, 9.0, 57.0, 1.0); // #8b949e
     let text_dim = hsla(213.0, 9.0, 46.0, 1.0); // #6e7681
-    let text_dimmer = hsla(215.0, 10.0, 31.0, 1.0); // #484f58
+                                                // Lighter than GitHub's #484f58, which vanished (1.9:1) on popovers.
+    let text_dimmer = hsla(215.0, 10.0, 35.0, 1.0);
     let accent = hsla(212.0, 100.0, 67.0, 1.0); // #58a6ff
     let red = hsla(2.0, 92.0, 63.0, 1.0); // #f85149
     let green = hsla(139.0, 66.0, 49.0, 1.0); // #3fb950
@@ -774,7 +784,10 @@ pub fn dracula_colors() -> ThemeColors {
     let text = hsla(60.0, 30.0, 96.0, 1.0); // #f8f8f2
     let text_muted = hsla(0.0, 0.0, 75.0, 1.0); // #bfbfbf
     let comment = hsla(225.0, 27.0, 51.0, 1.0); // #6272a4
-    let text_dim = hsla(232.0, 14.0, 33.0, 1.0); // #545872
+                                                // Disabled and placeholder tones lifted from #545872 and the comment
+                                                // colour, which read at 1.4:1 and 2.5:1 on the elevated surface.
+    let text_dim = hsla(232.0, 14.0, 45.0, 1.0);
+    let text_placeholder = hsla(225.0, 27.0, 60.0, 1.0);
     let purple = hsla(265.0, 89.0, 78.0, 1.0); // #bd93f9
     let red = hsla(0.0, 100.0, 67.0, 1.0); // #ff5555
     let green = hsla(135.0, 94.0, 65.0, 1.0); // #50fa7b
@@ -817,7 +830,7 @@ pub fn dracula_colors() -> ThemeColors {
 
         text,
         text_muted,
-        text_placeholder: comment,
+        text_placeholder,
         text_disabled: text_dim,
         text_accent: purple,
 
@@ -1008,7 +1021,8 @@ pub fn cream_blue_colors() -> ThemeColors {
 
     let red = hsla(8.0, 65.0, 50.0, 1.0);
     let green = hsla(150.0, 48.0, 38.0, 1.0);
-    let yellow = hsla(38.0, 78.0, 45.0, 1.0);
+    // Dark enough to colour modified file names on paper (3.7:1).
+    let yellow = hsla(38.0, 78.0, 38.0, 1.0);
     let orange = hsla(22.0, 80.0, 48.0, 1.0);
     let teal = hsla(190.0, 55.0, 38.0, 1.0);
 
@@ -1079,7 +1093,7 @@ pub fn cream_blue_colors() -> ThemeColors {
 
 pub fn cream_blue_status() -> StatusColors {
     let red = hsla(8.0, 65.0, 50.0, 1.0);
-    let yellow = hsla(38.0, 78.0, 45.0, 1.0);
+    let yellow = hsla(38.0, 78.0, 38.0, 1.0);
     let green = hsla(150.0, 48.0, 38.0, 1.0);
     let blue = hsla(205.0, 72.0, 40.0, 1.0);
     let teal = hsla(190.0, 55.0, 38.0, 1.0);

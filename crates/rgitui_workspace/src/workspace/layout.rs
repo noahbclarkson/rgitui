@@ -3,12 +3,11 @@ use gpui::{
     canvas, div, px, App, ClickEvent, Context, CursorStyle, DragMoveEvent, ElementId, MouseButton,
     MouseDownEvent, Render, SharedString, StyleRefinement, Window,
 };
-use rgitui_git::GitOperationState;
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    Spinner, SpinnerSize, Tab, TabBar, Tooltip,
+    Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, KeyBinding, Label,
+    LabelSize, SectionHeader, Tab, TabBar, Tooltip,
 };
 
 use crate::keymap;
@@ -32,6 +31,14 @@ const WORKSPACE_MODAL_KEY_CONTEXT: &str = "Workspace modal";
 /// Ctrl+[ / Ctrl+] keyboard shortcuts so both input paths clamp identically.
 pub(super) const MIN_DETAIL_PANEL_WIDTH: f32 = 180.0;
 pub(super) const MAX_DETAIL_PANEL_WIDTH: f32 = 720.0;
+
+/// Height range the commit panel's resize handle allows.
+const MIN_COMMIT_PANEL_HEIGHT: f32 = 300.0;
+const MAX_COMMIT_PANEL_HEIGHT: f32 = 500.0;
+
+/// Shortest the view above the commit panel (details, issues, stashes...) is
+/// left when the window is short and the commit panel gives up height.
+const MIN_RIGHT_PANEL_CONTENT_HEIGHT: f32 = 140.0;
 
 /// Shortest the bottom diff viewer can be made.
 const MIN_DIFF_VIEWER_HEIGHT: f32 = 100.0;
@@ -69,7 +76,32 @@ fn head_display_name(branch: Option<&str>, head_oid: Option<git2::Oid>) -> Strin
 /// Smallest width the center column (commit graph + diff viewer) is allowed to
 /// keep when the window is narrow. The fixed-width side panels are capped at
 /// render time so the primary view never collapses below this width.
-pub(super) const MIN_CENTER_WIDTH: f32 = 320.0;
+///
+/// Wide enough for the graph to keep its message column: at 320 a 1300px
+/// window left the graph with hash and author only, while the two side panels
+/// kept their full width.
+pub(super) const MIN_CENTER_WIDTH: f32 = 480.0;
+
+/// The widths the sidebar and detail panel are drawn at in a content area
+/// `available` wide, given the widths the user set.
+///
+/// When the center column would drop below [`MIN_CENTER_WIDTH`] both panels
+/// give up space in proportion to their size, so neither disappears while the
+/// center stays usable. The stored widths are left alone, so the panels come
+/// back to full size when the window grows. An unmeasured area (`available`
+/// zero, on the first frame) or one too narrow to share leaves them as set.
+fn fit_side_panels(available: f32, sidebar: f32, detail: f32) -> (f32, f32) {
+    if available <= MIN_CENTER_WIDTH {
+        return (sidebar, detail);
+    }
+    let budget = available - MIN_CENTER_WIDTH;
+    let requested = sidebar + detail;
+    if requested <= budget {
+        return (sidebar, detail);
+    }
+    let scale = budget / requested;
+    (sidebar * scale, detail * scale)
+}
 
 /// The `font_size` setting's default, and the size at which the interface
 /// renders exactly as it did before the setting was wired up.
@@ -84,14 +116,25 @@ const BASELINE_REM_SIZE: f32 = 16.0;
 const MIN_UI_FONT_SIZE: u32 = 8;
 const MAX_UI_FONT_SIZE: u32 = 24;
 
-/// The commands the home screen offers a keystroke for. Only the ids are listed:
-/// the label and the keystroke both come from the keymap.
+/// The commands the home screen offers a keystroke for. The keystroke comes
+/// from the keymap; the name is the short one the command palette uses.
 const WELCOME_SHORTCUTS: &[CommandId] = &[
     CommandId::OpenRepo,
     CommandId::WorkspaceHome,
     CommandId::CommandPalette,
     CommandId::Settings,
 ];
+
+/// The short name a home-screen shortcut is listed under.
+fn welcome_shortcut_name(command: CommandId) -> SharedString {
+    match command {
+        CommandId::OpenRepo => t!("workspace.home.shortcut.open_repo"),
+        CommandId::WorkspaceHome => t!("workspace.home.shortcut.home"),
+        CommandId::CommandPalette => t!("workspace.home.shortcut.command_palette"),
+        CommandId::Settings => t!("workspace.home.shortcut.settings"),
+        other => SharedString::from(other.description()),
+    }
+}
 
 impl Workspace {
     /// Translate the configured base font size into a window rem size.
@@ -214,6 +257,16 @@ impl Render for Workspace {
             self.focus_panel(FocusedPanel::Graph, window, cx);
         }
 
+        // Opening a repository from the home screen leaves focus on the home
+        // screen's handle, which is no longer drawn; hand it to the graph as a
+        // fresh launch would.
+        if !self.tabs.is_empty()
+            && self.focus.home_focus.is_focused(window)
+            && !self.any_overlay_active(cx)
+        {
+            self.focus_panel(FocusedPanel::Graph, window, cx);
+        }
+
         // A hidden graph is not in the element tree, so focus left inside it,
         // on the graph or its search field, sits outside every dispatch path
         // and strands the keyboard just as having no focus does. Hand it to
@@ -241,40 +294,24 @@ impl Render for Workspace {
 
         let colors = cx.colors().clone();
 
-        let ui_font = {
-            let configured = cx
-                .try_global::<rgitui_settings::SettingsState>()
-                .and_then(|s| {
-                    let f = &s.settings().ui_font;
-                    if f.is_empty() {
-                        None
-                    } else {
-                        Some(f.clone())
-                    }
-                });
-
-            let primary = configured.unwrap_or_else(|| "Lilex".to_string());
-            let locale_id = cx
-                .try_global::<rgitui_i18n::ActiveLanguage>()
-                .map(|language| language.locale().id.clone())
-                .unwrap_or_default();
-
-            match &self.cached_ui_font {
-                Some((name, locale, font)) if *name == primary && *locale == locale_id => {
-                    font.clone()
-                }
-                _ => {
-                    let f = Self::build_ui_font(&primary, &locale_id);
-                    self.cached_ui_font = Some((primary, locale_id, f.clone()));
-                    f
-                }
-            }
-        };
+        let ui_font = self.cached_ui_font.font(cx);
 
         // If no tabs, show welcome screen
         if self.tabs.is_empty() {
-            let root = self.workspace_root(cx, ui_font.clone(), colors.background);
-            return root
+            // Focus stays wherever it is inside the home screen (an open picker's
+            // field, say); it is only claimed when nothing here has it.
+            if !self.focus.home_focus.contains_focused(window, cx) {
+                window.focus(&self.focus.home_focus, cx);
+            }
+            let root = self
+                .workspace_root(cx, ui_font.clone(), colors.background)
+                .track_focus(&self.focus.home_focus);
+            let body = div()
+                .id("workspace-body")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .child(self.render_welcome_interactive(cx))
                 .child(self.toast_layer.clone())
                 .child(self.overlays.command_palette.clone())
@@ -289,7 +326,11 @@ impl Render for Workspace {
                 .child(self.dialogs.create_pr_dialog.clone())
                 .child(self.overlays.repo_opener.clone())
                 .child(self.dialogs.repo_clone_dialog.clone())
-                .child(self.overlays.shortcuts_help.clone())
+                .child(self.overlays.shortcuts_help.clone());
+            return root
+                .v_flex()
+                .child(TitleBar::home())
+                .child(body)
                 .into_any_element();
         }
 
@@ -436,6 +477,12 @@ impl Render for Workspace {
                     tab_name,
                 )
                 .active(i == self.active_tab)
+                // The same mark the title bar puts beside the branch: this
+                // repository has uncommitted changes.
+                .dirty(tab.project.read(cx).has_changes())
+                // The full path tells two repositories with the same folder
+                // name apart.
+                .tooltip(tab.effective_repo_path(cx).display().to_string())
                 .closeable(true)
                 .on_click(move |_event, _window, cx| {
                     ws.update(cx, |ws, cx| {
@@ -467,6 +514,10 @@ impl Render for Workspace {
                     IconButton::new("tab-bar-home", IconName::Folder)
                         .size(ButtonSize::Compact)
                         .color(Color::Muted)
+                        .tooltip_fn(keymap::command_tooltip(
+                            t!("workspace.tab_bar.home.tooltip"),
+                            CommandId::WorkspaceHome,
+                        ))
                         .on_click(move |_: &gpui::ClickEvent, _, cx| {
                             ws_home
                                 .update(cx, |ws, cx| {
@@ -479,11 +530,15 @@ impl Render for Workspace {
                     IconButton::new("tab-bar-add", IconName::Plus)
                         .size(ButtonSize::Compact)
                         .color(Color::Muted)
-                        .on_click(move |_: &gpui::ClickEvent, _, cx| {
+                        .tooltip_fn(keymap::command_tooltip(
+                            t!("sidebar.open_repo.tooltip"),
+                            CommandId::OpenRepo,
+                        ))
+                        .on_click(move |_: &gpui::ClickEvent, window, cx| {
                             ws_open
                                 .update(cx, |ws, cx| {
                                     ws.overlays.repo_opener.update(cx, |ro, cx| {
-                                        ro.toggle_visible(cx);
+                                        ro.toggle(window, cx);
                                     });
                                 })
                                 .ok();
@@ -492,45 +547,55 @@ impl Render for Workspace {
         );
 
         // Status bar with operation message and state indicators
+        let path_to_copy = repo_path_display.clone();
         let mut status_bar = StatusBar::new()
             .branch(branch_name.clone())
             .ahead_behind(ahead, behind)
             .changes(staged_count, unstaged_count)
             .stash_count(stash_count)
             .repo_path(repo_path_display)
+            .on_path_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path_to_copy.to_string()));
+                this.show_toast(t!("status_bar.path_copied"), ToastKind::Info, cx);
+            }))
             .loading(!self.operations.active_operations.is_empty())
-            .error(self.operations.last_failed_git_operation.is_some())
+            .error(
+                self.operations.last_failed_git_operation.is_some()
+                    && self.operations.active_operations.is_empty(),
+            )
             .head_detached(head_detached);
-        if !repo_state.is_clean() {
-            status_bar = status_bar.repo_state_label(repo_state.label().translated());
-        }
 
-        if let Some(msg) = &self.status_message {
+        // A running operation is reported here, in the status bar, for as long
+        // as it runs; the transient status message expires after a few seconds
+        // and would leave a slow fetch with nothing saying it is still going.
+        // Nothing else in the window changes size while it runs.
+        let running_label = self.operations.active_operations.last().map(|op| {
+            let label = op.label.translated();
+            let elapsed = op.started_at.elapsed().as_secs();
+            if elapsed >= 2 {
+                SharedString::from(format!("{} ({}s)", label, elapsed))
+            } else {
+                label
+            }
+        });
+        if let Some(label) = running_label {
+            status_bar = status_bar.operation_message(label.to_string());
+        } else if !self.operations.active_operations.is_empty() {
+            status_bar = status_bar.operation_message(t!("workspace.loading").to_string());
+        } else if let Some(msg) = &self.status_message {
             status_bar = status_bar.operation_message(msg.translated().to_string());
         }
 
+        // Only a failure gets a banner: it has a retry to offer and has to stay
+        // until dealt with. Progress lives in the status bar and the toolbar,
+        // where it does not push the panels down and back up again. The banner
+        // steps aside while another operation, such as its own retry, runs.
         let operation_banner = if let Some(update) = self
             .operations
-            .active_git_operation
+            .last_failed_git_operation
             .clone()
-            .or_else(|| self.operations.last_failed_git_operation.clone())
+            .filter(|_| self.operations.active_git_operation.is_none())
         {
-            let is_failure = update.state == GitOperationState::Failed;
-            let accent = if is_failure {
-                cx.status().error
-            } else {
-                cx.status().info
-            };
-            let bg = if is_failure {
-                cx.status().error_background
-            } else {
-                cx.status().info_background
-            };
-            let icon = if is_failure {
-                IconName::FileConflict
-            } else {
-                IconName::Refresh
-            };
             let details = update.details.clone();
             let offers_autostash = update
                 .pull
@@ -545,14 +610,14 @@ impl Render for Workspace {
                     .py(px(4.))
                     .gap(px(6.))
                     .items_center()
-                    .bg(bg)
+                    .bg(cx.status().error_background)
                     .border_b_1()
-                    .border_color(accent)
-                    .child(Icon::new(icon).size(IconSize::Small).color(if is_failure {
-                        Color::Error
-                    } else {
-                        Color::Info
-                    }))
+                    .border_color(cx.status().error)
+                    .child(
+                        Icon::new(IconName::XCircle)
+                            .size(IconSize::Small)
+                            .color(Color::Error),
+                    )
                     .child(
                         div()
                             .v_flex()
@@ -576,7 +641,7 @@ impl Render for Workspace {
                     // A pull stopped by uncommitted changes fails the same way
                     // however often it is retried, so the banner leads with the
                     // one retry that gets past them.
-                    .when(is_failure && offers_autostash, |el| {
+                    .when(offers_autostash, |el| {
                         let retry_update = update.clone();
                         el.child(
                             Button::new("operation-pull-autostash", t!("common.pull_autostash"))
@@ -587,7 +652,7 @@ impl Render for Workspace {
                                 })),
                         )
                     })
-                    .when(is_failure && update.retryable, |el| {
+                    .when(update.retryable, |el| {
                         let retry_update = update.clone();
                         el.child(
                             Button::new("operation-retry", t!("common.retry"))
@@ -602,17 +667,16 @@ impl Render for Workspace {
                                 })),
                         )
                     })
-                    .when(is_failure, |el| {
-                        el.child(
-                            IconButton::new("operation-dismiss", IconName::X)
-                                .size(ButtonSize::Compact)
-                                .color(Color::Muted)
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    this.operations.last_failed_git_operation = None;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    .child(
+                        IconButton::new("operation-dismiss", IconName::X)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .tooltip(t!("common.dismiss"))
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.operations.last_failed_git_operation = None;
+                                cx.notify();
+                            })),
+                    ),
             )
         } else {
             None
@@ -625,45 +689,58 @@ impl Render for Workspace {
 
         let root = self.workspace_root(cx, ui_font, colors.background).v_flex();
 
-        root
-            // Title bar
-            .child({
-                let title = TitleBar::new(repo_name.clone(), branch_name.clone())
-                    .has_changes(has_changes)
-                    .head_detached(head_detached);
-                // A detached HEAD has no branch to find in the sidebar, so its
-                // pill shows HEAD's commit in the graph instead.
-                let mut title = if detached_head_banner.is_some() {
-                    title.on_branch_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.reveal_head(window, cx);
-                    }))
-                } else {
-                    let sidebar = active_tab.sidebar.clone();
-                    title.on_branch_click(move |_, window, cx| {
-                        sidebar.update(cx, |sb, cx| {
-                            sb.ensure_branches_visible(window, cx);
-                        });
-                    })
-                };
-                if !repo_state.is_clean() {
-                    title = title.repo_state(repo_state.label().translated());
-                }
-                title
-            })
+        let title_bar = {
+            let title = TitleBar::new(repo_name.clone(), branch_name.clone())
+                .has_changes(has_changes)
+                .head_detached(head_detached)
+                .on_repo_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.overlays
+                        .repo_opener
+                        .update(cx, |opener, cx| opener.toggle(window, cx));
+                }));
+            // A detached HEAD has no branch to find in the sidebar, so its
+            // pill shows HEAD's commit in the graph instead.
+            let mut title = if detached_head_banner.is_some() {
+                title.on_branch_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.reveal_head(window, cx);
+                }))
+            } else {
+                let sidebar = active_tab.sidebar.clone();
+                title.on_branch_click(move |_, window, cx| {
+                    sidebar.update(cx, |sb, cx| {
+                        sb.ensure_branches_visible(window, cx);
+                    });
+                })
+            };
+            if !repo_state.is_clean() {
+                title = title.repo_state(repo_state.label().translated());
+            }
+            title
+        };
+
+        // Everything below the title bar. Overlays are positioned against this
+        // rather than the window, so a dialog's backdrop leaves the title bar —
+        // which is the window caption on Windows — free to drag, and its
+        // caption buttons usable.
+        let body = div()
+            .id("workspace-body")
+            .relative()
+            .v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             // Toolbar
             .child(active_tab.toolbar.clone())
             .when_some(update_banner, |el, banner| el.child(banner))
             .when_some(operation_banner, |el, banner| el.child(banner))
             .when_some(operation_output_bar, |el, bar| el.child(bar))
-            // Conflict state banner (merge/rebase/cherry-pick/revert in progress)
+            // In-progress banner: merge, rebase, cherry-pick, revert, patch
+            // application or bisect.
             .when(!repo_state.is_clean(), |el| {
-                let has_conflicts = conflict_count > 0;
+                let tone = InProgressTone::of(repo_state, conflict_count);
+                let has_conflicts = tone == InProgressTone::Conflicts;
                 let state_label = repo_state.label().translated();
-                let detail_msg = if has_conflicts {
-                    tp!("workspace.conflict.files", conflict_count)
-                } else {
-                    t!("workspace.conflict.resolved")
-                };
+                let detail_msg = in_progress_detail(repo_state, conflict_count);
 
                 el.child(
                     div()
@@ -674,28 +751,28 @@ impl Render for Workspace {
                         .py(px(4.))
                         .gap(px(6.))
                         .items_center()
-                        .bg(if has_conflicts {
-                            cx.status().warning_background
-                        } else {
-                            cx.status().success_background
+                        .bg(match tone {
+                            InProgressTone::Conflicts => cx.status().warning_background,
+                            InProgressTone::Ready => cx.status().success_background,
+                            InProgressTone::Bisecting => cx.status().info_background,
                         })
                         .border_b_1()
-                        .border_color(if has_conflicts {
-                            cx.status().warning
-                        } else {
-                            cx.status().success
+                        .border_color(match tone {
+                            InProgressTone::Conflicts => cx.status().warning,
+                            InProgressTone::Ready => cx.status().success,
+                            InProgressTone::Bisecting => cx.status().info,
                         })
                         .child(
-                            Icon::new(if has_conflicts {
-                                IconName::FileConflict
-                            } else {
-                                IconName::Check
+                            Icon::new(match tone {
+                                InProgressTone::Conflicts => IconName::FileConflict,
+                                InProgressTone::Ready => IconName::Check,
+                                InProgressTone::Bisecting => IconName::Search,
                             })
                             .size(IconSize::Small)
-                            .color(if has_conflicts {
-                                Color::Warning
-                            } else {
-                                Color::Success
+                            .color(match tone {
+                                InProgressTone::Conflicts => Color::Warning,
+                                InProgressTone::Ready => Color::Success,
+                                InProgressTone::Bisecting => Color::Info,
                             }),
                         )
                         .child(
@@ -788,32 +865,11 @@ impl Render for Workspace {
             .child({
                 let entity = cx.entity();
 
-                // Responsive width capping: on a narrow window the two
-                // fixed-width side panels would crush the center graph/diff
-                // column toward zero. Cap their rendered widths so the center
-                // column keeps at least MIN_CENTER_WIDTH. The stored widths are
-                // left untouched, so panels restore to their full size when the
-                // window grows again. `content_bounds` is zero-sized on the very
-                // first frame (before the tracking canvas has run), so the cap
-                // is skipped until a real width is known.
-                let available_width = f32::from(self.layout.content_bounds.size.width);
-                let (sidebar_width, detail_panel_width) = if available_width > MIN_CENTER_WIDTH {
-                    let budget = (available_width - MIN_CENTER_WIDTH).max(0.0);
-                    let requested = self.layout.sidebar_width + self.layout.detail_panel_width;
-                    if requested > budget {
-                        // Shrink both panels proportionally so neither one
-                        // disappears entirely while the center stays usable.
-                        let scale = budget / requested;
-                        (
-                            (self.layout.sidebar_width * scale).max(0.0),
-                            (self.layout.detail_panel_width * scale).max(0.0),
-                        )
-                    } else {
-                        (self.layout.sidebar_width, self.layout.detail_panel_width)
-                    }
-                } else {
-                    (self.layout.sidebar_width, self.layout.detail_panel_width)
-                };
+                let (sidebar_width, detail_panel_width) = fit_side_panels(
+                    f32::from(self.layout.content_bounds.size.width),
+                    self.layout.sidebar_width,
+                    self.layout.detail_panel_width,
+                );
 
                 div()
                     .id("main-content")
@@ -871,7 +927,7 @@ impl Render for Workspace {
                             let new_h = f32::from(
                                 this.layout.right_panel_bounds.bottom() - e.event.position.y,
                             )
-                            .clamp(300., 500.);
+                            .clamp(MIN_COMMIT_PANEL_HEIGHT, MAX_COMMIT_PANEL_HEIGHT);
                             this.layout.commit_input_height = new_h;
                             this.schedule_layout_save(cx);
                             cx.notify();
@@ -884,10 +940,8 @@ impl Render for Workspace {
                             .w(px(sidebar_width))
                             .h_full()
                             .flex_shrink_0()
-                            .when(sidebar_focused, |el| {
-                                el.border_t_2().border_color(focus_accent)
-                            })
                             .child(active_tab.sidebar.clone().cached(fill_container()))
+                            .children(sidebar_focused.then(|| focus_rail(focus_accent)))
                             // Resize handle straddles the right border
                             .child(
                                 div()
@@ -896,7 +950,7 @@ impl Render for Workspace {
                                     .top_0()
                                     .right(px(-3.))
                                     .h_full()
-                                    .w(px(5.))
+                                    .w(px(6.))
                                     .when(!overlays_active, |el| {
                                         el.cursor_col_resize()
                                             .hover(|s| {
@@ -911,9 +965,17 @@ impl Render for Workspace {
                                             })
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                |_: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                },
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 2 {
+                                                            this.reset_panel_size(
+                                                                PanelSize::Sidebar,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
                                             )
                                     }),
                             ),
@@ -925,56 +987,22 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            // Loading indicator with spinner
-                            .when(!self.operations.active_operations.is_empty(), |el| {
-                                let label: SharedString = self
-                                    .operations
-                                    .active_operations
-                                    .last()
-                                    .map(|op| {
-                                        let label = op.label.translated();
-                                        let elapsed = op.started_at.elapsed().as_secs();
-                                        if elapsed >= 2 {
-                                            SharedString::from(format!("{} ({}s)", label, elapsed))
-                                        } else {
-                                            label
-                                        }
-                                    })
-                                    .unwrap_or_else(|| t!("workspace.loading"));
-
-                                el.child(
-                                    div()
-                                        .h_flex()
-                                        .w_full()
-                                        .h(px(28.))
-                                        .px_3()
-                                        .items_center()
-                                        .gap_2()
-                                        .bg(colors.surface_background)
-                                        .border_b_1()
-                                        .border_color(colors.border_variant)
-                                        .child(
-                                            Spinner::new().size(SpinnerSize::Small).label(label),
-                                        ),
-                                )
-                            })
                             // Graph view and the drag-to-resize strip below it,
                             // both gone while the graph is hidden
                             .when(!graph_hidden, |el| {
                                 el.child(
                                     div()
+                                        .relative()
                                         .flex_1()
                                         .min_h(px(MIN_GRAPH_HEIGHT))
-                                        .when(graph_focused, |el| {
-                                            el.border_t_2().border_color(focus_accent)
-                                        })
-                                        .child(active_tab.graph.clone().cached(fill_container())),
+                                        .child(active_tab.graph.clone().cached(fill_container()))
+                                        .children(graph_focused.then(|| focus_rail(focus_accent))),
                                 )
                                 .child(
                                     div()
                                         .id("diff-resize-handle")
                                         .w_full()
-                                        .h(px(3.))
+                                        .h(px(4.))
                                         .flex_shrink_0()
                                         .border_t_1()
                                         .border_color(colors.border_variant)
@@ -992,9 +1020,17 @@ impl Render for Workspace {
                                                 })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    |_: &MouseDownEvent, _, cx| {
-                                                        cx.stop_propagation();
-                                                    },
+                                                    cx.listener(
+                                                        |this, event: &MouseDownEvent, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if event.click_count == 2 {
+                                                                this.reset_panel_size(
+                                                                    PanelSize::DiffViewer,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ),
                                                 )
                                         }),
                                 )
@@ -1003,8 +1039,6 @@ impl Render for Workspace {
                             .child({
                                 let tab_bar_bg = colors.toolbar_background;
                                 let tab_border = colors.border_variant;
-                                let tab_active_bg = colors.element_selected;
-                                let tab_hover = colors.ghost_element_hover;
 
                                 let make_tab =
                                     |id: &'static str,
@@ -1013,35 +1047,8 @@ impl Render for Workspace {
                                      current: BottomPanelMode,
                                      enabled: bool,
                                      tooltip: SharedString| {
-                                        let active = mode == current;
-                                        div()
-                                            .id(SharedString::from(id))
-                                            .h(px(24.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .cursor(if enabled {
-                                                CursorStyle::PointingHand
-                                            } else {
-                                                CursorStyle::Arrow
-                                            })
-                                            .rounded_t(px(4.))
-                                            .text_xs()
+                                        panel_tab(id, label, mode == current, enabled, &colors)
                                             .tooltip(Tooltip::text(tooltip))
-                                            .when(!enabled, |el| el.opacity(0.45))
-                                            .when(active, |el| el.bg(tab_active_bg))
-                                            .when(enabled && !active, |el| {
-                                                el.hover(move |s| s.bg(tab_hover))
-                                            })
-                                            .child(Label::new(label).size(LabelSize::XSmall).color(
-                                                if !enabled {
-                                                    Color::Disabled
-                                                } else if active {
-                                                    Color::Default
-                                                } else {
-                                                    Color::Muted
-                                                },
-                                            ))
                                     };
 
                                 let history_enabled =
@@ -1114,7 +1121,6 @@ impl Render for Workspace {
                                     .border_color(tab_border)
                                     .gap(px(2.))
                                     .px(px(6.))
-                                    .items_end()
                                     .child(
                                         make_tab(
                                             "bottom-tab-diff",
@@ -1219,6 +1225,7 @@ impl Render for Workspace {
                                             },
                                         ),
                                     )
+                                    .children(self.render_extra_bottom_tab(bottom_panel_mode, cx))
                                     .child(div().flex_1())
                                     .child(graph_toggle);
 
@@ -1239,9 +1246,7 @@ impl Render for Workspace {
                                                 .min_h(px(MIN_DIFF_VIEWER_HEIGHT))
                                         }
                                     })
-                                    .when(diff_focused, |el| {
-                                        el.border_t_2().border_color(focus_accent)
-                                    })
+                                    .relative()
                                     .child(tab_bar)
                                     .when(bottom_panel_mode == BottomPanelMode::Diff, |el| {
                                         el.child(
@@ -1270,6 +1275,7 @@ impl Render for Workspace {
                                     .when(bottom_panel_mode == BottomPanelMode::Bisect, |el| {
                                         el.child(active_tab.bisect_view.clone())
                                     })
+                                    .children(diff_focused.then(|| focus_rail(focus_accent)))
                             }),
                     )
                     // Right panel: detail + resize handle + commit input
@@ -1304,198 +1310,16 @@ impl Render for Workspace {
                                 .absolute()
                                 .size_full(),
                             )
-                            // Right panel tab bar (Details / Issues / PRs)
-                            .child({
-                                let is_details =
-                                    active_tab.right_panel_mode == RightPanelMode::Details;
-                                let is_issues =
-                                    active_tab.right_panel_mode == RightPanelMode::Issues;
-                                let is_prs =
-                                    active_tab.right_panel_mode == RightPanelMode::PullRequests;
-                                let is_bh =
-                                    active_tab.right_panel_mode == RightPanelMode::BranchHealth;
-                                let ws_details = cx.entity().downgrade();
-                                let ws_issues = cx.entity().downgrade();
-                                let ws_prs = cx.entity().downgrade();
-                                let ws_bh = cx.entity().downgrade();
-                                div()
-                                    .h_flex()
-                                    .w_full()
-                                    .h(px(26.))
-                                    .bg(colors.toolbar_background)
-                                    .border_b_1()
-                                    .border_color(colors.border_variant)
-                                    .child(
-                                        div()
-                                            .id("right-tab-details")
-                                            .h_flex()
-                                            .h_full()
-                                            .px(px(10.))
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .when(is_details, |el| {
-                                                el.border_b_2().border_color(colors.text_accent)
-                                            })
-                                            .hover(|s| s.bg(colors.ghost_element_hover))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                ws_details
-                                                    .update(cx, |ws, cx| {
-                                                        if let Some(tab) =
-                                                            ws.tabs.get_mut(ws.active_tab)
-                                                        {
-                                                            tab.right_panel_mode =
-                                                                RightPanelMode::Details;
-                                                            cx.notify();
-                                                        }
-                                                    })
-                                                    .ok();
-                                            })
-                                            .child(
-                                                Label::new(t!("common.details"))
-                                                    .size(LabelSize::XSmall)
-                                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                                    .color(if is_details {
-                                                        Color::Default
-                                                    } else {
-                                                        Color::Muted
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("right-tab-issues")
-                                            .h_flex()
-                                            .h_full()
-                                            .px(px(10.))
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .when(is_issues, |el| {
-                                                el.border_b_2().border_color(colors.text_accent)
-                                            })
-                                            .hover(|s| s.bg(colors.ghost_element_hover))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                ws_issues
-                                                    .update(cx, |ws, cx| {
-                                                        if let Some(tab) =
-                                                            ws.tabs.get_mut(ws.active_tab)
-                                                        {
-                                                            tab.right_panel_mode =
-                                                                RightPanelMode::Issues;
-                                                            let ip = tab.issues_panel.clone();
-                                                            ip.update(cx, |panel, cx| {
-                                                                if !panel.has_issues_loaded()
-                                                                    && !panel.is_loading()
-                                                                {
-                                                                    panel.fetch_issues(cx);
-                                                                }
-                                                            });
-                                                            cx.notify();
-                                                        }
-                                                    })
-                                                    .ok();
-                                            })
-                                            .child(
-                                                Label::new(t!("common.issues"))
-                                                    .size(LabelSize::XSmall)
-                                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                                    .color(if is_issues {
-                                                        Color::Default
-                                                    } else {
-                                                        Color::Muted
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("right-tab-prs")
-                                            .h_flex()
-                                            .h_full()
-                                            .px(px(10.))
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .when(is_prs, |el| {
-                                                el.border_b_2().border_color(colors.text_accent)
-                                            })
-                                            .hover(|s| s.bg(colors.ghost_element_hover))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                ws_prs
-                                                    .update(cx, |ws, cx| {
-                                                        if let Some(tab) =
-                                                            ws.tabs.get_mut(ws.active_tab)
-                                                        {
-                                                            tab.right_panel_mode =
-                                                                RightPanelMode::PullRequests;
-                                                            let pp = tab.prs_panel.clone();
-                                                            pp.update(cx, |panel, cx| {
-                                                                if !panel.has_prs_loaded()
-                                                                    && !panel.is_loading()
-                                                                {
-                                                                    panel.fetch_prs(cx);
-                                                                }
-                                                            });
-                                                            cx.notify();
-                                                        }
-                                                    })
-                                                    .ok();
-                                            })
-                                            .child(
-                                                Label::new(t!("workspace.prs_tab"))
-                                                    .size(LabelSize::XSmall)
-                                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                                    .color(if is_prs {
-                                                        Color::Default
-                                                    } else {
-                                                        Color::Muted
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("right-tab-branch-health")
-                                            .h_flex()
-                                            .h_full()
-                                            .px(px(10.))
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .when(is_bh, |el| {
-                                                el.border_b_2().border_color(colors.text_accent)
-                                            })
-                                            .hover(|s| s.bg(colors.ghost_element_hover))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                ws_bh
-                                                    .update(cx, |ws, cx| {
-                                                        if let Some(tab) =
-                                                            ws.tabs.get_mut(ws.active_tab)
-                                                        {
-                                                            tab.right_panel_mode =
-                                                                RightPanelMode::BranchHealth;
-                                                            cx.notify();
-                                                        }
-                                                    })
-                                                    .ok();
-                                            })
-                                            .child(
-                                                Label::new(t!("workspace.branch_health_tab"))
-                                                    .size(LabelSize::XSmall)
-                                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                                    .color(if is_bh {
-                                                        Color::Default
-                                                    } else {
-                                                        Color::Muted
-                                                    }),
-                                            ),
-                                    )
-                            })
+                            // Right panel tab bar (Details / Issues / PRs / ...)
+                            .child(self.render_right_tab_bar(active_tab.right_panel_mode, cx))
                             // Panel content area — shows either details or issues
                             .child(
                                 div()
                                     .id("right-panel-content")
                                     .flex_1()
-                                    .min_h_0()
+                                    .relative()
+                                    .min_h(px(MIN_RIGHT_PANEL_CONTENT_HEIGHT))
                                     .overflow_hidden()
-                                    .when(detail_focused, |el| {
-                                        el.border_t_2().border_color(focus_accent)
-                                    })
                                     .when(
                                         active_tab.right_panel_mode == RightPanelMode::Details,
                                         |el| {
@@ -1530,7 +1354,7 @@ impl Render for Workspace {
                                     div()
                                         .id("commit-input-resize-handle")
                                         .w_full()
-                                        .h(px(3.))
+                                        .h(px(4.))
                                         .flex_shrink_0()
                                         .border_t_1()
                                         .border_color(colors.border_variant)
@@ -1548,18 +1372,38 @@ impl Render for Workspace {
                                                 })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    |_: &MouseDownEvent, _, cx| {
-                                                        cx.stop_propagation();
-                                                    },
+                                                    cx.listener(
+                                                        |this, event: &MouseDownEvent, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if event.click_count == 2 {
+                                                                this.reset_panel_size(
+                                                                    PanelSize::CommitPanel,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ),
                                                 )
                                         }),
                                 )
                             })
-                            // Commit panel at bottom
+                            // Commit panel at bottom. On a short window it gives
+                            // up height, down to the smallest its resize handle
+                            // allows, before the view above it is squeezed below
+                            // a few rows.
                             .child(
-                                div().h(px(commit_input_height)).flex_shrink_0().child(
-                                    active_tab.commit_panel.clone().cached(fill_container()),
-                                ),
+                                div()
+                                    .h(px(commit_input_height))
+                                    .map(|el| {
+                                        if commit_panel_collapsed {
+                                            el.flex_shrink_0()
+                                        } else {
+                                            el.min_h(px(MIN_COMMIT_PANEL_HEIGHT))
+                                        }
+                                    })
+                                    .child(
+                                        active_tab.commit_panel.clone().cached(fill_container()),
+                                    ),
                             )
                             // Width resize handle on left edge
                             .child(
@@ -1569,7 +1413,7 @@ impl Render for Workspace {
                                     .top_0()
                                     .left(px(-3.))
                                     .h_full()
-                                    .w(px(5.))
+                                    .w(px(6.))
                                     .when(!overlays_active, |el| {
                                         el.cursor_col_resize()
                                             .hover(|s| {
@@ -1584,12 +1428,23 @@ impl Render for Workspace {
                                             })
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                |_: &MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                },
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 2 {
+                                                            this.reset_panel_size(
+                                                                PanelSize::DetailPanel,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
                                             )
                                     }),
                             )
+                            // Across the top of the column, over its tab strip,
+                            // as the bottom panel's sits over its own strip.
+                            .children(detail_focused.then(|| focus_rail(focus_accent)))
                     })
             })
             // Status bar
@@ -1620,8 +1475,60 @@ impl Render for Workspace {
             // Theme editor overlay
             .child(self.overlays.theme_editor.clone())
             // Shortcuts help overlay
-            .child(self.overlays.shortcuts_help.clone())
-            .into_any_element()
+            .child(self.overlays.shortcuts_help.clone());
+
+        root.child(title_bar).child(body).into_any_element()
+    }
+}
+
+/// How the in-progress banner presents a repository state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InProgressTone {
+    /// Files still have conflicts; nothing can continue yet.
+    Conflicts,
+    /// Nothing left to resolve; the operation can continue.
+    Ready,
+    /// A bisect, which has no conflicts and no continue step: it moves on when
+    /// the checked-out commit is marked good or bad.
+    Bisecting,
+}
+
+impl InProgressTone {
+    fn of(state: rgitui_git::RepoState, conflicts: usize) -> Self {
+        if state == rgitui_git::RepoState::Bisect {
+            Self::Bisecting
+        } else if conflicts > 0 {
+            Self::Conflicts
+        } else {
+            Self::Ready
+        }
+    }
+}
+
+/// The in-progress banner's second line: what is true now and what to do
+/// next, in the terms of the operation that is running. A bisect used to be
+/// told "All conflicts resolved -- ready to continue", which it never has.
+fn in_progress_detail(state: rgitui_git::RepoState, conflicts: usize) -> SharedString {
+    use rgitui_git::RepoState;
+    let operation = state.operation().translated();
+    match InProgressTone::of(state, conflicts) {
+        InProgressTone::Bisecting => t!("workspace.in_progress.bisect"),
+        InProgressTone::Conflicts => {
+            tp!(
+                "workspace.in_progress.conflicts",
+                conflicts,
+                operation = operation
+            )
+        }
+        InProgressTone::Ready => match state {
+            RepoState::Rebase | RepoState::RebaseInteractive | RepoState::RebaseMerge => {
+                t!("workspace.in_progress.ready_rebase")
+            }
+            RepoState::ApplyMailbox | RepoState::ApplyMailboxOrRebase => {
+                t!("workspace.in_progress.ready_patches")
+            }
+            _ => t!("workspace.in_progress.ready_commit", operation = operation),
+        },
     }
 }
 
@@ -1785,6 +1692,7 @@ impl Workspace {
                     IconButton::new("update-dismiss", IconName::X)
                         .size(ButtonSize::Compact)
                         .color(Color::Muted)
+                        .tooltip(t!("common.dismiss"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.dismiss_update_notification(cx);
                         })),
@@ -1884,12 +1792,12 @@ impl Workspace {
             );
 
         if !recent_workspaces.is_empty() {
-            let mut workspaces_list = div().v_flex().w_full().mt(px(4.)).gap(px(8.)).child(
-                Label::new(t!("workspace.home.recent_workspaces"))
-                    .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Muted),
-            );
+            let mut workspaces_list = div()
+                .v_flex()
+                .w_full()
+                .mt_1()
+                .gap_1()
+                .child(home_section_header(t!("workspace.home.recent_workspaces")));
 
             for (i, workspace) in recent_workspaces.iter().enumerate() {
                 let workspace_id = workspace.id.clone();
@@ -1927,9 +1835,6 @@ impl Workspace {
                         .items_start()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .bg(colors.ghost_element_background)
-                        .border_1()
-                        .border_color(colors.border_variant)
                         .hover(|s| s.bg(colors.ghost_element_hover))
                         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                             let snapshot = cx
@@ -1941,11 +1846,7 @@ impl Workspace {
                                 }
                             }
                         }))
-                        .child(
-                            Icon::new(IconName::Stash)
-                                .size(IconSize::Medium)
-                                .color(Color::Accent),
-                        )
+                        .child(home_row_icon(IconName::Stash))
                         .child(
                             div()
                                 .v_flex()
@@ -1975,12 +1876,12 @@ impl Workspace {
         }
 
         if !recent_repos.is_empty() {
-            let mut repos_list = div().v_flex().w_full().mt(px(4.)).gap(px(8.)).child(
-                Label::new(t!("common.recent_repositories"))
-                    .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Muted),
-            );
+            let mut repos_list = div()
+                .v_flex()
+                .w_full()
+                .mt_1()
+                .gap_1()
+                .child(home_section_header(t!("common.recent_repositories")));
 
             for (i, repo_path) in recent_repos.iter().enumerate() {
                 let repo_name: SharedString = repo_path
@@ -1998,9 +1899,9 @@ impl Workspace {
                         .w_full()
                         .min_h(px(44.))
                         .px_3()
-                        .py(px(8.))
+                        .py(px(6.))
                         .gap_2()
-                        .items_center()
+                        .items_start()
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.ghost_element_hover))
@@ -2011,11 +1912,7 @@ impl Workspace {
                                 this.refresh_all_tabs_prioritized(cx);
                             }
                         }))
-                        .child(
-                            Icon::new(IconName::Folder)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                        )
+                        .child(home_row_icon(IconName::Folder))
                         .child(
                             div()
                                 .v_flex()
@@ -2043,14 +1940,14 @@ impl Workspace {
         content = content.child(
             div()
                 .v_flex()
-                .gap(px(4.))
-                .mt(px(8.))
+                .gap(px(6.))
+                .mt(px(12.))
+                .px_3()
                 .w_full()
-                .items_center()
                 .children(
                     WELCOME_SHORTCUTS
                         .iter()
-                        .filter_map(|command| self.shortcut_hint(*command, colors, cx)),
+                        .filter_map(|command| self.shortcut_hint(*command, cx)),
                 ),
         );
 
@@ -2079,41 +1976,24 @@ impl Workspace {
 
     /// One home-screen hint, or nothing when the command has no keystroke.
     ///
-    /// The label is the command's description and the keystroke comes from the
-    /// keymap, so a rebind in `keymap.json` shows up here too.
-    fn shortcut_hint(
-        &self,
-        command: CommandId,
-        colors: &rgitui_theme::ThemeColors,
-        cx: &gpui::App,
-    ) -> Option<impl IntoElement> {
+    /// The keystroke comes from the keymap, so a rebind in `keymap.json` shows
+    /// up here too.
+    fn shortcut_hint(&self, command: CommandId, cx: &gpui::App) -> Option<impl IntoElement> {
         let shortcut = crate::keymap::shortcut(command, cx)?;
-        let action = command.description();
         Some(
             div()
                 .h_flex()
-                .w(px(260.))
-                .justify_between()
-                .items_center()
+                .w_full()
+                .gap(px(12.))
                 .child(
-                    Label::new(SharedString::from(action.to_string()))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
+                    div().flex_1().min_w_0().child(
+                        Label::new(welcome_shortcut_name(command))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
                 )
-                .child(
-                    div()
-                        .h_flex()
-                        .h(px(22.))
-                        .px(px(8.))
-                        .rounded(px(4.))
-                        .bg(colors.element_background)
-                        .items_center()
-                        .child(
-                            Label::new(SharedString::from(shortcut))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                ),
+                .child(KeyBinding::new(shortcut).chip()),
         )
     }
 
@@ -2997,6 +2877,64 @@ mod terminal_args_cross_platform_tests {
 }
 
 #[cfg(test)]
+mod in_progress_banner_tests {
+    use super::*;
+    use rgitui_git::RepoState;
+
+    #[test]
+    fn a_bisect_is_never_told_about_conflicts_or_continuing() {
+        let text = in_progress_detail(RepoState::Bisect, 0).to_string();
+        assert!(!text.contains("conflict"), "{text}");
+        assert!(!text.to_lowercase().contains("continue"), "{text}");
+        assert!(text.contains("good") && text.contains("bad"), "{text}");
+        assert_eq!(
+            InProgressTone::of(RepoState::Bisect, 3),
+            InProgressTone::Bisecting
+        );
+    }
+
+    #[test]
+    fn conflicts_name_the_operation_they_block() {
+        let text = in_progress_detail(RepoState::CherryPick, 2).to_string();
+        assert!(text.contains("2 files"), "{text}");
+        assert!(text.contains("cherry-pick"), "{text}");
+        let one = in_progress_detail(RepoState::Merge, 1).to_string();
+        assert!(one.contains("1 file "), "{one}");
+    }
+
+    #[test]
+    fn each_resolved_state_says_what_continuing_does() {
+        assert!(in_progress_detail(RepoState::Merge, 0).contains("merge"));
+        assert!(in_progress_detail(RepoState::RevertSequence, 0).contains("revert"));
+        assert!(in_progress_detail(RepoState::CherryPick, 0).contains("cherry-pick"));
+        assert!(in_progress_detail(RepoState::RebaseInteractive, 0).contains("commits"));
+        assert!(in_progress_detail(RepoState::ApplyMailbox, 0).contains("patches"));
+    }
+}
+
+#[cfg(test)]
+mod side_panel_width_tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_window_keeps_the_widths_the_user_set() {
+        assert_eq!(fit_side_panels(1800.0, 276.0, 352.0), (276.0, 352.0));
+    }
+
+    #[test]
+    fn a_narrow_window_shrinks_both_panels_in_proportion() {
+        let (sidebar, detail) = fit_side_panels(1040.0, 276.0, 352.0);
+        assert!((sidebar + detail + MIN_CENTER_WIDTH - 1040.0).abs() < 0.01);
+        assert!((sidebar / detail - 276.0 / 352.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn an_unmeasured_area_leaves_the_widths_alone() {
+        assert_eq!(fit_side_panels(0.0, 276.0, 352.0), (276.0, 352.0));
+    }
+}
+
+#[cfg(test)]
 mod diff_viewer_height_tests {
     use super::*;
 
@@ -3076,6 +3014,237 @@ mod head_display_name_tests {
 // `Workspace::_appearance_subscriptions`.
 
 /// A panel filling the container the workspace sized for it.
+impl Workspace {
+    /// Shows `mode` in the right panel, loading what it needs the way its
+    /// toggle command does. Choosing the tab that is already showing leaves it
+    /// there; only the keyboard toggle goes back to Details.
+    fn select_right_panel(&mut self, mode: RightPanelMode, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.right_panel_mode == mode {
+            return;
+        }
+        let command = match mode {
+            RightPanelMode::Details => {
+                tab.right_panel_mode = RightPanelMode::Details;
+                cx.notify();
+                return;
+            }
+            RightPanelMode::Issues => CommandId::ToggleIssues,
+            RightPanelMode::PullRequests => CommandId::TogglePullRequests,
+            RightPanelMode::BranchHealth => CommandId::ToggleBranchHealth,
+            RightPanelMode::Stashes => CommandId::ToggleStashes,
+        };
+        self.execute_command(command, cx);
+    }
+
+    /// The right panel's tab strip. Every view the panel can show has a tab,
+    /// so whichever one is up is always named and one click away from the rest.
+    fn render_right_tab_bar(&self, current: RightPanelMode, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = cx.colors().clone();
+        let tabs = [
+            (
+                "right-tab-details",
+                t!("common.details"),
+                RightPanelMode::Details,
+                CommandId::FocusDetailPanel,
+            ),
+            (
+                "right-tab-issues",
+                t!("common.issues"),
+                RightPanelMode::Issues,
+                CommandId::ToggleIssues,
+            ),
+            (
+                "right-tab-prs",
+                t!("workspace.prs_tab"),
+                RightPanelMode::PullRequests,
+                CommandId::TogglePullRequests,
+            ),
+            (
+                "right-tab-branch-health",
+                t!("workspace.branch_health_tab"),
+                RightPanelMode::BranchHealth,
+                CommandId::ToggleBranchHealth,
+            ),
+            (
+                "right-tab-stashes",
+                t!("common.stashes"),
+                RightPanelMode::Stashes,
+                CommandId::ToggleStashes,
+            ),
+        ];
+
+        div()
+            .h_flex()
+            .w_full()
+            .h(px(26.))
+            .px(px(6.))
+            .gap(px(2.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(colors.toolbar_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .children(tabs.into_iter().map(|(id, label, mode, command)| {
+                panel_tab(id, label.clone(), mode == current, true, &colors)
+                    // Only the long label gives way on a narrow panel, so the
+                    // short ones stay readable.
+                    .when(mode != RightPanelMode::BranchHealth, |tab| {
+                        tab.flex_shrink_0()
+                    })
+                    .tooltip(keymap::command_tooltip(label, command))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_right_panel(mode, cx);
+                    }))
+            }))
+    }
+
+    /// A tab for a bottom-panel view the strip has no permanent tab for (the
+    /// reflog, submodules, search, bisect), shown while that view is up so the
+    /// strip says what is showing and offers the way back to the diff.
+    fn render_extra_bottom_tab(
+        &self,
+        mode: BottomPanelMode,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let label = match mode {
+            BottomPanelMode::Diff | BottomPanelMode::Blame | BottomPanelMode::FileHistory => {
+                return None
+            }
+            BottomPanelMode::Reflog => t!("reflog.title"),
+            BottomPanelMode::Submodules => t!("submodules.title"),
+            BottomPanelMode::GlobalSearch => t!("workspace.bottom.search"),
+            BottomPanelMode::Bisect => t!("bisect.title"),
+        };
+        let colors = cx.colors().clone();
+        Some(
+            panel_tab("bottom-tab-extra", label, true, true, &colors)
+                .gap(px(2.))
+                .pr(px(4.))
+                .child(
+                    IconButton::new("bottom-tab-extra-close", IconName::X)
+                        .size(ButtonSize::None)
+                        .color(Color::Muted)
+                        .tooltip(t!("workspace.bottom.back_to_diff.tooltip"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                                tab.bottom_panel_mode = BottomPanelMode::Diff;
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+}
+
+/// A heading over one of the home screen's lists: the app's section header,
+/// inset so its text starts in the column of the rows' icons.
+fn home_section_header(title: SharedString) -> gpui::Div {
+    div().px_1().child(SectionHeader::new(title))
+}
+
+/// The icon of a home-screen list row, level with the row's first line.
+fn home_row_icon(icon: IconName) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .h_5()
+        .flex_shrink_0()
+        .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+}
+
+/// A panel whose size a resize handle controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelSize {
+    Sidebar,
+    DetailPanel,
+    DiffViewer,
+    CommitPanel,
+}
+
+impl Workspace {
+    /// Puts a panel back at its default size; what double-clicking its
+    /// resize handle does, as in most desktop apps.
+    fn reset_panel_size(&mut self, panel: PanelSize, cx: &mut Context<Self>) {
+        let defaults = rgitui_settings::LayoutSettings::default();
+        match panel {
+            PanelSize::Sidebar => self.layout.sidebar_width = defaults.sidebar_width,
+            PanelSize::DetailPanel => self.layout.detail_panel_width = defaults.detail_panel_width,
+            PanelSize::DiffViewer => {
+                self.layout.diff_viewer_height =
+                    self.fit_diff_viewer_height(defaults.diff_viewer_height)
+            }
+            PanelSize::CommitPanel => {
+                self.layout.commit_input_height = defaults.commit_input_height
+            }
+        }
+        self.schedule_layout_save(cx);
+        cx.notify();
+    }
+}
+
+/// A tab in a panel's header strip: the bottom panel's Diff, History and
+/// Blame, and the right panel's Details, Issues and the rest. The active tab is
+/// underlined in the accent colour, as the repository tabs are; the underline
+/// is always laid out, transparent when inactive, so switching tabs moves
+/// nothing.
+fn panel_tab(
+    id: &'static str,
+    label: SharedString,
+    active: bool,
+    enabled: bool,
+    colors: &rgitui_theme::ThemeColors,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = colors.ghost_element_hover;
+    div()
+        .id(id)
+        .h_flex()
+        .h_full()
+        .px(px(6.))
+        // On a narrow panel the tabs shrink and their labels truncate rather
+        // than the last tab being cut off; each tab's tooltip names it in full.
+        .min_w_0()
+        .border_b_2()
+        .border_color(if active {
+            colors.text_accent
+        } else {
+            colors.border_transparent
+        })
+        .when(enabled && !active, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover_bg))
+        })
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(if !enabled {
+                    Color::Disabled
+                } else if active {
+                    Color::Default
+                } else {
+                    Color::Muted
+                })
+                .truncate(),
+        )
+}
+
+/// The 2px accent line across the top of the panel holding keyboard focus.
+///
+/// Drawn over the panel rather than as a border on it, so focus moving between
+/// panels never shifts their contents.
+fn focus_rail(color: gpui::Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(2.))
+        .bg(color)
+}
+
 fn fill_container() -> StyleRefinement {
     StyleRefinement::default().size_full()
 }

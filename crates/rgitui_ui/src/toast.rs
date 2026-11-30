@@ -1,8 +1,24 @@
 use gpui::prelude::*;
-use gpui::{div, px, App, ClickEvent, ElementId, FontWeight, SharedString, Window};
+use gpui::{div, px, App, ClickEvent, ElementId, SharedString, Window};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
-use crate::{ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize};
+use crate::{ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize, Tooltip};
+
+/// Lines of message a toast shows before it ends in an ellipsis.
+const MESSAGE_MAX_LINES: usize = 4;
+
+/// Whether `message` could need more than [`MESSAGE_MAX_LINES`] lines in a
+/// toast, so the full text should be offered in a tooltip. Errs towards yes:
+/// roughly 50 characters fit on a toast line, and every explicit line break
+/// starts a new one. A short message gets no tooltip that only repeats it.
+fn message_may_clamp(message: &str) -> bool {
+    const CHARS_PER_LINE: usize = 50;
+    let lines: usize = message
+        .lines()
+        .map(|line| line.chars().count().div_ceil(CHARS_PER_LINE).max(1))
+        .sum();
+    lines > MESSAGE_MAX_LINES
+}
 
 /// The severity level of a toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,17 +45,6 @@ impl ToastLevel {
             ToastLevel::Error => IconName::XCircle,
             ToastLevel::Warning => IconName::AlertTriangle,
             ToastLevel::Info => IconName::Info,
-        }
-    }
-
-    /// A short severity word used as a text prefix so the level is
-    /// distinguishable without relying on color perception.
-    pub fn label(&self) -> &'static str {
-        match self {
-            ToastLevel::Success => "Success",
-            ToastLevel::Error => "Error",
-            ToastLevel::Warning => "Warning",
-            ToastLevel::Info => "Info",
         }
     }
 
@@ -114,18 +119,8 @@ impl Toast {
 
 impl RenderOnce for Toast {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.colors();
         let status = cx.status();
-
         let level_color = self.level.color();
-        let icon_name = self.level.icon();
-
-        let icon_bg = match self.level {
-            ToastLevel::Success => status.success_background,
-            ToastLevel::Error => status.error_background,
-            ToastLevel::Warning => status.warning_background,
-            ToastLevel::Info => status.info_background,
-        };
 
         let accent = match self.level {
             ToastLevel::Success => status.success,
@@ -134,61 +129,47 @@ impl RenderOnce for Toast {
             ToastLevel::Info => status.info,
         };
 
+        // Severity is carried by the icon's shape (check, cross, triangle,
+        // info) and the edge bar; the message itself stays in the default text
+        // colour so it reads first.
         div()
             .id(self.id)
             .flex()
             .flex_row()
             .items_stretch()
-            .bg(colors.elevated_surface_background)
-            .border_1()
-            .border_color(accent)
-            .rounded(px(8.))
             .elevation_3(cx)
             .overflow_hidden()
-            // Colored left accent bar so the severity is conveyed by position,
-            // not color alone.
             .child(div().flex_shrink_0().w(px(3.)).bg(accent))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_flex()
-                    .gap(px(6.))
-                    .pl(px(8.))
-                    .pr(px(6.))
-                    .py(px(6.))
+                    .gap_2()
+                    .pl_2()
+                    .pr_1()
+                    .py_1p5()
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .p(px(3.))
-                            .rounded_md()
-                            .bg(icon_bg)
-                            .child(
-                                Icon::new(icon_name)
-                                    .size(IconSize::Small)
-                                    .color(level_color),
-                            ),
+                        Icon::new(self.level.icon())
+                            .size(IconSize::Small)
+                            .color(level_color),
                     )
+                    // A long git error is clamped to four lines so the toast
+                    // stays a notification; the full text is in the tooltip
+                    // (and error toasts carry a Copy action).
                     .child(
                         div()
+                            .id("toast-message")
                             .flex_1()
                             .min_w_0()
-                            .h_flex()
-                            .gap(px(4.))
-                            // A bold severity word prefix keeps the level legible
-                            // without relying on color perception.
+                            .line_clamp(MESSAGE_MAX_LINES)
+                            .when(message_may_clamp(&self.message), |message| {
+                                message.tooltip(Tooltip::text(self.message.clone()))
+                            })
                             .child(
-                                Label::new(format!("{}:", self.level.label()))
+                                Label::new(self.message)
                                     .size(LabelSize::Small)
-                                    .weight(FontWeight::BOLD)
-                                    .color(level_color),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Label::new(self.message)
-                                        .size(LabelSize::Small)
-                                        .color(Color::Default),
-                                ),
+                                    .color(Color::Default),
                             ),
                     )
                     .when_some(self.action, |this, (label, on_click)| {
@@ -205,10 +186,46 @@ impl RenderOnce for Toast {
                             IconButton::new("toast-dismiss", IconName::X)
                                 .size(ButtonSize::Compact)
                                 .color(Color::Muted)
-                                .tooltip("Dismiss")
+                                .tooltip(rgitui_i18n::t!("common.dismiss"))
                                 .on_click(on_dismiss),
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_one_line_message_is_not_offered_again_in_a_tooltip() {
+        assert!(!message_may_clamp("Pushed feat/polish-pass to origin"));
+    }
+
+    #[test]
+    fn a_long_git_error_is_offered_in_full() {
+        let error = "error: failed to push some refs to 'origin'
+                     hint: Updates were rejected because the tip of your current branch is behind
+                     hint: its remote counterpart. Integrate the remote changes (e.g.
+                     hint: 'git pull ...') before pushing again.";
+        assert!(message_may_clamp(error));
+    }
+
+    #[test]
+    fn many_short_lines_count_as_lines() {
+        assert!(message_may_clamp(
+            "a
+b
+c
+d
+e"
+        ));
+        assert!(!message_may_clamp(
+            "a
+b
+c
+d"
+        ));
     }
 }

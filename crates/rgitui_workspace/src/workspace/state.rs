@@ -1,4 +1,4 @@
-use gpui::{Bounds, Entity, EntityId, Pixels, WeakEntity, WeakFocusHandle};
+use gpui::{Bounds, Entity, EntityId, FocusHandle, Pixels, WeakEntity, WeakFocusHandle};
 use rgitui_git::GitOperationUpdate;
 
 use crate::{
@@ -85,6 +85,10 @@ pub(crate) struct FocusState {
     /// root — so until a panel has it, every keyboard shortcut lands above the
     /// handlers the workspace attaches and silently does nothing.
     pub initial_focus_taken: bool,
+    /// Held by the home screen, which has no panel to take focus. Without it
+    /// nothing is focused once the last tab closes, and every shortcut the
+    /// home screen lists — Ctrl+O included — does nothing.
+    pub home_focus: FocusHandle,
     pub crash_recovery_available: bool,
     pub crash_recovery_shown: bool,
 }

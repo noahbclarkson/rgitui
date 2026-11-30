@@ -153,6 +153,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `]` | `DiffViewer && !modal && !TextInput` | `diff::NextHunk` | Jump to the next hunk. |
 | `[` | `DiffViewer && !modal && !TextInput` | `diff::PrevHunk` | Jump to the previous hunk. |
 | `d` | `DiffViewer && !modal && !TextInput` | `diff::ToggleDiffDisplayMode` | Cycle the diff viewer's display mode. |
+| `b` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffShowBlame` | Blame the file shown in the diff. |
+| `h` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffShowHistory` | Show the commit history of the file shown in the diff. |
 | `p` | `DiffViewer && !modal && !TextInput` | `diff::TogglePartialSelection` | Toggle line-level selection in the diff viewer. |
 | `s` or `shift-s` | `DiffViewer && !modal && !TextInput` | `diff::StageSelection` | Stage the hunks or lines under the diff selection. |
 | `u` or `shift-u` | `DiffViewer && !modal && !TextInput` | `diff::UnstageSelection` | Unstage the hunks or lines under the diff selection. |
@@ -202,6 +204,15 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | --- | --- | --- | --- |
 | `escape` or `d` | `FileHistoryView && !modal` or `FileHistoryView && !modal && !TextInput` | `history::HistoryShowDiff` | Leave the file history and go back to the diff. |
 | `b` | `FileHistoryView && !modal && !TextInput` | `history::HistoryShowBlame` | Blame the file whose history is shown. |
+
+## ReflogView
+
+| Keystroke | Context | Action | Description |
+| --- | --- | --- | --- |
+| `y` | `ReflogView && !modal && !TextInput` | `reflog::ReflogCopySha` | Copy the selected reflog entry's commit SHA. |
+| `c` | `ReflogView && !modal && !TextInput` | `reflog::ReflogCheckout` | Check out the selected reflog entry's commit. |
+| `r` | `ReflogView && !modal && !TextInput` | `reflog::ReflogResetSoft` | Reset the current branch to the selected reflog entry, keeping changes staged. |
+| `shift-r` | `ReflogView && !modal && !TextInput` | `reflog::ReflogResetHard` | Reset the current branch to the selected reflog entry, discarding changes. |
 
 ## InteractiveRebase
 

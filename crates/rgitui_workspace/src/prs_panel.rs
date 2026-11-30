@@ -20,8 +20,8 @@ use crate::Workspace;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{hex_to_hsla_strict, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Badge, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    TextInput, TintColor,
+    Badge, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
+    Label, LabelSize, TextInput, TintColor,
 };
 
 use crate::keymap;
@@ -355,9 +355,9 @@ impl PrsPanel {
         self.github_token = token;
         self.github_owner = owner;
         self.github_repo = repo;
-        // Clear the stale "No GitHub remote configured" error once a valid
-        // remote is known (it loads asynchronously after the tab opens). The
-        // panel fetches lazily when next viewed.
+        // Clear an error from the previous remote once a valid one is known
+        // (it loads asynchronously after the tab opens). The panel fetches
+        // lazily when next viewed.
         if now_configured {
             self.error_message = None;
             self.auth_required = false;
@@ -376,8 +376,10 @@ impl PrsPanel {
     }
 
     fn fetch_prs_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Without a GitHub remote there is nothing to ask for; the panel says
+        // so as an empty state rather than as an error with a Retry that
+        // cannot help.
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error_message = Some("No GitHub remote configured".into());
             cx.notify();
             return;
         }
@@ -833,21 +835,25 @@ impl PrsPanel {
             .child(
                 Icon::new(IconName::GitPullRequest)
                     .size(IconSize::XSmall)
-                    .color(Color::Accent),
+                    .color(Color::Muted),
             )
+            // The title gives way first in a narrow panel; the filter and the
+            // actions keep their full size so none of them is clipped.
             .child(
-                Label::new(t!("prs.title"))
-                    .size(LabelSize::Small)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Default),
+                div().flex_1().min_w_0().child(
+                    Label::new(t!("prs.title"))
+                        .size(LabelSize::Small)
+                        .color(Color::Default)
+                        .truncate(),
+                ),
             )
             .when(!self.prs.is_empty(), |el| {
                 el.child(Badge::new(pr_count).color(Color::Muted))
             })
-            .child(div().flex_1())
             .child(
                 div()
                     .h_flex()
+                    .flex_none()
                     .h(px(22.))
                     .rounded(px(6.))
                     .border_1()
@@ -891,10 +897,10 @@ impl PrsPanel {
                     ),
             )
             .child(
-                Button::new("prs-new", t!("prs.new"))
+                IconButton::new("prs-new", IconName::Plus)
                     .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip(t!("prs.new"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_create_pr_dialog(cx);
                     })),
@@ -903,6 +909,7 @@ impl PrsPanel {
                 IconButton::new("prs-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
+                    .tooltip(t!("common.refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.force_fetch_prs(cx);
                     })),
@@ -910,7 +917,7 @@ impl PrsPanel {
             .into_any_element()
     }
 
-    fn render_detail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(pr) = &self.selected_pr else {
             return div().into_any_element();
         };
@@ -1064,7 +1071,7 @@ impl PrsPanel {
                         .mt_1()
                         .border_t_1()
                         .border_color(cx.colors().border_variant)
-                        .child(render_markdown(body, window, cx)),
+                        .child(render_markdown(body, cx)),
                 );
             }
         }
@@ -1186,7 +1193,7 @@ impl PrsPanel {
                                         .color(Color::Muted),
                                 ),
                         )
-                        .child(render_markdown(&comment.body, window, cx)),
+                        .child(render_markdown(&comment.body, cx)),
                 );
             }
         }
@@ -1194,44 +1201,19 @@ impl PrsPanel {
         content.into_any_element()
     }
 
+    /// A quiet empty state: what is missing and, when there is one, what to
+    /// do about it. No card behind it, and the description wraps within the
+    /// panel instead of running past both edges of a narrow one.
     fn render_empty_state(
         &self,
         icon: IconName,
         title: SharedString,
         subtitle: SharedString,
-        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         div()
             .flex_1()
             .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(32.))
-                    .py(px(24.))
-                    .rounded(px(12.))
-                    .bg(cx.colors().ghost_element_background)
-                    .child(
-                        Icon::new(icon)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        Label::new(SharedString::from(title.to_string()))
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(SharedString::from(subtitle.to_string()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
+            .child(EmptyState::new(title).icon(icon).description(subtitle))
             .into_any_element()
     }
 
@@ -1263,7 +1245,7 @@ impl PrsPanel {
 }
 
 impl Render for PrsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel_bg = cx.colors().panel_background;
         let ghost_selected = cx.colors().ghost_element_selected;
         let text_accent = cx.colors().text_accent;
@@ -1283,8 +1265,18 @@ impl Render for PrsPanel {
         panel = panel.child(self.render_toolbar(cx));
 
         if self.view_mode == PrsPanelView::Detail {
-            panel = panel.child(self.render_detail(window, cx));
+            panel = panel.child(self.render_detail(cx));
             return panel.into_any_element();
+        }
+
+        if self.github_owner.is_empty() || self.github_repo.is_empty() {
+            return panel
+                .child(self.render_empty_state(
+                    IconName::GitPullRequest,
+                    t!("prs.no_remote"),
+                    t!("prs.no_remote.description"),
+                ))
+                .into_any_element();
         }
 
         if self.auth_required && self.github_token.as_deref().unwrap_or("").is_empty() {
@@ -1293,7 +1285,6 @@ impl Render for PrsPanel {
                     IconName::Settings,
                     t!("prs.sign_in"),
                     t!("common.github_auth.description"),
-                    cx,
                 ))
                 .into_any_element();
         }
@@ -1361,7 +1352,6 @@ impl Render for PrsPanel {
                     IconName::CheckCircle,
                     empty_msg,
                     t!("common.try_another_filter"),
-                    cx,
                 ))
                 .into_any_element();
         }
@@ -1415,8 +1405,10 @@ impl Render for PrsPanel {
                                 .when(selected, |el| {
                                     el.bg(selected_bg).border_color(selected_border)
                                 })
-                                .when(!selected, |el| el.border_color(transparent_border))
-                                .hover(move |s| s.bg(hover_bg))
+                                .when(!selected, |el| {
+                                    el.border_color(transparent_border)
+                                        .hover(move |s| s.bg(hover_bg))
+                                })
                                 .cursor_pointer()
                                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                     weak.update(cx, |this, cx| {

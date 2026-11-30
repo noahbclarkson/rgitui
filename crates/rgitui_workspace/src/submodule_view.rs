@@ -3,19 +3,76 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, Context, ElementId, EventEmitter, FocusHandle, ListSizingBehavior,
-    MouseButton, MouseDownEvent, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
-    WeakEntity, Window,
+    div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
+    Window,
 };
 use rgitui_git::SubmoduleInfo;
-use rgitui_i18n::t;
+use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Tooltip};
+use rgitui_ui::{Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
 
-const SUBMODULE_ICON: IconName = IconName::GitBranch;
+/// Where a submodule stands, as the list shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmoduleState {
+    NotInitialized,
+    UpToDate,
+    Modified,
+    NotCheckedOut,
+    NoCommit,
+}
+
+impl SubmoduleState {
+    fn of(sub: &SubmoduleInfo) -> Self {
+        if !sub.is_initialized {
+            return Self::NotInitialized;
+        }
+        match (&sub.head_oid, &sub.workdir_oid) {
+            (Some(head), Some(workdir)) if head == workdir => Self::UpToDate,
+            (Some(_), Some(_)) => Self::Modified,
+            (Some(_), None) => Self::NotCheckedOut,
+            (None, _) => Self::NoCommit,
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::NotInitialized => t!("submodules.state.not_initialized"),
+            Self::UpToDate => t!("submodules.state.up_to_date"),
+            Self::Modified => t!("submodules.state.modified"),
+            Self::NotCheckedOut => t!("submodules.state.not_checked_out"),
+            Self::NoCommit => t!("submodules.state.no_commit"),
+        }
+    }
+
+    /// Up to date is the quiet state; anything that wants attention keeps a
+    /// colour.
+    fn color(self) -> Color {
+        match self {
+            Self::UpToDate | Self::NoCommit => Color::Muted,
+            Self::Modified => Color::Modified,
+            Self::NotInitialized | Self::NotCheckedOut => Color::Warning,
+        }
+    }
+
+    /// The one action that would move the submodule towards up to date.
+    fn action(self, name: &str) -> Option<(SharedString, SubmoduleViewEvent)> {
+        match self {
+            Self::NotInitialized => Some((
+                t!("submodules.action.init"),
+                SubmoduleViewEvent::InitSubmodule(name.to_string()),
+            )),
+            Self::Modified | Self::NotCheckedOut => Some((
+                t!("submodules.action.update"),
+                SubmoduleViewEvent::UpdateSubmodule(name.to_string()),
+            )),
+            Self::UpToDate | Self::NoCommit => None,
+        }
+    }
+}
 
 /// Events emitted by the submodule view.
 #[derive(Debug, Clone)]
@@ -93,6 +150,16 @@ impl SubmoduleView {
             ),
             CommandId::SelectFirst => self.highlight_row(0, ScrollStrategy::Top, cx),
             CommandId::SelectLast => self.highlight_row(count - 1, ScrollStrategy::Bottom, cx),
+            // Enter runs the highlighted row's action, as its button does.
+            CommandId::Confirm => {
+                if let Some((_, event)) = self
+                    .highlighted_row
+                    .and_then(|row| self.submodules.get(row))
+                    .and_then(|sub| SubmoduleState::of(sub).action(&sub.name))
+                {
+                    cx.emit(event);
+                }
+            }
             // A command this view does not own falls through to the next handler
             // out, and finally to the focused text field.
             _ => cx.propagate(),
@@ -106,8 +173,28 @@ impl SubmoduleView {
         cx.notify();
     }
 
-    fn format_status(sub: &SubmoduleInfo) -> String {
-        sub.status().to_string()
+    fn render_header(&self, count: Option<usize>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = cx.colors();
+        div()
+            .h_flex()
+            .w_full()
+            .h(px(34.))
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
+            .bg(colors.toolbar_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(Label::new(t!("submodules.title")).size(LabelSize::Small))
+            .child(div().flex_1())
+            .when_some(count, |el, count| {
+                el.child(
+                    Label::new(tp!("submodules.count", count))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -118,56 +205,8 @@ impl SubmoduleView {
             .v_flex()
             .size_full()
             .bg(colors.editor_background)
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(SUBMODULE_ICON)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("submodules.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                div().flex_1().flex().items_center().justify_center().child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(SUBMODULE_ICON)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(t!("submodules.empty"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("submodules.empty_hint"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                ),
-            )
+            .child(self.render_header(None, cx))
+            .child(EmptyState::new(t!("submodules.empty")).description(t!("submodules.empty_hint")))
             .into_any_element()
     }
 }
@@ -185,15 +224,11 @@ impl Render for SubmoduleView {
         let view: WeakEntity<SubmoduleView> = cx.weak_entity();
 
         let editor_bg = colors.editor_background;
-        let border_variant = colors.border_variant;
-        let text_color = colors.text;
-        let text_muted = colors.text_muted;
-        let text_accent = colors.text_accent;
+        let hover_bg = colors.ghost_element_hover;
+        let highlight_bg = colors.ghost_element_selected;
 
         let row_height = 28.0_f32;
         let highlighted_row = self.highlighted_row;
-
-        let highlight_bg = colors.ghost_element_active;
 
         let list = uniform_list(
             "submodule-entries",
@@ -202,6 +237,7 @@ impl Render for SubmoduleView {
                 range
                     .map(|i| {
                         let sub = &submodules[i];
+                        let state = SubmoduleState::of(sub);
 
                         let is_highlighted = highlighted_row == Some(i);
                         let effective_bg = if is_highlighted {
@@ -213,136 +249,109 @@ impl Render for SubmoduleView {
                         let name_display: SharedString = sub.name.clone().into();
                         let path_display: SharedString =
                             sub.path.to_string_lossy().to_string().into();
-                        let status_str = Self::format_status(sub);
-                        let status_display: SharedString = status_str.clone().into();
-
-                        // Determine status color (pre-resolved Hsla values)
-                        let status_color = match status_str.as_str() {
-                            "up to date" => text_accent,
-                            _ => text_muted,
-                        };
-
                         let commit_display: SharedString = sub
                             .workdir_oid
                             .as_ref()
                             .map(|oid| format!("{:.7}", oid))
-                            .unwrap_or_else(|| "--".to_string())
+                            .unwrap_or_default()
                             .into();
+                        let branch_display: SharedString =
+                            sub.branch.clone().unwrap_or_default().into();
 
-                        let branch_display: SharedString = sub
-                            .branch
-                            .clone()
-                            .unwrap_or_else(|| "default".to_string())
-                            .into();
-
-                        let tooltip_text: SharedString = format!(
-                            "Name: {}\nPath: {}\nURL: {}\nStatus: {}",
-                            sub.name,
-                            sub.path.to_string_lossy(),
-                            sub.url,
-                            status_str
-                        )
-                        .into();
+                        let tooltip_text: SharedString = t!(
+                            "submodules.entry.tooltip",
+                            name = sub.name.clone(),
+                            path = sub.path.to_string_lossy().to_string(),
+                            url = sub.url.clone(),
+                            state = state.label()
+                        );
 
                         let view_click = view.clone();
+                        let view_action = view.clone();
+                        let action = state.action(&sub.name);
 
                         div()
                             .id(ElementId::NamedInteger("submodule-entry".into(), i as u64))
                             .h_flex()
                             .h(px(row_height))
                             .w_full()
+                            .px_3()
+                            .gap_3()
                             .bg(effective_bg)
-                            .border_b_1()
-                            .border_color(border_variant)
+                            .when(!is_highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
                             .tooltip(Tooltip::text(tooltip_text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
-                                    view_click
-                                        .update(cx, |this, cx| {
-                                            this.highlighted_row = Some(i);
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                },
+                            .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                                view_click
+                                    .update(cx, |this, cx| {
+                                        this.highlighted_row = Some(i);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })
+                            .child(
+                                div().w(px(160.)).flex_shrink_0().min_w_0().child(
+                                    Label::new(name_display).size(LabelSize::XSmall).truncate(),
+                                ),
                             )
-                            // Name
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Label::new(path_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(
+                                div().w(px(120.)).flex_shrink_0().min_w_0().child(
+                                    Label::new(branch_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
                             .child(
                                 div()
-                                    .w(px(140.))
+                                    .w(px(64.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_color)
-                                    .overflow_x_hidden()
-                                    .child(name_display),
-                            )
-                            // Path
-                            .child(
-                                div()
-                                    .w(px(120.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .px(px(6.))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .overflow_x_hidden()
-                                    .child(path_display),
-                            )
-                            // Status
-                            .child(
-                                div()
-                                    .w(px(100.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .px(px(6.))
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(status_display),
-                            )
-                            // Commit
-                            .child(
-                                div()
-                                    .w(px(70.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .px(px(6.))
-                                    .text_xs()
-                                    .text_color(text_muted)
                                     .font_family("Lilex")
-                                    .child(commit_display),
-                            )
-                            // Branch
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(6.))
                                     .text_xs()
-                                    .text_color(text_muted)
-                                    .overflow_x_hidden()
-                                    .child(branch_display),
+                                    .child(
+                                        Label::new(commit_display)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
                             )
+                            .child(
+                                div().w(px(112.)).flex_shrink_0().min_w_0().child(
+                                    Label::new(state.label())
+                                        .size(LabelSize::XSmall)
+                                        .color(state.color())
+                                        .truncate(),
+                                ),
+                            )
+                            .child(div().w(px(88.)).flex_shrink_0().flex().justify_end().when_some(
+                                action,
+                                |el, (label, event)| {
+                                    el.child(
+                                        Button::new(
+                                            ElementId::NamedInteger(
+                                                "submodule-action".into(),
+                                                i as u64,
+                                            ),
+                                            label,
+                                        )
+                                        .size(ButtonSize::Compact)
+                                        .style(ButtonStyle::Subtle)
+                                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            cx.stop_propagation();
+                                            let event = event.clone();
+                                            view_action
+                                                .update(cx, |_, cx| cx.emit(event))
+                                                .ok();
+                                        }),
+                                    )
+                                },
+                            ))
                             .into_any_element()
                     })
                     .collect()
@@ -367,35 +376,7 @@ impl Render for SubmoduleView {
             .v_flex()
             .size_full()
             .bg(editor_bg)
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(SUBMODULE_ICON)
-                            .size(IconSize::XSmall)
-                            .color(Color::Accent),
-                    )
-                    .child(
-                        Label::new(t!("submodules.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Default),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(SharedString::from(format!("{} submodules", count)))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
+            .child(self.render_header(Some(count), cx))
             .child(list)
             .into_any_element()
     }
@@ -404,6 +385,54 @@ impl Render for SubmoduleView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn submodule(initialized: bool, head: Option<&str>, workdir: Option<&str>) -> SubmoduleInfo {
+        SubmoduleInfo {
+            name: "lib".into(),
+            path: "vendor/lib".into(),
+            url: String::new(),
+            branch: None,
+            head_oid: head.map(str::to_string),
+            index_oid: None,
+            workdir_oid: workdir.map(str::to_string),
+            is_initialized: initialized,
+        }
+    }
+
+    #[test]
+    fn each_submodule_state_offers_the_action_that_fixes_it() {
+        let cases = [
+            (
+                submodule(false, Some("a"), None),
+                SubmoduleState::NotInitialized,
+                true,
+            ),
+            (
+                submodule(true, Some("a"), Some("a")),
+                SubmoduleState::UpToDate,
+                false,
+            ),
+            (
+                submodule(true, Some("a"), Some("b")),
+                SubmoduleState::Modified,
+                true,
+            ),
+            (
+                submodule(true, Some("a"), None),
+                SubmoduleState::NotCheckedOut,
+                true,
+            ),
+            (
+                submodule(true, None, Some("b")),
+                SubmoduleState::NoCommit,
+                false,
+            ),
+        ];
+        for (sub, state, has_action) in cases {
+            assert_eq!(SubmoduleState::of(&sub), state);
+            assert_eq!(state.action(&sub.name).is_some(), has_action, "{state:?}");
+        }
+    }
 
     #[test]
     fn test_submodule_view_event_debug() {

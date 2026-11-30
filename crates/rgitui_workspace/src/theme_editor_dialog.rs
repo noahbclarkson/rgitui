@@ -444,15 +444,10 @@ impl Render for ThemeEditorDialog {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.6,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss(cx);
-            }))
+            .bg(crate::dialog_frame::backdrop(colors.background))
+            // No click-outside dismiss here, unlike the small dialogs: a stray
+            // click would throw away every colour edited so far. Cancel and
+            // Esc are deliberate.
             .child(
                 div()
                     .id("theme-editor-modal")
@@ -465,9 +460,6 @@ impl Render for ThemeEditorDialog {
                             cx,
                             Self::dispatch_command,
                         )
-                    })
-                    .on_click(|_: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
                     })
                     .v_flex()
                     .w(px(860.))
@@ -687,6 +679,7 @@ impl Render for ThemeEditorDialog {
                                         })),
                                     Button::new("btn-save", t!("theme_editor.save"))
                                         .style(ButtonStyle::Filled)
+                                        .color(Color::Accent)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.save(cx);
                                         })),

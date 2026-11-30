@@ -132,6 +132,18 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Select the whole text, with the cursor at the end, so typing replaces
+    /// it. For fields that open pre-filled with a value the user usually
+    /// changes, such as a rename.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.text.is_empty() {
+            return;
+        }
+        self.selection = Some(0);
+        self.cursor = self.text.len();
+        cx.notify();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -544,11 +556,14 @@ impl Render for TextInput {
         } else {
             colors.border
         };
-        let hover_border = colors.border_focused;
+        // Hover only firms up the resting border. Using the focus colour here
+        // made a hovered field look focused, so two fields could appear to own
+        // the caret at once.
+        let hover_border = colors.border_focused.opacity(0.5);
+        // The field keeps its background when focused: the focus border is the
+        // signal, and a background swap made the text appear to jump.
         let bg = if inactive {
             colors.element_disabled
-        } else if is_focused {
-            colors.ghost_element_selected
         } else {
             colors.editor_background
         };
@@ -677,6 +692,11 @@ impl Render for TextInput {
             .text_size(font_size_px)
             .line_height(target_line_height)
             .when(self.multiline, |el| el.flex().flex_col())
+            // A placeholder longer than a single-line field ends in an
+            // ellipsis rather than wrapping and doubling the field's height.
+            .when(is_empty && !self.multiline, |el| {
+                el.whitespace_nowrap().text_ellipsis()
+            })
             .overflow_hidden();
 
         if self.multiline {

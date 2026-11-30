@@ -1,15 +1,11 @@
 use gpui::prelude::*;
-use gpui::{
-    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, SharedString, Window,
-};
+use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::{key, t};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput,
-    TextInputEvent,
-};
+use rgitui_theme::Color;
+use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
-use crate::keymap;
+use crate::dialog_frame::{context_line, field, field_note, Dialog};
+use crate::ref_name::{self, NameProblem, RefKind};
 use crate::CommandId;
 
 /// Events emitted by the branch creation dialog.
@@ -23,7 +19,11 @@ pub enum BranchDialogEvent {
 pub struct BranchDialog {
     editor: Entity<TextInput>,
     base_ref: String,
-    error_message: Option<String>,
+    error: Option<NameProblem>,
+    /// Names already used by refs of this kind in the repository, so a
+    /// clash is caught in the dialog rather than reported by git after it
+    /// closes.
+    taken: Vec<String>,
     visible: bool,
     /// Set when the dialog is shown so the next render focuses the branch-name
     /// field. Lets us focus from call sites that have no `Window` (command
@@ -49,11 +49,7 @@ impl BranchDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error_message = if text.is_empty() {
-                        None
-                    } else {
-                        Self::validate_branch_name(text)
-                    };
+                    this.error = ref_name::live_problem(text, RefKind::Branch, &this.taken);
                     cx.notify();
                 }
             },
@@ -63,30 +59,28 @@ impl BranchDialog {
         Self {
             editor,
             base_ref: "HEAD".to_string(),
-            error_message: None,
+            error: None,
+            taken: Vec::new(),
             visible: false,
             pending_focus: false,
             focus_handle: cx.focus_handle(),
         }
     }
 
-    /// Show the dialog, optionally setting the base ref (e.g. current branch name).
-    pub fn show(&mut self, base_ref: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.visible = true;
-        self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
-        self.base_ref = base_ref.unwrap_or_else(|| "HEAD".to_string());
-        self.editor.update(cx, |e, cx| e.focus(window, cx));
-        cx.notify();
-    }
-
-    /// Show the dialog and focus the branch-name field on the next render
-    /// (for use from contexts where `Window` is unavailable).
-    pub fn show_visible(&mut self, base_ref: Option<String>, cx: &mut Context<Self>) {
+    /// Show the dialog, based on `base_ref` (the current branch when `None`
+    /// is given, shown as `HEAD`), and focus the branch-name field on the next
+    /// render.
+    pub fn show_visible(
+        &mut self,
+        base_ref: Option<String>,
+        taken: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.taken = taken;
         self.visible = true;
         self.pending_focus = true;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.error = None;
         self.base_ref = base_ref.unwrap_or_else(|| "HEAD".to_string());
         cx.notify();
     }
@@ -94,7 +88,7 @@ impl BranchDialog {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.error = None;
         cx.emit(BranchDialogEvent::Dismissed);
         cx.notify();
     }
@@ -103,50 +97,10 @@ impl BranchDialog {
         self.visible
     }
 
-    fn validate_branch_name(name: &str) -> Option<String> {
-        if name.is_empty() {
-            return Some("Branch name cannot be empty".to_string());
-        }
-        if name.contains(' ') {
-            return Some("Branch name cannot contain spaces".to_string());
-        }
-        if name.starts_with('.') || name.starts_with('-') {
-            return Some("Branch name cannot start with '.' or '-'".to_string());
-        }
-        if name.ends_with('.') || name.ends_with('/') {
-            return Some("Branch name cannot end with '.' or '/'".to_string());
-        }
-        if name.contains("..") {
-            return Some("Branch name cannot contain '..'".to_string());
-        }
-        if name.contains('~') || name.contains('^') || name.contains(':') || name.contains('\\') {
-            return Some("Branch name cannot contain '~', '^', ':', or '\\'".to_string());
-        }
-        if name.contains('?') || name.contains('*') || name.contains('[') {
-            return Some("Branch name cannot contain glob characters".to_string());
-        }
-        if name.contains('\x7f') || name.chars().any(|c| c.is_control()) {
-            return Some("Branch name cannot contain control characters".to_string());
-        }
-        if name.contains("@{") {
-            return Some("Branch name cannot contain '@{'".to_string());
-        }
-        if name == "@" {
-            return Some("Branch name cannot be '@'".to_string());
-        }
-        if name.contains("//") {
-            return Some("Branch name cannot contain consecutive slashes".to_string());
-        }
-        if name.ends_with(".lock") {
-            return Some("Branch name cannot end with '.lock'".to_string());
-        }
-        None
-    }
-
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let branch_name = self.editor.read(cx).text().to_string();
-        if let Some(err) = Self::validate_branch_name(&branch_name) {
-            self.error_message = Some(err);
+        if let Err(error) = ref_name::check_name(&branch_name, RefKind::Branch, &self.taken) {
+            self.error = Some(error);
             cx.notify();
             return;
         }
@@ -154,7 +108,7 @@ impl BranchDialog {
         let base_ref = self.base_ref.clone();
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.error = None;
         cx.emit(BranchDialogEvent::CreateBranch {
             name: branch_name,
             base_ref,
@@ -185,429 +139,48 @@ impl Render for BranchDialog {
             self.editor.update(cx, |e, cx| e.focus(window, cx));
         }
 
-        let colors = cx.colors().clone();
+        let can_create = !self.editor.read(cx).is_empty() && self.error.is_none();
 
-        let branch_name = self.editor.read(cx).text().to_string();
-        let has_error = self.error_message.is_some();
-        let can_create = !branch_name.is_empty() && !has_error;
-
-        let accent_color = Color::Accent.color(cx);
-        let icon_bg = gpui::Hsla {
-            a: 0.12,
-            ..accent_color
-        };
-
-        let base_ref_str: SharedString = self.base_ref.clone().into();
-
-        let mut modal = div()
-            .id("branch-dialog-modal")
-            .track_focus(&self.focus_handle)
-            .map(|el| {
-                keymap::bind_actions(el, "BranchDialog", &["Menu"], cx, Self::dispatch_command)
-            })
-            .v_flex()
-            .w(px(440.))
-            .elevation_3(cx)
-            .p(px(20.))
-            .gap(px(16.))
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            });
-
-        modal = modal.child(
-            div()
-                .h_flex()
-                .gap_3()
-                .items_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .rounded(px(10.))
-                        .bg(icon_bg)
-                        .child(
-                            Icon::new(IconName::GitBranch)
-                                .size(IconSize::Medium)
-                                .color(Color::Accent),
-                        ),
-                )
-                .child(
-                    Label::new(t!("branch_dialog.title"))
-                        .size(LabelSize::Large)
-                        .weight(gpui::FontWeight::BOLD),
-                ),
-        );
-
-        modal = modal.child(
-            div()
-                .v_flex()
-                .gap(px(6.))
-                .child(
-                    Label::new(t!("branch_dialog.name"))
-                        .size(LabelSize::Small)
-                        .weight(gpui::FontWeight::MEDIUM)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::GitBranch)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(div().flex_1().child(self.editor.clone())),
-                ),
-        );
-
-        modal = modal.child(
-            div()
-                .h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    Label::new(t!("branch_dialog.based_on"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .h(px(22.))
-                        .px(px(8.))
-                        .gap(px(4.))
-                        .rounded(px(6.))
-                        .bg(colors.ghost_element_selected)
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::GitCommit)
-                                .size(IconSize::XSmall)
-                                .color(Color::Accent),
-                        )
-                        .child(
-                            Label::new(base_ref_str)
-                                .size(LabelSize::XSmall)
-                                .weight(gpui::FontWeight::MEDIUM)
-                                .color(Color::Accent),
-                        ),
-                ),
-        );
-
-        if let Some(ref err) = self.error_message {
-            modal = modal.child(
-                div()
-                    .h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::XSmall)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        Label::new(SharedString::from(err.clone()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Error),
-                    ),
-            );
-        }
-
-        modal = modal.child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(colors.border_variant)
-                .v_flex()
-                .w_full()
-                .gap_2()
-                // TODO(audit): UX-44 footer hint copy should move to a shared
-                // dialog-footer component (parameterised by verb/modifier) so all
-                // dialogs share one style; cross-file refactor, deferred.
-                .child(
-                    Label::new(t!("common.create_hint"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .flex_nowrap()
-                        .justify_end()
-                        .w_full()
-                        .child(
-                            Button::new("cancel-branch", t!("common.cancel"))
-                                .size(ButtonSize::Default)
-                                .style(ButtonStyle::Subtle)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.dismiss(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("create-branch", t!("branch_dialog.title"))
-                                .icon(IconName::GitBranch)
-                                .size(ButtonSize::Default)
-                                .style(ButtonStyle::Filled)
-                                .color(Color::Accent)
-                                .disabled(!can_create)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.try_create(cx);
-                                })),
-                        ),
-                ),
-        );
-
-        div()
-            .id("branch-dialog-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.5,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss(cx);
-            }))
-            .child(modal)
-            .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── valid names ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_accepts_simple_name() {
-        assert!(BranchDialog::validate_branch_name("main").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_feature_slash() {
-        assert!(BranchDialog::validate_branch_name("feature/test").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_version_tag() {
-        assert!(BranchDialog::validate_branch_name("v1.0.0").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_underscore() {
-        assert!(BranchDialog::validate_branch_name("branch_name").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_single_char() {
-        assert!(BranchDialog::validate_branch_name("a").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_hyphen() {
-        assert!(BranchDialog::validate_branch_name("foo-bar").is_none());
-    }
-
-    #[test]
-    fn validate_branch_name_accepts_dot() {
-        assert!(BranchDialog::validate_branch_name("foo.bar").is_none());
-    }
-
-    // ── empty ────────────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_empty() {
-        assert_eq!(
-            BranchDialog::validate_branch_name(""),
-            Some("Branch name cannot be empty".to_string())
-        );
-    }
-
-    // ── spaces ───────────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_spaces() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("branch name"),
-            Some("Branch name cannot contain spaces".to_string())
-        );
-    }
-
-    // ── leading dot / dash ───────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_leading_dot() {
-        assert_eq!(
-            BranchDialog::validate_branch_name(".name"),
-            Some("Branch name cannot start with '.' or '-'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_leading_dash() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("-name"),
-            Some("Branch name cannot start with '.' or '-'".to_string())
-        );
-    }
-
-    // ── trailing dot / slash ─────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_trailing_dot() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("name."),
-            Some("Branch name cannot end with '.' or '/'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_trailing_slash() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("name/"),
-            Some("Branch name cannot end with '.' or '/'".to_string())
-        );
-    }
-
-    // ── double dots ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_double_dots() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na..me"),
-            Some("Branch name cannot contain '..'".to_string())
-        );
-    }
-
-    // ── double slashes ──────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_double_slashes() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na//me"),
-            Some("Branch name cannot contain consecutive slashes".to_string())
-        );
-    }
-
-    // ── git ref characters ──────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_tilde() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na~me"),
-            Some("Branch name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_caret() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na^me"),
-            Some("Branch name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_colon() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na:me"),
-            Some("Branch name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_backslash() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na\\me"),
-            Some("Branch name cannot contain '~', '^', ':', or '\\'".to_string())
-        );
-    }
-
-    // ── glob characters ─────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_question_mark() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na?me"),
-            Some("Branch name cannot contain glob characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_asterisk() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na*me"),
-            Some("Branch name cannot contain glob characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_bracket() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na[me"),
-            Some("Branch name cannot contain glob characters".to_string())
-        );
-    }
-
-    // ── control characters ──────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_del_char() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na\x7fme"),
-            Some("Branch name cannot contain control characters".to_string())
-        );
-    }
-
-    #[test]
-    fn validate_branch_name_rejects_embedded_null() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na\0me"),
-            Some("Branch name cannot contain control characters".to_string())
-        );
-    }
-
-    // ── @{-syntax ───────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_at_curly() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("na@{me"),
-            Some("Branch name cannot contain '@{'".to_string())
-        );
-    }
-
-    // ── @ alone ──────────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_at_alone() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("@"),
-            Some("Branch name cannot be '@'".to_string())
-        );
-    }
-
-    // ── .lock suffix ─────────────────────────────────────────────
-
-    #[test]
-    fn validate_branch_name_rejects_lock_suffix() {
-        assert_eq!(
-            BranchDialog::validate_branch_name("name.lock"),
-            Some("Branch name cannot end with '.lock'".to_string())
-        );
+        Dialog::new("branch-dialog", t!("branch_dialog.title"))
+            .icon(IconName::GitBranch)
+            .child(
+                field(t!("branch_dialog.name"), self.editor.clone()).child(field_note(
+                    None,
+                    self.error.as_ref().map(NameProblem::message),
+                )),
+            )
+            .child(context_line(
+                t!("branch_dialog.based_on"),
+                IconName::GitCommit,
+                self.base_ref.clone(),
+            ))
+            .button(
+                Button::new("cancel-branch", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dismiss(cx);
+                    })),
+            )
+            .button(
+                Button::new("create-branch", t!("branch_dialog.title"))
+                    .icon(IconName::GitBranch)
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Filled)
+                    .color(Color::Accent)
+                    .disabled(!can_create)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.try_create(cx);
+                    })),
+            )
+            .render(
+                &self.focus_handle,
+                "BranchDialog",
+                &["Menu"],
+                Self::dispatch_command,
+                Self::dismiss,
+                cx,
+            )
     }
 }
 

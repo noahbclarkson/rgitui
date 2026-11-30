@@ -1,25 +1,68 @@
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{div, px, Context, ElementId, Render, WeakEntity, Window};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Toast};
+use gpui::{div, px, ClipboardItem, Context, ElementId, Render, WeakEntity, Window};
+use rgitui_i18n::t;
+use rgitui_ui::Toast;
 
 pub use rgitui_ui::ToastLevel as ToastKind;
+
+/// The most toasts on screen at once; a new one pushes out the oldest.
+const MAX_TOASTS: usize = 3;
+
+/// How often an expired toast under the pointer checks whether it may go.
+const HOVER_RECHECK: Duration = Duration::from_millis(500);
+
+/// What a toast's button does.
+#[derive(Clone)]
+enum ToastAction {
+    /// Supplied by the caller, e.g. `[Open Settings]` or `[Retry]`.
+    Custom(String, Rc<rgitui_ui::ClickHandler>),
+    /// Copies the message. Offered on errors that carry no other action, so a
+    /// long git error can be pasted into a search or an issue instead of
+    /// retyped from a toast.
+    CopyMessage,
+}
 
 /// Internal state for a single active toast.
 struct ToastEntry {
     id: usize,
     message: String,
     kind: ToastKind,
-    /// An optional single action, e.g. `[Open Settings]` or `[Retry]`.
-    action: Option<(String, Rc<rgitui_ui::ClickHandler>)>,
+    action: Option<ToastAction>,
+}
+
+/// The button an entry gets, given the action the caller supplied.
+fn action_for(kind: ToastKind, custom: Option<ToastAction>) -> Option<ToastAction> {
+    match (custom, kind) {
+        (Some(action), _) => Some(action),
+        (None, ToastKind::Error) => Some(ToastAction::CopyMessage),
+        (None, _) => None,
+    }
+}
+
+/// Adds `entry` to the stack, newest last.
+///
+/// The same message again — a retried fetch failing the same way — replaces
+/// the one on screen instead of stacking a copy above it, and past
+/// [`MAX_TOASTS`] the oldest goes.
+fn insert_entry(toasts: &mut Vec<ToastEntry>, entry: ToastEntry) {
+    toasts.retain(|toast| !(toast.message == entry.message && toast.kind == entry.kind));
+    toasts.push(entry);
+    if toasts.len() > MAX_TOASTS {
+        toasts.drain(..toasts.len() - MAX_TOASTS);
+    }
 }
 
 /// Manages a stack of transient toast notifications.
 pub struct ToastLayer {
     toasts: Vec<ToastEntry>,
     next_id: usize,
+    /// The toast under the pointer. It does not expire while hovered, so a
+    /// message the user is reading, or a button they are reaching for, does
+    /// not vanish under them.
+    hovered: Option<usize>,
 }
 
 impl ToastLayer {
@@ -27,6 +70,7 @@ impl ToastLayer {
         Self {
             toasts: Vec::new(),
             next_id: 0,
+            hovered: None,
         }
     }
 
@@ -53,42 +97,51 @@ impl ToastLayer {
         on_action: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let action = Some((
+        let action = ToastAction::Custom(
             action_label.into(),
             Rc::new(Box::new(on_action) as rgitui_ui::ClickHandler),
-        ));
-        self.push(message.into(), kind, action, cx);
+        );
+        self.push(message.into(), kind, Some(action), cx);
     }
 
     fn push(
         &mut self,
         message: String,
         kind: ToastKind,
-        action: Option<(String, Rc<rgitui_ui::ClickHandler>)>,
+        action: Option<ToastAction>,
         cx: &mut Context<Self>,
     ) {
         let id = self.next_id;
         self.next_id += 1;
-
-        self.toasts.push(ToastEntry {
-            id,
-            message,
-            kind,
-            action,
-        });
-
-        while self.toasts.len() > 3 {
-            self.toasts.remove(0);
-        }
+        insert_entry(
+            &mut self.toasts,
+            ToastEntry {
+                id,
+                message,
+                kind,
+                action: action_for(kind, action),
+            },
+        );
 
         if let Some(after) = kind.auto_dismiss_after() {
             cx.spawn(
                 async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     cx.background_executor().timer(after).await;
-                    this.update(cx, |this, cx| {
-                        this.dismiss_toast(id, cx);
-                    })
-                    .ok();
+                    loop {
+                        let hovered = this
+                            .update(cx, |this, cx| {
+                                if this.hovered == Some(id) {
+                                    return true;
+                                }
+                                this.dismiss_toast(id, cx);
+                                false
+                            })
+                            .unwrap_or(false);
+                        if !hovered {
+                            break;
+                        }
+                        cx.background_executor().timer(HOVER_RECHECK).await;
+                    }
                 },
             )
             .detach();
@@ -99,6 +152,9 @@ impl ToastLayer {
 
     fn dismiss_toast(&mut self, id: usize, cx: &mut Context<Self>) {
         self.toasts.retain(|t| t.id != id);
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
         cx.notify();
     }
 }
@@ -109,15 +165,18 @@ impl Render for ToastLayer {
             return div().into_any_element();
         }
 
-        let colors = cx.colors();
-
+        // Bottom centre, above the status bar: clear of the commit button and
+        // the panel controls in the corners, where a toast used to sit on top
+        // of the button the user was about to press.
         let mut stack = div()
             .absolute()
-            .bottom(px(36.))
-            .right(px(12.))
-            .v_flex()
-            .gap(px(6.))
-            .w(px(320.));
+            .left_0()
+            .right_0()
+            .bottom(px(40.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1p5();
 
         for entry in &self.toasts {
             let toast_id = entry.id;
@@ -127,11 +186,30 @@ impl Render for ToastLayer {
                 ElementId::NamedInteger("toast".into(), toast_id as u64),
                 entry.message.clone(),
                 entry.kind,
-            );
-            if let Some((label, handler)) = &entry.action {
-                let handler = handler.clone();
-                let dismiss_entity = cx.entity().downgrade();
-                toast = toast.action(label.clone(), move |event, window, cx| {
+            )
+            .on_dismiss({
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity
+                        .update(cx, |this, cx| this.dismiss_toast(toast_id, cx))
+                        .ok();
+                }
+            });
+
+            let action: Option<(String, Rc<rgitui_ui::ClickHandler>)> =
+                entry.action.as_ref().map(|action| match action {
+                    ToastAction::Custom(label, handler) => (label.clone(), handler.clone()),
+                    ToastAction::CopyMessage => {
+                        let message = entry.message.clone();
+                        let copy: rgitui_ui::ClickHandler = Box::new(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(message.clone()));
+                        });
+                        (t!("toast.copy").to_string(), Rc::new(copy))
+                    }
+                });
+            if let Some((label, handler)) = action {
+                let dismiss_entity = entity.clone();
+                toast = toast.action(label, move |event, window, cx| {
                     handler(event, window, cx);
                     // Acting on a toast is also dismissing it; leaving it on
                     // screen would invite a second, now-pointless click.
@@ -144,37 +222,20 @@ impl Render for ToastLayer {
             stack = stack.child(
                 div()
                     .id(ElementId::NamedInteger("toast-row".into(), toast_id as u64))
-                    .h_flex()
-                    .items_center()
-                    .gap(px(0.))
-                    .child(div().flex_1().min_w_0().child(toast))
-                    .child(
-                        div()
-                            .id(ElementId::NamedInteger(
-                                "toast-close".into(),
-                                toast_id as u64,
-                            ))
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .rounded_md()
-                            .p(px(2.))
-                            .hover(|s| s.bg(colors.ghost_element_hover))
-                            .on_click(move |_event, _window, cx| {
-                                entity
-                                    .update(cx, |this, cx| {
-                                        this.dismiss_toast(toast_id, cx);
-                                    })
-                                    .ok();
+                    .w(px(440.))
+                    .max_w(gpui::relative(0.9))
+                    .on_hover(move |hovered, _, cx| {
+                        entity
+                            .update(cx, |this, _| {
+                                if *hovered {
+                                    this.hovered = Some(toast_id);
+                                } else if this.hovered == Some(toast_id) {
+                                    this.hovered = None;
+                                }
                             })
-                            .child(
-                                Icon::new(IconName::X)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    ),
+                            .ok();
+                    })
+                    .child(toast),
             );
         }
 
@@ -185,13 +246,35 @@ impl Render for ToastLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgitui_theme::Color;
+    use rgitui_ui::IconName;
+
+    /// Repeating a message replaces the toast on screen rather than stacking a
+    /// second copy, and the stack never grows past its cap.
+    #[test]
+    fn a_repeated_message_replaces_its_toast() {
+        let mut toasts: Vec<ToastEntry> = Vec::new();
+        insert_entry(&mut toasts, entry(0, "same", ToastKind::Error));
+        insert_entry(&mut toasts, entry(1, "same", ToastKind::Error));
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].id, 1);
+
+        for id in 2..8 {
+            insert_entry(
+                &mut toasts,
+                entry(id, &format!("message {id}"), ToastKind::Info),
+            );
+        }
+        let ids: Vec<usize> = toasts.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids, vec![5, 6, 7]);
+    }
 
     fn entry(id: usize, message: &str, kind: ToastKind) -> ToastEntry {
         ToastEntry {
             id,
             message: message.to_string(),
             kind,
-            action: None,
+            action: action_for(kind, None),
         }
     }
 
@@ -201,6 +284,10 @@ mod tests {
         assert_eq!(success.message, "test message");
         assert_eq!(success.kind, ToastKind::Success);
         assert!(success.action.is_none());
+        assert!(matches!(
+            entry(1, "fatal: could not read from remote", ToastKind::Error).action,
+            Some(ToastAction::CopyMessage)
+        ));
 
         assert_eq!(
             entry(1, "error occurred", ToastKind::Error).kind,

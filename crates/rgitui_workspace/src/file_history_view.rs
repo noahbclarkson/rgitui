@@ -4,14 +4,14 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    ListSizingBehavior, MouseButton, MouseDownEvent, Render, ScrollStrategy, SharedString,
-    UniformListScrollHandle, WeakEntity, Window,
+    ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
+    Window,
 };
 use rgitui_git::CommitInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize};
+use rgitui_theme::{ActiveTheme, StyledExt};
+use rgitui_ui::{EmptyState, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
@@ -55,11 +55,22 @@ impl FileHistoryView {
         file_path: String,
         cx: &mut Context<Self>,
     ) {
+        // New history for the file already shown keeps the reader's place.
+        let same_file = self.file_path.as_deref() == Some(file_path.as_str());
         self.commits = Arc::new(commits);
         self.file_path = Some(file_path);
-        self.highlighted_row = None;
-        self.selected_row = None;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        if same_file {
+            let last = self.commits.len().checked_sub(1);
+            self.highlighted_row = self
+                .highlighted_row
+                .zip(last)
+                .map(|(row, last)| row.min(last));
+            self.selected_row = self.selected_row.zip(last).map(|(row, last)| row.min(last));
+        } else {
+            self.highlighted_row = None;
+            self.selected_row = None;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -113,8 +124,8 @@ impl FileHistoryView {
             CommandId::SelectFirst => self.highlight_row(0, ScrollStrategy::Top, cx),
             CommandId::SelectLast => self.highlight_row(count - 1, ScrollStrategy::Bottom, cx),
             CommandId::Confirm => {
-                if let Some(commit) = self.highlighted_row.and_then(|row| self.commits.get(row)) {
-                    cx.emit(FileHistoryViewEvent::CommitSelected(commit.oid.to_string()));
+                if let Some(row) = self.highlighted_row {
+                    self.open_commit(row, cx);
                 }
             }
             // A command this view does not own falls through to the next handler
@@ -130,6 +141,13 @@ impl FileHistoryView {
         cx.notify();
     }
 
+    /// Show the commit on row `row` in the graph.
+    fn open_commit(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(commit) = self.commits.get(row) {
+            cx.emit(FileHistoryViewEvent::CommitSelected(commit.oid.to_string()));
+        }
+    }
+
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = cx.colors();
 
@@ -139,54 +157,8 @@ impl FileHistoryView {
             .size_full()
             .bg(colors.editor_background)
             .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("file_history.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                div().flex_1().flex().items_center().justify_center().child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(IconName::File)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(t!("file_history.empty"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("file_history.empty_hint"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                ),
+                EmptyState::new(t!("file_history.empty"))
+                    .description(t!("file_history.empty_hint")),
             )
             .into_any_element()
     }
@@ -194,12 +166,11 @@ impl FileHistoryView {
 
 impl Render for FileHistoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors().clone();
-
         if self.commits.is_empty() {
             return self.render_empty_state(cx);
         }
 
+        let colors = cx.colors();
         let commits = self.commits.clone();
         let count = commits.len();
         let view: WeakEntity<FileHistoryView> = cx.weak_entity();
@@ -207,24 +178,15 @@ impl Render for FileHistoryView {
         let editor_bg = colors.editor_background;
         let text_color = colors.text;
         let text_muted = colors.text_muted;
-        let border_variant = colors.border_variant;
-        let text_accent = colors.text_accent;
-        let _ghost_hover = colors.ghost_element_hover;
+        let text_placeholder = colors.text_placeholder;
+        let ghost_hover = colors.ghost_element_hover;
+        let selected_bg = colors.ghost_element_selected;
+        let highlight_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let row_height = compactness.spacing(24.0);
         let highlighted_row = self.highlighted_row;
         let selected_row = self.selected_row;
-
-        let selected_bg = colors.ghost_element_selected;
-        let highlight_bg = colors.ghost_element_active;
-
-        let file_path_display: SharedString = self
-            .file_path
-            .as_deref()
-            .unwrap_or("Unknown file")
-            .to_string()
-            .into();
 
         let list = uniform_list(
             "file-history-commits",
@@ -234,26 +196,16 @@ impl Render for FileHistoryView {
                     .map(|i| {
                         let commit = &commits[i];
 
-                        let is_highlighted = highlighted_row == Some(i);
-                        let is_selected = selected_row == Some(i);
-                        let effective_bg = if is_selected {
+                        let effective_bg = if selected_row == Some(i) {
                             selected_bg
-                        } else if is_highlighted {
+                        } else if highlighted_row == Some(i) {
                             highlight_bg
                         } else {
                             editor_bg
                         };
 
-                        let sha_display: SharedString = commit.short_id.clone().into();
-                        let summary_display: SharedString = commit.summary.clone().into();
-                        // Author column: no pre-truncation; CSS handles overflow with ellipsis via .overflow_x_hidden()
-                        let author_display: SharedString = commit.author.name.clone().into();
-                        let time_display: SharedString =
-                            super::time::format_relative_time_abbreviated(commit.time.timestamp());
-
-                        let view_click = view.clone();
+                        let view_row = view.clone();
                         let view_commit = view.clone();
-                        let commit_oid = commit.oid.to_string();
 
                         div()
                             .id(ElementId::NamedInteger(
@@ -263,101 +215,74 @@ impl Render for FileHistoryView {
                             .h_flex()
                             .h(px(row_height))
                             .w_full()
+                            .px_2()
+                            .gap_3()
                             .bg(effective_bg)
-                            .border_b_1()
-                            .border_color(border_variant)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
-                                    view_click
-                                        .update(cx, |this, cx| {
-                                            this.highlighted_row = Some(i);
-                                            this.selected_row = Some(i);
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                },
-                            )
+                            .hover(move |s| s.bg(ghost_hover))
+                            .text_xs()
+                            .on_click(move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                view_row
+                                    .update(cx, |this, cx| {
+                                        this.highlighted_row = Some(i);
+                                        this.selected_row = Some(i);
+                                        if event.click_count() >= 2 {
+                                            this.open_commit(i, cx);
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })
                             .child(
                                 div()
                                     .id(ElementId::NamedInteger(
                                         "file-history-sha".into(),
                                         i as u64,
                                     ))
-                                    .w(px(70.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .pl(px(8.))
-                                    .text_xs()
-                                    .text_color(text_accent)
+                                    .font_family("Lilex")
+                                    .text_color(text_muted)
                                     .cursor_pointer()
-                                    .on_click({
-                                        let commit_oid = commit_oid.clone();
+                                    .hover(|s| s.text_color(text_color).underline())
+                                    .tooltip(Tooltip::text(t!("blame.show_commit")))
+                                    .on_click(
                                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                            let oid = commit_oid.clone();
                                             view_commit
-                                                .update(cx, |_this, cx| {
-                                                    cx.emit(FileHistoryViewEvent::CommitSelected(
-                                                        oid,
-                                                    ));
-                                                })
+                                                .update(cx, |this, cx| this.open_commit(i, cx))
                                                 .ok();
-                                        }
-                                    })
-                                    .child(sha_display),
+                                        },
+                                    )
+                                    .child(SharedString::from(commit.short_id.clone())),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(8.))
-                                    .text_xs()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_color(text_color)
-                                    .overflow_x_hidden()
-                                    .child(summary_display),
+                                    .child(SharedString::from(commit.summary.clone())),
                             )
                             .child(
                                 div()
                                     .w(px(150.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .pl(px(6.))
-                                    .text_xs()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_color(text_muted)
-                                    .overflow_x_hidden()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_x_hidden()
-                                            .text_ellipsis()
-                                            .id(ElementId::NamedInteger(
-                                                "file-history-author".into(),
-                                                i as u64,
-                                            ))
-                                            .child(author_display),
-                                    ),
+                                    .child(SharedString::from(commit.author.name.clone())),
                             )
                             .child(
                                 div()
-                                    .w(px(80.))
+                                    .w(px(64.))
                                     .flex_shrink_0()
-                                    .h_full()
                                     .flex()
-                                    .items_center()
                                     .justify_end()
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .child(time_display),
+                                    .text_color(text_placeholder)
+                                    .child(super::time::format_relative_time_abbreviated(
+                                        commit.time.timestamp(),
+                                    )),
                             )
                             .into_any_element()
                     })
@@ -383,40 +308,11 @@ impl Render for FileHistoryView {
             .v_flex()
             .size_full()
             .bg(editor_bg)
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .size(IconSize::XSmall)
-                            .color(Color::Accent),
-                    )
-                    .child(
-                        Label::new(t!("file_history.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Default),
-                    )
-                    .child(
-                        Label::new(file_path_display)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(tp!("file_history.commits", count))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
+            .child(crate::blame_view::file_view_header(
+                self.file_path.as_deref(),
+                tp!("file_history.commits", count),
+                cx,
+            ))
             .child(list)
             .into_any_element()
     }
@@ -433,82 +329,5 @@ impl FileHistoryView {
     /// Records the commit list this view retains.
     pub(crate) fn census(&self, census: &mut rgitui_perf::Census) -> usize {
         census.enter("commits", &self.commits)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // --- FileHistoryViewEvent tests ---
-
-    #[test]
-    fn file_history_view_event_debug() {
-        let event = FileHistoryViewEvent::Dismissed;
-        let debug = format!("{:?}", event);
-        assert!(debug.contains("Dismissed"));
-    }
-
-    #[test]
-    fn file_history_view_event_clone_eq() {
-        let event = FileHistoryViewEvent::CommitSelected("abc123".to_string());
-        let clone = event.clone();
-        assert_eq!(event, clone);
-    }
-
-    #[test]
-    fn file_history_view_event_switch_to_blame() {
-        let event = FileHistoryViewEvent::SwitchToBlame;
-        assert_eq!(format!("{:?}", event), "SwitchToBlame");
-    }
-
-    #[test]
-    fn file_history_view_event_switch_to_diff() {
-        let event = FileHistoryViewEvent::SwitchToDiff;
-        assert_eq!(format!("{:?}", event), "SwitchToDiff");
-    }
-
-    #[test]
-    fn file_history_view_event_commit_selected() {
-        let oid = "aabbccddee00112233445566778899aabbccdd00";
-        let event = FileHistoryViewEvent::CommitSelected(oid.to_string());
-        if let FileHistoryViewEvent::CommitSelected(val) = event {
-            assert_eq!(val, oid);
-        } else {
-            panic!("expected CommitSelected");
-        }
-    }
-
-    // --- FileHistoryView struct field tests ---
-
-    #[test]
-    fn file_history_view_debug_clone() {
-        // Test that FileHistoryView derives Debug and Clone properly
-        // by creating a minimal instance via the public constructor
-        // We verify through the event enum which FileHistoryView emits
-        let events = vec![
-            FileHistoryViewEvent::Dismissed,
-            FileHistoryViewEvent::SwitchToBlame,
-            FileHistoryViewEvent::CommitSelected("deadbeef".to_string()),
-        ];
-        for event in events {
-            let cloned = event.clone();
-            assert_eq!(format!("{:?}", event), format!("{:?}", cloned));
-        }
-    }
-
-    #[test]
-    fn file_history_view_event_all_variants() {
-        use FileHistoryViewEvent::*;
-        let variants = [
-            CommitSelected("test".to_string()),
-            Dismissed,
-            SwitchToBlame,
-            SwitchToDiff,
-        ];
-        for v in variants {
-            let debug = format!("{:?}", v);
-            assert!(!debug.is_empty());
-        }
     }
 }

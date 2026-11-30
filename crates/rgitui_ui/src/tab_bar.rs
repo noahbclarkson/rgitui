@@ -13,6 +13,7 @@ pub struct Tab {
     active: bool,
     dirty: bool,
     closeable: bool,
+    tooltip: Option<SharedString>,
     on_click: Option<crate::ClickHandler>,
     on_close: Option<crate::ClickHandler>,
 }
@@ -25,6 +26,7 @@ impl Tab {
             active: false,
             dirty: false,
             closeable: true,
+            tooltip: None,
             on_click: None,
             on_close: None,
         }
@@ -42,6 +44,13 @@ impl Tab {
 
     pub fn closeable(mut self, closeable: bool) -> Self {
         self.closeable = closeable;
+        self
+    }
+
+    /// Text shown when the pointer rests on the tab, e.g. the full path behind
+    /// a tab labelled with only a folder name.
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -83,13 +92,20 @@ impl RenderOnce for Tab {
             .id(self.id.clone())
             .group("tab")
             .h_flex()
-            .h(px(28.))
+            // Fill the bar so the active underline sits on the bar's bottom
+            // edge instead of floating a pixel above it.
+            .h_full()
             .px_2()
             .gap_1()
             .bg(bg)
             .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.bg(colors.ghost_element_hover))
             .active(move |s| s.bg(active_bg));
+
+        // Only inactive tabs take the hover background: on the active tab it
+        // would replace the background that marks it as active.
+        if !self.active {
+            tab = tab.hover(|s| s.bg(colors.ghost_element_hover));
+        }
 
         if self.active {
             tab = tab.border_b_2().border_color(colors.text_accent);
@@ -97,6 +113,10 @@ impl RenderOnce for Tab {
 
         if let Some(on_click) = self.on_click {
             tab = tab.on_click(on_click);
+        }
+
+        if let Some(tooltip) = self.tooltip {
+            tab = tab.tooltip(crate::Tooltip::text(tooltip));
         }
 
         // Dirty indicator
@@ -196,7 +216,7 @@ impl RenderOnce for TabBar {
             .overflow_x_hidden();
 
         // Scrollable tab area
-        let mut tab_area = div().h_flex().flex_1().min_w_0();
+        let mut tab_area = div().h_flex().h_full().flex_1().min_w_0();
         for tab in self.tabs {
             tab_area = tab_area.child(tab);
         }

@@ -1952,36 +1952,6 @@ impl SettingsView {
     }
 
     // ── Helper: section header with icon ────────────────────────────────
-    fn section_header(
-        icon: IconName,
-        title: impl Into<SharedString>,
-        subtitle: impl Into<SharedString>,
-    ) -> impl IntoElement {
-        div()
-            .v_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(4.))
-            .pb(px(12.))
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(Icon::new(icon).size(IconSize::Medium).color(Color::Accent))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Large)
-                            .weight(FontWeight::BOLD),
-                    ),
-            )
-            .child(
-                Label::new(subtitle)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-    }
-
     // ── Helper: setting group card ──────────────────────────────────────
     pub(super) fn setting_card(cx: &Context<Self>) -> gpui::Div {
         let colors = cx.colors().clone();
@@ -2329,15 +2299,9 @@ impl SettingsView {
 
     // ── Theme section ───────────────────────────────────────────────────
     fn render_theme_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors();
+        let colors = cx.colors().clone();
 
         let mut section = div().v_flex().w_full().gap(px(16.));
-
-        section = section.child(Self::section_header(
-            IconName::Eye,
-            t!("settings.appearance.title"),
-            t!("settings.appearance.subtitle"),
-        ));
 
         // Appearance Mode (Auto/Light/Dark)
         let mut app_card = Self::setting_card(cx);
@@ -2347,42 +2311,17 @@ impl SettingsView {
         ));
 
         let appearance_mode = cx.global::<SettingsState>().settings().appearance_mode;
-        let mut app_options = div().h_flex().w_full().gap(px(8.));
-
-        for (mode, label) in [
-            (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
-            (AppearanceMode::Light, t!("settings.appearance.mode.light")),
-            (AppearanceMode::Dark, t!("settings.appearance.mode.dark")),
-        ] {
-            let is_selected = mode == appearance_mode;
-            let colors_clone = colors.clone();
-
-            let mode_str = format!("appearance-mode-{}", mode);
-            app_options = app_options.child(
-                div()
-                    .id(mode_str)
-                    .h_flex()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(is_selected, |el| {
-                        el.bg(colors_clone.ghost_element_selected)
-                            .border_1()
-                            .border_color(colors_clone.border_focused)
-                    })
-                    .when(!is_selected, |el| {
-                        el.border_1()
-                            .border_color(colors_clone.border_variant)
-                            .hover(|s| s.bg(colors_clone.ghost_element_hover))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_appearance_mode(mode, cx);
-                    }))
-                    .child(Label::new(label).size(LabelSize::Small)),
-            );
-        }
+        let app_options = self.pill_group(
+            "appearance-mode",
+            &[
+                (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
+                (AppearanceMode::Light, t!("settings.appearance.mode.light")),
+                (AppearanceMode::Dark, t!("settings.appearance.mode.dark")),
+            ],
+            appearance_mode,
+            |this, mode, cx| this.set_appearance_mode(mode, cx),
+            cx,
+        );
         app_card = app_card.child(app_options);
         section = section.child(app_card);
 
@@ -2393,81 +2332,83 @@ impl SettingsView {
             t!("settings.appearance.theme.description"),
         ));
 
-        let mut theme_grid = div().v_flex().w_full().gap(px(6.));
+        let mut theme_grid = div().v_flex().w_full().gap_0p5();
 
+        let themes = cx.global::<ThemeState>().available_themes().to_vec();
         for (idx, theme_name) in self.available_themes.iter().enumerate() {
             let is_selected = *theme_name == self.selected_theme;
             let name: SharedString = theme_name.clone().into();
             let theme_name_owned = theme_name.clone();
+            // A preview of the theme itself — its background, text and
+            // accent — so the list can be compared without applying each.
+            let swatch = themes
+                .iter()
+                .find(|theme| theme.name == *theme_name)
+                .map(|theme| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .gap_0p5()
+                        .px_1()
+                        .h(px(18.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(theme.colors.background)
+                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.text))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme.colors.text_accent),
+                        )
+                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.vc_added))
+                });
 
             theme_grid = theme_grid.child(
                 div()
                     .id(ElementId::NamedInteger("theme-option".into(), idx as u64))
-                    .h_flex()
-                    .w_full()
-                    .h(px(40.))
-                    .px(px(12.))
-                    .gap(px(10.))
+                    .flex()
+                    .flex_row()
                     .items_center()
-                    .rounded(px(8.))
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_3()
+                    .rounded_sm()
                     .cursor_pointer()
-                    .when(is_selected, |el| {
-                        el.bg(colors.ghost_element_selected)
-                            .border_1()
-                            .border_color(colors.border_focused)
-                    })
+                    .when(is_selected, |el| el.bg(colors.ghost_element_selected))
                     .when(!is_selected, |el| {
-                        el.border_1()
-                            .border_color(colors.border_variant)
-                            .hover(|s| s.bg(colors.ghost_element_hover))
+                        el.hover(|s| s.bg(colors.ghost_element_hover))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.apply_theme(theme_name_owned.clone(), cx);
                     }))
-                    // Color swatch
+                    .children(swatch)
                     .child(
                         div()
-                            .w(px(20.))
-                            .h(px(20.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if is_selected {
-                                colors.border_focused
-                            } else {
-                                colors.border_variant
-                            })
-                            .bg(if is_selected {
-                                colors.text_accent
-                            } else {
-                                colors.element_background
-                            }),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(name).size(LabelSize::Small).truncate()),
                     )
-                    // Theme name
-                    .child(
-                        Label::new(name)
-                            .size(LabelSize::Small)
-                            .weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            }),
-                    )
-                    // Active badge
-                    .child(div().flex_1())
                     .when(is_selected, |el| {
                         el.child(
                             div()
-                                .h_flex()
-                                .h(px(22.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .bg(colors.hint_background)
+                                .flex()
+                                .flex_row()
                                 .items_center()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::Small)
+                                        .color(Color::Accent),
+                                )
                                 .child(
                                     Label::new(t!("settings.appearance.theme.active"))
                                         .size(LabelSize::XSmall)
-                                        .color(Color::Accent)
-                                        .weight(FontWeight::SEMIBOLD),
+                                        .color(Color::Muted),
                                 ),
                         )
                     }),
@@ -2654,11 +2595,6 @@ impl SettingsView {
     fn render_git_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let mut section = div().v_flex().w_full().min_w_0().gap(px(16.));
-        section = section.child(Self::section_header(
-            IconName::GitBranch,
-            t!("settings.accounts.header"),
-            t!("settings.accounts.header_description"),
-        ));
 
         let mut quick_setup = Self::setting_card(cx);
         quick_setup = quick_setup
@@ -3437,12 +3373,6 @@ impl SettingsView {
         let current_max = self.max_recent_repos;
 
         let mut section = div().v_flex().w_full().gap(px(16.));
-
-        section = section.child(Self::section_header(
-            IconName::Settings,
-            t!("settings.nav.general"),
-            t!("settings.general.description"),
-        ));
 
         // Recent repos card
         let mut repos_card = Self::setting_card(cx);
@@ -4501,11 +4431,13 @@ impl SettingsView {
                             .size(LabelSize::Large)
                             .weight(FontWeight::BOLD),
                     )
+                    // Wraps rather than truncates: in the monospace UI font a
+                    // one-line description no longer fits beside the save
+                    // feedback slot.
                     .child(
                         Label::new(page_subtitle)
                             .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
+                            .color(Color::Muted),
                     ),
             )
             // A fixed-height slot, so the confirmation cannot shift the page.
