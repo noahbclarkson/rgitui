@@ -1442,7 +1442,6 @@ impl GitProject {
     /// The heavy work — resolving trees, rewriting lines, merging and writing —
     /// happens on the background executor; only the refresh snapshot and the
     /// events come back to the UI thread.
-    #[allow(clippy::too_many_arguments)]
     pub fn patch_worktree_at(
         &mut self,
         file_path: &Path,
