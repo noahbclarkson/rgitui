@@ -73,6 +73,10 @@ pub struct MarkdownBlock<'a> {
 /// loaded yet.
 pub type ImageLookup = Rc<dyn Fn(&str) -> Option<ImageSource>>;
 
+/// Gives the Markdown source of everything the rendered view shows. The view
+/// draws only the blocks on screen, so this is what Select All copies.
+pub type DocumentText = Rc<dyn Fn() -> String>;
+
 /// Renders Markdown for the viewer's preview and prose diff.
 ///
 /// Implemented by the workspace over its Markdown renderer.
@@ -80,11 +84,12 @@ pub trait MarkdownRenderer {
     /// One block, rendered at reading size, with no margin of its own.
     fn render_block(&self, block: MarkdownBlock<'_>, cx: &App) -> AnyElement;
     /// The element the rendered blocks sit in, which is what lets a text
-    /// selection run from one block into the next.
-    fn container(&self, id: ElementId) -> gpui::Stateful<gpui::Div>;
+    /// selection run from one block into the next. `document_text` stands in
+    /// for the blocks that are not drawn when everything is selected.
+    fn container(&self, id: ElementId, document_text: DocumentText) -> gpui::Stateful<gpui::Div>;
     /// Copy the selected text. Returns false when nothing is selected.
     fn copy_selection(&self, cx: &mut App) -> bool;
-    /// Select all the rendered text.
+    /// Select the whole document, drawn or not.
     fn select_all(&self);
     /// Drop the selection, when the document it was made in goes away.
     fn clear_selection(&self);
@@ -307,6 +312,39 @@ pub(crate) struct ProseDocument {
     pub images: Arc<Vec<String>>,
     /// The preview reads the old side: the change deleted the document.
     pub old_side: bool,
+}
+
+impl ProseDocument {
+    /// The Markdown source of every block `layout` shows, in reading order,
+    /// a blank line between blocks.
+    fn layout_source(&self, layout: ProseLayout) -> String {
+        let mut blocks: Vec<&Block> = Vec::new();
+        match layout {
+            ProseLayout::Document => {
+                for document_row in self.document_rows.iter() {
+                    let row = &self.rows[document_row.row];
+                    let side = if self.old_side { &row.old } else { &row.new };
+                    blocks.extend(side);
+                }
+            }
+            ProseLayout::Unified | ProseLayout::Split => {
+                for row in self.rows.iter() {
+                    if row.change() != RowChange::Unchanged {
+                        blocks.extend(&row.old);
+                    }
+                    blocks.extend(&row.new);
+                }
+            }
+        }
+        let mut source = String::new();
+        for block in blocks {
+            if !source.is_empty() {
+                source.push_str("\n\n");
+            }
+            source.push_str(block.source.trim_end_matches('\n'));
+        }
+        source
+    }
 }
 
 /// Starts of runs of `changed` rows.
@@ -1039,7 +1077,13 @@ impl DiffViewer {
         .flex_grow(1.0);
 
         let scroll_area = match &renderer {
-            Some(renderer) => renderer.container(ElementId::Name("prose-text".into())),
+            Some(renderer) => {
+                let document = self.prose.clone();
+                renderer.container(
+                    ElementId::Name("prose-text".into()),
+                    Rc::new(move || document.layout_source(layout)),
+                )
+            }
             None => div().id("prose-text"),
         }
         .v_flex()
@@ -1216,6 +1260,29 @@ mod tests {
         );
         assert!(deleted.old_side);
         assert_eq!(deleted.document_rows.len(), 2);
+    }
+
+    #[test]
+    fn the_source_of_a_layout_is_every_block_it_shows() {
+        let document = build_document(
+            Some("# Title\n\nOld words.\n\nGone.\n"),
+            Some("# Title\n\nNew words.\n\nAdded.\n"),
+            false,
+        );
+        assert_eq!(
+            document.layout_source(ProseLayout::Document),
+            "# Title\n\nNew words.\n\nAdded."
+        );
+        let change = document.layout_source(ProseLayout::Unified);
+        assert_eq!(change, document.layout_source(ProseLayout::Split));
+        assert!(change.starts_with("# Title\n\n"), "{change}");
+        for block in ["Old words.", "New words.", "Gone.", "Added."] {
+            assert_eq!(change.matches(block).count(), 1, "{block} in {change}");
+        }
+        assert_eq!(change.matches("# Title").count(), 1, "{change}");
+
+        let deleted = build_document(Some("One.\n\nTwo.\n"), None, true);
+        assert_eq!(deleted.layout_source(ProseLayout::Document), "One.\n\nTwo.");
     }
 
     #[test]

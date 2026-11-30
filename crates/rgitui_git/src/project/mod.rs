@@ -968,6 +968,11 @@ impl GitProject {
         }
     }
 
+    /// Whether a page of history is being read right now.
+    pub fn is_loading_more_commits(&self) -> bool {
+        self.load_more_in_flight
+    }
+
     /// How many commits are currently loaded.
     pub fn loaded_commit_count(&self) -> usize {
         self.recent_commits.len()

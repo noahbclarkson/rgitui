@@ -15,8 +15,8 @@ pub use content::{
 pub use highlight::highlight_code_block;
 pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
 pub use prose::{
-    ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES, MAX_EMBEDDED_IMAGE_BYTES,
-    MAX_MARKDOWN_BYTES,
+    DocumentText, ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES,
+    MAX_EMBEDDED_IMAGE_BYTES, MAX_MARKDOWN_BYTES,
 };
 pub use views::ContentView;
 
@@ -1246,6 +1246,12 @@ impl DiffViewer {
         .detach();
         cx.observe_global::<rgitui_settings::SettingsState>(|this: &mut Self, cx| {
             this.apply_view_mode_setting(cx);
+        })
+        .detach();
+        // A conflict's placeholder rows (a deleted side, an unresolved result)
+        // are words built with the rows, so a new language rebuilds them.
+        cx.observe_global::<rgitui_i18n::ActiveLanguage>(|this: &mut Self, cx| {
+            this.rebuild_three_way_rows(cx);
         })
         .detach();
         // A closed tab must not leave its image's texture in the window's atlas.

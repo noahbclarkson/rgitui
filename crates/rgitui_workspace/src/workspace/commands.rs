@@ -101,17 +101,6 @@ impl Workspace {
         });
     }
 
-    /// Pre-fills the interactive rebase dialog with a plan that squashes the
-    /// commits selected in the graph into the oldest of them.
-    ///
-    /// Nothing is executed here: the plan goes into the dialog so the user can
-    /// review it, adjust the actions and confirm through the dialog's own
-    /// `Execute` path. Validation happens first — see [`crate::squash`] for why —
-    /// and a rejection becomes a toast that names the condition that failed.
-    ///
-    /// Both routes to squashing end here: the `graph::SquashSelected` keystroke
-    /// and the graph's "Squash selected commits" context-menu item, which only
-    /// checks that two rows are selected before emitting.
     /// Opens the interactive rebase dialog for the commits after `target`, or
     /// for the current branch's own commits when there is no target. The range
     /// is HEAD's first-parent line (see [`crate::squash::plan_rebase`]); a
@@ -144,7 +133,7 @@ impl Workspace {
         };
         match planned {
             Some(Ok(plan)) => {
-                let branch = Self::rebase_branch_label(&project, cx);
+                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
                     ir.show_visible(plan.entries, branch, plan.base_label, cx);
                 });
@@ -162,19 +151,17 @@ impl Workspace {
         }
     }
 
-    /// What the rebase dialog calls the line being rewritten: the checked-out
-    /// branch, or "detached HEAD".
-    fn rebase_branch_label(
-        project: &gpui::Entity<rgitui_git::GitProject>,
-        cx: &gpui::App,
-    ) -> String {
-        project
-            .read(cx)
-            .head_branch()
-            .map(str::to_string)
-            .unwrap_or_else(|| rgitui_i18n::t!("rebase.detached_head").to_string())
-    }
-
+    /// Pre-fills the interactive rebase dialog with a plan that squashes the
+    /// commits selected in the graph into the oldest of them.
+    ///
+    /// Nothing is executed here: the plan goes into the dialog so the user can
+    /// review it, adjust the actions and confirm through the dialog's own
+    /// `Execute` path. Validation happens first — see [`crate::squash`] for why —
+    /// and a rejection becomes a toast that names the condition that failed.
+    ///
+    /// Both routes to squashing end here: the `graph::SquashSelected` keystroke
+    /// and the graph's "Squash selected commits" context-menu item, which only
+    /// checks that two rows are selected before emitting.
     pub(super) fn squash_selected_commits(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -192,7 +179,7 @@ impl Workspace {
 
         match planned {
             Some(Ok(plan)) => {
-                let branch = Self::rebase_branch_label(&project, cx);
+                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
                     ir.show_visible(plan.entries, branch, plan.base_label, cx);
                 });
@@ -1297,8 +1284,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Prefetch blame and file history for a file in the background.
-    /// Called when a diff is opened so switching is near-instant.
     /// Bring an open Blame or History view up to date with the blame and
     /// history just computed for `key`.
     ///
@@ -1338,6 +1323,8 @@ impl Workspace {
         }
     }
 
+    /// Prefetch blame and file history for a file in the background.
+    /// Called when a diff is opened so switching is near-instant.
     pub(super) fn prefetch_blame_and_history(
         cache_key: ViewCacheKey,
         caches: ViewCaches,

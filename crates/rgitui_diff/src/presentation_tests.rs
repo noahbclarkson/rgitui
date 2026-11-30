@@ -261,6 +261,34 @@ fn the_layout_key_returns_from_the_whole_file_to_the_diff() {
 }
 
 #[test]
+fn the_diff_list_is_resized_when_the_whole_file_gives_way_to_another_layout() {
+    let mut probe = ViewTest::open(Probe::new);
+    show(&mut probe, small_diff(), PATH, DiffSource::Worktree);
+    viewer(&mut probe, |viewer, cx| {
+        assert_eq!(
+            viewer.wrap_list_state.item_count(),
+            viewer.display_rows.len()
+        );
+        viewer.toggle_file_view(cx);
+        viewer.show_changes(DiffDisplayMode::SideBySide, cx);
+    });
+    probe.read(|probe, cx| {
+        let viewer = probe.viewer.read(cx);
+        assert_eq!(viewer.row_set(), RowSet::Split);
+        assert_ne!(
+            viewer.sbs_rows.len(),
+            viewer.display_rows.len(),
+            "the fixture pairs a deletion with an addition"
+        );
+        assert_eq!(
+            viewer.wrap_list_state.item_count(),
+            viewer.sbs_rows.len(),
+            "a list longer than its rows indexes past their end"
+        );
+    });
+}
+
+#[test]
 fn hunk_operations_in_the_whole_file_view_explain_themselves() {
     let mut probe = ViewTest::open(Probe::new);
     show(&mut probe, small_diff(), PATH, DiffSource::Worktree);

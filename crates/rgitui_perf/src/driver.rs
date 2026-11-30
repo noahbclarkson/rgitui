@@ -289,11 +289,13 @@ impl Scenario {
             };
             anyhow::ensure!(
                 is_screenshot_name(screenshot),
-                "screenshot name {screenshot:?} must be letters, digits, '-' or '_' — it                  becomes a file name"
+                "screenshot name {screenshot:?} must be letters, digits, '-' or '_' — it \
+                 becomes a file name"
             );
             anyhow::ensure!(
                 !seen.contains(&screenshot.as_str()),
-                "screenshot name {screenshot:?} is used twice, so the second would                  overwrite the first"
+                "screenshot name {screenshot:?} is used twice, so the second would \
+                 overwrite the first"
             );
             seen.push(screenshot);
         }

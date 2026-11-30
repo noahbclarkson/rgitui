@@ -8,7 +8,7 @@
 //! block's source into an element, at reading size, with the text selectable.
 
 use gpui::{AnyElement, App, Div, ElementId, Stateful};
-use rgitui_diff::{MarkdownBlock, MarkdownRenderer};
+use rgitui_diff::{DocumentText, MarkdownBlock, MarkdownRenderer};
 
 use crate::markdown_view::{
     render_markdown_with, MarkdownOptions, MarkdownScale, MarkdownSelection,
@@ -45,8 +45,8 @@ impl MarkdownRenderer for PreviewRenderer {
         render_markdown_with(block.source, &options, cx)
     }
 
-    fn container(&self, id: ElementId) -> Stateful<Div> {
-        self.selection.container(id)
+    fn container(&self, id: ElementId, document_text: DocumentText) -> Stateful<Div> {
+        self.selection.container_for_document(id, document_text)
     }
 
     fn copy_selection(&self, cx: &mut App) -> bool {

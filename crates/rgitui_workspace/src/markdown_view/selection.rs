@@ -46,6 +46,25 @@ pub(crate) struct TextPoint {
     pub offset: usize,
 }
 
+impl TextPoint {
+    /// Before any text there could be.
+    const START: Self = Self {
+        key: TextKey { scope: 0, index: 0 },
+        offset: 0,
+    };
+    /// After any text there could be.
+    const END: Self = Self {
+        key: TextKey {
+            scope: u64::MAX,
+            index: u32::MAX,
+        },
+        offset: usize::MAX,
+    };
+}
+
+/// Gives the whole text of a document only part of which is drawn.
+pub type DocumentText = Rc<dyn Fn() -> String>;
+
 /// What separates a run from the one before it when a selection spanning both
 /// is copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +117,9 @@ struct SelectionState {
     frame: Vec<Registered>,
     /// The view to repaint when the selection changes.
     view: Option<EntityId>,
+    /// The text to copy when everything is selected, for a host that draws
+    /// only the part of its document on screen.
+    document_text: Option<DocumentText>,
 }
 
 impl SelectionState {
@@ -108,6 +130,12 @@ impl SelectionState {
         } else {
             (head, anchor)
         })
+    }
+
+    /// Whether the selection is the one Select All makes, which runs past
+    /// both ends of whatever is drawn.
+    fn covers_everything(&self) -> bool {
+        self.ordered() == Some((TextPoint::START, TextPoint::END))
     }
 
     fn range_for(&self, key: TextKey, len: usize) -> Option<Range<usize>> {
@@ -355,7 +383,23 @@ impl MarkdownSelection {
 
     /// The selected text as it reads, with paragraphs separated by a blank
     /// line, list items and table rows by a new line and cells by a tab.
+    ///
+    /// With everything selected in a document that is only partly drawn, this
+    /// is the document's own text instead: the runs that were never laid out
+    /// have no rendered text to give.
     pub fn selected_text(&self) -> Option<String> {
+        let document_text = {
+            let state = self.state.borrow();
+            state
+                .covers_everything()
+                .then(|| state.document_text.clone())
+                .flatten()
+        };
+        if let Some(text) = document_text.map(|text| text()) {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
         self.state.borrow().selected_text()
     }
 
@@ -367,27 +411,16 @@ impl MarkdownSelection {
         state.dragging = false;
     }
 
-    /// Selects everything rendered under this handle in the last frame.
+    /// Selects everything under this handle, including text a scrolling host
+    /// has not drawn yet: the selection is not tied to the runs in the last
+    /// frame, so what scrolls into view is selected too.
     pub fn select_all(&self) {
         let mut state = self.state.borrow_mut();
-        let (first, last) = {
-            let entries = state.sorted_frame();
-            let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                return;
-            };
-            (
-                TextPoint {
-                    key: first.key,
-                    offset: 0,
-                },
-                TextPoint {
-                    key: last.key,
-                    offset: last.text.len(),
-                },
-            )
-        };
-        state.anchor = Some(first);
-        state.head = Some(last);
+        if state.frame.is_empty() {
+            return;
+        }
+        state.anchor = Some(TextPoint::START);
+        state.head = Some(TextPoint::END);
         state.granularity = None;
     }
 
@@ -423,6 +456,22 @@ impl MarkdownSelection {
     /// that leaves the text it started in, and clears the selection when a
     /// press inside it lands on no text.
     pub fn container(&self, id: impl Into<ElementId>) -> Stateful<Div> {
+        self.state.borrow_mut().document_text = None;
+        self.container_element(id)
+    }
+
+    /// [`Self::container`] for a host that draws only the part of its
+    /// document on screen. `document_text` is what Select All then copies.
+    pub fn container_for_document(
+        &self,
+        id: impl Into<ElementId>,
+        document_text: DocumentText,
+    ) -> Stateful<Div> {
+        self.state.borrow_mut().document_text = Some(document_text);
+        self.container_element(id)
+    }
+
+    fn container_element(&self, id: impl Into<ElementId>) -> Stateful<Div> {
         let copy = self.clone();
         let select_all = self.clone();
         let cancel = self.clone();
@@ -843,6 +892,32 @@ mod tests {
             pick_box(&boxes, point(px(55.), px(10.))),
             Some((0, BoxSide::After))
         );
+    }
+
+    #[test]
+    fn select_all_reaches_past_the_runs_that_are_drawn() {
+        let key = |scope, index| TextKey { scope, index };
+        assert_eq!(
+            selected_range(TextPoint::START, TextPoint::END, key(0, 0), 5),
+            Some(0..5)
+        );
+        assert_eq!(
+            selected_range(TextPoint::START, TextPoint::END, key(9_000, 3), 7),
+            Some(0..7),
+            "a run that scrolls into view later is selected too"
+        );
+
+        let mut state = SelectionState {
+            anchor: Some(TextPoint::END),
+            head: Some(TextPoint::START),
+            ..SelectionState::default()
+        };
+        assert!(state.covers_everything());
+        state.head = Some(TextPoint {
+            key: key(0, 0),
+            offset: 2,
+        });
+        assert!(!state.covers_everything());
     }
 
     #[test]

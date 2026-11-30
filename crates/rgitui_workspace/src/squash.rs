@@ -132,6 +132,13 @@ pub(crate) fn plan_rebase(
                     commit.parent_oids.len() > 1 || starts_other_work(commit, head_branch)
                 })
                 .map_or(chain.len().min(DEFAULT_REBASE_LIMIT), |(index, _)| index);
+            // The repository's first commit has nothing to be replayed onto;
+            // when the range runs down to it, it is the base instead.
+            let end = if end > 1 && chain[end - 1].parent_oids.is_empty() {
+                end - 1
+            } else {
+                end
+            };
             &chain[..end]
         }
     };
@@ -634,11 +641,19 @@ mod tests {
 
     #[test]
     fn rewriting_the_root_commit_is_refused() {
-        let commits = vec![commit(2, &[1]), commit(1, &[])];
+        let commits = vec![commit(1, &[])];
         assert_eq!(
-            plan_rebase(&commits, oid(2), None, None),
+            plan_rebase(&commits, oid(1), None, None),
             Err(RebaseRejection::ReachesRootCommit)
         );
+    }
+
+    #[test]
+    fn a_branch_that_runs_down_to_the_first_commit_is_replayed_onto_it() {
+        let commits = vec![commit(3, &[2]), commit(2, &[1]), commit(1, &[])];
+        let plan = plan_rebase(&commits, oid(3), None, None).expect("a plan");
+        assert_eq!(oids(&plan), vec![oid(3).to_string(), oid(2).to_string()]);
+        assert_eq!(plan.base_label, commits[2].short_id);
     }
 
     #[test]

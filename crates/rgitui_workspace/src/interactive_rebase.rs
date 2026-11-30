@@ -78,8 +78,8 @@ pub enum InteractiveRebaseEvent {
 pub struct InteractiveRebase {
     visible: bool,
     entries: Vec<RebaseEntry>,
-    /// The branch being rewritten, or HEAD when detached.
-    branch: String,
+    /// The branch being rewritten; `None` with HEAD detached.
+    branch: Option<String>,
     /// Short id of the commit the entries are replayed onto; it is not rewritten.
     base: String,
     selected_index: usize,
@@ -128,7 +128,7 @@ impl InteractiveRebase {
             visible: false,
             pending_focus: false,
             entries: Vec::new(),
-            branch: String::new(),
+            branch: None,
             base: String::new(),
             selected_index: 0,
             editing_reword: None,
@@ -151,13 +151,13 @@ impl InteractiveRebase {
     pub fn show(
         &mut self,
         entries: Vec<RebaseEntry>,
-        branch: impl Into<String>,
+        branch: Option<String>,
         base: impl Into<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.entries = entries;
-        self.branch = branch.into();
+        self.branch = branch;
         self.base = base.into();
         self.selected_index = 0;
         self.editing_reword = None;
@@ -173,12 +173,12 @@ impl InteractiveRebase {
     pub fn show_visible(
         &mut self,
         entries: Vec<RebaseEntry>,
-        branch: impl Into<String>,
+        branch: Option<String>,
         base: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
         self.entries = entries;
-        self.branch = branch.into();
+        self.branch = branch;
         self.base = base.into();
         self.selected_index = 0;
         self.editing_reword = None;
@@ -495,7 +495,10 @@ impl Render for InteractiveRebase {
         let header_text = tp!(
             "rebase.header",
             entry_count,
-            branch = self.branch.clone(),
+            branch = self
+                .branch
+                .clone()
+                .unwrap_or_else(|| t!("rebase.detached_head").to_string()),
             base = self.base.clone()
         );
 

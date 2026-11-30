@@ -309,9 +309,12 @@ impl Render for Workspace {
 
         // If no tabs, show welcome screen
         if self.tabs.is_empty() {
-            // Focus stays wherever it is inside the home screen (an open picker's
-            // field, say); it is only claimed when nothing here has it.
-            if !self.focus.home_focus.contains_focused(window, cx) {
+            // Focus stays wherever it is inside the home screen; it is only
+            // claimed when nothing here has it. An overlay that has just
+            // opened is left alone: the field it focused is not in the last
+            // drawn frame yet, so it would read as focus held elsewhere.
+            if !self.any_overlay_visible(cx) && !self.focus.home_focus.contains_focused(window, cx)
+            {
                 window.focus(&self.focus.home_focus, cx);
             }
             let root = self

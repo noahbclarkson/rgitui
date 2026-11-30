@@ -263,9 +263,11 @@ impl DiffViewer {
         self.pending_scroll_top = None;
         self.pending_file_anchor = None;
         self.pending_prose_line = None;
+        // The list now on screen may have been left at another row count: the
+        // diff's is not resized while the whole file is up, and the rendered
+        // one serves three layouts with different rows.
+        self.sync_wrap_list_state();
         if self.row_set() == RowSet::Markdown {
-            // The rendered list serves three layouts with different rows.
-            self.sync_wrap_list_state();
             self.prose_list_state.scroll_to(gpui::ListOffset::default());
         }
         if let Some(anchor) = anchor {

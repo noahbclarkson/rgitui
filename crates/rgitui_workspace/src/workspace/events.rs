@@ -2376,7 +2376,7 @@ pub(super) fn subscribe_graph(
                 // header; neither needs a toast.
                 GraphViewEvent::LoadMoreCommits => {
                     let load = project.update(cx, |proj, cx| proj.load_more_commits(cx));
-                    track_commit_page_load(&graph_entity, load, cx);
+                    track_commit_page_load(&project, &graph_entity, load, cx);
                 }
                 GraphViewEvent::ToggleMyCommits => {
                     let is_active = graph_entity.update(cx, |g, _| g.my_commits_active());
@@ -2389,7 +2389,7 @@ pub(super) fn subscribe_graph(
                         }
                         proj.load_more_commits(cx)
                     });
-                    track_commit_page_load(&graph_entity, load, cx);
+                    track_commit_page_load(&project, &graph_entity, load, cx);
                 }
                 GraphViewEvent::WorktreeNodeSelected {
                     worktree_path,
@@ -2427,17 +2427,28 @@ pub(super) fn subscribe_graph(
 }
 
 /// Shows a page of history loading on the graph until `load` settles, and
-/// reports a failure, which used to vanish with the detached task.
+/// reports a failure.
+///
+/// A request made while a page is already on its way settles at once, and so
+/// does one a change of filter superseded, so the row follows what the
+/// project is doing rather than the task that happened to finish.
 fn track_commit_page_load(
+    project: &Entity<GitProject>,
     graph: &Entity<GraphView>,
     load: gpui::Task<anyhow::Result<()>>,
     cx: &mut Context<Workspace>,
 ) {
     graph.update(cx, |g, cx| g.set_loading_more(true, cx));
+    let project = project.downgrade();
     let graph = graph.downgrade();
     cx.spawn(async move |workspace, cx: &mut gpui::AsyncApp| {
         let result = load.await;
-        graph.update(cx, |g, cx| g.set_loading_more(false, cx)).ok();
+        let still_loading = project
+            .read_with(cx, |project, _| project.is_loading_more_commits())
+            .unwrap_or(false);
+        graph
+            .update(cx, |g, cx| g.set_loading_more(still_loading, cx))
+            .ok();
         if let Err(error) = result {
             workspace
                 .update(cx, |this, cx| {

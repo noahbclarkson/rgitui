@@ -1392,7 +1392,6 @@ impl GraphView {
         .detach();
     }
 
-    /// Mark that all available commits have been loaded (disables "load more").
     /// Records whether a page of history is loading, so the load-more row can
     /// say so where the user clicked instead of a toast saying it elsewhere.
     pub fn set_loading_more(&mut self, loading: bool, cx: &mut Context<Self>) {
@@ -1402,6 +1401,7 @@ impl GraphView {
         }
     }
 
+    /// Mark that all available commits have been loaded (disables "load more").
     pub fn set_all_loaded(&mut self, loaded: bool, cx: &mut Context<Self>) {
         self.all_commits_loaded = loaded;
         cx.notify();

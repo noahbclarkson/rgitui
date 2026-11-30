@@ -131,6 +131,14 @@ impl ToastLayer {
                 leaving: false,
             },
         );
+        // Making room may have removed the toast under the pointer, which
+        // then never reports the pointer leaving.
+        if self
+            .hovered
+            .is_some_and(|hovered| !self.toasts.iter().any(|toast| toast.id == hovered))
+        {
+            self.hovered = None;
+        }
 
         if let Some(after) = kind.auto_dismiss_after() {
             cx.spawn(
@@ -193,8 +201,7 @@ impl Render for ToastLayer {
         }
 
         // Bottom centre, above the status bar: clear of the commit button and
-        // the panel controls in the corners, where a toast used to sit on top
-        // of the button the user was about to press.
+        // the panel controls in the corners.
         let mut stack = div()
             .absolute()
             .left_0()
