@@ -336,6 +336,13 @@ const FADE_DURATION: Duration = Duration::from_millis(1000);
 
 impl SplashScreen {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // With "Reduce motion" on, the splash is drawn once at its final
+        // frame and nothing ticks.
+        if cx.reduce_motion() {
+            return Self {
+                start: Instant::now(),
+            };
+        }
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
             cx.background_executor().timer(ANIM_TICK).await;
             let done = this
@@ -379,7 +386,11 @@ fn typewriter_text(
 
 impl Render for SplashScreen {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = self.start.elapsed();
+        let elapsed = if cx.reduce_motion() {
+            ANIM_DURATION
+        } else {
+            self.start.elapsed()
+        };
         let raw_t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0);
         let graph_progress = ease_out_cubic(raw_t);
 

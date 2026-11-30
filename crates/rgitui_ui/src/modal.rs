@@ -1,14 +1,15 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, relative, Animation, AnimationExt, AnyElement, App, Div, ElementId, Hsla, MouseButton,
-    SharedString, Stateful, Window,
+    div, px, relative, AnyElement, App, Div, ElementId, Hsla, MouseButton, SharedString, Stateful,
+    Window,
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use smallvec::SmallVec;
 use std::rc::Rc;
-use std::time::Duration;
 
-use crate::{ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize};
+use crate::{
+    ButtonSize, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionExt,
+};
 
 type DismissHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type CardMapper = Box<dyn FnOnce(Stateful<Div>) -> Stateful<Div> + 'static>;
@@ -160,6 +161,7 @@ impl RenderOnce for Modal {
                 IconButton::new("modal-dismiss", IconName::X)
                     .size(ButtonSize::Compact)
                     .color(Color::Muted)
+                    .tooltip(rgitui_i18n::t!("common.close"))
                     .on_click(move |_, window, cx| on_dismiss(window, cx))
             })
         } else {
@@ -251,14 +253,10 @@ impl RenderOnce for Modal {
             card = map(card);
         }
 
-        // Fade in and settle 6px: short enough not to delay typing, and the
-        // motion says where the dialog came from. No exit animation, so a
+        // Fade in and rise into place: short enough not to delay typing, and
+        // the motion says a new layer arrived. No exit animation, so a
         // dismissed dialog never lingers over the content it covered.
-        let card = card.with_animation(
-            "modal-entrance",
-            Animation::new(Duration::from_millis(150)).with_easing(gpui::ease_out_quint()),
-            |card, delta| card.opacity(delta).mt(px(6. * (1. - delta))),
-        );
+        let card = card.enter_from("modal-entrance", EnterFrom::Below);
 
         div()
             .id(self.id)

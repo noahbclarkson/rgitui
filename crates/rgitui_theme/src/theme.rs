@@ -200,6 +200,15 @@ pub fn init(cx: &mut App) {
     cx.set_global(ThemeState { active, available });
 }
 
+/// The font the interface is drawn in, published by the workspace.
+///
+/// gpui inherits a font only from an element's ancestors, and a tooltip is
+/// drawn as a root of its own, so without this it fell back to the
+/// platform's sans while the rest of the window used the configured UI font.
+pub struct UiFont(pub gpui::Font);
+
+impl Global for UiFont {}
+
 // -- Elevation helpers --
 
 /// Elevation levels for layered surfaces.

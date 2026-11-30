@@ -13,19 +13,19 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, img, linear_color_stop, linear_gradient, point, px, uniform_list, Animation,
-    AnimationExt, App, Background, BorderStyle, Bounds, ClickEvent, ContentMask, Context,
-    CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, ListSizingBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Size, UniformListScrollHandle, WeakEntity, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, point, px, uniform_list, App, Background,
+    BorderStyle, Bounds, ClickEvent, ContentMask, Context, CursorStyle, ElementId, Entity,
+    EventEmitter, FocusHandle, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy, SharedString, Size,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow};
 use rgitui_i18n::{key, t};
-use rgitui_settings::{GraphStyle, SettingsState};
+use rgitui_settings::{GraphNodeStyle, GraphStyle, SettingsState};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, CheckState, Checkbox, Icon, IconName, IconSize, Label, LabelSize, Spinner,
-    SpinnerSize, Tooltip,
+    AvatarCache, Badge, CheckState, Checkbox, EnterFrom, Icon, IconName, IconSize, Label,
+    LabelSize, MotionDuration, MotionExt, Spinner, SpinnerSize, Tooltip,
 };
 
 pub use crate::refs::ref_chips;
@@ -268,6 +268,30 @@ fn edge_reaches_column(edge: &GraphEdge, column_width: f32) -> bool {
     lane_center_x(edge.from_lane.min(edge.to_lane)) - GRAPH_EDGE_STROKE / 2.0 < column_width
 }
 
+/// An 8px drag strip straddling the right edge of a header column, with a
+/// 2px line down its middle that shows on hover and stays lit while the
+/// column is being dragged, as the panel resize handles do.
+fn column_resize_handle(id: &'static str, line: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .group(id)
+        .absolute()
+        .right(px(-4.))
+        .w(px(8.))
+        .h_full()
+        .flex()
+        .justify_center()
+        .cursor_col_resize()
+        .child(
+            div()
+                .id("resize-line")
+                .w(px(2.))
+                .h_full()
+                .group_hover(id, move |s| s.bg(line.opacity(0.6)))
+                .group_active(id, move |s| s.bg(line)),
+        )
+}
+
 /// The content mask that keeps a graph cell's painting inside its cell.
 ///
 /// The top and bottom are clipped as well as the sides. Lines used to run a few
@@ -286,6 +310,68 @@ enum NodeKind {
     Head,
     Merge,
     Normal,
+}
+
+/// How a row draws one of its edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeShape {
+    /// A straight vertical line: a lane passing through, or the node's own
+    /// line continuing down to its parent on the same lane.
+    Straight,
+    /// A line arriving at the top of the row on another lane and bending
+    /// into the node.
+    IntoNode,
+    /// A line leaving the node and bending down to another lane, which it
+    /// reaches at the bottom of the row.
+    OutOfNode,
+}
+
+/// Where one edge runs inside its row: which lane it occupies at the top and
+/// bottom edges of the row, if it touches them. A line that touches the
+/// bottom at a lane has to be met at the top of the next row at that lane;
+/// anything else is a gap or a stub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeStroke {
+    shape: EdgeShape,
+    /// The lane the line crosses the row's top edge on, or `None` when it
+    /// starts at the node.
+    top_lane: Option<usize>,
+    /// The lane the line crosses the row's bottom edge on, or `None` when it
+    /// ends at the node.
+    bottom_lane: Option<usize>,
+}
+
+/// The painter's reading of `edge` in a row whose node is on `node_lane`.
+/// Mirrors [`GraphRow::edge_exit_lane`], which the layout keeps continuous.
+fn edge_stroke(edge: &GraphEdge, node_lane: usize) -> EdgeStroke {
+    let leaves_node = edge.from_lane == node_lane;
+    let shape = if edge.from_lane == edge.to_lane {
+        EdgeShape::Straight
+    } else if leaves_node {
+        EdgeShape::OutOfNode
+    } else {
+        EdgeShape::IntoNode
+    };
+    EdgeStroke {
+        shape,
+        top_lane: (!leaves_node).then_some(edge.from_lane),
+        bottom_lane: (shape != EdgeShape::IntoNode).then_some(edge.to_lane),
+    }
+}
+
+/// Diameter of the author avatar drawn on a commit's node, at scale 1.
+const GRAPH_AVATAR_SIZE: f32 = 24.0;
+
+/// Where the avatar on a node sits inside its graph cell, as
+/// `(left, top, size)` relative to the cell's origin.
+///
+/// The avatar is centred on the node, and the node is never closer than
+/// [`LANE_WIDTH`] to either edge of the column (lane 0 is padded in, a lane
+/// past the right edge is pinned in), so the avatar always lies inside the
+/// cell: nothing a row paints may leave its bounds.
+fn graph_avatar_bounds(node_x: f32, row_height: f32, scale: f32) -> (f32, f32, f32) {
+    let size = GRAPH_AVATAR_SIZE * scale;
+    (node_x - size / 2.0, (row_height - size) / 2.0, size)
 }
 
 /// Radius of the row-background disc painted under a node to clear the lines
@@ -2233,6 +2319,7 @@ impl Render for GraphView {
         let avatar_fallback = AvatarFallback {
             background: colors.element_background,
             text: colors.text_muted,
+            backdrop: None,
         };
 
         // Cheap Arc clones
@@ -2269,6 +2356,11 @@ impl Render for GraphView {
         let show_avatars = self.show_avatars;
         let show_graph_lanes = self.show_graph_lanes;
         let show_ref_badges = self.show_ref_badges;
+        let (avatar_on_node, avatar_by_author) = avatar_placement(
+            cx.global::<SettingsState>().settings().graph_node_style,
+            show_avatars,
+            show_graph_lanes,
+        );
         let show_subject_column = cx.global::<SettingsState>().settings().show_subject_column;
         let author_col_width = cx.global::<SettingsState>().settings().author_column_width;
         let date_col_width = cx.global::<SettingsState>().settings().date_column_width;
@@ -2319,6 +2411,7 @@ impl Render for GraphView {
         // Header row (not virtualized — always visible)
         let view_settings_toggle = cx.weak_entity();
         let view_my_commits_toggle = cx.weak_entity();
+        let resize_line = colors.border_focused;
         let mut header = div()
             .h_flex()
             .items_center()
@@ -2377,14 +2470,8 @@ impl Render for GraphView {
                             ),
                         )
                         .child(
-                            div()
-                                .id("graph-resize-handle")
-                                .absolute()
+                            column_resize_handle("graph-resize-handle", resize_line)
                                 .top_0()
-                                .right(px(-4.))
-                                .w(px(8.))
-                                .h_full()
-                                .cursor_col_resize()
                                 .tooltip(Tooltip::text(t!("graph.resize_hint")))
                                 .on_drag(GraphColumnResize, |val, _, _, cx| {
                                     cx.stop_propagation();
@@ -2449,13 +2536,7 @@ impl Render for GraphView {
                             .color(Color::Muted),
                     )
                     .child(
-                        div()
-                            .id("author-resize-handle")
-                            .absolute()
-                            .right(px(-4.))
-                            .w(px(8.))
-                            .h_full()
-                            .cursor_col_resize()
+                        column_resize_handle("author-resize-handle", resize_line)
                             .on_drag(AuthorColumnResize, |val, _, _, cx| {
                                 cx.stop_propagation();
                                 cx.new(|_| val.clone())
@@ -2484,13 +2565,7 @@ impl Render for GraphView {
                             .color(Color::Muted),
                     )
                     .child(
-                        div()
-                            .id("date-resize-handle")
-                            .absolute()
-                            .right(px(-4.))
-                            .w(px(8.))
-                            .h_full()
-                            .cursor_col_resize()
+                        column_resize_handle("date-resize-handle", resize_line)
                             .on_drag(DateColumnResize, |val, _, _, cx| {
                                 cx.stop_propagation();
                                 cx.new(|_| val.clone())
@@ -2905,8 +2980,8 @@ impl Render for GraphView {
                                                 let mid_y = px(row_height / 2.0);
                                                 let node_x_px = px(node_x);
 
-                                                // 1. Approach segment: incoming line from row above → dot center.
-                                                // A pinned node isn't on its lane, so it has none.
+                                                // 1. Approach segment: incoming line from the row above to the
+                                                // node. A pinned node isn't on its lane, so it has none.
                                                 if has_incoming && !node_pinned {
                                                     paint_vertical_lane(
                                                         window,
@@ -2937,14 +3012,15 @@ impl Render for GraphView {
                                                         color.into()
                                                     };
 
-                                                    let start_y = if edge.from_lane == node_lane {
-                                                        origin.y + mid_y
-                                                    } else {
+                                                    let stroke = edge_stroke(edge, node_lane);
+                                                    let start_y = if stroke.top_lane.is_some() {
                                                         origin.y
+                                                    } else {
+                                                        origin.y + mid_y
                                                     };
                                                     let end_y = origin.y + h;
 
-                                                    if from_x == to_x {
+                                                    if stroke.shape == EdgeShape::Straight {
                                                         paint_vertical_lane(
                                                             window,
                                                             origin.x + from_x,
@@ -2957,7 +3033,7 @@ impl Render for GraphView {
 
                                                     let mut path = PathBuilder::stroke(px(GRAPH_EDGE_STROKE));
 
-                                                    if edge.from_lane != node_lane {
+                                                    if stroke.shape == EdgeShape::IntoNode {
                                                         // Merge-in edge: comes from a different lane
                                                         // above and converges into the node. Curve
                                                         // starts vertical (continuing the branch line
@@ -3044,13 +3120,18 @@ impl Render for GraphView {
                                                 } else {
                                                     NodeKind::Normal
                                                 };
-                                                // Clears the lines ending at the node from
-                                                // inside its halo, so the ring reads as a
-                                                // ring. A plain dot covers them itself.
-                                                if let Some(clear_r) = node_clear_radius(kind, compact_mul) {
-                                                    paint::paint_disc(window, point(cx_x, cy_y), px(clear_r), row_bg_for_canvas);
+                                                // An avatar on the node is the node: it is
+                                                // opaque and covers the lines that end at the
+                                                // centre, so nothing is painted under it.
+                                                if !avatar_on_node {
+                                                    // Clears the lines ending at the node from
+                                                    // inside its halo, so the ring reads as a
+                                                    // ring. A plain dot covers them itself.
+                                                    if let Some(clear_r) = node_clear_radius(kind, compact_mul) {
+                                                        paint::paint_disc(window, point(cx_x, cy_y), px(clear_r), row_bg_for_canvas);
+                                                    }
+                                                    paint_node_dot(window, point(cx_x, cy_y), kind, compact_mul, node_color);
                                                 }
-                                                paint_node_dot(window, point(cx_x, cy_y), kind, compact_mul, node_color);
 
                                                 if node_pinned {
                                                     paint_pinned_marker(window, point(cx_x, cy_y), node_color);
@@ -3060,6 +3141,31 @@ impl Render for GraphView {
                                     )
                                     .size_full(),
                                 )
+                                .when(avatar_on_node, |cell| {
+                                    let avatar_url = cx
+                                        .try_global::<AvatarCache>()
+                                        .and_then(|cache| cache.avatar_url(&author_email))
+                                        .map(|url| url.to_string());
+                                    let (left, top, size) =
+                                        graph_avatar_bounds(node_x, row_height, compact_mul);
+                                    // One element per row, as the original
+                                    // overlay was: the avatar itself is placed.
+                                    cell.child(
+                                        render_author_avatar(
+                                            avatar_url,
+                                            initials.clone(),
+                                            AvatarFallback {
+                                                backdrop: Some(panel_bg),
+                                                ..avatar_fallback
+                                            },
+                                            size,
+                                        )
+                                        .absolute()
+                                        .left(px(left))
+                                        .top(px(top))
+                                        .when(node_pinned, |el| el.opacity(0.7)),
+                                    )
+                                })
                         );
                         }
 
@@ -3163,7 +3269,7 @@ impl Render for GraphView {
                                     .gap(px(6.))
                                     .overflow_x_hidden()
                                     .tooltip(Tooltip::text(author_tooltip))
-                                    .when(show_avatars, |el| {
+                                    .when(avatar_by_author, |el| {
                                         let avatar_url = cx
                                             .try_global::<AvatarCache>()
                                             .and_then(|cache| cache.avatar_url(&author_email))
@@ -3172,7 +3278,7 @@ impl Render for GraphView {
                                             avatar_url,
                                             initials.clone(),
                                             avatar_fallback,
-                                            compact_mul,
+                                            AUTHOR_AVATAR_SIZE * compact_mul,
                                         ))
                                     })
                                     .child(
@@ -3573,11 +3679,14 @@ impl Render for GraphView {
                     );
                 }
 
-                let menu = menu.with_animation(
-                    "graph-context-menu-entrance",
-                    Animation::new(Duration::from_millis(100))
-                        .with_easing(|t| 1.0 - (1.0 - t).powi(5)),
-                    |el, delta| el.opacity(delta),
+                // Keyed by the commit, so right-clicking another row while the
+                // menu is open fades the new one in rather than jumping.
+                let menu = menu.fade_in(
+                    ElementId::NamedInteger(
+                        "graph-context-menu-entrance".into(),
+                        menu_state.commit_index as u64,
+                    ),
+                    MotionDuration::Fast,
                 );
                 container = container.child(menu);
             }
@@ -3586,6 +3695,8 @@ impl Render for GraphView {
         // Settings popover overlay
         if self.show_settings_popover {
             let popover_hover = colors.ghost_element_hover;
+            let popover_active = colors.ghost_element_active;
+            let node_style = cx.global::<SettingsState>().settings().graph_node_style;
 
             let view_sha_length = cx.weak_entity();
             let view_subject = cx.weak_entity();
@@ -3646,9 +3757,6 @@ impl Render for GraphView {
             let popover = div()
                 .id("graph-settings-popover")
                 .occlude()
-                .absolute()
-                .right(px(8.))
-                .top(px(28.))
                 .v_flex()
                 .min_w(px(180.))
                 .py(px(4.))
@@ -3688,6 +3796,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_sha_length
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3728,12 +3837,16 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_subject
                                 .update(cx, |_this: &mut GraphView, cx| {
                                     cx.update_global::<SettingsState, _>(|state, _cx| {
                                         state.settings_mut().show_subject_column =
                                             !state.settings().show_subject_column;
+                                        if let Err(error) = state.save() {
+                                            log::warn!("Failed to save settings: {error}");
+                                        }
                                     });
                                     cx.notify();
                                 })
@@ -3756,6 +3869,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_author
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3782,6 +3896,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_author_email
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3807,6 +3922,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_date
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3830,6 +3946,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_absolute_dates
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3855,6 +3972,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_avatars
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3865,6 +3983,54 @@ impl Render for GraphView {
                         })
                         .child(Checkbox::new("cb-avatars", avatars_state))
                         .child(Label::new(t!("graph.display.avatars")).size(LabelSize::XSmall)),
+                )
+                .children(
+                    [
+                        (
+                            GraphNodeStyle::Avatars,
+                            t!("graph.display.node_style.avatars"),
+                        ),
+                        (GraphNodeStyle::Dots, t!("graph.display.node_style.dots")),
+                    ]
+                    .into_iter()
+                    .map(|(style, label)| {
+                        let selected = node_style == style;
+                        div()
+                            .id(match style {
+                                GraphNodeStyle::Avatars => "node-style-avatars",
+                                GraphNodeStyle::Dots => "node-style-dots",
+                            })
+                            .h_flex()
+                            .w_full()
+                            .h(px(28.))
+                            .pl(px(26.))
+                            .pr(px(10.))
+                            .gap(px(8.))
+                            .items_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .rounded(px(3.))
+                            .hover(move |s| s.bg(popover_hover))
+                            .active(move |s| s.bg(popover_active))
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                set_graph_node_style(style, cx);
+                            })
+                            .child(div().flex_none().size(px(14.)).when(selected, |slot| {
+                                slot.child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                            }))
+                            .child(
+                                Label::new(label)
+                                    .size(LabelSize::XSmall)
+                                    .color(if selected {
+                                        Color::Default
+                                    } else {
+                                        Color::Muted
+                                    }),
+                            )
+                    }),
                 )
                 .child(
                     div()
@@ -3885,6 +4051,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_graph_lanes
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3908,6 +4075,7 @@ impl Render for GraphView {
                         .cursor(CursorStyle::PointingHand)
                         .rounded(px(3.))
                         .hover(move |s| s.bg(popover_hover))
+                        .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_ref_badges
                                 .update(cx, |this: &mut GraphView, cx| {
@@ -3920,7 +4088,13 @@ impl Render for GraphView {
                         .child(Label::new(t!("graph.display.badges")).size(LabelSize::XSmall)),
                 );
 
-            container = container.child(popover);
+            container = container.child(div().absolute().right(px(8.)).top(px(28.)).child(
+                popover.enter_from_with(
+                    "graph-settings-popover-entrance",
+                    EnterFrom::Above,
+                    MotionDuration::Fast,
+                ),
+            ));
         }
 
         container.into_any_element()
@@ -4360,22 +4534,63 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
 struct AvatarFallback {
     background: gpui::Hsla,
     text: gpui::Hsla,
+    /// An opaque colour under the whole avatar. On a graph node the avatar has
+    /// to hide the lines that end at the node's centre, which an image with
+    /// transparent pixels, or a translucent theme colour, would not.
+    backdrop: Option<gpui::Hsla>,
 }
 
-/// The author's avatar beside their name: the resolved image, or their
+/// Diameter of the avatar before the author's name, at scale 1.
+const AUTHOR_AVATAR_SIZE: f32 = 16.0;
+
+/// Where the author's avatar goes, as `(on the node, before the author's
+/// name)`, for the chosen node style and the Display Settings toggles.
+///
+/// The avatar appears once at most. On the node needs the lanes to be shown;
+/// with them hidden it falls back to the author column, the only place left
+/// that shows who wrote the commit.
+fn avatar_placement(
+    style: GraphNodeStyle,
+    show_avatars: bool,
+    show_graph_lanes: bool,
+) -> (bool, bool) {
+    if !show_avatars {
+        return (false, false);
+    }
+    match style {
+        GraphNodeStyle::Avatars if show_graph_lanes => (true, false),
+        GraphNodeStyle::Avatars | GraphNodeStyle::Dots => (false, true),
+    }
+}
+
+/// Saves the graph's node style. Every graph view re-renders from the setting,
+/// as does the Settings window's copy of it.
+fn set_graph_node_style(style: GraphNodeStyle, cx: &mut App) {
+    cx.update_global::<SettingsState, _>(|state, _| {
+        if state.settings().graph_node_style == style {
+            return;
+        }
+        state.settings_mut().graph_node_style = style;
+        if let Err(error) = state.save() {
+            log::warn!("Failed to save the graph node style: {error}");
+        }
+    });
+}
+
+/// An author's avatar `diameter` pixels across: the resolved image, or their
 /// initials on a quiet disc while there is none.
 ///
-/// Drawn in the author column rather than over the commit's node, as Zed's git
-/// graph does: over the node it hid merges and branch points, the default
-/// identicons were louder than the lanes, and it cost the graph a lane of width.
+/// One fallback style everywhere it appears, on the node or before the
+/// author's name, so a commit by someone without an avatar reads as "no
+/// picture" rather than as a different kind of node.
 fn render_author_avatar(
     avatar_url: Option<String>,
     initials: SharedString,
     fallback: AvatarFallback,
-    scale: f32,
-) -> gpui::AnyElement {
-    let size = px(16.0 * scale);
-    let initials_size = px(7.0 * scale);
+    diameter: f32,
+) -> gpui::Div {
+    let size = px(diameter);
+    let initials_size = px(diameter * 7.0 / 16.0);
     let fallback_disc = move |initials: SharedString| {
         div()
             .size_full()
@@ -4392,18 +4607,19 @@ fn render_author_avatar(
         .flex_none()
         .size(size)
         .rounded_full()
-        .overflow_hidden();
+        .overflow_hidden()
+        .when_some(fallback.backdrop, |container, backdrop| {
+            container.bg(backdrop)
+        });
     match avatar_url {
-        Some(url) => container
-            .child(
-                img(url)
-                    .rounded_full()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback(move || fallback_disc(initials.clone()).into_any_element()),
-            )
-            .into_any_element(),
-        None => container.child(fallback_disc(initials)).into_any_element(),
+        Some(url) => container.child(
+            img(url)
+                .rounded_full()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(move || fallback_disc(initials.clone()).into_any_element()),
+        ),
+        None => container.child(fallback_disc(initials)),
     }
 }
 
@@ -5408,5 +5624,239 @@ mod tests {
             .collect();
         assert_eq!(rows, vec![0, 2]);
         assert!(rows.iter().all(|row| !worktree_rows.contains(row)));
+    }
+
+    // ── what the painter draws joins up ─────────────────────────────
+
+    /// The lanes the painter draws across a row's top and bottom edges, read
+    /// through `edge_stroke` exactly as the canvas does, plus the approach
+    /// segment above the node.
+    fn painted_row_edges(row: &GraphRow, has_incoming: bool) -> (Vec<usize>, Vec<usize>) {
+        let mut top: Vec<usize> = Vec::new();
+        let mut bottom: Vec<usize> = Vec::new();
+        for edge in &row.edges {
+            let stroke = edge_stroke(edge, row.node_lane);
+            top.extend(stroke.top_lane);
+            bottom.extend(stroke.bottom_lane);
+        }
+        if has_incoming {
+            top.push(row.node_lane);
+        }
+        top.sort_unstable();
+        top.dedup();
+        bottom.sort_unstable();
+        bottom.dedup();
+        (top, bottom)
+    }
+
+    fn assert_painted_rows_join(commits: &[CommitInfo]) {
+        let rows = compute_graph(commits);
+        let mut bottom_above: Vec<usize> = Vec::new();
+        for row in &rows {
+            let (top, bottom) = painted_row_edges(row, row.has_incoming);
+            assert_eq!(
+                top, bottom_above,
+                "row {} does not meet the row above: {row:?}",
+                row.commit_index
+            );
+            bottom_above = bottom;
+        }
+    }
+
+    fn main_ref() -> Vec<RefLabel> {
+        vec![RefLabel::LocalBranch("main".into())]
+    }
+
+    #[test]
+    fn edge_strokes_follow_the_three_shapes() {
+        let edge = |from_lane, to_lane| GraphEdge {
+            from_lane,
+            to_lane,
+            color_index: 0,
+            is_merge: false,
+        };
+        assert_eq!(
+            edge_stroke(&edge(2, 2), 0),
+            EdgeStroke {
+                shape: EdgeShape::Straight,
+                top_lane: Some(2),
+                bottom_lane: Some(2)
+            },
+            "a lane passing through runs top to bottom"
+        );
+        assert_eq!(
+            edge_stroke(&edge(0, 0), 0),
+            EdgeStroke {
+                shape: EdgeShape::Straight,
+                top_lane: None,
+                bottom_lane: Some(0)
+            },
+            "the node's own line starts at the node"
+        );
+        assert_eq!(
+            edge_stroke(&edge(1, 0), 1),
+            EdgeStroke {
+                shape: EdgeShape::OutOfNode,
+                top_lane: None,
+                bottom_lane: Some(0)
+            },
+            "a branch-off leaves the node and reaches the bottom on its new lane"
+        );
+        assert_eq!(
+            edge_stroke(&edge(2, 0), 0),
+            EdgeStroke {
+                shape: EdgeShape::IntoNode,
+                top_lane: Some(2),
+                bottom_lane: None
+            },
+            "a merge-in arrives at the top and ends at the node"
+        );
+    }
+
+    #[test]
+    fn the_curve_from_head_reaches_mains_tip_one_row_down() {
+        // The owner's screenshot: HEAD one commit ahead of main.
+        let commits = vec![
+            make_commit(
+                10,
+                &[20],
+                vec![RefLabel::Head, RefLabel::LocalBranch("feature".into())],
+            ),
+            make_commit(20, &[30], main_ref()),
+            make_commit(30, &[], Vec::new()),
+        ];
+        let rows = compute_graph(&commits);
+        let (_, bottom) = painted_row_edges(&rows[0], rows[0].has_incoming);
+        let (top, _) = painted_row_edges(&rows[1], rows[1].has_incoming);
+        assert_eq!(bottom, vec![0]);
+        assert_eq!(top, vec![0], "main's tip draws the line down to its dot");
+        assert_painted_rows_join(&commits);
+    }
+
+    #[test]
+    fn painted_joins_hold_for_every_shape() {
+        let shapes: Vec<Vec<CommitInfo>> = vec![
+            // merge and fork point
+            vec![
+                make_commit(1, &[2, 3], vec![RefLabel::Head]),
+                make_commit(2, &[4], Vec::new()),
+                make_commit(3, &[4], Vec::new()),
+                make_commit(4, &[], Vec::new()),
+            ],
+            // branch tip next to HEAD, and a root
+            vec![
+                make_commit(1, &[3], vec![RefLabel::Head]),
+                make_commit(2, &[3], vec![RefLabel::LocalBranch("tip".into())]),
+                make_commit(3, &[], Vec::new()),
+            ],
+            // octopus merge
+            vec![
+                make_commit(1, &[2, 3, 4], vec![RefLabel::Head]),
+                make_commit(2, &[5], Vec::new()),
+                make_commit(3, &[5], Vec::new()),
+                make_commit(4, &[5], Vec::new()),
+                make_commit(5, &[], Vec::new()),
+            ],
+            // a lane passing through rows on other lanes, two roots
+            vec![
+                make_commit(1, &[3], vec![RefLabel::Head]),
+                make_commit(2, &[4], vec![RefLabel::LocalBranch("side".into())]),
+                make_commit(3, &[5], Vec::new()),
+                make_commit(4, &[], Vec::new()),
+                make_commit(5, &[], Vec::new()),
+            ],
+            // HEAD ahead of a main that merged a feature
+            vec![
+                make_commit(
+                    20,
+                    &[1],
+                    vec![RefLabel::Head, RefLabel::LocalBranch("topic".into())],
+                ),
+                make_commit(1, &[2, 4], main_ref()),
+                make_commit(2, &[3], Vec::new()),
+                make_commit(4, &[3], Vec::new()),
+                make_commit(3, &[], Vec::new()),
+            ],
+        ];
+        for commits in &shapes {
+            assert_painted_rows_join(commits);
+        }
+    }
+
+    #[test]
+    fn the_working_row_joins_its_head_commit() {
+        // HEAD has a child above it on another branch, so the pending-changes
+        // node takes a side lane and curves back to HEAD's lane at the bottom
+        // of its row; HEAD's row draws the line from its top down to its dot.
+        let commits = vec![
+            make_commit(3, &[2], vec![RefLabel::LocalBranch("child".into())]),
+            make_commit(2, &[1], vec![RefLabel::Head]),
+            make_commit(1, &[], Vec::new()),
+        ];
+        let rows = compute_graph(&commits);
+        let worktrees = vec![dirty_worktree("main", Some(make_oid(2)), true)];
+        let positions = compute_worktree_row_positions(&commits, &rows, &worktrees);
+        let position = &positions[0];
+        let parent_lane = position.parent_lane.expect("anchored to HEAD");
+
+        // The working row draws each crossing lane straight down at its
+        // source lane, as its canvas does.
+        let mut bottom: Vec<usize> = worktree_pass_through_edges(position, &rows)
+            .iter()
+            .map(|edge| edge.from_lane)
+            .chain([parent_lane])
+            .collect();
+        bottom.sort_unstable();
+        bottom.dedup();
+
+        let head = &rows[1];
+        let (top, _) = painted_row_edges(head, true);
+        assert_eq!(
+            bottom, top,
+            "the working row meets HEAD's row: {position:?}"
+        );
+    }
+
+    #[test]
+    fn an_avatar_on_a_node_stays_inside_its_cell() {
+        for scale in [0.75_f32, 1.0, 1.25] {
+            let row_height = 32.0 * scale;
+            for lanes in 1..12 {
+                for max_width in [MIN_GRAPH_COLUMN_WIDTH, 120.0, 400.0] {
+                    let column = graph_column_width(lanes, max_width);
+                    for lane in 0..lanes + 3 {
+                        let (node_x, _) = node_center_x(lane, column);
+                        let (left, top, size) = graph_avatar_bounds(node_x, row_height, scale);
+                        assert!(
+                            left >= 0.0,
+                            "lane {lane} spills left of a {column}px column"
+                        );
+                        assert!(
+                            left + size <= column,
+                            "lane {lane} spills right of a {column}px column at {scale}"
+                        );
+                        assert!(top >= 0.0 && top + size <= row_height, "scale {scale}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_avatar_shows_once_where_the_setting_puts_it() {
+        use GraphNodeStyle::{Avatars, Dots};
+        assert_eq!(avatar_placement(Avatars, true, true), (true, false));
+        assert_eq!(avatar_placement(Dots, true, true), (false, true));
+        assert_eq!(
+            avatar_placement(Avatars, true, false),
+            (false, true),
+            "with the lanes hidden the avatar moves beside the author"
+        );
+        assert_eq!(avatar_placement(Dots, true, false), (false, true));
+        for style in [Avatars, Dots] {
+            for lanes in [true, false] {
+                assert_eq!(avatar_placement(style, false, lanes), (false, false));
+            }
+        }
     }
 }

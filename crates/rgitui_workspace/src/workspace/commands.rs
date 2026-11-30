@@ -244,6 +244,9 @@ impl Workspace {
             CommandId::NextHunk => diff.select_next_hunk(cx),
             CommandId::PrevHunk => diff.select_prev_hunk(cx),
             CommandId::ToggleDiffDisplayMode => diff.toggle_display_mode(cx),
+            CommandId::DiffToggleFileView => diff.toggle_file_view(cx),
+            CommandId::DiffTogglePreview => diff.toggle_rendered(cx),
+            CommandId::DiffToggleImageZoom => diff.toggle_image_zoom(cx),
             CommandId::TogglePartialSelection => diff.toggle_partial_mode(cx),
             CommandId::StageSelection => diff.stage_selection(cx),
             CommandId::UnstageSelection => diff.unstage_selection(cx),
@@ -581,6 +584,16 @@ impl Workspace {
             CommandId::ToggleDiffMode => {
                 tab.diff_viewer.update(cx, |dv, cx| {
                     dv.toggle_display_mode(cx);
+                });
+            }
+            CommandId::ToggleFileView => {
+                tab.diff_viewer.update(cx, |dv, cx| {
+                    dv.toggle_file_view(cx);
+                });
+            }
+            CommandId::TogglePreview => {
+                tab.diff_viewer.update(cx, |dv, cx| {
+                    dv.toggle_rendered(cx);
                 });
             }
             CommandId::AiMessage => {
@@ -969,6 +982,9 @@ impl Workspace {
             | CommandId::NextHunk
             | CommandId::PrevHunk
             | CommandId::ToggleDiffDisplayMode
+            | CommandId::DiffToggleFileView
+            | CommandId::DiffTogglePreview
+            | CommandId::DiffToggleImageZoom
             | CommandId::DiffShowBlame
             | CommandId::DiffShowHistory
             | CommandId::TogglePartialSelection
@@ -1013,7 +1029,9 @@ impl Workspace {
             | CommandId::RebaseDrop
             | CommandId::ThemeEditorNextField
             | CommandId::ThemeEditorPrevField
-            | CommandId::SubmitPullRequest => {}
+            | CommandId::SubmitPullRequest
+            | CommandId::CopyText
+            | CommandId::SelectAllText => {}
         }
     }
 

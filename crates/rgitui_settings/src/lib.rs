@@ -115,6 +115,18 @@ impl FromStr for GraphStyle {
     }
 }
 
+/// Where the commit graph shows who wrote each commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeStyle {
+    /// Each commit's node in the lane column is its author's avatar.
+    #[default]
+    Avatars,
+    /// Nodes are plain dots, so merges and branch points stay visible, and a
+    /// small avatar sits before the author's name instead.
+    Dots,
+}
+
 /// How often the application should automatically fetch from remotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -270,6 +282,8 @@ pub struct AppSettings {
     pub diff_wrap_lines: bool,
     #[serde(default)]
     pub graph_style: GraphStyle,
+    #[serde(default)]
+    pub graph_node_style: GraphNodeStyle,
     #[serde(default = "default_show_subject_column")]
     pub show_subject_column: bool,
     #[serde(default = "default_author_column_width")]
@@ -302,10 +316,19 @@ pub struct AppSettings {
     /// each status refresh.
     #[serde(default)]
     pub show_change_line_stats: bool,
+    /// Turn off transitions (dialogs and menus fading in, chevrons turning,
+    /// spinners rotating). Applied through gpui's `App::set_reduce_motion`,
+    /// which every animation in the app respects.
+    #[serde(default)]
+    pub reduce_motion: bool,
     /// Last known position/size of the standalone Settings window. Restored
     /// on next open if the saved origin still falls within a connected display.
     #[serde(default)]
     pub settings_window_bounds: Option<SavedWindowBounds>,
+    /// The Settings page last shown (`appearance`, `ai`, `auth`, `general`),
+    /// so the window reopens where the user left it.
+    #[serde(default)]
+    pub settings_window_page: Option<String>,
 }
 
 /// Serializable rectangle in screen coordinates. Used to persist window
@@ -820,6 +843,7 @@ impl Default for AppSettings {
             diff_view_mode: DiffViewMode::default(),
             diff_wrap_lines: false,
             graph_style: GraphStyle::default(),
+            graph_node_style: GraphNodeStyle::default(),
             show_subject_column: default_show_subject_column(),
             author_column_width: default_author_column_width(),
             date_column_width: default_date_column_width(),
@@ -832,7 +856,9 @@ impl Default for AppSettings {
             commit_limit: default_commit_limit(),
             watch_all_worktrees: false,
             show_change_line_stats: false,
+            reduce_motion: false,
             settings_window_bounds: None,
+            settings_window_page: None,
         }
     }
 }
@@ -1555,7 +1581,19 @@ pub fn init(cx: &mut App) {
     if let Err(error) = state.save() {
         log::warn!("Failed to persist migrated settings: {}", error);
     }
+    cx.set_reduce_motion(state.settings().reduce_motion);
     cx.set_global(state);
+    follow_reduce_motion(cx);
+}
+
+/// Keeps gpui's reduce-motion flag in step with the setting, so changing it
+/// in the Settings window takes effect on the next frame without a restart.
+fn follow_reduce_motion(cx: &mut App) {
+    cx.observe_global::<SettingsState>(|cx| {
+        let reduce_motion = cx.global::<SettingsState>().settings().reduce_motion;
+        cx.set_reduce_motion(reduce_motion);
+    })
+    .detach();
 }
 
 /// The raw `ai.provider` string as it appears on disk, before the lenient
@@ -2006,6 +2044,24 @@ mod tests {
         assert!(settings.ai.models_by_provider.is_empty());
         assert!(settings.ai.base_url_override.is_empty());
         assert!(settings.ai.openrouter_attribution);
+    }
+
+    #[test]
+    fn a_file_from_before_the_graph_node_and_motion_settings_loads_their_defaults() {
+        let settings: AppSettings = serde_json::from_str(r#"{ "version": 3 }"#).unwrap();
+        assert_eq!(settings.graph_node_style, GraphNodeStyle::Avatars);
+        assert!(!settings.reduce_motion);
+    }
+
+    #[test]
+    fn graph_node_style_and_reduce_motion_round_trip() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{ "graph_node_style": "dots", "reduce_motion": true }"#)
+                .unwrap();
+        assert_eq!(settings.graph_node_style, GraphNodeStyle::Dots);
+        assert!(settings.reduce_motion);
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""graph_node_style":"dots""#), "{json}");
     }
 
     #[test]

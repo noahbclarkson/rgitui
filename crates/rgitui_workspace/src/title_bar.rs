@@ -202,6 +202,7 @@ impl TitleBar {
             Color::Accent
         };
         let hover_bg = colors.ghost_element_active;
+        let pressed_bg = colors.element_active;
         let tooltip = if head_detached {
             t!("workspace.detached.title", commit = branch_name)
         } else {
@@ -219,6 +220,7 @@ impl TitleBar {
             .bg(colors.ghost_element_hover)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(pressed_bg))
             .tooltip(Tooltip::text(tooltip))
             .child(
                 Icon::new(IconName::GitBranch)

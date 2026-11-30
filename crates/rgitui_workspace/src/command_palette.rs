@@ -525,6 +525,18 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             "View",
         ),
         PaletteCommand::new(
+            CommandId::ToggleFileView,
+            "View: Toggle Whole File",
+            Some("Read the whole file with its changes marked, or go back to the diff"),
+            "View",
+        ),
+        PaletteCommand::new(
+            CommandId::TogglePreview,
+            "View: Toggle Rendered Preview",
+            Some("Show a Markdown or SVG file rendered, or as its source"),
+            "View",
+        ),
+        PaletteCommand::new(
             CommandId::ToggleGraph,
             "View: Toggle Commit Graph",
             Some("Hide the commit graph so the diff fills the center column, or bring it back"),
@@ -904,6 +916,9 @@ impl CommandPalette {
         let query_editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
             ti.set_placeholder_message(key!("palette.placeholder"));
+            // The filter-field rule: Escape first clears what was typed, and
+            // only an empty query lets Escape close the palette.
+            ti.set_clear_on_escape(true);
             ti
         });
 
@@ -1011,6 +1026,18 @@ impl CommandPalette {
         }
     }
 
+    /// PageUp and PageDown move the highlight a screenful. Home and End stay
+    /// with the query field, which has the focus, as in every search field.
+    fn on_key_down(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let page = VISIBLE_ROWS - 1;
+        match event.keystroke.key.as_str() {
+            "pageup" => self.select_row(self.selected_index.saturating_sub(page), cx),
+            "pagedown" => self.select_row(self.selected_index + page, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     /// Moves the highlight, clamped to the filtered list, and scrolls to it.
     fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
         if self.filtered.is_empty() {
@@ -1059,6 +1086,7 @@ impl Render for CommandPalette {
             .max_w(relative(0.9))
             .elevation_3(cx)
             .overflow_hidden()
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })

@@ -58,7 +58,8 @@ impl StashBranchDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    let problem = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    this.set_error(problem, cx);
                     cx.notify();
                 }
             },
@@ -84,16 +85,24 @@ impl StashBranchDialog {
         self.pending_focus = true;
         self.stash_index = stash_index;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.notify();
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(StashBranchDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Shows `error` under the field (or clears it) and gives the field the
+    /// matching error border.
+    fn set_error(&mut self, error: Option<NameProblem>, cx: &mut Context<Self>) {
+        let invalid = error.is_some();
+        self.error = error;
+        self.editor.update(cx, |e, cx| e.set_invalid(invalid, cx));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -114,14 +123,14 @@ impl StashBranchDialog {
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let branch_name = self.editor.read(cx).text().to_string();
         if let Err(error) = ref_name::check_name(&branch_name, RefKind::Branch, &self.taken) {
-            self.error = Some(error);
+            self.set_error(Some(error), cx);
             cx.notify();
             return;
         }
         let idx = self.stash_index;
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(StashBranchDialogEvent::CreateBranch {
             name: branch_name,
             stash_index: idx,

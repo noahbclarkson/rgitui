@@ -201,6 +201,10 @@ impl GlobalSearchView {
         let query_input = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
             ti.set_placeholder_message(key!("search.placeholder"));
+            // The shared filter-field rule: the first Escape clears a query,
+            // the second closes the panel.
+            ti.set_clear_on_escape(true);
+            ti.set_clearable(true);
             ti
         });
 

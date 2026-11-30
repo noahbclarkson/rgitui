@@ -196,6 +196,9 @@ impl Workspace {
             .key_context(self.workspace_key_context(cx))
             .size_full()
             .font(ui_font)
+            // gpui's default text colour is black; text anywhere below that
+            // sets none of its own must still read on the theme's background.
+            .text_color(cx.colors().text)
             .bg(background);
 
         root = keymap::attach_actions(root, "Workspace", cx, |workspace, cmd, window, cx| {
@@ -295,6 +298,14 @@ impl Render for Workspace {
         let colors = cx.colors().clone();
 
         let ui_font = self.cached_ui_font.font(cx);
+        // Tooltips are roots of their own and read the font from here. Set
+        // only when it changes, never as a matter of course each frame.
+        if cx
+            .try_global::<rgitui_theme::UiFont>()
+            .is_none_or(|published| published.0 != ui_font)
+        {
+            cx.set_global(rgitui_theme::UiFont(ui_font.clone()));
+        }
 
         // If no tabs, show welcome screen
         if self.tabs.is_empty() {
@@ -959,6 +970,9 @@ impl Render for Workspace {
                                                     ..colors.border_focused
                                                 })
                                             })
+                                            // Held while the handle is dragged, so the line being moved
+                                            // stays lit after the pointer outruns the thin strip.
+                                            .active(|s| s.bg(colors.border_focused))
                                             .on_drag(SidebarResize, |val, _, _, cx| {
                                                 cx.stop_propagation();
                                                 cx.new(|_| val.clone())
@@ -1014,6 +1028,9 @@ impl Render for Workspace {
                                                         ..colors.border_focused
                                                     })
                                                 })
+                                                // Held while the handle is dragged, so the line being moved
+                                                // stays lit after the pointer outruns the thin strip.
+                                                .active(|s| s.bg(colors.border_focused))
                                                 .on_drag(DiffViewerResize, |val, _, _, cx| {
                                                     cx.stop_propagation();
                                                     cx.new(|_| val.clone())
@@ -1366,6 +1383,9 @@ impl Render for Workspace {
                                                         ..colors.border_focused
                                                     })
                                                 })
+                                                // Held while the handle is dragged, so the line being moved
+                                                // stays lit after the pointer outruns the thin strip.
+                                                .active(|s| s.bg(colors.border_focused))
                                                 .on_drag(CommitInputResize, |val, _, _, cx| {
                                                     cx.stop_propagation();
                                                     cx.new(|_| val.clone())
@@ -1422,6 +1442,9 @@ impl Render for Workspace {
                                                     ..colors.border_focused
                                                 })
                                             })
+                                            // Held while the handle is dragged, so the line being moved
+                                            // stays lit after the pointer outruns the thin strip.
+                                            .active(|s| s.bg(colors.border_focused))
                                             .on_drag(DetailPanelResize, |val, _, _, cx| {
                                                 cx.stop_propagation();
                                                 cx.new(|_| val.clone())
@@ -3124,8 +3147,10 @@ impl Workspace {
                 .gap(px(2.))
                 .pr(px(4.))
                 .child(
+                    // Compact, as a repository tab's close button is: at 16px
+                    // the target was smaller than the glyph's own padding.
                     IconButton::new("bottom-tab-extra-close", IconName::X)
-                        .size(ButtonSize::None)
+                        .size(ButtonSize::Compact)
                         .color(Color::Muted)
                         .tooltip(t!("workspace.bottom.back_to_diff.tooltip"))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

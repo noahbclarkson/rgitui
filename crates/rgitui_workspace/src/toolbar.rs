@@ -169,6 +169,7 @@ impl Toolbar {
         let colors = cx.colors();
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
+        let focus_color = colors.border_focused;
 
         let text_color = if disabled && !loading {
             Color::Disabled
@@ -186,15 +187,27 @@ impl Toolbar {
             .px(px(8.))
             .gap_1()
             .rounded_md()
+            // Transparent until keyboard focus recolours it, as on `Button`,
+            // so the ring costs no layout.
+            .border_1()
+            .border_color(gpui::transparent_black())
             .map(|el| {
                 if loading {
-                    el.child(Spinner::new().size(SpinnerSize::Small))
+                    // The button's own icon stays for the first moments, so
+                    // a fetch that is over at once never flashes a spinner.
+                    el.child(
+                        Spinner::new()
+                            .size(SpinnerSize::Small)
+                            .delayed_from(icon, text_color),
+                    )
                 } else {
                     el.child(Icon::new(icon).size(IconSize::Small).color(text_color))
                 }
             })
             .child(Label::new(label).size(LabelSize::Small).color(text_color))
-            .when_some(count.filter(|_| !loading), |el, count| {
+            // The count stays while the operation runs: taking it away would
+            // shift every button to its right.
+            .when_some(count, |el, count| {
                 el.child(
                     Label::new(SharedString::from(count.to_string()))
                         .size(LabelSize::XSmall)
@@ -205,9 +218,13 @@ impl Toolbar {
                 if loading {
                     el
                 } else if disabled {
-                    el.opacity(0.5).cursor_not_allowed()
+                    // The disabled text colour is the whole signal; fading
+                    // the button as well left it barely readable.
+                    el.cursor_not_allowed()
                 } else {
                     el.cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.border_color(focus_color))
                         .hover(move |s| s.bg(hover_bg))
                         .active(move |s| s.bg(active_bg))
                         .on_click(on_click)

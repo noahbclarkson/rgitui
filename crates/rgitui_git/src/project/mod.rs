@@ -5,6 +5,7 @@ mod bisect;
 mod blame;
 #[cfg(feature = "perf")]
 mod census;
+mod content;
 mod diff;
 mod file_history;
 mod history_cache;
@@ -136,6 +137,7 @@ fn english_messages_env(
 
 pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, BisectLogEntry};
 pub use blame::{compute_blame, BlameEntry, BlameLine};
+pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
 pub use diff::{
     compute_commit_diff, compute_file_diff, compute_staged_diff_text, compute_stash_diff,
     compute_three_way_conflict_diff,

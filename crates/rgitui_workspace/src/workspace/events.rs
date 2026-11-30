@@ -967,7 +967,9 @@ pub(super) fn subscribe_global_search(
                                 let line_owned = line_for_toast;
                                 dv.update(cx, move |dv, cx| {
                                     dv.set_diff(diff, path_str_owned, DiffSource::Worktree, cx);
-                                    dv.scroll_to_line(line_owned, cx);
+                                    // The match can be anywhere in the file,
+                                    // not only where it differs from the index.
+                                    dv.reveal_file_line(line_owned, cx);
                                 });
                                 dp.update(cx, |dp, cx| dp.clear(cx));
                             }
@@ -2604,8 +2606,48 @@ pub(super) fn subscribe_diff_viewer(
                     rgitui_diff::NothingToActOn::NoChangedLines => {
                         rgitui_i18n::t!("diff.nothing.no_changed_lines")
                     }
+                    rgitui_diff::NothingToActOn::NotInDiff => {
+                        rgitui_i18n::t!("diff.nothing.not_in_diff")
+                    }
+                    rgitui_diff::NothingToActOn::NotRenderable => {
+                        rgitui_i18n::t!("diff.nothing.not_renderable")
+                    }
                 };
                 this.show_toast(message.to_string(), ToastKind::Info, cx);
+                return;
+            }
+            if let DiffViewerEvent::ContentRequested(request) = event {
+                // Read from the worktree of the tab that owns this viewer:
+                // "the file on disk" and "the staged blob" differ between
+                // linked worktrees of one repository.
+                let repo_path = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.diff_viewer == diff_viewer_ref)
+                    .map(|tab| tab.effective_repo_path(cx))
+                    .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf());
+                let request = request.clone();
+                let viewer = diff_viewer_ref.downgrade();
+                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                    let request_id = request.id;
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            rgitui_git::read_file_versions(
+                                &repo_path,
+                                std::path::Path::new(&request.path),
+                                request.old.as_ref(),
+                                Some(&request.new),
+                                request.max_bytes,
+                            )
+                            .map_err(|error| format!("{error:#}"))
+                        })
+                        .await;
+                    viewer
+                        .update(cx, |viewer, cx| viewer.set_content(request_id, result, cx))
+                        .ok();
+                })
+                .detach();
                 return;
             }
             if let DiffViewerEvent::DiffChanged {
@@ -2663,9 +2705,9 @@ pub(super) fn subscribe_diff_viewer(
                     | DiffViewerEvent::LineUnstageRequested(_) => Some(DiffOperation::Unstage),
                     DiffViewerEvent::WorktreePatchRequested { operation, .. } => Some(*operation),
                     DiffViewerEvent::ConflictResolutionRequested(_) => None,
-                    DiffViewerEvent::DiffChanged { .. } | DiffViewerEvent::NothingToActOn(_) => {
-                        None
-                    }
+                    DiffViewerEvent::DiffChanged { .. }
+                    | DiffViewerEvent::NothingToActOn(_)
+                    | DiffViewerEvent::ContentRequested(_) => None,
                 };
                 if let Some(requested) = requested {
                     let rejection = diff_viewer_ref
@@ -2846,7 +2888,9 @@ pub(super) fn subscribe_diff_viewer(
                             );
                         }
                     },
-                    DiffViewerEvent::DiffChanged { .. } | DiffViewerEvent::NothingToActOn(_) => {}
+                    DiffViewerEvent::DiffChanged { .. }
+                    | DiffViewerEvent::NothingToActOn(_)
+                    | DiffViewerEvent::ContentRequested(_) => {}
                 }
             }
         }

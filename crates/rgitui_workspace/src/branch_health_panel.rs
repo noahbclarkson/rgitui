@@ -352,6 +352,7 @@ impl BranchHealthPanel {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = cx.colors();
         let hover_bg = colors.ghost_element_hover;
+        let pressed_bg = colors.ghost_element_active;
         let selected_bg = colors.ghost_element_selected;
         let (total, unmerged, stale, diverged) = self.stats;
         let filters = [
@@ -393,6 +394,7 @@ impl BranchHealthPanel {
                     .cursor_pointer()
                     .when(active, |el| el.bg(selected_bg))
                     .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .active(move |s| s.bg(pressed_bg))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_filter(filter.clone(), cx);
                     }))

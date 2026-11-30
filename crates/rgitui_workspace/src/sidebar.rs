@@ -21,8 +21,9 @@ use rgitui_i18n::{key, t};
 use rgitui_settings::{Compactness, SettingsState};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, DiffStat, IconButton, IconName, Label,
-    LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, DiffStat, EnterFrom, IconButton,
+    IconName, Label, LabelSize, MotionDuration, MotionExt, Scrollbar, TextInput, TextInputEvent,
+    Tooltip,
 };
 
 use crate::keymap;
@@ -347,6 +348,11 @@ pub struct Sidebar {
     focus_handle: FocusHandle,
     /// Redraws the sidebar when focus enters or leaves it; made on first draw.
     focus_subscriptions: Vec<Subscription>,
+    /// The section whose header the user just toggled, and when. Its chevron
+    /// turns to the new state; every other chevron is drawn at rest, so a
+    /// header that mounts already open (switching tabs, a refresh) never
+    /// animates on its own.
+    chevron_turn: Option<(SidebarSection, std::time::Instant)>,
     /// Index into the flat navigable items list for keyboard nav.
     keyboard_index: Option<usize>,
     /// Pre-partitioned local branches (rebuilt in update_branches).
@@ -537,6 +543,7 @@ impl Sidebar {
             repo_name: String::new(),
             focus_handle: cx.focus_handle(),
             focus_subscriptions: Vec::new(),
+            chevron_turn: None,
             keyboard_index: None,
             local_branches: Rc::default(),
             remote_branches: Rc::default(),
@@ -1143,6 +1150,7 @@ impl Sidebar {
     }
 
     fn toggle_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
+        self.chevron_turn = Some((section, std::time::Instant::now()));
         if let Some(pos) = self.expanded_sections.iter().position(|s| *s == section) {
             self.expanded_sections.remove(pos);
         } else {
@@ -1645,7 +1653,13 @@ impl Sidebar {
                         anchored()
                             .anchor(Anchor::TopRight)
                             .snap_to_window_with_margin(px(8.))
-                            .child(div().pt(px(4.)).child(self.render_popover(popover, cx))),
+                            .child(div().pt(px(4.)).child(
+                                self.render_popover(popover, cx).enter_from_with(
+                                    "sidebar-popover-entrance",
+                                    EnterFrom::Above,
+                                    MotionDuration::Fast,
+                                ),
+                            )),
                     )),
                 )
             })
@@ -2339,23 +2353,26 @@ impl Sidebar {
             count,
         } = header;
         let cursor = self.keyboard_index == Some(nav_index);
-        let chevron = if self.is_expanded(section) {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
+        // Only a toggle this instant turns its chevron: the turn starts on the
+        // render that follows the click, and any later mount draws at rest.
+        let just_toggled = self.chevron_turn.is_some_and(|(turned, at)| {
+            turned == section && at.elapsed() < MotionDuration::Slow.duration()
+        });
+        let chevron = rgitui_ui::disclosure_chevron(
+            id,
+            self.is_expanded(section),
+            just_toggled,
+            rgitui_ui::IconSize::XSmall,
+            Color::Muted,
+            cx,
+        );
         style
             .row(id, px(ROW_INSET), false, cursor)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.keyboard_index = Some(nav_index);
                 this.toggle_section(section, cx);
             }))
-            .child(row_glyph(Some(
-                rgitui_ui::Icon::new(chevron)
-                    .size(rgitui_ui::IconSize::XSmall)
-                    .color(Color::Muted)
-                    .into_any_element(),
-            )))
+            .child(row_glyph(Some(chevron)))
             .child(
                 div().flex_shrink_0().child(
                     Label::new(title)
@@ -3836,7 +3853,7 @@ impl Sidebar {
         &self,
         colors: &rgitui_theme::ThemeColors,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<gpui::AnyElement> {
         let menu_state = self.row_menu.as_ref()?;
         let items = menu_state.target.items();
         let menu_size = row_menu_size(&items);
@@ -3936,7 +3953,12 @@ impl Sidebar {
             );
         }
 
-        Some(menu)
+        // Placed at the pointer, so it fades in where it stands rather than
+        // sliding: the same 100ms as the graph's context menu.
+        Some(
+            menu.fade_in("sidebar-row-menu-entrance", MotionDuration::Fast)
+                .into_any_element(),
+        )
     }
 }
 

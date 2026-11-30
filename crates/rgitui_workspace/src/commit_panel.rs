@@ -1,11 +1,12 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Render,
-    SharedString, Window,
+    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent,
+    Render, SharedString, Window,
 };
 use rgitui_ai::CommitStyle;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_ui::text_actions;
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconButton, IconName, IconSize,
     KeyBinding, Label, LabelSize, TextInput, TextInputEvent, Tooltip,
@@ -114,6 +115,27 @@ pub(crate) fn split_message(message: &str) -> (String, String) {
     }
 }
 
+/// A pasted commit message, split for the summary and description fields,
+/// or `None` when the paste is a single line and belongs in the summary as is.
+/// Leading blank lines are dropped, so a message copied with a trailing break
+/// or from the middle of a log still lands its first line in the summary.
+fn split_pasted_message(text: &str) -> Option<(String, String)> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if !text.contains('\n') {
+        return None;
+    }
+    Some(split_message(text))
+}
+
+/// How many lines of a commit body are longer than the 72 characters git
+/// tools wrap at.
+fn long_body_lines(body: &str) -> usize {
+    body.lines()
+        .filter(|line| line.chars().count() > 72)
+        .count()
+}
+
 /// Resolve whether AI generation can run. Pure, so all three entry points can
 /// share it and it is testable without a display.
 pub fn ai_blocker(enabled: bool, has_api_key: bool, staged_count: usize) -> Option<AiBlocker> {
@@ -195,6 +217,7 @@ impl CommitPanel {
             let mut ti = TextInput::new(cx).multiline();
             ti.set_placeholder_message(key!("commit.description.placeholder"));
             ti.set_font_size(px(12.0));
+            ti.set_line_limits(4, 14);
             ti
         });
         let new_author_name = cx.new(|cx| {
@@ -207,16 +230,6 @@ impl CommitPanel {
             ti.set_placeholder_message(key!("commit.co_author_email.placeholder"));
             ti
         });
-
-        cx.subscribe(
-            &summary_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submit = event {
-                    this.request_commit(cx);
-                }
-            },
-        )
-        .detach();
 
         // Enter in either co-author field adds the co-author, as the button
         // beside them does.
@@ -281,8 +294,8 @@ impl CommitPanel {
 
     /// Emit a commit request and reset the panel.
     ///
-    /// Every entry point — the commit button, Enter in the summary field, and
-    /// the Ctrl+Enter command — routes through here so they cannot disagree
+    /// Every entry point — the commit button and the Ctrl+Enter command, from
+    /// the panel or from anywhere in the workspace — routes through here so they cannot disagree
     /// about the amend flag or the staged-changes guard. Returns whether the
     /// request was emitted.
     pub fn request_commit(&mut self, cx: &mut Context<Self>) -> bool {
@@ -420,11 +433,14 @@ impl CommitPanel {
         let previous = self.snapshot(cx);
         self.set_editors_read_only(false, cx);
 
+        // Undoable, so Ctrl+Z in either field also takes the generated text
+        // back to what the user had written there.
         let (summary, description) = split_message(&message);
         self.summary_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(summary, cx));
-        self.description_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
+            .update(cx, |e: &mut TextInput, cx| e.set_text_undoable(summary, cx));
+        self.description_editor.update(cx, |e: &mut TextInput, cx| {
+            e.set_text_undoable(description, cx)
+        });
         // Co-authors are the user's own attribution, never the model's to
         // remove.
         self.adding_co_author = false;
@@ -457,10 +473,11 @@ impl CommitPanel {
         let Some(previous) = self.ai_undo.take() else {
             return;
         };
-        self.summary_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(previous.summary, cx));
+        self.summary_editor.update(cx, |e: &mut TextInput, cx| {
+            e.set_text_undoable(previous.summary, cx)
+        });
         self.description_editor.update(cx, |e: &mut TextInput, cx| {
-            e.set_text(previous.description, cx)
+            e.set_text_undoable(previous.description, cx)
         });
         self.co_authors = previous.co_authors;
         self.ai_state = AiState::Idle;
@@ -497,6 +514,85 @@ impl CommitPanel {
 
     pub fn is_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.focus_handle.contains_focused(window, cx)
+    }
+
+    /// Commits, and if the panel had focus puts it back in the summary, ready
+    /// for the next message, rather than in whichever field was emptied.
+    fn commit_and_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focus_handle.contains_focused(window, cx);
+        if self.request_commit(cx) && had_focus {
+            self.summary_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+        }
+    }
+
+    /// Enter, Down or Tab in the summary moves on to the description, as the
+    /// next line of the message. Committing is Ctrl+Enter from either field,
+    /// so a stray Enter never commits a half-written message.
+    fn on_summary_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+            return;
+        }
+        if matches!(keystroke.key.as_str(), "enter" | "down" | "tab") {
+            self.description_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+            cx.stop_propagation();
+        }
+    }
+
+    /// Shift+Tab in the description goes back to the summary.
+    fn on_description_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if keystroke.key == "tab" && keystroke.modifiers.shift {
+            self.summary_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+            cx.stop_propagation();
+        }
+    }
+
+    /// A whole message pasted into the summary: its first line goes in the
+    /// summary and the rest in the description, instead of the body being
+    /// flattened into one long summary line.
+    fn paste_into_summary(
+        &mut self,
+        _: &text_actions::Paste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let Some((summary, body)) = split_pasted_message(&text) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.summary_editor.update(cx, |e: &mut TextInput, cx| {
+            e.insert_text(&summary, window, cx)
+        });
+        if !body.is_empty() {
+            self.description_editor.update(cx, |e: &mut TextInput, cx| {
+                let existing = e.text().trim().to_string();
+                let merged = if existing.is_empty() {
+                    body
+                } else {
+                    format!("{body}\n\n{existing}")
+                };
+                e.set_text_undoable(merged, cx);
+            });
+        }
+        cx.notify();
     }
 
     /// The button always names the action; why it is unavailable is said
@@ -805,15 +901,16 @@ fn commit_ready(has_summary: bool, staged_count: usize, amend: bool) -> bool {
     has_summary && (staged_count > 0 || amend)
 }
 
-/// Colour of the summary's length counter: muted up to the conventional 50
-/// characters, a warning past it, an error past the 72 that git tools wrap at.
-fn summary_length_color(len: usize) -> Color {
+/// The summary's length counter: measured against the conventional 50
+/// characters while within them, then against the 72 git tools cut off at,
+/// so passing 50 changes both the colour and what the count is out of.
+fn summary_counter(len: usize) -> (SharedString, Color) {
     if len > 72 {
-        Color::Error
+        (format!("{len}/72").into(), Color::Error)
     } else if len > 50 {
-        Color::Warning
+        (format!("{len}/72").into(), Color::Warning)
     } else {
-        Color::Muted
+        (format!("{len}/50").into(), Color::Muted)
     }
 }
 
@@ -837,10 +934,17 @@ impl Render for CommitPanel {
             t!("commit.staged_none")
         };
 
-        let char_count_label: SharedString = format!("{}/50", summary_len).into();
-        let char_count_color = summary_length_color(summary_len);
+        let (char_count_label, char_count_color) = summary_counter(summary_len);
 
-        let desc_count_label = if description_len > 0 {
+        let long_lines = long_body_lines(self.description_editor.read(cx).text());
+        let desc_count_color = if long_lines > 0 {
+            Color::Warning
+        } else {
+            Color::Muted
+        };
+        let desc_count_label = if long_lines > 0 {
+            tp!("commit.description.long_lines", long_lines)
+        } else if description_len > 0 {
             t!(
                 "commit.description_count",
                 chars = tp!("commit.description_chars", description_len),
@@ -950,6 +1054,13 @@ impl Render for CommitPanel {
                 div()
                     .id("commit-content-area")
                     .track_focus(&self.focus_handle)
+                    // Ctrl+Enter from either field. Handled here rather than
+                    // only by the workspace so focus can go back to the summary.
+                    .on_action(cx.listener(
+                        |this, _: &crate::keymap::actions::Commit, window, cx| {
+                            this.commit_and_refocus(window, cx);
+                        },
+                    ))
                     .v_flex()
                     .flex_1()
                     .min_h(px(120.))
@@ -977,13 +1088,26 @@ impl Render for CommitPanel {
                                             .child(div().flex_1())
                                             .when(!summary_empty, |el| {
                                                 el.child(
-                                                    Label::new(char_count_label)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(char_count_color),
+                                                    div()
+                                                        .id("summary-length")
+                                                        .tooltip(Tooltip::text(t!(
+                                                            "commit.summary.length.tooltip"
+                                                        )))
+                                                        .child(
+                                                            Label::new(char_count_label)
+                                                                .size(LabelSize::XSmall)
+                                                                .color(char_count_color)
+                                                                .single_line(),
+                                                        ),
                                                 )
                                             }),
                                     )
-                                    .child(self.summary_editor.clone()),
+                                    .child(
+                                        div()
+                                            .on_key_down(cx.listener(Self::on_summary_key_down))
+                                            .capture_action(cx.listener(Self::paste_into_summary))
+                                            .child(self.summary_editor.clone()),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1000,11 +1124,15 @@ impl Render for CommitPanel {
                                                 el.child(
                                                     Label::new(desc_count_label)
                                                         .size(LabelSize::XSmall)
-                                                        .color(Color::Muted),
+                                                        .color(desc_count_color),
                                                 )
                                             }),
                                     )
-                                    .child(self.description_editor.clone()),
+                                    .child(
+                                        div()
+                                            .on_key_down(cx.listener(Self::on_description_key_down))
+                                            .child(self.description_editor.clone()),
+                                    ),
                             )
                             .child(self.render_co_authors(cx)),
                     )
@@ -1024,7 +1152,18 @@ impl Render for CommitPanel {
                                     .id("amend-toggle")
                                     .h_flex()
                                     .gap_1()
+                                    .px_0p5()
+                                    .rounded_sm()
                                     .cursor_pointer()
+                                    // Reachable with Tab and toggled with Space
+                                    // or Enter (gpui clicks a focused element).
+                                    .tab_index(0)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .focus_visible({
+                                        let focus = colors.border_focused;
+                                        move |s| s.border_color(focus)
+                                    })
                                     .tooltip(Tooltip::text(t!("commit.amend.tooltip")))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -1087,10 +1226,12 @@ impl Render for CommitPanel {
                                     })
                                     .size(ButtonSize::Default)
                                     .disabled(!can_commit)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.request_commit(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.commit_and_refocus(window, cx);
+                                        },
+                                    )),
                             ),
                     ),
             )
@@ -1332,10 +1473,35 @@ mod tests {
 
     #[test]
     fn the_summary_counter_warns_past_50_and_errs_past_72() {
-        assert_eq!(summary_length_color(50), Color::Muted);
-        assert_eq!(summary_length_color(51), Color::Warning);
-        assert_eq!(summary_length_color(72), Color::Warning);
-        assert_eq!(summary_length_color(73), Color::Error);
+        assert_eq!(summary_counter(50), ("50/50".into(), Color::Muted));
+        assert_eq!(summary_counter(51), ("51/72".into(), Color::Warning));
+        assert_eq!(summary_counter(72), ("72/72".into(), Color::Warning));
+        assert_eq!(summary_counter(73), ("73/72".into(), Color::Error));
+    }
+
+    #[test]
+    fn body_lines_past_72_characters_are_counted() {
+        assert_eq!(long_body_lines(""), 0);
+        assert_eq!(long_body_lines(&"x".repeat(72)), 0);
+        let body = format!("{}\nshort\n{}", "y".repeat(73), "é".repeat(80));
+        assert_eq!(long_body_lines(&body), 2);
+    }
+
+    #[test]
+    fn a_pasted_message_splits_into_summary_and_body() {
+        assert_eq!(split_pasted_message("fix: one line"), None);
+        assert_eq!(split_pasted_message("fix: one line\n"), None);
+        assert_eq!(
+            split_pasted_message("fix: caret\r\n\r\nPlace it by grapheme.\r\nTested.\r\n"),
+            Some((
+                "fix: caret".to_string(),
+                "Place it by grapheme.\nTested.".to_string()
+            ))
+        );
+        assert_eq!(
+            split_pasted_message("\n\nfeat: x\nbody"),
+            Some(("feat: x".to_string(), "body".to_string()))
+        );
     }
 
     // ── message splitting ─────────────────────────────────────────

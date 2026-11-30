@@ -23,6 +23,8 @@ log.workspace = true
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 rgitui_perf = { workspace = true, optional = true }
 rgitui_i18n.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
 # `test-support` unlocks gpui's headless test harness (TestApp, TestAppWindow,

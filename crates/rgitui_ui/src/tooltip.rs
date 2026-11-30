@@ -1,8 +1,8 @@
 use gpui::prelude::*;
 use gpui::{div, rems, AnyView, App, Context, SharedString, Window};
-use rgitui_theme::{Color, StyledExt};
+use rgitui_theme::{Color, MotionDuration, StyledExt, UiFont};
 
-use crate::{KeyBinding, Label, LabelSize};
+use crate::{KeyBinding, Label, LabelSize, MotionExt};
 
 /// Factory for creating tooltip closures suitable for GPUI's `.tooltip()` API.
 pub struct Tooltip;
@@ -86,18 +86,27 @@ impl Render for TooltipView {
 
         // gpui places a tooltip one pixel from the pointer, so the card would
         // sit under the cursor graphic; the transparent padding moves it clear.
-        div().pl_2().pt_2p5().child(
-            div()
-                .v_flex()
-                .max_w(rems(24.))
-                .px_2()
-                .py_1()
-                .gap_0p5()
-                .elevation_2(cx)
-                .child(title)
-                .when_some(self.meta.clone(), |card, meta| {
-                    card.child(Label::new(meta).size(LabelSize::XSmall).color(Color::Muted))
-                }),
-        )
+        // It fades in rather than popping: after the hover delay the eye is
+        // on the control, and a short fade says the card belongs to it.
+        div()
+            .when_some(cx.try_global::<UiFont>(), |root, font| {
+                root.font(font.0.clone())
+            })
+            .pl_2()
+            .pt_2p5()
+            .child(
+                div()
+                    .v_flex()
+                    .max_w(rems(24.))
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .elevation_2(cx)
+                    .child(title)
+                    .when_some(self.meta.clone(), |card, meta| {
+                        card.child(Label::new(meta).size(LabelSize::XSmall).color(Color::Muted))
+                    })
+                    .fade_in("tooltip-entrance", MotionDuration::Fast),
+            )
     }
 }

@@ -107,9 +107,13 @@ impl RenderOnce for Tab {
             tab = tab.hover(|s| s.bg(colors.ghost_element_hover));
         }
 
-        if self.active {
-            tab = tab.border_b_2().border_color(colors.text_accent);
-        }
+        // The underline is always laid out, transparent on inactive tabs, so
+        // the label does not jump up a pixel when its tab becomes active.
+        tab = tab.border_b_2().border_color(if self.active {
+            colors.text_accent
+        } else {
+            colors.border_transparent
+        });
 
         if let Some(on_click) = self.on_click {
             tab = tab.on_click(on_click);
@@ -145,7 +149,8 @@ impl RenderOnce for Tab {
                 IconName::X,
             )
             .size(crate::ButtonSize::Compact)
-            .color(Color::Muted);
+            .color(Color::Muted)
+            .tooltip(rgitui_i18n::t!("common.close"));
 
             if let Some(on_close) = self.on_close {
                 close_btn = close_btn.on_click(move |event, window, cx| {

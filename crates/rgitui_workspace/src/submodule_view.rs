@@ -225,6 +225,7 @@ impl Render for SubmoduleView {
 
         let editor_bg = colors.editor_background;
         let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
         let highlight_bg = colors.ghost_element_selected;
 
         let row_height = 28.0_f32;
@@ -279,6 +280,8 @@ impl Render for SubmoduleView {
                             .gap_3()
                             .bg(effective_bg)
                             .when(!is_highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .active(move |s| s.bg(active_bg))
+                            .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
                             .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
                                 view_click

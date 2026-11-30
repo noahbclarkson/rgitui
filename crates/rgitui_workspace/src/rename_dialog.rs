@@ -51,7 +51,8 @@ impl RenameDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    let problem = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    this.set_error(problem, cx);
                     cx.notify();
                 }
             },
@@ -76,7 +77,7 @@ impl RenameDialog {
         self.taken = taken.into_iter().filter(|name| *name != old_name).collect();
         self.old_name = old_name.clone();
         self.editor.update(cx, |e, cx| e.set_text(old_name, cx));
-        self.error = None;
+        self.set_error(None, cx);
         self.visible = true;
         self.pending_focus = true;
         cx.notify();
@@ -86,9 +87,17 @@ impl RenameDialog {
         self.visible = false;
         self.old_name.clear();
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(RenameDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Shows `error` under the field (or clears it) and gives the field the
+    /// matching error border.
+    fn set_error(&mut self, error: Option<NameProblem>, cx: &mut Context<Self>) {
+        let invalid = error.is_some();
+        self.error = error;
+        self.editor.update(cx, |e, cx| e.set_invalid(invalid, cx));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -102,7 +111,7 @@ impl RenameDialog {
             return;
         }
         if let Err(error) = ref_name::check_name(&new_name, RefKind::Branch, &self.taken) {
-            self.error = Some(error);
+            self.set_error(Some(error), cx);
             cx.notify();
             return;
         }
@@ -111,7 +120,7 @@ impl RenameDialog {
         self.visible = false;
         self.old_name.clear();
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(RenameDialogEvent::Rename {
             old_name: old,
             new_name,

@@ -14,6 +14,7 @@ mod keybinding;
 mod label;
 mod list_item;
 mod modal;
+mod motion;
 mod picker;
 mod scroll_list;
 mod scrollbar;
@@ -44,6 +45,7 @@ pub use keybinding::*;
 pub use label::*;
 pub use list_item::*;
 pub use modal::*;
+pub use motion::*;
 pub use picker::*;
 pub use scroll_list::*;
 pub use scrollbar::*;
@@ -59,7 +61,7 @@ pub use tooltip::*;
 pub use window_controls::*;
 
 // Re-export theme helpers that UI components need
-pub use rgitui_theme::{ActiveTheme, Color, StyledExt};
+pub use rgitui_theme::{ActiveTheme, Color, MotionDuration, MotionEasing, StyledExt};
 
 /// Common click handler type used across UI components.
 pub type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static>;

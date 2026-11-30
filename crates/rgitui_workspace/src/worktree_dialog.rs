@@ -91,6 +91,7 @@ impl WorktreeDialog {
                     } else {
                         Self::validate_name(text).err()
                     };
+                    this.sync_invalid(cx);
                     cx.notify();
                 }
             },
@@ -104,6 +105,7 @@ impl WorktreeDialog {
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(_) => {
                     this.path_missing = false;
+                    this.sync_invalid(cx);
                     cx.notify();
                 }
             },
@@ -162,6 +164,14 @@ impl WorktreeDialog {
         self.branch_editor.update(cx, |e, cx| e.clear(cx));
         self.name_error = None;
         self.path_missing = false;
+        self.sync_invalid(cx);
+    }
+
+    /// Gives each field the error border while its note shows a problem.
+    fn sync_invalid(&self, cx: &mut Context<Self>) {
+        let (name, path) = (self.name_error.is_some(), self.path_missing);
+        self.name_editor.update(cx, |e, cx| e.set_invalid(name, cx));
+        self.path_editor.update(cx, |e, cx| e.set_invalid(path, cx));
     }
 
     pub(crate) fn validate_name(name: &str) -> Result<(), WorktreeNameError> {
@@ -190,6 +200,7 @@ impl WorktreeDialog {
         self.name_error = name_result.err();
         self.path_missing = path.is_empty();
         if name_result.is_err() || self.path_missing {
+            self.sync_invalid(cx);
             cx.notify();
             return;
         }

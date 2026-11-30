@@ -1,9 +1,8 @@
 use gpui::prelude::*;
-use gpui::{div, px, Animation, AnimationExt, App, ClickEvent, SharedString, Window};
-use rgitui_theme::{ActiveTheme, StyledExt};
-use std::time::Duration;
+use gpui::{div, px, App, ClickEvent, SharedString, Window};
+use rgitui_theme::{ActiveTheme, MotionDuration, StyledExt};
 
-use crate::{KeyBinding, Label, LabelSize};
+use crate::{EnterFrom, KeyBinding, Label, LabelSize, MotionExt};
 
 pub struct ContextMenuItem {
     label: SharedString,
@@ -162,10 +161,10 @@ impl RenderOnce for ContextMenu {
             menu = menu.child(row);
         }
 
-        menu.with_animation(
+        menu.enter_from_with(
             "context-menu-entrance",
-            Animation::new(Duration::from_millis(100)).with_easing(gpui::ease_out_quint()),
-            |el, delta| el.opacity(delta),
+            EnterFrom::Above,
+            MotionDuration::Fast,
         )
     }
 }

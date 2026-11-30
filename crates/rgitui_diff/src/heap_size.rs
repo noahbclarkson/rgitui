@@ -23,6 +23,8 @@ use gpui::HighlightStyle;
 use rgitui_git::FileDiff;
 use rgitui_perf::{Census, HeapSize};
 
+use crate::file_view::FileRow;
+use crate::views::ContentState;
 use crate::{
     CachedDisplayRows, DiffSource, DiffViewer, DisplayCache, DisplayCacheKey, DisplayRow,
     SideBySideRow, StyledLine, ThreeWayRow,
@@ -126,6 +128,41 @@ impl StyledRow for ThreeWayRow {
                 ..
             } => [Some(left_styled), Some(mid_styled), Some(right_styled)],
         }
+    }
+}
+
+impl StyledRow for FileRow {
+    /// The line number is built once per row so drawing it allocates nothing.
+    fn header_bytes(&self, census: &mut Census) -> usize {
+        self.number.heap_size(census)
+    }
+
+    fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
+        [Some(&self.styled), None, None]
+    }
+}
+
+impl HeapSize for FileRow {
+    fn heap_size(&self, census: &mut Census) -> usize {
+        row_bytes(self, census)
+    }
+}
+
+/// Memory with no structure worth walking — a file's bytes as read, decoded
+/// pixels, Markdown source cut into blocks — reported as a size and a count.
+#[derive(Default)]
+struct Flat {
+    bytes: usize,
+    count: usize,
+}
+
+impl HeapSize for Flat {
+    fn heap_size(&self, _census: &mut Census) -> usize {
+        self.bytes
+    }
+
+    fn heap_count(&self) -> Option<usize> {
+        Some(self.count)
     }
 }
 
@@ -360,16 +397,74 @@ struct DiffViewerCensus<'a> {
     sbs_rows: &'a Arc<Vec<SideBySideRow>>,
     three_way_rows: &'a Arc<Vec<ThreeWayRow>>,
     display_cache: &'a DisplayCache,
+    /// The whole-file view's rows.
+    file_rows: &'a Arc<Vec<FileRow>>,
+    /// Both versions of the displayed file as read from the repository.
+    content: Flat,
+    /// Decoded pixels: the image on screen, or pair of them, and the images a
+    /// rendered document embeds. This is the node to watch for images that
+    /// outlive the file they belong to.
+    images: Flat,
+    /// The Markdown blocks of the rendered views.
+    prose: Flat,
 }
 
 impl<'a> From<&'a DiffViewer> for DiffViewerCensus<'a> {
     fn from(viewer: &'a DiffViewer) -> Self {
+        let content = match &viewer.content {
+            ContentState::Loaded(versions) => {
+                let sides = [&versions.old, &versions.new];
+                Flat {
+                    bytes: sides
+                        .iter()
+                        .map(|side| side.bytes().map_or(0, <[u8]>::len))
+                        .sum(),
+                    count: sides.iter().filter(|side| side.bytes().is_some()).count(),
+                }
+            }
+            _ => Flat::default(),
+        };
+        let embedded = viewer
+            .prose_images
+            .values()
+            .map(|image| image.as_bytes(0).map_or(0, <[u8]>::len));
+        let images = Flat {
+            bytes: viewer.images.decoded_bytes() + embedded.clone().sum::<usize>(),
+            count: viewer.images.decoded_count() + embedded.count(),
+        };
+        let blocks = viewer
+            .prose
+            .rows
+            .iter()
+            .flat_map(|row| [row.old.as_ref(), row.new.as_ref()])
+            .flatten();
+        let prose = Flat {
+            bytes: blocks
+                .clone()
+                .map(|block| {
+                    // The render source is the block's own unless reference
+                    // definitions were appended to it.
+                    let appended = block.render_source.len() != block.source.len();
+                    block.source.len()
+                        + if appended {
+                            block.render_source.len()
+                        } else {
+                            0
+                        }
+                })
+                .sum(),
+            count: blocks.count(),
+        };
         Self {
             diff: &viewer.diff,
             display_rows: &viewer.display_rows,
             sbs_rows: &viewer.sbs_rows,
             three_way_rows: &viewer.three_way_rows,
             display_cache: &viewer.display_cache,
+            file_rows: &viewer.file.rows,
+            content,
+            images,
+            prose,
         }
     }
 }
@@ -381,6 +476,10 @@ impl HeapSize for DiffViewerCensus<'_> {
             + census.enter("unified_rows", &RowPopulation(vec![self.display_rows]))
             + census.enter("side_by_side_rows", &RowPopulation(vec![self.sbs_rows]))
             + census.enter("three_way_rows", &RowPopulation(vec![self.three_way_rows]))
+            + census.enter("file_rows", &RowPopulation(vec![self.file_rows]))
+            + census.enter("content", &self.content)
+            + census.enter("images", &self.images)
+            + census.enter("prose_blocks", &self.prose)
     }
 }
 
@@ -600,6 +699,10 @@ mod tests {
             sbs_rows: &sbs_rows,
             three_way_rows: &Arc::new(Vec::new()),
             display_cache: &cache,
+            file_rows: &Arc::new(Vec::new()),
+            content: Flat::default(),
+            images: Flat::default(),
+            prose: Flat::default(),
         };
 
         let mut census = Census::new();
@@ -641,6 +744,10 @@ mod tests {
             sbs_rows: &Arc::new(Vec::new()),
             three_way_rows: &three_way_rows,
             display_cache: &DisplayCache::default(),
+            file_rows: &Arc::new(Vec::new()),
+            content: Flat::default(),
+            images: Flat::default(),
+            prose: Flat::default(),
         };
 
         let mut census = Census::new();
@@ -665,6 +772,10 @@ mod tests {
             sbs_rows: &Arc::new(Vec::new()),
             three_way_rows: &Arc::new(Vec::new()),
             display_cache: &DisplayCache::default(),
+            file_rows: &Arc::new(Vec::new()),
+            content: Flat::default(),
+            images: Flat::default(),
+            prose: Flat::default(),
         };
 
         let mut census = Census::new();
@@ -681,6 +792,7 @@ mod tests {
             paths,
             [
                 "diff_viewer",
+                "diff_viewer/content",
                 "diff_viewer/diff",
                 "diff_viewer/display_cache",
                 "diff_viewer/display_cache/keys",
@@ -691,6 +803,11 @@ mod tests {
                 "diff_viewer/display_cache/unified_rows",
                 "diff_viewer/display_cache/unified_rows/highlights",
                 "diff_viewer/display_cache/unified_rows/text",
+                "diff_viewer/file_rows",
+                "diff_viewer/file_rows/highlights",
+                "diff_viewer/file_rows/text",
+                "diff_viewer/images",
+                "diff_viewer/prose_blocks",
                 "diff_viewer/side_by_side_rows",
                 "diff_viewer/side_by_side_rows/highlights",
                 "diff_viewer/side_by_side_rows/text",

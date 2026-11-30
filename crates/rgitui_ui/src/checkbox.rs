@@ -193,7 +193,26 @@ impl RenderOnce for Checkbox {
                     .active(|s| s.opacity(0.7))
             };
 
-            if let Some(on_click) = self.on_click {
+            // A box that does something is a tab stop with a visible focus
+            // ring, and gpui clicks a focused element on Enter or Space, so it
+            // works from the keyboard as well as the pointer. The ring is a
+            // spread shadow: no layout shift, and it shows on a checked box
+            // whose border already has the accent colour.
+            let has_action = self.on_click.is_some() || self.on_toggle.is_some();
+            if has_action {
+                container = container.tab_index(0).focus_visible(move |s| {
+                    s.shadow(vec![gpui::BoxShadow {
+                        color: focus_color,
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                });
+            }
+            if let Some(toggle) = self.on_toggle {
+                container = container.on_click(move |_event, window, cx| toggle(window, cx));
+            } else if let Some(on_click) = self.on_click {
                 container = container.on_click(on_click);
             }
         }

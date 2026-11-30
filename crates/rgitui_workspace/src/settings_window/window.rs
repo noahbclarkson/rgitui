@@ -1,5 +1,7 @@
 use gpui::prelude::*;
-use gpui::{div, Bounds, Context, Entity, FocusHandle, Pixels, Render, Subscription, Window};
+use gpui::{
+    div, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels, Render, Subscription, Window,
+};
 use rgitui_settings::{SavedWindowBounds, SettingsState};
 use rgitui_theme::{ActiveTheme, StyledExt, ThemeState};
 
@@ -156,6 +158,26 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus)
             .map(|el| {
                 keymap::bind_actions(el, "SettingsWindow", &["Menu"], cx, Self::dispatch_command)
+            })
+            // Tab and Shift+Tab walk the window's controls in order: the page
+            // list, then every field, toggle, dropdown and button on the page.
+            // Nothing else here binds Tab, and the window holds only this page.
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                let modifiers = keystroke.modifiers;
+                if keystroke.key != "tab"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                {
+                    return;
+                }
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
             })
             .v_flex()
             .size_full()

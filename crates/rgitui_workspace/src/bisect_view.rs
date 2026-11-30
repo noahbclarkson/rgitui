@@ -219,6 +219,7 @@ impl Render for BisectView {
         let editor_bg = cx.colors().editor_background;
         let text_muted = cx.colors().text_muted;
         let hover_bg = cx.colors().ghost_element_hover;
+        let active_bg = cx.colors().ghost_element_active;
         let highlight_bg = cx.colors().ghost_element_selected;
         let error_hsla = cx.status().error;
         let success_hsla = cx.status().success;
@@ -278,6 +279,7 @@ impl Render for BisectView {
                             .gap_3()
                             .bg(effective_bg)
                             .when(!is_highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .active(move |s| s.bg(active_bg))
                             .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
                             .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {

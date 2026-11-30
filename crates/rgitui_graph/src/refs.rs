@@ -157,6 +157,10 @@ fn ref_chip(
         other => other.display_name().to_string().into(),
     };
     let tooltip = chip_tooltip(row_ref, detached_text);
+    let hover_border = Hsla {
+        a: (border.a + 0.3).min(1.0),
+        ..border
+    };
 
     div()
         .id(id)
@@ -173,6 +177,9 @@ fn ref_chip(
         .border_color(border)
         .bg(fill)
         .overflow_hidden()
+        // The outline firms under the pointer: the chip has a tooltip of its
+        // own, and this says which element it belongs to.
+        .hover(move |s| s.border_color(hover_border))
         .tooltip(Tooltip::text(tooltip))
         .child(
             Icon::new(icon)
@@ -213,6 +220,7 @@ fn count_chip(
         .rounded_sm()
         .border_1()
         .border_color(colors.lane.opacity(0.28))
+        .hover(move |s| s.border_color(colors.lane.opacity(0.6)))
         .tooltip(Tooltip::text(names))
         .child(
             Label::new(SharedString::from(format!("+{}", hidden.len())))

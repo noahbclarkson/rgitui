@@ -53,7 +53,8 @@ impl TagDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error = ref_name::live_problem(text, RefKind::Tag, &this.taken);
+                    let problem = ref_name::live_problem(text, RefKind::Tag, &this.taken);
+                    this.set_error(problem, cx);
                     cx.notify();
                 }
             },
@@ -83,7 +84,7 @@ impl TagDialog {
         self.visible = true;
         self.pending_focus = true;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         self.target_sha_short = target_oid.to_string()[..7].to_string();
         self.target_oid = Some(target_oid);
         cx.notify();
@@ -92,10 +93,18 @@ impl TagDialog {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         self.target_oid = None;
         cx.emit(TagDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Shows `error` under the field (or clears it) and gives the field the
+    /// matching error border.
+    fn set_error(&mut self, error: Option<NameProblem>, cx: &mut Context<Self>) {
+        let invalid = error.is_some();
+        self.error = error;
+        self.editor.update(cx, |e, cx| e.set_invalid(invalid, cx));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -105,7 +114,7 @@ impl TagDialog {
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let tag_name = self.editor.read(cx).text().to_string();
         if let Err(error) = ref_name::check_name(&tag_name, RefKind::Tag, &self.taken) {
-            self.error = Some(error);
+            self.set_error(Some(error), cx);
             cx.notify();
             return;
         }
@@ -113,7 +122,7 @@ impl TagDialog {
         if let Some(oid) = self.target_oid {
             self.visible = false;
             self.editor.update(cx, |e, cx| e.clear(cx));
-            self.error = None;
+            self.set_error(None, cx);
             self.target_oid = None;
             cx.emit(TagDialogEvent::CreateTag {
                 name: tag_name,

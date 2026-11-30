@@ -27,8 +27,8 @@ use gpui::{
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, KeyBinding, Label,
-    LabelSize, TextInput, TextInputEvent, Tooltip,
+    Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize, KeyBinding,
+    Label, LabelSize, MotionExt, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap::{self, CommandBindings, CommandGroup, KeymapSummary, NoteSeverity};
@@ -57,6 +57,7 @@ impl ShortcutsHelp {
         let filter = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_placeholder_message(key!("shortcuts.filter.placeholder"));
+            input.set_clear_on_escape(true);
             input
         });
         cx.subscribe(&filter, |_, _, event: &TextInputEvent, cx| {
@@ -279,6 +280,7 @@ fn translated_group_title(view: &str) -> Option<SharedString> {
         "InteractiveRebase" => t!("shortcuts.group.rebase"),
         "ThemeEditor" => t!("shortcuts.group.theme_editor"),
         "CreatePrDialog" => t!("shortcuts.group.create_pr"),
+        "MarkdownText" => t!("shortcuts.group.markdown"),
         _ => return None,
     })
 }
@@ -350,7 +352,10 @@ fn panel_command_title(id: CommandId) -> Option<&'static str> {
         DiffSelectLast => "Last Line",
         NextHunk => "Next Hunk",
         PrevHunk => "Previous Hunk",
-        ToggleDiffDisplayMode => "Cycle Display Mode",
+        ToggleDiffDisplayMode => "Unified / Split",
+        DiffToggleFileView => "Changes / Whole File",
+        DiffTogglePreview => "Rendered / Source",
+        DiffToggleImageZoom => "Image Fit / Actual Size",
         DiffShowBlame => "Blame File",
         DiffShowHistory => "File History",
         TogglePartialSelection => "Line Selection",
@@ -396,6 +401,8 @@ fn panel_command_title(id: CommandId) -> Option<&'static str> {
         ThemeEditorNextField => "Next Field",
         ThemeEditorPrevField => "Previous Field",
         SubmitPullRequest => "Create Pull Request",
+        CopyText => "Copy Selection",
+        SelectAllText => "Select All Text",
         _ => return None,
     })
 }
@@ -632,7 +639,9 @@ impl Render for ShortcutsHelp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(body)
-            .child(footer);
+            .child(footer)
+            // The same entrance as every dialog (`rgitui_ui::Modal`).
+            .enter_from("shortcuts-help-entrance", EnterFrom::Below);
 
         div()
             .id("shortcuts-help-backdrop")

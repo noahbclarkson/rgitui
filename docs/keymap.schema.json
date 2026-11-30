@@ -181,6 +181,14 @@
           "description": "Switch the diff viewer between unified and side-by-side. Command id: `toggle_diff_mode`."
         },
         {
+          "const": "rgitui::ToggleFileView",
+          "description": "Switch the diff viewer between a file's changes and the whole file. Command id: `toggle_file_view`."
+        },
+        {
+          "const": "rgitui::TogglePreview",
+          "description": "Show the Markdown or SVG file in the diff viewer rendered, or as its source. Command id: `toggle_preview`."
+        },
+        {
           "const": "rgitui::ToggleGraph",
           "description": "Hide or show the commit graph, giving its space to the diff viewer. Command id: `toggle_graph`."
         },
@@ -450,7 +458,19 @@
         },
         {
           "const": "diff::ToggleDiffDisplayMode",
-          "description": "Cycle the diff viewer's display mode. Command id: `toggle_diff_display_mode`."
+          "description": "Switch the diff between unified and side by side, or return to it from the whole file. Command id: `toggle_diff_display_mode`."
+        },
+        {
+          "const": "diff::DiffToggleFileView",
+          "description": "Switch between the file's changes and the whole file. Command id: `diff_toggle_file_view`."
+        },
+        {
+          "const": "diff::DiffTogglePreview",
+          "description": "Show a Markdown or SVG file rendered, or as its source. Command id: `diff_toggle_preview`."
+        },
+        {
+          "const": "diff::DiffToggleImageZoom",
+          "description": "Switch an image between fitting the pane and its actual size. Command id: `diff_toggle_image_zoom`."
         },
         {
           "const": "diff::DiffShowBlame",
@@ -631,6 +651,14 @@
         {
           "const": "pr::SubmitPullRequest",
           "description": "Open the pull request described in the dialog. Command id: `submit_pull_request`."
+        },
+        {
+          "const": "markdown::CopyText",
+          "description": "Copy the selected text of a commit message, pull request or issue. Command id: `copy_text`."
+        },
+        {
+          "const": "markdown::SelectAllText",
+          "description": "Select all of a commit message, pull request or issue and its comments. Command id: `select_all_text`."
         }
       ]
     }

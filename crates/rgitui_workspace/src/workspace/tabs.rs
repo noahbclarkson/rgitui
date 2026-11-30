@@ -62,6 +62,12 @@ impl Workspace {
 
         let graph = cx.new(rgitui_graph::GraphView::new);
         let diff_viewer = cx.new(rgitui_diff::DiffViewer::new);
+        // The viewer renders Markdown previews with this crate's renderer,
+        // which it sits below and cannot name.
+        let preview_renderer = std::rc::Rc::new(crate::markdown_preview::PreviewRenderer::new(cx));
+        diff_viewer.update(cx, |viewer, _| {
+            viewer.set_markdown_renderer(preview_renderer)
+        });
         let blame_view = cx.new(crate::BlameView::new);
         let file_history_view = cx.new(crate::FileHistoryView::new);
         let reflog_view = cx.new(crate::ReflogView::new);

@@ -130,6 +130,10 @@ commands! {
         ContinueMerge unbound if in_progress_operation;
         /// Switch the diff viewer between unified and side-by-side.
         ToggleDiffMode "shift-d" in "Workspace && !modal && !TextInput";
+        /// Switch the diff viewer between a file's changes and the whole file.
+        ToggleFileView "shift-f" in "Workspace && !modal && !TextInput";
+        /// Show the Markdown or SVG file in the diff viewer rendered, or as its source.
+        TogglePreview "shift-m" in "Workspace && !modal && !TextInput";
         /// Hide or show the commit graph, giving its space to the diff viewer.
         ToggleGraph "secondary-shift-g";
         /// Search the commit graph.
@@ -292,8 +296,15 @@ commands! {
         NextHunk "]" [hidden];
         /// Jump to the previous hunk.
         PrevHunk "[" [hidden];
-        /// Cycle the diff viewer's display mode.
+        /// Switch the diff between unified and side by side, or return to it from the whole file.
         ToggleDiffDisplayMode "d" [hidden];
+        // The conflict resolver has one view, so these three stand down in it.
+        /// Switch between the file's changes and the whole file.
+        DiffToggleFileView "f" in "DiffViewer && !ConflictResolver && !modal && !TextInput" [hidden];
+        /// Show a Markdown or SVG file rendered, or as its source.
+        DiffTogglePreview "m" in "DiffViewer && !ConflictResolver && !modal && !TextInput" [hidden];
+        /// Switch an image between fitting the pane and its actual size.
+        DiffToggleImageZoom "z" in "DiffViewer && !ConflictResolver && !modal && !TextInput" [hidden];
         // `b` and `h` mirror the blame and history views' own `b`/`h`/`d`, so
         // the three tabs of the bottom panel reach each other by the same keys.
         // The conflict resolver keeps `b` for "use both".
@@ -418,6 +429,13 @@ commands! {
     view CreatePrDialog in pr context "CreatePrDialog" {
         /// Open the pull request described in the dialog.
         SubmitPullRequest "shift-enter" [hidden];
+    }
+
+    view MarkdownText in markdown context "MarkdownText" {
+        /// Copy the selected text of a commit message, pull request or issue.
+        CopyText "secondary-c" [hidden];
+        /// Select all of a commit message, pull request or issue and its comments.
+        SelectAllText "secondary-a" [hidden];
     }
 }
 
@@ -551,6 +569,15 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         parent: Some("Workspace"),
         modal: false,
         label: "the pull requests panel",
+    },
+    // Rendered Markdown sits inside the detail, issues and pull-request panels;
+    // the tree holds one parent per node, and the panels add no binding of
+    // their own for these keys, so the workspace stands in for all three.
+    KeyContextNode {
+        context: "MarkdownText",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "selectable text",
     },
     // Overlays and dialogs. `modal: true` marks the ones
     // `Workspace::any_overlay_active` counts; the three that it does not are

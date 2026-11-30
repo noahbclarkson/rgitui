@@ -21,7 +21,9 @@ use rgitui_ui::{
 };
 
 use crate::keymap;
-use crate::markdown_view::render_markdown;
+use crate::markdown_view::{
+    render_markdown_with, render_plain_text, MarkdownOptions, MarkdownSelection,
+};
 use crate::CommandId;
 
 /// Rows the changed-files list keeps when the header and commit message leave it
@@ -511,6 +513,11 @@ pub struct DetailPanel {
     file_scroll: UniformListScrollHandle,
     contained_in: Vec<BranchInfo>,
     contained_in_loading: bool,
+    /// Selection over the commit's subject and body.
+    message_selection: MarkdownSelection,
+    /// The panel itself has keyboard focus this frame, so the selected file
+    /// row shows the focus ring.
+    list_focused: bool,
 }
 
 impl EventEmitter<DetailPanelEvent> for DetailPanel {}
@@ -552,6 +559,8 @@ impl DetailPanel {
             file_scroll: UniformListScrollHandle::new(),
             contained_in: Vec::new(),
             contained_in_loading: false,
+            message_selection: MarkdownSelection::new(cx),
+            list_focused: false,
         }
     }
 
@@ -772,6 +781,9 @@ impl DetailPanel {
             );
         }
         self.cached_file_tree = Some(cached_file_tree);
+        if self.commit.as_ref().map(|current| current.oid) != Some(commit.oid) {
+            self.message_selection.clear();
+        }
         self.commit = Some(commit);
         self.working_tree = None;
         self.commit_diff = Some(diff);
@@ -789,6 +801,7 @@ impl DetailPanel {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         log::debug!("DetailPanel::clear");
+        self.message_selection.clear();
         self.commit = None;
         self.working_tree = None;
         self.commit_diff = None;
@@ -1030,8 +1043,15 @@ impl DetailPanel {
         };
 
         let ghost_element_selected = colors.ghost_element_selected;
-        let text_accent = colors.text_accent;
         let border_transparent = colors.border_transparent;
+        // Zed's list model: a fill marks the selection, the focus ring says the
+        // keys go here, and a pressed row darkens — no accent bar.
+        let focus_ring = if self.list_focused {
+            colors.border_focused
+        } else {
+            border_transparent
+        };
+        let ghost_element_active = colors.ghost_element_active;
         let ghost_element_hover = colors.ghost_element_hover;
 
         let list = uniform_list(
@@ -1060,12 +1080,15 @@ impl DetailPanel {
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
-                            .border_l_2()
+                            .border_1()
                             .when(selected, |el| {
-                                el.bg(ghost_element_selected).border_color(text_accent)
+                                el.bg(ghost_element_selected).border_color(focus_ring)
                             })
-                            .when(!selected, |el| el.border_color(border_transparent))
-                            .hover(move |s| s.bg(ghost_element_hover))
+                            .when(!selected, |el| {
+                                el.border_color(border_transparent)
+                                    .hover(move |s| s.bg(ghost_element_hover))
+                            })
+                            .active(move |s| s.bg(ghost_element_active))
                             .cursor_pointer()
                             .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 weak.update(cx, |this, cx| {
@@ -1175,8 +1198,15 @@ impl DetailPanel {
         let tree_rows = tree_rows.clone();
 
         let ghost_element_selected = colors.ghost_element_selected;
-        let text_accent = colors.text_accent;
         let border_transparent = colors.border_transparent;
+        // Zed's list model: a fill marks the selection, the focus ring says the
+        // keys go here, and a pressed row darkens — no accent bar.
+        let focus_ring = if self.list_focused {
+            colors.border_focused
+        } else {
+            border_transparent
+        };
+        let ghost_element_active = colors.ghost_element_active;
         let ghost_element_hover = colors.ghost_element_hover;
 
         let list = uniform_list(
@@ -1209,9 +1239,10 @@ impl DetailPanel {
                                     .gap(px(4.))
                                     .items_center()
                                     .flex_shrink_0()
-                                    .border_l_2()
+                                    .border_1()
                                     .border_color(border_transparent)
                                     .hover(move |s| s.bg(ghost_element_hover))
+                                    .active(move |s| s.bg(ghost_element_active))
                                     .cursor_pointer()
                                     .on_click(
                                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1257,12 +1288,15 @@ impl DetailPanel {
                                     .gap(px(6.))
                                     .items_center()
                                     .flex_shrink_0()
-                                    .border_l_2()
+                                    .border_1()
                                     .when(selected, |el| {
-                                        el.bg(ghost_element_selected).border_color(text_accent)
+                                        el.bg(ghost_element_selected).border_color(focus_ring)
                                     })
-                                    .when(!selected, |el| el.border_color(border_transparent))
-                                    .hover(move |s| s.bg(ghost_element_hover))
+                                    .when(!selected, |el| {
+                                        el.border_color(border_transparent)
+                                            .hover(move |s| s.bg(ghost_element_hover))
+                                    })
+                                    .active(move |s| s.bg(ghost_element_active))
                                     .cursor_pointer()
                                     .on_click(
                                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1333,7 +1367,8 @@ impl DetailPanel {
 }
 
 impl Render for DetailPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.list_focused = self.focus_handle.is_focused(window);
         let colors = cx.colors().clone();
         let compact = &cx.global::<SettingsState>().settings().compactness;
 
@@ -1420,18 +1455,25 @@ impl Render for DetailPanel {
 
         // Metadata has its own bounded scroll region. This prevents wheel input
         // over the changed-files list from also moving the commit details above.
+        // It takes the height its message needs, up to most of the panel, and
+        // gives way to the file list down to a floor — so a long message is
+        // not squeezed into a few lines above an almost empty list of two
+        // files, and a short panel still shows who wrote the commit.
         // One flat surface with a divider before the message — no cards: the
         // panel is already a surface.
         let mut metadata = div()
             .id("detail-metadata")
             .v_flex()
             .w_full()
-            .max_h(gpui::relative(0.62))
+            .max_h(gpui::relative(0.8))
+            // Never less than the author's name and date, which every
+            // commit fills, however short the panel.
+            .min_h(gpui::rems(5.5))
+            .flex_shrink(1.)
             .overflow_y_scroll()
             .px(section_pad_h)
             .py(section_pad_v)
-            .gap(section_gap)
-            .flex_shrink_0();
+            .gap(section_gap);
 
         // -- Author, SHA and date --
         let avatar_url = cx
@@ -1616,10 +1658,21 @@ impl Render for DetailPanel {
         }
 
         // -- Message: the subject wraps rather than truncating, since it is
-        // what this panel is for, and the body shows in full below it. --
-        let summary_for_copy = summary.clone();
-        let summary_copied = self.is_copied("summary");
-        let mut message = div()
+        // what this panel is for, and the body shows in full below it. Both
+        // are selectable text; the copy button takes the whole message. --
+        let full_message: SharedString = if description.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}\n\n{description}").into()
+        };
+        let message_copied = self.is_copied("message");
+        let subject_options = MarkdownOptions {
+            selection: Some(self.message_selection.scope(0)),
+            ..MarkdownOptions::default()
+        };
+        let mut message = self
+            .message_selection
+            .container("commit-message")
             .v_flex()
             .w_full()
             .gap_2()
@@ -1632,31 +1685,43 @@ impl Render for DetailPanel {
                     .flex_row()
                     .w_full()
                     .items_start()
-                    .gap_2()
+                    .gap_1()
                     .child(
                         div()
-                            .id("summary-copy")
                             .flex_1()
                             .min_w_0()
-                            .cursor_pointer()
-                            .tooltip(Tooltip::text(t!("detail.copy_summary.tooltip")))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(render_plain_text(&summary, &subject_options, cx)),
+                    )
+                    .child(
+                        IconButton::new(
+                            "copy-message-btn",
+                            if message_copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            },
+                        )
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Transparent)
+                        .color(if message_copied {
+                            Color::Success
+                        } else {
+                            Color::Muted
+                        })
+                        .tooltip_fn(keymap::command_tooltip(
+                            t!("detail.copy_message.tooltip"),
+                            CommandId::CopyCommitMessage,
+                        ))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    summary_for_copy.to_string(),
+                                    full_message.to_string(),
                                 ));
-                                this.mark_copied("summary", cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(if summary_copied {
-                                        colors.text_muted
-                                    } else {
-                                        colors.text
-                                    })
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(summary.clone()),
-                            ),
+                                this.mark_copied("message", cx);
+                            },
+                        )),
                     )
                     .child(
                         IconButton::new("cherry-pick-btn", IconName::GitCommit)
@@ -1671,31 +1736,15 @@ impl Render for DetailPanel {
             );
 
         if !description.is_empty() {
-            let desc_for_copy = description.clone();
-            message = message.child(
-                div()
-                    .id("description-copy")
-                    .v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(colors.text_muted)
-                    .cursor_pointer()
-                    .tooltip(Tooltip::text(t!("detail.copy_body.tooltip")))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(desc_for_copy.clone()));
-                        this.mark_copied("description", cx);
-                    }))
-                    .child(render_markdown(&description, cx)),
-            );
-        }
-        if summary_copied || self.is_copied("description") {
-            message = message.child(
-                Label::new(t!("detail.copied"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Success),
-            );
+            let body_options = MarkdownOptions {
+                selection: Some(self.message_selection.scope(1)),
+                ..MarkdownOptions::default()
+            };
+            message = message.child(div().w_full().min_w_0().child(render_markdown_with(
+                &description,
+                &body_options,
+                cx,
+            )));
         }
 
         metadata = metadata.child(message);

@@ -293,6 +293,9 @@ impl Picker {
         let query_editor = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_placeholder_message(rgitui_i18n::key!("settings.ai.picker.placeholder"));
+            // First Escape clears the search; Escape in an empty search
+            // dismisses the picker, as in every other filter field.
+            input.set_clear_on_escape(true);
             input
         });
 

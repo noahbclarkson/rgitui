@@ -41,6 +41,8 @@ impl RepoOpener {
         let editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
             ti.set_placeholder_message(key!("repo_opener.enter_repo_path.placeholder"));
+            // It filters the recent list: Escape clears it first, then closes.
+            ti.set_clear_on_escape(true);
             ti
         });
         cx.subscribe(

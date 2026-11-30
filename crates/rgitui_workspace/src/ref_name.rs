@@ -150,11 +150,17 @@ pub(crate) fn check_name(
 ///
 /// An empty field is not reported: the user has not typed anything wrong yet,
 /// and the disabled primary button already says the dialog cannot be submitted.
+/// Nor is a problem that typing on resolves: `feature/` is on its way to
+/// `feature/login` and `v1.` to `v1.2`, so a trailing `/` or `.` (or a lone
+/// `@`) waits until the user submits.
 pub(crate) fn live_problem(name: &str, kind: RefKind, existing: &[String]) -> Option<NameProblem> {
     if name.is_empty() {
         return None;
     }
-    check_name(name, kind, existing).err()
+    match check_name(name, kind, existing) {
+        Err(NameProblem::Invalid(RefNameError::TrailingDotOrSlash | RefNameError::LoneAt)) => None,
+        result => result.err(),
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +234,27 @@ mod tests {
             Some(NameProblem::Invalid(RefNameError::Whitespace))
         );
         assert_eq!(live_problem("ok", RefKind::Branch, &none), None);
+    }
+
+    #[test]
+    fn a_name_still_being_typed_is_not_reported_until_submit() {
+        let none: [String; 0] = [];
+        for partial in ["feature/", "v1.", "@"] {
+            assert_eq!(
+                live_problem(partial, RefKind::Branch, &none),
+                None,
+                "{partial}"
+            );
+            assert!(
+                check_name(partial, RefKind::Branch, &none).is_err(),
+                "{partial}"
+            );
+        }
+        assert_eq!(
+            live_problem("feature//x", RefKind::Branch, &none),
+            Some(NameProblem::Invalid(RefNameError::DoubleSlash)),
+            "a mistake typing cannot undo is shown at once"
+        );
     }
 
     #[test]

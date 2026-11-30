@@ -235,7 +235,15 @@ impl StatusBar {
             let (msg_color, indicator) = if self.is_loading {
                 (
                     Color::Default,
-                    Some(Spinner::new().size(SpinnerSize::Small).into_any_element()),
+                    // Space for the spinner is kept from the start and it
+                    // shows after a moment, so a quick operation's message
+                    // appears without a spinner blinking beside it.
+                    Some(
+                        Spinner::new()
+                            .size(SpinnerSize::Small)
+                            .delayed()
+                            .into_any_element(),
+                    ),
                 )
             } else if self.is_error {
                 (
@@ -302,6 +310,7 @@ impl StatusBar {
         if let Some(path) = self.repo_path.take() {
             let shown: SharedString = abbreviate_home(&path, dirs::home_dir().as_deref()).into();
             let hover_bg = colors.ghost_element_hover;
+            let active_bg = colors.ghost_element_active;
             let mut path_item = div()
                 .id("status-repo-path")
                 .h_flex()
@@ -330,6 +339,7 @@ impl StatusBar {
                 path_item = path_item
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
                     .on_click(handler);
             }
             right = right.child(Self::separator(colors)).child(path_item);

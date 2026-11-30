@@ -2,9 +2,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{div, px, ClipboardItem, Context, ElementId, Render, WeakEntity, Window};
+use gpui::{div, px, AnimationExt, ClipboardItem, Context, ElementId, Render, WeakEntity, Window};
 use rgitui_i18n::t;
-use rgitui_ui::Toast;
+use rgitui_theme::motion;
+use rgitui_ui::{EnterFrom, MotionDuration, MotionEasing, MotionExt, Toast};
 
 pub use rgitui_ui::ToastLevel as ToastKind;
 
@@ -31,7 +32,14 @@ struct ToastEntry {
     message: String,
     kind: ToastKind,
     action: Option<ToastAction>,
+    /// Set when the toast timed out: it fades for [`EXIT_DURATION`] and is
+    /// then removed. A toast the user dismisses goes at once instead, so a
+    /// click is never answered with something lingering under the pointer.
+    leaving: bool,
 }
+
+/// How long a timed-out toast takes to fade away.
+const EXIT_DURATION: MotionDuration = MotionDuration::Fast;
 
 /// The button an entry gets, given the action the caller supplied.
 fn action_for(kind: ToastKind, custom: Option<ToastAction>) -> Option<ToastAction> {
@@ -120,6 +128,7 @@ impl ToastLayer {
                 message,
                 kind,
                 action: action_for(kind, action),
+                leaving: false,
             },
         );
 
@@ -133,7 +142,7 @@ impl ToastLayer {
                                 if this.hovered == Some(id) {
                                     return true;
                                 }
-                                this.dismiss_toast(id, cx);
+                                this.expire_toast(id, cx);
                                 false
                             })
                             .unwrap_or(false);
@@ -148,6 +157,24 @@ impl ToastLayer {
         }
 
         cx.notify();
+    }
+
+    /// Starts a timed-out toast's exit and removes it once the fade is over.
+    fn expire_toast(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.toasts.iter_mut().find(|toast| toast.id == id) else {
+            return;
+        };
+        entry.leaving = true;
+        cx.notify();
+        cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(EXIT_DURATION.duration())
+                    .await;
+                this.update(cx, |this, cx| this.dismiss_toast(id, cx)).ok();
+            },
+        )
+        .detach();
     }
 
     fn dismiss_toast(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -219,24 +246,38 @@ impl Render for ToastLayer {
                 });
             }
 
-            stack = stack.child(
-                div()
-                    .id(ElementId::NamedInteger("toast-row".into(), toast_id as u64))
-                    .w(px(440.))
-                    .max_w(gpui::relative(0.9))
-                    .on_hover(move |hovered, _, cx| {
-                        entity
-                            .update(cx, |this, _| {
-                                if *hovered {
-                                    this.hovered = Some(toast_id);
-                                } else if this.hovered == Some(toast_id) {
-                                    this.hovered = None;
-                                }
-                            })
-                            .ok();
-                    })
-                    .child(toast),
-            );
+            let row = div()
+                .id(ElementId::NamedInteger("toast-row".into(), toast_id as u64))
+                .w(px(440.))
+                .max_w(gpui::relative(0.9))
+                .on_hover(move |hovered, _, cx| {
+                    entity
+                        .update(cx, |this, _| {
+                            if *hovered {
+                                this.hovered = Some(toast_id);
+                            } else if this.hovered == Some(toast_id) {
+                                this.hovered = None;
+                            }
+                        })
+                        .ok();
+                })
+                .child(toast);
+
+            // A toast rises into place from the status bar it sits above,
+            // and one that timed out fades rather than blinking away. Each
+            // animation is keyed by the toast, so it runs once per toast.
+            stack = if entry.leaving {
+                stack.child(row.with_animation(
+                    ElementId::NamedInteger("toast-exit".into(), toast_id as u64),
+                    motion::animation(EXIT_DURATION, MotionEasing::Exit),
+                    |row, delta| row.opacity(1.0 - delta),
+                ))
+            } else {
+                stack.child(row.enter_from(
+                    ElementId::NamedInteger("toast-entrance".into(), toast_id as u64),
+                    EnterFrom::Below,
+                ))
+            };
         }
 
         stack.into_any_element()
@@ -275,6 +316,7 @@ mod tests {
             message: message.to_string(),
             kind,
             action: action_for(kind, None),
+            leaving: false,
         }
     }
 

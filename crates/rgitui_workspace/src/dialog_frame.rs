@@ -17,7 +17,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Window,
+    div, px, AnyElement, App, Context, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Window,
 };
 use rgitui_theme::{Color, StyledExt};
 use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Modal};
@@ -89,8 +89,9 @@ impl Dialog {
         self
     }
 
-    /// The fields Tab and Shift+Tab move between, in order, wrapping at the
-    /// ends. Only needed when the dialog has more than one field.
+    /// The fields in the order Tab visits them, when that differs from their
+    /// order on screen. Tab always goes on through the footer buttons and
+    /// wraps within the dialog; without this it follows the screen order.
     pub(crate) fn tab_order(mut self, fields: Vec<FocusHandle>) -> Self {
         self.tab_order = fields;
         self
@@ -114,6 +115,7 @@ impl Dialog {
     ) -> AnyElement {
         let view = cx.weak_entity();
         let tab_order = self.tab_order;
+        let dialog_focus = focus_handle.clone();
 
         let mut modal = Modal::new()
             .id(SharedString::from(format!("{}-backdrop", self.id)))
@@ -130,18 +132,27 @@ impl Dialog {
                     .gap_2()
                     .children(self.buttons),
             )
-            .when(tab_order.len() > 1, |modal| {
-                modal.map_card(move |card| {
-                    card.on_key_down(move |event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key != "tab" {
-                            return;
-                        }
-                        let focused = tab_order.iter().position(|field| field.is_focused(window));
-                        let next =
-                            next_field(focused, tab_order.len(), event.keystroke.modifiers.shift);
-                        tab_order[next].focus(window, cx);
-                        cx.stop_propagation();
-                    })
+            // Tab and Shift+Tab walk every field and button in the dialog and
+            // wrap inside it, so the dialog can be completed from the keyboard
+            // and focus never escapes to the window behind it.
+            .map_card(move |card| {
+                card.on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let keystroke = &event.keystroke;
+                    let modifiers = keystroke.modifiers;
+                    if keystroke.key != "tab"
+                        || modifiers.control
+                        || modifiers.alt
+                        || modifiers.platform
+                    {
+                        return;
+                    }
+                    let reverse = modifiers.shift;
+                    let focused = tab_order.iter().position(|field| field.is_focused(window));
+                    match next_field(focused, tab_order.len(), reverse) {
+                        Some(next) => tab_order[next].focus(window, cx),
+                        None => step_focus_within(&dialog_focus, reverse, window, cx),
+                    }
+                    cx.stop_propagation();
                 })
             });
         if let Some(icon) = self.icon {
@@ -175,14 +186,45 @@ impl Dialog {
     }
 }
 
-/// The field Tab moves to from `focused` among `count` fields, backwards when
-/// `reverse`. With nothing focused it starts at the first (or last) field.
-fn next_field(focused: Option<usize>, count: usize, reverse: bool) -> usize {
-    match (focused, reverse) {
-        (Some(index), false) => (index + 1) % count,
-        (Some(index), true) => (index + count - 1) % count,
-        (None, false) => 0,
-        (None, true) => count - 1,
+/// The listed field Tab moves to from the listed field `focused`, or `None`
+/// when Tab should step on through the dialog's tab stops instead: past the
+/// last listed field (onto the buttons), before the first, or from anything
+/// that is not a listed field.
+fn next_field(focused: Option<usize>, count: usize, reverse: bool) -> Option<usize> {
+    let index = focused?;
+    if reverse {
+        index.checked_sub(1)
+    } else {
+        Some(index + 1).filter(|&next| next < count)
+    }
+}
+
+/// The most tab stops a window is expected to hold; bounds the walk below.
+const MAX_TAB_STOPS: usize = 512;
+
+/// Moves focus to the next (or previous) tab stop inside `container`,
+/// wrapping within it. gpui's tab order spans the whole window, so this steps
+/// through it until focus lands inside the container again; if the container
+/// has no tab stop at all, focus goes back where it was.
+pub(crate) fn step_focus_within(
+    container: &FocusHandle,
+    reverse: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let start = window.focused(cx);
+    for _ in 0..MAX_TAB_STOPS {
+        if reverse {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        if container.contains_focused(window, cx) {
+            return;
+        }
+    }
+    if let Some(start) = start {
+        window.focus(&start, cx);
     }
 }
 
@@ -283,13 +325,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tab_wraps_forwards_and_backwards() {
-        assert_eq!(next_field(Some(0), 3, false), 1);
-        assert_eq!(next_field(Some(2), 3, false), 0);
-        assert_eq!(next_field(Some(0), 3, true), 2);
-        assert_eq!(next_field(Some(1), 3, true), 0);
-        assert_eq!(next_field(None, 3, false), 0);
-        assert_eq!(next_field(None, 3, true), 2);
+    fn tab_follows_the_listed_fields_then_steps_on_to_the_buttons() {
+        assert_eq!(next_field(Some(0), 3, false), Some(1));
+        assert_eq!(next_field(Some(2), 3, false), None, "past the last field");
+        assert_eq!(next_field(Some(1), 3, true), Some(0));
+        assert_eq!(next_field(Some(0), 3, true), None, "before the first field");
+        assert_eq!(next_field(None, 3, false), None, "from a button");
+        assert_eq!(next_field(None, 0, true), None);
     }
 
     #[test]

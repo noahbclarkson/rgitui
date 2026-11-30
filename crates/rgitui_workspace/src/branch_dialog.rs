@@ -49,7 +49,8 @@ impl BranchDialog {
                 }
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    let problem = ref_name::live_problem(text, RefKind::Branch, &this.taken);
+                    this.set_error(problem, cx);
                     cx.notify();
                 }
             },
@@ -80,7 +81,7 @@ impl BranchDialog {
         self.visible = true;
         self.pending_focus = true;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         self.base_ref = base_ref.unwrap_or_else(|| "HEAD".to_string());
         cx.notify();
     }
@@ -88,9 +89,17 @@ impl BranchDialog {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(BranchDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Shows `error` under the field (or clears it) and gives the field the
+    /// matching error border.
+    fn set_error(&mut self, error: Option<NameProblem>, cx: &mut Context<Self>) {
+        let invalid = error.is_some();
+        self.error = error;
+        self.editor.update(cx, |e, cx| e.set_invalid(invalid, cx));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -100,7 +109,7 @@ impl BranchDialog {
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let branch_name = self.editor.read(cx).text().to_string();
         if let Err(error) = ref_name::check_name(&branch_name, RefKind::Branch, &self.taken) {
-            self.error = Some(error);
+            self.set_error(Some(error), cx);
             cx.notify();
             return;
         }
@@ -108,7 +117,7 @@ impl BranchDialog {
         let base_ref = self.base_ref.clone();
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        self.error = None;
+        self.set_error(None, cx);
         cx.emit(BranchDialogEvent::CreateBranch {
             name: branch_name,
             base_ref,

@@ -70,6 +70,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | _unbound_ | — | `rgitui::AbortOperation` | Abort the merge, rebase, cherry-pick or revert in progress. |
 | _unbound_ | — | `rgitui::ContinueMerge` | Continue the merge, rebase, cherry-pick or revert in progress. |
 | `shift-d` | `Workspace && !modal && !TextInput` | `rgitui::ToggleDiffMode` | Switch the diff viewer between unified and side-by-side. |
+| `shift-f` | `Workspace && !modal && !TextInput` | `rgitui::ToggleFileView` | Switch the diff viewer between a file's changes and the whole file. |
+| `shift-m` | `Workspace && !modal && !TextInput` | `rgitui::TogglePreview` | Show the Markdown or SVG file in the diff viewer rendered, or as its source. |
 | `secondary-shift-g` | `Workspace && !modal` | `rgitui::ToggleGraph` | Hide or show the commit graph, giving its space to the diff viewer. |
 | `secondary-f` or `/` | `Workspace && !modal` or `Workspace && !modal && !TextInput` | `rgitui::Search` | Search the commit graph. |
 | `secondary-g` | `Workspace && !modal` | `rgitui::AiMessage` | Generate a commit message with the configured AI provider. |
@@ -152,7 +154,10 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `end` or `shift-g` | `DiffViewer && !modal && !TextInput` | `diff::DiffSelectLast` | Move the diff cursor to the last row. |
 | `]` | `DiffViewer && !modal && !TextInput` | `diff::NextHunk` | Jump to the next hunk. |
 | `[` | `DiffViewer && !modal && !TextInput` | `diff::PrevHunk` | Jump to the previous hunk. |
-| `d` | `DiffViewer && !modal && !TextInput` | `diff::ToggleDiffDisplayMode` | Cycle the diff viewer's display mode. |
+| `d` | `DiffViewer && !modal && !TextInput` | `diff::ToggleDiffDisplayMode` | Switch the diff between unified and side by side, or return to it from the whole file. |
+| `f` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffToggleFileView` | Switch between the file's changes and the whole file. |
+| `m` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffTogglePreview` | Show a Markdown or SVG file rendered, or as its source. |
+| `z` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffToggleImageZoom` | Switch an image between fitting the pane and its actual size. |
 | `b` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffShowBlame` | Blame the file shown in the diff. |
 | `h` | `DiffViewer && !ConflictResolver && !modal && !TextInput` | `diff::DiffShowHistory` | Show the commit history of the file shown in the diff. |
 | `p` | `DiffViewer && !modal && !TextInput` | `diff::TogglePartialSelection` | Toggle line-level selection in the diff viewer. |
@@ -238,6 +243,13 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | Keystroke | Context | Action | Description |
 | --- | --- | --- | --- |
 | `shift-enter` | `CreatePrDialog` | `pr::SubmitPullRequest` | Open the pull request described in the dialog. |
+
+## MarkdownText
+
+| Keystroke | Context | Action | Description |
+| --- | --- | --- | --- |
+| `secondary-c` | `MarkdownText` | `markdown::CopyText` | Copy the selected text of a commit message, pull request or issue. |
+| `secondary-a` | `MarkdownText` | `markdown::SelectAllText` | Select all of a commit message, pull request or issue and its comments. |
 
 ## Key contexts
 

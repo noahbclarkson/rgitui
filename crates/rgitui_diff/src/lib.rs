@@ -1,5 +1,24 @@
+mod content;
+mod file_view;
 #[cfg(feature = "perf")]
 mod heap_size;
+mod highlight;
+mod image_view;
+#[cfg(test)]
+mod presentation_tests;
+mod prose;
+mod views;
+
+pub use content::{
+    format_bytes, ContentRequest, FileKind, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
+};
+pub use highlight::highlight_code_block;
+pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
+pub use prose::{
+    ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES, MAX_EMBEDDED_IMAGE_BYTES,
+    MAX_MARKDOWN_BYTES,
+};
+pub use views::ContentView;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -73,9 +92,13 @@ pub enum DiffViewerEvent {
     /// A hunk or line operation was asked for with nothing for it to act on.
     /// The workspace says why, so the key press is not silently lost.
     NothingToActOn(NothingToActOn),
+    /// The viewer needs the displayed file's bytes, for the whole-file view,
+    /// a rendered document or an image. The workspace reads them off the UI
+    /// thread and answers with [`DiffViewer::set_content`].
+    ContentRequested(ContentRequest),
 }
 
-/// Why a hunk or line operation had nothing to act on.
+/// Why a key press in the viewer did nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NothingToActOn {
     /// No cursor and no selection. The viewer has just put the cursor on the
@@ -83,6 +106,11 @@ pub enum NothingToActOn {
     NoCursor,
     /// Line mode is on and the selected lines are all unchanged context.
     NoChangedLines,
+    /// A hunk or line operation was asked for while the pane shows the whole
+    /// file, a rendered document or an image, none of which has hunks.
+    NotInDiff,
+    /// The rendered view was asked for on a file that has none.
+    NotRenderable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -894,10 +922,6 @@ pub struct DiffViewer {
     /// operations wait for the new rows: an index into the old ones can name a
     /// different hunk in the working tree.
     rows_stale: bool,
-    /// A new-side line number to reveal once the rows being prepared arrive.
-    /// Kept when the diff turns out to have no rows, so the empty state can say
-    /// that the requested line is unchanged.
-    pending_scroll_line: Option<usize>,
     /// True for a moment after the header's copy-path button is pressed, so
     /// the button can confirm the copy.
     path_copied: bool,
@@ -917,6 +941,99 @@ pub struct DiffViewer {
     /// loading/error states invalidate presentation work without pretending the
     /// selected repository diff changed.
     preparation_generation: u64,
+    /// Unified or side by side, kept while a conflict borrows `display_mode`
+    /// for the three-way view so the next ordinary diff opens as the last did.
+    preferred_layout: DiffDisplayMode,
+    /// The `diff_view_mode` setting as last seen, so a change to it in the
+    /// settings window is applied and anything else in the settings is not
+    /// mistaken for one.
+    settings_view_mode: rgitui_settings::DiffViewMode,
+    /// Whether the pane shows the change or the whole file.
+    view: ContentView,
+    /// The view a newly opened file starts in. `view` leaves it for one file
+    /// when a search result is revealed in the whole-file view.
+    preferred_view: ContentView,
+    /// Show Markdown files rendered rather than as source.
+    render_markdown: bool,
+    /// Show SVG files as their source rather than as a picture.
+    svg_as_source: bool,
+    /// The file on screen is shown as source whatever the two toggles above
+    /// say, because a search result in its text was revealed.
+    reveal_as_source: bool,
+    /// The displayed file's bytes, as far as they have been asked for.
+    content: views::ContentState,
+    /// Identifies the content request whose answer is still wanted.
+    content_request: u64,
+    /// A content request has gone out and not been answered.
+    content_in_flight: bool,
+    /// Bumped whenever `content` changes, so what is built from it can tell
+    /// whether it is still current.
+    content_version: u64,
+    /// The presentation is being built from `content` on a background thread.
+    content_preparing: bool,
+    /// Content is being read or prepared. Like `loading`, it only shows a
+    /// spinner once it has lasted [`LOADING_INDICATOR_DELAY`].
+    content_working: bool,
+    content_indicator_visible: bool,
+    content_epoch: u64,
+    /// The whole-file view's rows.
+    file: file_view::FileRows,
+    /// The content version and appearance `file` was built from.
+    file_built_from: Option<(u64, Appearance)>,
+    /// The content version and appearance rows are being built from now, so
+    /// a second request for the same rows does not restart the work.
+    file_building: Option<(u64, Appearance)>,
+    /// Why the whole-file view has no rows, when the content is loaded and
+    /// that is the reason.
+    file_issue: Option<views::TextIssue>,
+    /// `file` shows the version a deletion removed.
+    file_shows_old_side: bool,
+    /// Guards background preparation of `file`.
+    file_generation: u64,
+    /// Scroll state of the whole-file view, apart from the diff's so each
+    /// keeps its place while the other is on screen.
+    file_scroll_handle: UniformListScrollHandle,
+    file_list_state: ListState,
+    /// A line to bring into view once the whole-file rows exist.
+    pending_file_anchor: Option<views::ViewAnchor>,
+    /// The decoded image, or pair of images, of the file on screen.
+    images: image_view::ImagePair,
+    /// The content version `images` was decoded from.
+    images_built_from: Option<u64>,
+    /// Guards background decoding of `images`.
+    image_generation: u64,
+    /// Fit or actual size; kept from one image to the next.
+    image_zoom: ImageZoom,
+    /// Scroll state of the before and after panes at actual size.
+    image_scroll: [gpui::ScrollHandle; 2],
+    /// The offset both panes were last brought to, so a scroll in either can
+    /// be told from the two already agreeing.
+    image_scroll_synced: gpui::Point<gpui::Pixels>,
+    /// A drag panning an image: where the pointer went down, and the pane's
+    /// scroll offset at that moment.
+    image_pan: Option<(gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>)>,
+    /// The id given to the most recent content request of any kind.
+    last_request_id: u64,
+    /// Renders Markdown blocks; installed by the workspace, which owns the
+    /// renderer.
+    markdown_renderer: Option<std::rc::Rc<dyn MarkdownRenderer>>,
+    /// The displayed Markdown file as paired, renderable blocks.
+    prose: prose::ProseDocument,
+    /// The content version `prose` was built from, and the one being built.
+    prose_built_from: Option<u64>,
+    prose_building: Option<u64>,
+    /// Guards background preparation of `prose` and of its images.
+    prose_generation: u64,
+    /// Why the file has no rendered form, when that is the reason.
+    prose_issue: Option<views::TextIssue>,
+    /// Scroll state of the rendered blocks, whose heights vary.
+    prose_list_state: ListState,
+    /// Images the rendered document embeds from the repository.
+    prose_images: prose::EmbeddedImages,
+    /// Requests for those images still out, by request id.
+    embedded_requests: HashMap<u64, String>,
+    /// A source line to bring to the top once the rendered rows exist.
+    pending_prose_line: Option<usize>,
 }
 
 /// Whether two file diffs would render identically. Used to skip a refresh that
@@ -1096,6 +1213,14 @@ fn file_change_icon(kind: FileChangeKind) -> (IconName, Color) {
     }
 }
 
+/// The diff layout the `diff_view_mode` setting asks for.
+fn layout_for_setting(mode: rgitui_settings::DiffViewMode) -> DiffDisplayMode {
+    match mode {
+        rgitui_settings::DiffViewMode::Unified => DiffDisplayMode::Unified,
+        rgitui_settings::DiffViewMode::SideBySide => DiffDisplayMode::SideBySide,
+    }
+}
+
 fn should_apply_prepared(current_generation: u64, prepared_generation: u64) -> bool {
     current_generation == prepared_generation
 }
@@ -1119,10 +1244,68 @@ impl DiffViewer {
             this.rehighlight(cx);
         })
         .detach();
+        cx.observe_global::<rgitui_settings::SettingsState>(|this: &mut Self, cx| {
+            this.apply_view_mode_setting(cx);
+        })
+        .detach();
+        // A closed tab must not leave its image's texture in the window's atlas.
+        cx.on_release(|this: &mut Self, cx| {
+            image_view::release_textures(std::mem::take(&mut this.images), cx);
+            let embedded = std::mem::take(&mut this.prose_images);
+            image_view::release_renders(embedded.values().cloned().collect(), cx);
+        })
+        .detach();
+        let settings_view_mode = cx
+            .global::<rgitui_settings::SettingsState>()
+            .settings()
+            .diff_view_mode;
+        let layout = layout_for_setting(settings_view_mode);
 
         Self {
             diff: None,
-            display_mode: DiffDisplayMode::Unified,
+            display_mode: layout,
+            preferred_layout: layout,
+            settings_view_mode,
+            view: ContentView::Changes,
+            preferred_view: ContentView::Changes,
+            render_markdown: false,
+            svg_as_source: false,
+            reveal_as_source: false,
+            content: views::ContentState::Unloaded,
+            content_request: 0,
+            content_in_flight: false,
+            content_version: 0,
+            content_preparing: false,
+            content_working: false,
+            content_indicator_visible: false,
+            content_epoch: 0,
+            file: file_view::FileRows::default(),
+            file_built_from: None,
+            file_building: None,
+            file_issue: None,
+            file_shows_old_side: false,
+            file_generation: 0,
+            file_scroll_handle: UniformListScrollHandle::new(),
+            file_list_state: ListState::new(0, ListAlignment::Top, px(200.)),
+            pending_file_anchor: None,
+            images: image_view::ImagePair::default(),
+            images_built_from: None,
+            image_generation: 0,
+            image_zoom: ImageZoom::Fit,
+            image_scroll: image_view::image_scroll_handles(),
+            image_scroll_synced: gpui::Point::default(),
+            image_pan: None,
+            last_request_id: 0,
+            markdown_renderer: None,
+            prose: prose::ProseDocument::default(),
+            prose_built_from: None,
+            prose_building: None,
+            prose_generation: 0,
+            prose_issue: None,
+            prose_list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            prose_images: prose::EmbeddedImages::default(),
+            embedded_requests: HashMap::new(),
+            pending_prose_line: None,
             file_path: None,
             source: DiffSource::Worktree,
             display_rows: Arc::new(Vec::new()),
@@ -1145,7 +1328,6 @@ impl DiffViewer {
             loading_indicator_visible: false,
             loading_epoch: 0,
             rows_stale: false,
-            pending_scroll_line: None,
             path_copied: false,
             error: None,
             display_cache: DisplayCache::default(),
@@ -1153,6 +1335,43 @@ impl DiffViewer {
             generation: 0,
             preparation_generation: 0,
         }
+    }
+
+    /// Follow the `diff_view_mode` setting when it changes. A layout the user
+    /// picked in the viewer stands until then.
+    fn apply_view_mode_setting(&mut self, cx: &mut Context<Self>) {
+        let mode = cx
+            .global::<rgitui_settings::SettingsState>()
+            .settings()
+            .diff_view_mode;
+        if mode == self.settings_view_mode {
+            return;
+        }
+        self.settings_view_mode = mode;
+        self.set_layout(layout_for_setting(mode), cx);
+    }
+
+    /// Lay the diff out unified or side by side, keeping the row at the top
+    /// of the pane in view.
+    fn set_layout(&mut self, layout: DiffDisplayMode, cx: &mut Context<Self>) {
+        self.preferred_layout = layout;
+        if self.display_mode == layout || self.display_mode == DiffDisplayMode::ThreeWay {
+            return;
+        }
+        let showing_diff = self.row_set().is_diff();
+        if showing_diff {
+            self.pending_scroll_top = Some(self.first_visible_row(cx));
+        }
+        self.display_mode = layout;
+        if showing_diff {
+            self.sync_wrap_list_state();
+            // A unified modification pair is one side-by-side row, so the
+            // cursor's index may be past the end of the new rows.
+            self.highlighted_row = clamp_row(self.highlighted_row, self.row_count());
+            self.selected_lines = None;
+            self.selection_anchor = None;
+        }
+        cx.notify();
     }
 
     /// Re-compute syntax-highlighted display rows when the theme appearance changes.
@@ -1165,6 +1384,8 @@ impl DiffViewer {
         // Clear the display cache since the appearance changed.
         self.display_cache.clear();
         self.current_appearance = appearance;
+        // The whole-file rows carry syntax colours too.
+        self.prepare_presentation(cx);
         // Three-way rows are plain text and theme-independent. In particular,
         // do not invalidate an in-flight three-way preparation, which would
         // otherwise leave its loading state waiting for a discarded result.
@@ -1267,11 +1488,6 @@ impl DiffViewer {
         self.rows_stale = false;
         self.sync_wrap_list_state();
         self.highlighted_row = clamp_row(self.highlighted_row, self.row_count());
-        if let Some(line) = self.pending_scroll_line {
-            if self.reveal_line(line, cx) {
-                self.pending_scroll_line = None;
-            }
-        }
         cx.notify();
     }
 
@@ -1301,9 +1517,20 @@ impl DiffViewer {
         .detach();
     }
 
-    /// Whether hunk and line operations may act on the rows on screen.
+    /// Whether hunk and line operations may act on the rows on screen: they
+    /// are diff rows, and they describe the file as it now is.
     fn rows_are_current(&self) -> bool {
-        !self.loading && !self.rows_stale
+        !self.loading && !self.rows_stale && self.row_set().is_diff()
+    }
+
+    /// Say why a hunk or line operation cannot run when the pane is not
+    /// showing a diff. Returns whether it said so.
+    fn report_not_in_diff(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.row_set().is_diff() || self.diff.is_none() {
+            return false;
+        }
+        cx.emit(DiffViewerEvent::NothingToActOn(NothingToActOn::NotInDiff));
+        true
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1344,7 +1571,7 @@ impl DiffViewer {
             self.conflict_choices.clear();
         }
         if self.display_mode == DiffDisplayMode::ThreeWay {
-            self.display_mode = DiffDisplayMode::Unified;
+            self.display_mode = self.preferred_layout;
         }
         let appearance = cx.theme().appearance;
         let is_dark = appearance == Appearance::Dark;
@@ -1367,7 +1594,6 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
-        self.pending_scroll_line = None;
 
         cx.emit(DiffViewerEvent::DiffChanged {
             path: path.clone(),
@@ -1375,6 +1601,7 @@ impl DiffViewer {
             generation: self.generation,
             refresh: is_refresh,
         });
+        self.content_source_changed(is_refresh, cx);
 
         if let Some(cached) = self.display_cache.get(&cache_key, &diff) {
             log::debug!("DiffViewer: display_cache hit for path={}", path);
@@ -1427,12 +1654,11 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
-        self.pending_scroll_line = None;
         self.error = None;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
-        self.display_mode = DiffDisplayMode::Unified;
+        self.display_mode = self.preferred_layout;
         self.display_rows = Arc::new(Vec::new());
         self.sbs_rows = Arc::new(Vec::new());
         self.three_way_rows = Arc::new(Vec::new());
@@ -1445,6 +1671,7 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
     }
@@ -1453,7 +1680,6 @@ impl DiffViewer {
     pub fn set_three_way_diff(&mut self, diff: ThreeWayFileDiff, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.begin_loading(cx);
-        self.pending_scroll_line = None;
         self.error = None;
         let appearance = cx.theme().appearance;
         self.current_appearance = appearance;
@@ -1476,6 +1702,7 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.reset_presentation(cx);
         cx.emit(DiffViewerEvent::DiffChanged {
             path: self.file_path.clone().unwrap_or_default(),
             commit_id: None,
@@ -1522,7 +1749,6 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
-        self.pending_scroll_line = None;
         self.error = None;
         self.diff = None;
         self.file_path = Some(path.clone());
@@ -1537,6 +1763,7 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.emit(DiffViewerEvent::DiffChanged {
             path,
@@ -1560,12 +1787,11 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
-        self.pending_scroll_line = None;
         self.error = None;
         self.diff = None;
         self.file_path = Some(path.clone());
         self.source = source;
-        self.display_mode = DiffDisplayMode::Unified;
+        self.display_mode = self.preferred_layout;
         self.three_way_diff = None;
         self.three_way_rows = Arc::new(Vec::new());
         self.conflict_choices.clear();
@@ -1577,6 +1803,7 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.emit(DiffViewerEvent::DiffChanged {
             path,
@@ -1595,12 +1822,11 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
-        self.pending_scroll_line = None;
         self.error = None;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
-        self.display_mode = DiffDisplayMode::Unified;
+        self.display_mode = self.preferred_layout;
         self.display_rows = Arc::new(Vec::new());
         self.sbs_rows = Arc::new(Vec::new());
         self.three_way_diff = None;
@@ -1612,6 +1838,7 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
         self.generation
@@ -1686,8 +1913,15 @@ impl DiffViewer {
         };
 
         let mut text = String::new();
-        match self.display_mode {
-            DiffDisplayMode::Unified => {
+        match self.row_set() {
+            views::RowSet::File => {
+                for row in self.file.rows.iter().take(range.end).skip(range.start) {
+                    text.push_str(row.styled.text.as_ref());
+                    text.push('\n');
+                }
+            }
+            views::RowSet::Markdown | views::RowSet::None => {}
+            views::RowSet::Unified => {
                 for i in range {
                     if i < self.display_rows.len() {
                         match &self.display_rows[i] {
@@ -1703,7 +1937,7 @@ impl DiffViewer {
                     }
                 }
             }
-            DiffDisplayMode::SideBySide => {
+            views::RowSet::Split => {
                 for i in range {
                     if i < self.sbs_rows.len() {
                         match &self.sbs_rows[i] {
@@ -1738,7 +1972,7 @@ impl DiffViewer {
                     }
                 }
             }
-            DiffDisplayMode::ThreeWay => {
+            views::RowSet::ThreeWay => {
                 for i in range {
                     if i < self.three_way_rows.len() {
                         match &self.three_way_rows[i] {
@@ -1768,10 +2002,13 @@ impl DiffViewer {
     }
 
     fn row_count(&self) -> usize {
-        match self.display_mode {
-            DiffDisplayMode::Unified => self.display_rows.len(),
-            DiffDisplayMode::SideBySide => self.sbs_rows.len(),
-            DiffDisplayMode::ThreeWay => self.three_way_rows.len(),
+        match self.row_set() {
+            views::RowSet::Unified => self.display_rows.len(),
+            views::RowSet::Split => self.sbs_rows.len(),
+            views::RowSet::ThreeWay => self.three_way_rows.len(),
+            views::RowSet::File => self.file.rows.len(),
+            views::RowSet::Markdown => self.prose_row_count(),
+            views::RowSet::None => 0,
         }
     }
 
@@ -1785,11 +2022,15 @@ impl DiffViewer {
     /// `UniformListScrollHandle` is untouched here; to stay consistent we capture
     /// the logical scroll offset and restore it (clamped to the new row count) so a
     /// content refresh preserves the user's place. Callers that want a specific
-    /// position (`toggle_display_mode`, `scroll_to_line`) set it afterward.
+    /// position (a layout switch, a revealed line) set it afterward.
+    ///
+    /// The whole-file view has a list of its own; whichever presentation is
+    /// active is the one resized.
     fn sync_wrap_list_state(&self) {
         let row_count = self.row_count();
-        let prev = self.wrap_list_state.logical_scroll_top();
-        self.wrap_list_state.reset(row_count);
+        let list_state = self.active_list_state();
+        let prev = list_state.logical_scroll_top();
+        list_state.reset(row_count);
         if row_count == 0 {
             return;
         }
@@ -1798,7 +2039,24 @@ impl DiffViewer {
             restored.item_ix = row_count - 1;
             restored.offset_in_item = px(0.);
         }
-        self.wrap_list_state.scroll_to(restored);
+        list_state.scroll_to(restored);
+    }
+
+    /// The wrap-mode list of the presentation on screen.
+    fn active_list_state(&self) -> &ListState {
+        match self.row_set() {
+            views::RowSet::File => &self.file_list_state,
+            views::RowSet::Markdown => &self.prose_list_state,
+            _ => &self.wrap_list_state,
+        }
+    }
+
+    /// The no-wrap list's scroll handle for the presentation on screen.
+    fn active_scroll_handle(&self) -> &UniformListScrollHandle {
+        match self.row_set() {
+            views::RowSet::File => &self.file_scroll_handle,
+            _ => &self.scroll_handle,
+        }
     }
 
     /// Whether the active layout renders through the wrap-mode `gpui::list`
@@ -1810,8 +2068,8 @@ impl DiffViewer {
             .settings()
             .diff_wrap_lines
             || matches!(
-                self.display_mode,
-                DiffDisplayMode::SideBySide | DiffDisplayMode::ThreeWay
+                self.row_set(),
+                views::RowSet::Split | views::RowSet::ThreeWay | views::RowSet::Markdown
             )
     }
 
@@ -1827,12 +2085,20 @@ impl DiffViewer {
     /// header found near the bottom edge would otherwise leave its lines below
     /// the fold.
     fn scroll_row_into_view(&self, ix: usize, strategy: ScrollStrategy, cx: &App) {
-        if self.wrap_active(cx) {
-            self.wrap_list_state.scroll_to_reveal_item(ix);
+        if self.row_set() == views::RowSet::Markdown {
+            // Blocks are tall: a jump puts its block at the top of the pane,
+            // where reading starts, rather than merely on screen.
+            self.prose_list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        } else if self.wrap_active(cx) {
+            self.active_list_state().scroll_to_reveal_item(ix);
         } else if strategy == ScrollStrategy::Nearest {
-            self.scroll_handle.scroll_to_item(ix, strategy);
+            self.active_scroll_handle().scroll_to_item(ix, strategy);
         } else {
-            self.scroll_handle.scroll_to_item_strict(ix, strategy);
+            self.active_scroll_handle()
+                .scroll_to_item_strict(ix, strategy);
         }
     }
 
@@ -1840,11 +2106,11 @@ impl DiffViewer {
     /// currently active.
     fn first_visible_row(&self, cx: &App) -> usize {
         if self.wrap_active(cx) {
-            return self.wrap_list_state.logical_scroll_top().item_ix;
+            return self.active_list_state().logical_scroll_top().item_ix;
         }
         // The uniform list never registers its rows with the base handle, so
         // `ScrollHandle::top_item` is always 0; derive the row from the offset.
-        let state = self.scroll_handle.0.borrow();
+        let state = self.active_scroll_handle().0.borrow();
         let content_height = state
             .last_item_size
             .map_or(0.0, |size| f32::from(size.contents.height));
@@ -1861,6 +2127,12 @@ impl DiffViewer {
     /// actions: this crate sits below `rgitui_workspace` in the dependency graph
     /// and so cannot name them.
     pub fn select_next_row(&mut self, cx: &mut Context<Self>) {
+        // A rendered document is read, not stepped through line by line: the
+        // row keys scroll it.
+        if self.row_set() == views::RowSet::Markdown {
+            self.scroll_prose(1.0, cx);
+            return;
+        }
         let row_count = self.row_count();
         if row_count == 0 {
             return;
@@ -1875,6 +2147,10 @@ impl DiffViewer {
 
     /// Moves the diff cursor up one row, scrolling it into view.
     pub fn select_prev_row(&mut self, cx: &mut Context<Self>) {
+        if self.row_set() == views::RowSet::Markdown {
+            self.scroll_prose(-1.0, cx);
+            return;
+        }
         if self.row_count() == 0 {
             return;
         }
@@ -1888,13 +2164,23 @@ impl DiffViewer {
 
     /// Moves the diff cursor to the first row.
     pub fn select_first_row(&mut self, cx: &mut Context<Self>) {
-        if self.row_count() > 0 {
+        if self.row_set() == views::RowSet::Markdown {
+            self.highlighted_row = None;
+            self.prose_list_state.scroll_to(gpui::ListOffset::default());
+            cx.notify();
+        } else if self.row_count() > 0 {
             self.highlight_row(0, cx);
         }
     }
 
     /// Moves the diff cursor to the last row.
     pub fn select_last_row(&mut self, cx: &mut Context<Self>) {
+        if self.row_set() == views::RowSet::Markdown {
+            self.highlighted_row = None;
+            self.prose_list_state.scroll_to_end();
+            cx.notify();
+            return;
+        }
         let row_count = self.row_count();
         if row_count > 0 {
             self.highlight_row(row_count - 1, cx);
@@ -1916,18 +2202,22 @@ impl DiffViewer {
         cx.notify();
     }
 
-    /// Whether the row at `index` in the current display mode is a hunk header.
+    /// Whether the row at `index` is one the next/previous-hunk keys stop on:
+    /// a hunk header in a diff, the first line of a change in the whole file.
     fn is_hunk_header(&self, index: usize) -> bool {
-        match self.display_mode {
-            DiffDisplayMode::Unified => {
+        match self.row_set() {
+            views::RowSet::Unified => {
                 matches!(self.display_rows[index], DisplayRow::HunkHeader { .. })
             }
-            DiffDisplayMode::SideBySide => {
+            views::RowSet::Split => {
                 matches!(self.sbs_rows[index], SideBySideRow::HunkHeader { .. })
             }
-            DiffDisplayMode::ThreeWay => {
+            views::RowSet::ThreeWay => {
                 matches!(self.three_way_rows[index], ThreeWayRow::HunkHeader { .. })
             }
+            views::RowSet::File => self.file.change_starts.binary_search(&index).is_ok(),
+            views::RowSet::Markdown => self.is_prose_change_start(index),
+            views::RowSet::None => false,
         }
     }
 
@@ -1968,7 +2258,7 @@ impl DiffViewer {
         // staging for the working tree, apply/revert for anything else. The
         // three-way conflict view has no line-level operation, so there is
         // nothing for a line selection to act on.
-        if self.display_mode == DiffDisplayMode::ThreeWay {
+        if self.display_mode == DiffDisplayMode::ThreeWay || self.report_not_in_diff(cx) {
             return;
         }
         self.partial_mode = !self.partial_mode;
@@ -1981,6 +2271,13 @@ impl DiffViewer {
 
     /// Selects every row in the diff.
     pub fn select_all_lines(&mut self, cx: &mut Context<Self>) {
+        if self.row_set() == views::RowSet::Markdown {
+            if let Some(renderer) = &self.markdown_renderer {
+                renderer.select_all();
+                cx.notify();
+            }
+            return;
+        }
         let row_count = self.row_count();
         if row_count == 0 {
             return;
@@ -1992,6 +2289,13 @@ impl DiffViewer {
 
     /// Copies the selected diff lines to the clipboard.
     pub fn copy_selection(&self, cx: &mut Context<Self>) {
+        if self.row_set() == views::RowSet::Markdown {
+            // The selection is in the rendered text, which the renderer owns.
+            if let Some(renderer) = &self.markdown_renderer {
+                renderer.copy_selection(cx);
+            }
+            return;
+        }
         self.copy_selected_lines(cx);
     }
 
@@ -2012,7 +2316,8 @@ impl DiffViewer {
     fn request_staging(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
         // Only the working tree can be staged and only the index unstaged;
         // committed and stashed content has neither.
-        if !self.source.offers(operation) || !self.rows_are_current() {
+        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        {
             return;
         }
         if self.partial_mode {
@@ -2049,7 +2354,8 @@ impl DiffViewer {
     }
 
     fn request_current_hunk(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || !self.rows_are_current() {
+        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        {
             return;
         }
         match self.current_hunk_index() {
@@ -2181,7 +2487,8 @@ impl DiffViewer {
     /// content does not support the operation, so the key is inert rather than
     /// wrong on a working-tree diff.
     fn request_worktree_patch(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || !self.rows_are_current() {
+        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        {
             return;
         }
         match self.selected_patch_scope() {
@@ -2434,6 +2741,9 @@ impl DiffViewer {
         lines
     }
 
+    /// Switch the diff between unified and side by side. From the whole-file
+    /// view it goes back to the diff instead, in the layout last used, so the
+    /// key always lands on changes.
     pub fn toggle_display_mode(&mut self, cx: &mut Context<Self>) {
         // A three-way conflict has no unified/side-by-side representation, so the
         // toggle is inert while one is shown — flipping to Unified would render an
@@ -2441,29 +2751,26 @@ impl DiffViewer {
         if self.three_way_diff.is_some() {
             return;
         }
+        if self.view == ContentView::File {
+            self.set_view(ContentView::Changes, cx);
+            return;
+        }
+        self.set_layout(
+            match self.preferred_layout {
+                DiffDisplayMode::Unified => DiffDisplayMode::SideBySide,
+                DiffDisplayMode::SideBySide | DiffDisplayMode::ThreeWay => DiffDisplayMode::Unified,
+            },
+            cx,
+        );
+    }
 
-        // Capture the current top item so we can restore scroll position after the
-        // switch.
-        self.pending_scroll_top = Some(self.first_visible_row(cx));
-
-        self.display_mode = match self.display_mode {
-            DiffDisplayMode::Unified => DiffDisplayMode::SideBySide,
-            DiffDisplayMode::SideBySide => DiffDisplayMode::Unified,
-            DiffDisplayMode::ThreeWay => DiffDisplayMode::Unified,
-        };
-        self.sync_wrap_list_state();
-
-        // The new mode's row set differs in length (a unified modification pair maps
-        // to one side-by-side row), so clamp any highlighted row back into bounds to
-        // keep later index lookups from panicking.
-        let row_count = self.row_count();
-        self.highlighted_row = match self.highlighted_row {
-            Some(_) if row_count == 0 => None,
-            Some(r) => Some(r.min(row_count - 1)),
-            None => None,
-        };
-
-        cx.notify();
+    /// Show the diff in `layout`, leaving the whole-file view if it is up.
+    pub fn show_changes(&mut self, layout: DiffDisplayMode, cx: &mut Context<Self>) {
+        if self.three_way_diff.is_some() || layout == DiffDisplayMode::ThreeWay {
+            return;
+        }
+        self.set_layout(layout, cx);
+        self.set_view(ContentView::Changes, cx);
     }
 
     pub fn diff(&self) -> Option<&FileDiff> {
@@ -2688,40 +2995,6 @@ impl DiffViewer {
             return false;
         };
         file_diffs_render_equal(existing, diff)
-    }
-
-    /// Scroll to and put the cursor on new-side line `line_number` (1-based).
-    /// Used by global search to show a match in the diff.
-    ///
-    /// The rows may still be being prepared when this is called — `set_diff`
-    /// prepares them off the UI thread — so the request is kept and carried out
-    /// when they arrive. A line outside every hunk lands on the closest changed
-    /// or context line. Returns false when there is nothing to reveal it in.
-    pub fn scroll_to_line(&mut self, line_number: usize, cx: &Context<Self>) -> bool {
-        if self.three_way_diff.is_some() {
-            return false;
-        }
-        if self.reveal_line(line_number, cx) {
-            self.pending_scroll_line = None;
-            return true;
-        }
-        self.pending_scroll_line = Some(line_number);
-        self.loading
-    }
-
-    fn reveal_line(&mut self, line_number: usize, cx: &App) -> bool {
-        let Some(idx) = nearest_new_line_row(&self.display_rows, line_number) else {
-            return false;
-        };
-        // The target index addresses `display_rows`, so `highlighted_row` is only
-        // valid against the unified row set.
-        if self.display_mode != DiffDisplayMode::Unified {
-            self.display_mode = DiffDisplayMode::Unified;
-            self.sync_wrap_list_state();
-        }
-        self.highlighted_row = Some(idx);
-        self.scroll_row_into_view(idx, ScrollStrategy::Center, cx);
-        true
     }
 
     /// Extract the function/context name from a hunk header.
@@ -3702,7 +3975,9 @@ impl DiffViewer {
             return div().into_any_element();
         }
         let revision = self.source.revision_label().unwrap_or_default();
-        Button::new("diff-file-menu", t!("diff.file"))
+        // An overflow button rather than a word: "File" is now one of the
+        // views beside it, and these are the pane's two rarely used actions.
+        IconButton::new("diff-file-menu", IconName::MoreHorizontal)
             .size(ButtonSize::Compact)
             .style(if self.file_menu_open {
                 ButtonStyle::Filled
@@ -3710,8 +3985,6 @@ impl DiffViewer {
                 ButtonStyle::Subtle
             })
             .color(Color::Muted)
-            .icon(IconName::ChevronDown)
-            .icon_position(rgitui_ui::IconPosition::End)
             .tooltip(t!("diff.file.tooltip", revision = revision))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.file_menu_open = !this.file_menu_open;
@@ -3905,44 +4178,27 @@ impl DiffViewer {
                 .description(t!("diff.empty.description"))
                 .into_any_element()
         } else if !is_conflict && self.row_count() == 0 {
-            let detail = match self.pending_scroll_line {
-                Some(line) => t!("diff.no_changes.line", line = line),
-                None => t!("diff.no_changes.description"),
-            };
-            let empty = EmptyState::new(t!("diff.no_changes.title")).description(detail);
-            // Only working-tree content is the file on disk; opening it from a
-            // commit would show something other than what the diff is about.
-            if self.source.is_historical() {
-                empty.into_any_element()
-            } else {
-                empty
-                    .action(
-                        Button::new("diff-no-changes-open", t!("diff.open_file"))
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_conflict_in_editor(cx);
-                            })),
-                    )
-                    .into_any_element()
-            }
+            self.render_no_changes(cx)
         } else {
             return None;
         };
-        Some(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                // Whatever cannot fit is clipped to the diff column rather
-                // than drawn over its neighbours.
-                .overflow_hidden()
-                .child(content)
-                .into_any_element(),
-        )
+        Some(self.render_centered_status(content))
+    }
+
+    /// A status message in the middle of the pane's body.
+    fn render_centered_status(&self, content: AnyElement) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            // Whatever cannot fit is clipped to the diff column rather
+            // than drawn over its neighbours.
+            .overflow_hidden()
+            .child(content)
+            .into_any_element()
     }
 
     /// The bar naming the file on screen. `show_controls` adds the controls
@@ -4048,14 +4304,25 @@ impl DiffViewer {
             .justify_end()
             .min_h(px(26.))
             .gap_1();
-        if show_controls && !is_conflict {
-            if let Some(diff) = &self.diff {
-                let total = diff.hunks.len();
-                if total > 0 {
-                    let position = match self.current_hunk_index() {
-                        Some(index) => t!("diff.hunk_position", current = index + 1, total = total),
-                        None => tp!("diff.hunks", total),
-                    };
+        if let (false, Some(diff)) = (is_conflict, &self.diff) {
+            let presentation = self.presentation();
+            if show_controls {
+                if presentation == views::Presentation::File && self.file.missing_final_newline {
+                    controls = controls.child(
+                        div()
+                            .id("file-no-final-newline")
+                            .pr_1()
+                            .tooltip(rgitui_ui::Tooltip::text(t!(
+                                "diff.file_view.no_final_newline.tooltip"
+                            )))
+                            .child(
+                                Label::new(t!("diff.file_view.no_final_newline"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            ),
+                    );
+                }
+                if let Some(position) = self.position_label() {
                     controls = controls.child(
                         div().pr_1().child(
                             Label::new(position)
@@ -4064,21 +4331,25 @@ impl DiffViewer {
                         ),
                     );
                 }
+            }
+            // A change with no lines — a binary file, a mode change — has no
+            // count worth a "+0 −0".
+            if diff.additions + diff.deletions > 0 {
                 controls = controls.child(
                     div()
                         .pr_1()
                         .child(DiffStat::new(diff.additions, diff.deletions)),
                 );
             }
-            let line_keys = self
-                .source
-                .operations()
-                .iter()
-                .map(|operation| key_hint(operation.key()).to_string())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            controls = controls
-                .child(
+            if show_controls && presentation == views::Presentation::Changes {
+                let line_keys = self
+                    .source
+                    .operations()
+                    .iter()
+                    .map(|operation| key_hint(operation.key()).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                controls = controls.child(
                     Button::new("diff-line-mode", t!("diff.lines"))
                         .size(ButtonSize::Compact)
                         .style(if self.partial_mode {
@@ -4095,9 +4366,23 @@ impl DiffViewer {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toggle_partial_mode(cx);
                         })),
-                )
-                .child(self.render_file_menu_button(cx))
-                .child(self.render_mode_switch(cx));
+                );
+            }
+            // The view controls stay when there are no rows: a file too large
+            // to show whole needs the way back to its diff.
+            if presentation == views::Presentation::Image {
+                if show_controls {
+                    controls = controls.child(self.render_zoom_switch(cx));
+                }
+            } else if self.offers_text_views() {
+                controls = controls.child(self.render_mode_switch(cx));
+            }
+            if let Some(toggle) = self.render_rendered_toggle(cx) {
+                controls = controls.child(toggle);
+            }
+            if !diff.hunks.is_empty() {
+                controls = controls.child(self.render_file_menu_button(cx));
+            }
         }
         if show_controls {
             let unresolved = self.unresolved_conflict_count();
@@ -4207,16 +4492,37 @@ impl DiffViewer {
         )
     }
 
-    /// The Unified / Split choice, as two adjacent buttons with the current
-    /// one selected.
+    /// Where the cursor is among the stops of the next/previous-hunk keys:
+    /// hunks in a diff, changes in the whole file.
+    fn position_label(&self) -> Option<SharedString> {
+        match self.row_set() {
+            views::RowSet::Unified | views::RowSet::Split => {
+                let total = self.diff.as_ref()?.hunks.len();
+                if total == 0 {
+                    return None;
+                }
+                Some(match self.current_hunk_index() {
+                    Some(index) => t!("diff.hunk_position", current = index + 1, total = total),
+                    None => tp!("diff.hunks", total),
+                })
+            }
+            views::RowSet::File => self.file_change_position(),
+            views::RowSet::Markdown => self.prose_change_position(),
+            views::RowSet::ThreeWay | views::RowSet::None => None,
+        }
+    }
+
+    /// The Unified / Split / File choice, as adjacent buttons with the
+    /// current one selected. The first two lay out the change, the third
+    /// shows the whole file it was made in.
     fn render_mode_switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.display_mode;
+        let in_file_view = self.view == ContentView::File;
+        let layout = self.preferred_layout;
         let option = |id: &'static str,
                       label: SharedString,
                       tooltip: SharedString,
-                      mode: DiffDisplayMode,
-                      cx: &mut Context<Self>| {
-            let selected = current == mode;
+                      key: &'static str,
+                      selected: bool| {
             Button::new(id, label)
                 .size(ButtonSize::Compact)
                 .style(if selected {
@@ -4226,31 +4532,77 @@ impl DiffViewer {
                 })
                 .selected(selected)
                 .color(Color::Muted)
-                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint("d")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if this.display_mode != mode {
-                        this.toggle_display_mode(cx);
-                    }
-                }))
+                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint(key)))
         };
         div()
             .h_flex()
             .gap_0p5()
-            .child(option(
-                "diff-mode-unified",
-                t!("diff.mode.unified"),
-                t!("diff.mode.unified.tooltip"),
-                DiffDisplayMode::Unified,
-                cx,
-            ))
-            .child(option(
-                "diff-mode-split",
-                t!("diff.mode.split"),
-                t!("diff.mode.split.tooltip"),
-                DiffDisplayMode::SideBySide,
-                cx,
-            ))
+            .child(
+                option(
+                    "diff-mode-unified",
+                    t!("diff.mode.unified"),
+                    t!("diff.mode.unified.tooltip"),
+                    "d",
+                    !in_file_view && layout == DiffDisplayMode::Unified,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.show_changes(DiffDisplayMode::Unified, cx);
+                })),
+            )
+            .child(
+                option(
+                    "diff-mode-split",
+                    t!("diff.mode.split"),
+                    t!("diff.mode.split.tooltip"),
+                    "d",
+                    !in_file_view && layout == DiffDisplayMode::SideBySide,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.show_changes(DiffDisplayMode::SideBySide, cx);
+                })),
+            )
+            .child(
+                option(
+                    "diff-mode-file",
+                    t!("diff.mode.file"),
+                    t!("diff.mode.file.tooltip"),
+                    "f",
+                    in_file_view,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_view(ContentView::File, cx);
+                })),
+            )
             .into_any_element()
+    }
+
+    /// The toggle between a file's source and its rendered form, for the
+    /// kinds that have one.
+    fn render_rendered_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tooltip = match self.file_kind()? {
+            FileKind::Markdown if self.is_rendered() => t!("diff.preview.markdown.on"),
+            FileKind::Markdown => t!("diff.preview.markdown.off"),
+            FileKind::Image(ImageKind::Svg) if self.is_rendered() => t!("diff.preview.svg.on"),
+            FileKind::Image(ImageKind::Svg) => t!("diff.preview.svg.off"),
+            FileKind::Text | FileKind::Image(_) => return None,
+        };
+        let selected = self.is_rendered();
+        Some(
+            Button::new("diff-preview", t!("diff.preview"))
+                .size(ButtonSize::Compact)
+                .style(if selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .selected(selected)
+                .color(Color::Muted)
+                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint("m")))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.toggle_rendered(cx);
+                }))
+                .into_any_element(),
+        )
     }
 
     /// Copy the displayed file's repository-relative path, and confirm it on
@@ -4284,6 +4636,16 @@ impl Render for DiffViewer {
             self.display_rows.len(),
             self.sbs_rows.len()
         );
+        // The diff's own states come first: a failure, a load in progress or
+        // no file at all read the same whatever the file would be shown as.
+        if self.error.is_none() && !self.loading && self.diff.is_some() {
+            match self.presentation() {
+                views::Presentation::File => return self.render_file_view(cx),
+                views::Presentation::Image => return self.render_image_view(cx),
+                views::Presentation::Markdown => return self.render_prose_view(cx),
+                views::Presentation::Changes => {}
+            }
+        }
         if let Some(body) = self.render_status_body(cx) {
             let mut container = self.render_container(cx);
             if let Some(header) = self.render_file_header(false, cx) {
@@ -4355,6 +4717,21 @@ impl Render for DiffViewer {
                 DiffDisplayMode::SideBySide | DiffDisplayMode::ThreeWay
             );
         let row_height = compactness.spacing(20.0);
+        // Wide enough for the largest line number either side shows; a fixed
+        // width clipped the numbers of a hunk past line 9,999.
+        let number_width = file_view::number_column_width(
+            self.diff
+                .as_ref()
+                .and_then(|diff| {
+                    diff.hunks
+                        .iter()
+                        .map(|hunk| {
+                            (hunk.old_start + hunk.old_lines).max(hunk.new_start + hunk.new_lines)
+                        })
+                        .max()
+                })
+                .unwrap_or(0) as usize,
+        );
         let hunk_header_height = row_height;
 
         let highlighted_row = self.highlighted_row;
@@ -4611,7 +4988,7 @@ impl Render for DiffViewer {
                                     // rather than one after each number column.
                                     let make_gutter_cell = |val: SharedString, divider: bool| {
                                         div()
-                                            .w(px(44.))
+                                            .w(px(number_width))
                                             .flex_shrink_0()
                                             .min_h(px(row_height))
                                             .flex()
@@ -4951,12 +5328,12 @@ impl Render for DiffViewer {
                                         row_div = row_div.h_flex().h(px(row_height));
                                     }
 
-                                    // Build gutter (fixed 44px wide, column-height).
+                                    // Build gutter (as wide as the largest line number, column-height).
                                     let make_gutter = |num_str: SharedString,
                                                        gutter_bg_val: gpui::Hsla|
                                      -> gpui::AnyElement {
                                         let mut g = div()
-                                            .w(px(44.))
+                                            .w(px(number_width))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -7963,58 +8340,6 @@ mod view_tests {
         probe.read(|probe, cx| {
             let viewer = probe.viewer.read(cx);
             assert_eq!(viewer.highlighted_row, Some(viewer.row_count() - 1));
-        });
-    }
-
-    /// Global search asks for a line straight after `set_diff`, while the rows
-    /// are still being prepared; the request has to survive until they land.
-    #[test]
-    fn a_line_requested_while_rows_are_prepared_is_revealed_when_they_arrive() {
-        let mut probe = ViewTest::open(StagingProbe::new);
-        probe.update(|probe, _, cx| {
-            probe.viewer.update(cx, |viewer, cx| {
-                viewer.set_diff(
-                    many_hunk_diff(3),
-                    PATH.to_string(),
-                    DiffSource::Worktree,
-                    cx,
-                );
-                assert!(viewer.scroll_to_line(21, cx), "the request should be kept");
-            });
-        });
-        probe.read(|probe, cx| {
-            let viewer = probe.viewer.read(cx);
-            let row = viewer
-                .highlighted_row
-                .expect("the line should get the cursor");
-            assert!(matches!(
-                viewer.display_rows[row],
-                super::DisplayRow::Line {
-                    new_num: Some(21),
-                    ..
-                }
-            ));
-            assert_eq!(viewer.pending_scroll_line, None);
-        });
-    }
-
-    /// A line in a file with no changes has nothing to scroll to; the request
-    /// stays so the empty state can say the line is unchanged.
-    #[test]
-    fn a_line_in_a_diff_without_rows_is_kept_for_the_empty_state() {
-        let mut probe = ViewTest::open(StagingProbe::new);
-        let mut empty = one_hunk_diff();
-        empty.hunks.clear();
-        probe.update(|probe, _, cx| {
-            probe.viewer.update(cx, |viewer, cx| {
-                viewer.set_diff(empty, PATH.to_string(), DiffSource::Worktree, cx);
-                viewer.scroll_to_line(7, cx);
-            });
-        });
-        probe.read(|probe, cx| {
-            let viewer = probe.viewer.read(cx);
-            assert_eq!(viewer.row_count(), 0);
-            assert_eq!(viewer.pending_scroll_line, Some(7));
         });
     }
 

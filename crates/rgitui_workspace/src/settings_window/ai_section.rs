@@ -633,12 +633,9 @@ impl SettingsView {
     }
 
     fn section_label_row(text: SharedString) -> impl IntoElement {
-        div().w_full().child(
-            Label::new(text)
-                .size(LabelSize::XSmall)
-                .weight(FontWeight::SEMIBOLD)
-                .color(Color::Muted),
-        )
+        div()
+            .w_full()
+            .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
     }
 
     fn connection_state(&self, provider: AiProvider) -> ConnectionState {

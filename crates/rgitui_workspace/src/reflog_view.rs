@@ -269,6 +269,7 @@ impl Render for ReflogView {
         let editor_bg = colors.editor_background;
         let text_muted = colors.text_muted;
         let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let row_height = compactness.spacing(24.0);
@@ -407,6 +408,7 @@ impl Render for ReflogView {
                             .when(!is_selected && !is_highlighted, |el| {
                                 el.hover(move |s| s.bg(hover_bg))
                             })
+                            .active(move |s| s.bg(active_bg))
                             .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
                             .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
