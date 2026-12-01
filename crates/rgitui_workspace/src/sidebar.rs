@@ -3904,9 +3904,12 @@ impl FileRowContext {
 
         let w_click = sidebar.clone();
         let click_path = path.clone();
+        // The row is named for its file, not its place in the list, so what
+        // it remembers between frames (the line counts it last showed) stays
+        // with the file when rows above it come and go.
         let mut row = style
             .row(
-                ElementId::NamedInteger(id_prefix.into(), i as u64),
+                ElementId::Name(format!("{id_prefix}:{path}").into()),
                 indent,
                 selected,
                 cursor,
@@ -3983,7 +3986,7 @@ impl FileRowContext {
             row = row.child(
                 div()
                     .flex_shrink_0()
-                    .child(DiffStat::new(file.additions, file.deletions)),
+                    .child(DiffStat::new(file.additions, file.deletions).count_changes("lines")),
             );
         }
 

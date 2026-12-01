@@ -1190,6 +1190,16 @@ fn error_message(title: SharedString, detail: SharedString) -> gpui::Div {
         )
 }
 
+/// Names the header's line counts as one file's from one source, so they
+/// count when that file changes under the reader and appear as they are when
+/// another file, or the same path in another commit, is opened.
+fn line_count_id(source: &DiffSource, path: Option<&str>) -> ElementId {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    path.hash(&mut hasher);
+    ElementId::NamedInteger("diff-line-count".into(), hasher.finish())
+}
+
 /// `path` split into its file name and the directory holding it (empty for a
 /// file at the repository root).
 fn split_file_path(path: &str) -> (&str, &str) {
@@ -4342,9 +4352,10 @@ impl DiffViewer {
             // count worth a "+0 −0".
             if diff.additions + diff.deletions > 0 {
                 controls = controls.child(
-                    div()
-                        .pr_1()
-                        .child(DiffStat::new(diff.additions, diff.deletions)),
+                    div().pr_1().child(
+                        DiffStat::new(diff.additions, diff.deletions)
+                            .count_changes(line_count_id(&self.source, self.file_path.as_deref())),
+                    ),
                 );
             }
             if show_controls && presentation == views::Presentation::Changes {

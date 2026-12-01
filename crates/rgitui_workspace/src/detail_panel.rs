@@ -27,18 +27,16 @@ use crate::markdown_view::{
 use crate::CommandId;
 
 /// Rows the changed-files list keeps when the header and commit message leave it
-/// little room. Once it is this short the panel scrolls as one region instead.
+/// little room. Once it is this short the commit's details give way instead.
 const FILE_LIST_MIN_VISIBLE_ROWS: f32 = 4.0;
 const FILE_LIST_BOTTOM_PADDING: f32 = 8.0;
 const FILE_LIST_SCROLLBAR_THRESHOLD: usize = FILE_LIST_MIN_VISIBLE_ROWS as usize;
 
 /// Height the changed-files list would like: every row plus the bottom padding.
 ///
-/// The list is the only shrinkable child of the detail panel's scroll area, so
-/// flex trims this to whatever space is left below the commit message. It
-/// therefore ends exactly at the bottom of the panel — virtualizing and
-/// scrolling internally — rather than stopping at a fixed height and leaving
-/// unused space beneath it.
+/// It is the most the list grows to. A longer list takes whatever is left
+/// below the commit's details and ends exactly at the bottom of the panel,
+/// virtualizing and scrolling internally.
 fn file_list_content_height(row_count: usize, row_height: f32) -> f32 {
     row_count as f32 * row_height + FILE_LIST_BOTTOM_PADDING
 }
@@ -47,6 +45,54 @@ fn file_list_content_height(row_count: usize, row_height: f32) -> f32 {
 /// grow a scrollbar, since their content height is already smaller.
 fn file_list_min_height(row_count: usize, row_height: f32) -> f32 {
     file_list_content_height(row_count, row_height).min(FILE_LIST_MIN_VISIBLE_ROWS * row_height)
+}
+
+/// Height the commit's details keep on the shortest panel.
+const METADATA_MIN_HEIGHT_REMS: f32 = 5.5;
+
+/// The share of the panel the commit's details may take before they scroll.
+///
+/// Most of it when the commit changes no more files than the list keeps rows,
+/// so a long message is not squeezed above a list of two files. Less when the
+/// list has more to show than that, so neither crowds the other out.
+fn metadata_max_share(file_count: usize) -> f32 {
+    if file_count > FILE_LIST_SCROLLBAR_THRESHOLD {
+        0.6
+    } else {
+        0.8
+    }
+}
+
+/// The box the commit's details sit in: as tall as they need, up to their
+/// share of the panel, and never shorter than the author's name and date,
+/// which every commit fills, however short the panel.
+fn metadata_frame(file_count: usize) -> gpui::Div {
+    div()
+        .v_flex()
+        .w_full()
+        .max_h(gpui::relative(metadata_max_share(file_count)))
+        .min_h(gpui::rems(METADATA_MIN_HEIGHT_REMS))
+        .flex_shrink(1.)
+}
+
+/// The box the changed-files list sits in.
+///
+/// It starts from nothing and grows into the room left under the commit's
+/// details, up to the height of its rows. Sized from its rows instead, a long
+/// list would be by far the largest thing in the panel, and flex, which
+/// shrinks children in proportion to their size, would take nearly all the
+/// overflow out of the details: they would sit at their floor under any
+/// commit that touches many files.
+fn file_list_frame(row_count: usize, row_height: f32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .flex_grow(1.)
+        .flex_shrink(1.)
+        .flex_basis(px(0.))
+        .min_h(px(file_list_min_height(row_count, row_height)))
+        .max_h(px(file_list_content_height(row_count, row_height)))
 }
 
 /// Largest font size for the initials drawn in an avatar with no image.
@@ -1030,8 +1076,6 @@ impl DetailPanel {
         let selected_file_index = self.selected_file_index;
         let weak = cx.weak_entity();
         let row_count = filtered.len();
-        let list_height = file_list_content_height(row_count, row_h);
-        let list_min_height = file_list_min_height(row_count, row_h);
         // Cheap `'static` handles for the virtualized closure: the shared row
         // store and, when searching, the display->file-index mapping (`None`
         // means identity, i.e. unfiltered diff order). Only the visible window is
@@ -1156,12 +1200,7 @@ impl DetailPanel {
         .with_sizing_behavior(ListSizingBehavior::Auto)
         .track_scroll(&self.file_scroll);
 
-        div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .h(px(list_height))
-            .min_h(px(list_min_height))
+        file_list_frame(row_count, row_h)
             .child(div().flex_1().min_w_0().h_full().child(list))
             .when(row_count > FILE_LIST_SCROLLBAR_THRESHOLD, |el| {
                 el.child(Scrollbar::vertical(
@@ -1193,8 +1232,6 @@ impl DetailPanel {
         let collapsed = self.collapsed_dirs.clone();
         let weak = cx.weak_entity();
         let row_count = visible.len();
-        let list_height = file_list_content_height(row_count, row_h);
-        let list_min_height = file_list_min_height(row_count, row_h);
         let tree_rows = tree_rows.clone();
 
         let ghost_element_selected = colors.ghost_element_selected;
@@ -1349,12 +1386,7 @@ impl DetailPanel {
         .with_sizing_behavior(ListSizingBehavior::Auto)
         .track_scroll(&self.file_scroll);
 
-        div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .h(px(list_height))
-            .min_h(px(list_min_height))
+        file_list_frame(row_count, row_h)
             .child(div().flex_1().min_w_0().h_full().child(list))
             .when(row_count > FILE_LIST_SCROLLBAR_THRESHOLD, |el| {
                 el.child(Scrollbar::vertical(
@@ -1455,21 +1487,14 @@ impl Render for DetailPanel {
 
         // Metadata has its own bounded scroll region. This prevents wheel input
         // over the changed-files list from also moving the commit details above.
-        // It takes the height its message needs, up to most of the panel, and
-        // gives way to the file list down to a floor — so a long message is
-        // not squeezed into a few lines above an almost empty list of two
-        // files, and a short panel still shows who wrote the commit.
+        // It takes the height its message needs, up to a share of the panel,
+        // and the file list takes what is left. Only when that would leave
+        // the list fewer rows than it keeps does the metadata give way, down
+        // to a floor, so a short panel still shows who wrote the commit.
         // One flat surface with a divider before the message — no cards: the
         // panel is already a surface.
-        let mut metadata = div()
+        let mut metadata = metadata_frame(self.file_count())
             .id("detail-metadata")
-            .v_flex()
-            .w_full()
-            .max_h(gpui::relative(0.8))
-            // Never less than the author's name and date, which every
-            // commit fills, however short the panel.
-            .min_h(gpui::rems(5.5))
-            .flex_shrink(1.)
             .overflow_y_scroll()
             .px(section_pad_h)
             .py(section_pad_v)
@@ -1784,7 +1809,10 @@ impl Render for DetailPanel {
                 .h_flex()
                 .w_full()
                 .flex_shrink_0()
-                .h_8()
+                // A floor, not a fixed height: the filter field is as tall as
+                // its text and border make it, and a fixed box cut its bottom
+                // edge off.
+                .min_h_8()
                 .pl(section_pad_h)
                 .pr_1()
                 .gap_1()
@@ -1802,8 +1830,6 @@ impl Render for DetailPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(24.))
-                            .overflow_hidden()
                             .child(self.file_search_editor.clone()),
                     )
                     .child(
@@ -1983,6 +2009,160 @@ mod tests {
     #[test]
     fn short_file_lists_never_reserve_more_than_their_content() {
         assert_eq!(file_list_min_height(2, 26.0), 60.0);
+    }
+
+    #[test]
+    fn the_details_keep_a_smaller_share_beside_a_long_file_list() {
+        assert_eq!(metadata_max_share(0), 0.8);
+        assert_eq!(metadata_max_share(FILE_LIST_SCROLLBAR_THRESHOLD), 0.8);
+        assert_eq!(metadata_max_share(FILE_LIST_SCROLLBAR_THRESHOLD + 1), 0.6);
+        assert_eq!(metadata_max_share(120), 0.6);
+    }
+
+    // ── how the details and the file list share the panel ───────────
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::canvas;
+    use rgitui_test_support::ViewTest;
+
+    const PANEL_HEIGHT: f32 = 500.0;
+    const HEADER_HEIGHT: f32 = 32.0;
+    const ROW_HEIGHT: f32 = 26.0;
+
+    /// The panel's column with stand-ins for what fills the two frames: a
+    /// block as tall as the details would be, and a probe where the list goes.
+    struct PanelColumn {
+        panel_height: f32,
+        details_height: f32,
+        file_count: usize,
+        details: Rc<Cell<f32>>,
+        list: Rc<Cell<f32>>,
+        list_inner: Rc<Cell<f32>>,
+    }
+
+    fn height_probe(into: &Rc<Cell<f32>>) -> impl IntoElement {
+        let into = into.clone();
+        canvas(
+            move |bounds, _, _| into.set(f32::from(bounds.size.height)),
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+
+    impl Render for PanelColumn {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .v_flex()
+                .w(px(400.))
+                .h(px(self.panel_height))
+                .overflow_hidden()
+                .child(
+                    metadata_frame(self.file_count)
+                        .relative()
+                        .overflow_hidden()
+                        .child(div().flex_none().h(px(self.details_height)))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(height_probe(&self.details)),
+                        ),
+                )
+                .child(div().w_full().flex_shrink_0().h(px(HEADER_HEIGHT)))
+                .child(
+                    file_list_frame(self.file_count, ROW_HEIGHT)
+                        .relative()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(height_probe(&self.list_inner)),
+                        )
+                        .child(div().absolute().inset_0().child(height_probe(&self.list))),
+                )
+        }
+    }
+
+    /// Lays the column out and returns the heights of the details, of the
+    /// list's frame and of the list inside it.
+    fn split(panel_height: f32, details_height: f32, file_count: usize) -> (f32, f32, f32) {
+        let details = Rc::new(Cell::new(-1.0));
+        let list = Rc::new(Cell::new(-1.0));
+        let list_inner = Rc::new(Cell::new(-1.0));
+        let mut view = ViewTest::open({
+            let (details, list, list_inner) = (details.clone(), list.clone(), list_inner.clone());
+            move |_, _| PanelColumn {
+                panel_height,
+                details_height,
+                file_count,
+                details,
+                list,
+                list_inner,
+            }
+        });
+        view.draw();
+        (details.get(), list.get(), list_inner.get())
+    }
+
+    fn rem() -> f32 {
+        let rem = Rc::new(Cell::new(0.0));
+        let _view = ViewTest::open({
+            let rem = rem.clone();
+            move |window: &mut Window, _| {
+                rem.set(f32::from(window.rem_size()));
+                PanelColumn {
+                    panel_height: PANEL_HEIGHT,
+                    details_height: 0.0,
+                    file_count: 0,
+                    details: Rc::default(),
+                    list: Rc::default(),
+                    list_inner: Rc::default(),
+                }
+            }
+        });
+        rem.get()
+    }
+
+    #[test]
+    fn a_long_file_list_leaves_the_details_their_full_height() {
+        let (details, list, list_inner) = split(PANEL_HEIGHT, 200.0, 120);
+        assert_eq!(details, 200.0, "the details are not squeezed");
+        assert_eq!(list, PANEL_HEIGHT - 200.0 - HEADER_HEIGHT);
+        assert_eq!(list_inner, list, "the list fills its frame");
+    }
+
+    #[test]
+    fn long_details_and_a_long_list_split_the_panel() {
+        let (details, list, _) = split(PANEL_HEIGHT, 900.0, 120);
+        assert_eq!(details, PANEL_HEIGHT * 0.6);
+        assert_eq!(list, PANEL_HEIGHT * 0.4 - HEADER_HEIGHT);
+    }
+
+    #[test]
+    fn a_short_file_list_is_as_tall_as_its_rows() {
+        let rows = file_list_content_height(2, ROW_HEIGHT);
+        let (details, list, _) = split(PANEL_HEIGHT, 200.0, 2);
+        assert_eq!((details, list), (200.0, rows));
+
+        // Long details take the room a short list has no use for.
+        let (details, list, _) = split(PANEL_HEIGHT, 900.0, 2);
+        assert_eq!((details, list), (PANEL_HEIGHT * 0.8, rows));
+    }
+
+    #[test]
+    fn on_a_short_panel_the_details_give_way_before_the_list_loses_its_rows() {
+        let kept = file_list_min_height(120, ROW_HEIGHT);
+        let (details, list, _) = split(300.0, 400.0, 120);
+        assert_eq!(list, kept);
+        assert_eq!(details, 300.0 - HEADER_HEIGHT - kept);
+
+        // And they stop at their floor on a panel too short for both.
+        let (details, list, _) = split(150.0, 400.0, 120);
+        assert_eq!(list, kept);
+        assert_eq!(details, METADATA_MIN_HEIGHT_REMS * rem());
     }
 
     #[test]

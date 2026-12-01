@@ -93,6 +93,11 @@ pub fn lerp(from: f32, to: f32, delta: f32) -> f32 {
     from + (to - from) * delta
 }
 
+/// How long a number takes to count from one value to the next. Longer than
+/// the surface durations: nobody waits on it, and a count that lands within a
+/// few frames reads as a jump rather than as counting.
+pub const COUNT_DURATION: Duration = Duration::from_millis(400);
+
 /// How far an entering surface travels while it fades in, in pixels. Enough
 /// to say which edge it came from, too little to read as movement.
 pub const ENTER_DISTANCE: f32 = 4.0;
