@@ -4,20 +4,30 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    ListSizingBehavior, MouseButton, MouseDownEvent, Render, ScrollStrategy, SharedString,
-    UniformListScrollHandle, WeakEntity, Window,
+    ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
+    Window,
 };
 use rgitui_git::ReflogEntryInfo;
-use rgitui_i18n::t;
+use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Tooltip};
+use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
 
-// Use Clock icon for reflog since History icon doesn't exist
-const REFLOG_ICON: IconName = IconName::Clock;
+/// Splits a reflog message into the operation git recorded and what it says
+/// about it: `"checkout: moving from main to topic"` becomes
+/// `("checkout", "moving from main to topic")`. The operation gets a column of
+/// its own so the list can be scanned for resets and checkouts by eye.
+fn split_reflog_message(message: &str) -> (Option<&str>, &str) {
+    match message.split_once(": ") {
+        Some((action, rest)) if !action.is_empty() && !action.contains('\n') => {
+            (Some(action), rest)
+        }
+        _ => (None, message),
+    }
+}
 
 /// Events emitted by the reflog view.
 #[derive(Debug, Clone)]
@@ -28,8 +38,81 @@ pub enum ReflogViewEvent {
     CheckoutCommit(String),
     ResetHard(String),
     ResetSoft(String),
-    ResetMixed(String),
 }
+
+/// What can be done to the commit a reflog entry recorded — the recovery the
+/// reflog exists for. Offered on the row while hovered and by key on the
+/// keyboard-selected row; the resets go through the workspace's confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReflogAction {
+    CopySha,
+    Checkout,
+    ResetSoft,
+    ResetHard,
+}
+
+impl ReflogAction {
+    /// Every action, in the order the row shows them: the destructive one last.
+    const ALL: [ReflogAction; 4] = [
+        ReflogAction::CopySha,
+        ReflogAction::Checkout,
+        ReflogAction::ResetSoft,
+        ReflogAction::ResetHard,
+    ];
+
+    fn from_command(cmd: CommandId) -> Option<Self> {
+        match cmd {
+            CommandId::ReflogCopySha => Some(ReflogAction::CopySha),
+            CommandId::ReflogCheckout => Some(ReflogAction::Checkout),
+            CommandId::ReflogResetSoft => Some(ReflogAction::ResetSoft),
+            CommandId::ReflogResetHard => Some(ReflogAction::ResetHard),
+            _ => None,
+        }
+    }
+
+    fn command(self) -> CommandId {
+        match self {
+            ReflogAction::CopySha => CommandId::ReflogCopySha,
+            ReflogAction::Checkout => CommandId::ReflogCheckout,
+            ReflogAction::ResetSoft => CommandId::ReflogResetSoft,
+            ReflogAction::ResetHard => CommandId::ReflogResetHard,
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            ReflogAction::CopySha => IconName::Copy,
+            ReflogAction::Checkout => IconName::Check,
+            ReflogAction::ResetSoft => IconName::Undo,
+            ReflogAction::ResetHard => IconName::Trash,
+        }
+    }
+
+    fn tooltip(self) -> SharedString {
+        match self {
+            ReflogAction::CopySha => t!("reflog.action.copy_sha"),
+            ReflogAction::Checkout => t!("reflog.action.checkout"),
+            ReflogAction::ResetSoft => t!("reflog.action.reset_soft"),
+            ReflogAction::ResetHard => t!("reflog.action.reset_hard"),
+        }
+    }
+
+    fn is_destructive(self) -> bool {
+        self == ReflogAction::ResetHard
+    }
+
+    fn event(self, oid: String) -> ReflogViewEvent {
+        match self {
+            ReflogAction::CopySha => ReflogViewEvent::CopyOID(oid),
+            ReflogAction::Checkout => ReflogViewEvent::CheckoutCommit(oid),
+            ReflogAction::ResetSoft => ReflogViewEvent::ResetSoft(oid),
+            ReflogAction::ResetHard => ReflogViewEvent::ResetHard(oid),
+        }
+    }
+}
+
+/// Group name the row's hover actions key their visibility on.
+const REFLOG_ROW_GROUP: &str = "reflog-row";
 
 /// A reflog viewer panel that shows HEAD reflog entries.
 pub struct ReflogView {
@@ -106,6 +189,14 @@ impl ReflogView {
                     cx.emit(ReflogViewEvent::CommitSelected(entry.new_oid.to_string()));
                 }
             }
+            cmd if ReflogAction::from_command(cmd).is_some() => {
+                if let (Some(action), Some(entry)) = (
+                    ReflogAction::from_command(cmd),
+                    self.highlighted_row.and_then(|row| self.entries.get(row)),
+                ) {
+                    cx.emit(action.event(entry.new_oid.to_string()));
+                }
+            }
             // A command this view does not own falls through to the next handler
             // out, and finally to the focused text field.
             _ => cx.propagate(),
@@ -127,56 +218,38 @@ impl ReflogView {
             .v_flex()
             .size_full()
             .bg(colors.editor_background)
+            .child(self.render_header(None, cx))
+            .child(EmptyState::new(t!("reflog.empty")).description(t!("reflog.hint")))
+            .into_any_element()
+    }
+
+    /// The view's title bar: what it shows and, once loaded, how many entries.
+    fn render_header(&self, count: Option<usize>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = cx.colors();
+        div()
+            .h_flex()
+            .w_full()
+            .h(px(34.))
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
+            .bg(colors.toolbar_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(Label::new(t!("reflog.title")).size(LabelSize::Small))
             .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(REFLOG_ICON)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("reflog.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
+                Label::new(SharedString::new_static("HEAD"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
             )
-            .child(
-                div().flex_1().flex().items_center().justify_center().child(
-                    div()
-                        .v_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .px(px(24.))
-                        .py(px(16.))
-                        .rounded(px(8.))
-                        .bg(colors.ghost_element_background)
-                        .child(
-                            Icon::new(REFLOG_ICON)
-                                .size(IconSize::Large)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(t!("reflog.empty"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("reflog.hint"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        ),
-                ),
-            )
+            .child(div().flex_1())
+            .when_some(count, |el, count| {
+                el.child(
+                    Label::new(tp!("reflog.entries", count))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
             .into_any_element()
     }
 }
@@ -192,13 +265,11 @@ impl Render for ReflogView {
         let entries = self.entries.clone();
         let count = entries.len();
         let view: WeakEntity<ReflogView> = cx.weak_entity();
-        let view_for_dismiss = view.clone();
 
         let editor_bg = colors.editor_background;
-        let text_color = colors.text;
         let text_muted = colors.text_muted;
-        let border_variant = colors.border_variant;
-        let text_accent = colors.text_accent;
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let row_height = compactness.spacing(24.0);
@@ -226,134 +297,175 @@ impl Render for ReflogView {
                             editor_bg
                         };
 
-                        // Clone data to avoid lifetime issues
                         let new_sha_display: SharedString = entry.new_short_id.clone().into();
-                        let old_sha_display: SharedString = if entry.old_short_id.is_empty() {
-                            "0000000".into()
-                        } else {
-                            entry.old_short_id.clone().into()
-                        };
-                        let message_str = entry
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| "(no message)".to_string());
-                        let message_display: SharedString = message_str.clone().into();
+                        let message_str = entry.message.clone().unwrap_or_default();
+                        let (action, detail) = split_reflog_message(&message_str);
+                        let action_display: SharedString =
+                            action.unwrap_or_default().to_string().into();
+                        let message_display: SharedString = detail.to_string().into();
                         let committer_display: SharedString = entry.committer.clone().into();
                         let time_display: SharedString =
                             super::time::format_relative_time_abbreviated(entry.time.timestamp());
 
-                        let tooltip_text: SharedString = format!(
-                            "{} -> {}\n{}\n{}",
-                            entry.old_short_id, entry.new_short_id, message_str, entry.committer,
-                        )
-                        .into();
+                        let tooltip_text: SharedString = t!(
+                            "reflog.entry.tooltip",
+                            from = if entry.old_short_id.is_empty() {
+                                "0000000".to_string()
+                            } else {
+                                entry.old_short_id.clone()
+                            },
+                            to = entry.new_short_id.clone(),
+                            message = message_str.clone(),
+                            committer = entry.committer.clone()
+                        );
 
                         let view_click = view.clone();
-                        let view_entry = view.clone();
                         let entry_oid = entry.new_oid.to_string();
+
+                        // The whole row reveals its commit in the graph when
+                        // clicked, as Enter does.
+                        let view_actions = view.clone();
+                        let action_oid = entry.new_oid.to_string();
+                        let action_tint = if is_selected {
+                            selected_bg
+                        } else if is_highlighted {
+                            highlight_bg
+                        } else {
+                            hover_bg
+                        };
+                        let mut actions = div()
+                            .h_full()
+                            .h_flex()
+                            .pl(px(6.))
+                            .pr(px(4.))
+                            .gap(px(2.))
+                            .bg(action_tint);
+                        for action in ReflogAction::ALL {
+                            if action.is_destructive() {
+                                // Space before the destructive action, so a
+                                // near-miss on the others does not land on it.
+                                actions = actions.child(div().w(px(6.)).flex_shrink_0());
+                            }
+                            let view_action = view_actions.clone();
+                            let oid = action_oid.clone();
+                            actions = actions.child(
+                                IconButton::new(
+                                    ElementId::NamedInteger(
+                                        format!("reflog-action-{action:?}").into(),
+                                        i as u64,
+                                    ),
+                                    action.icon(),
+                                )
+                                .size(ButtonSize::Compact)
+                                .color(if action.is_destructive() {
+                                    Color::Error
+                                } else {
+                                    Color::Muted
+                                })
+                                .tooltip_fn(keymap::command_tooltip(
+                                    action.tooltip(),
+                                    action.command(),
+                                ))
+                                .on_click(
+                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                        cx.stop_propagation();
+                                        let event = action.event(oid.clone());
+                                        view_action
+                                            .update(cx, |this, cx| {
+                                                this.highlighted_row = Some(i);
+                                                this.selected_row = Some(i);
+                                                cx.emit(event);
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                    },
+                                ),
+                            );
+                        }
+                        // Over the end of the row, not in a column of their
+                        // own: the message keeps the full width until the
+                        // pointer reaches for an action.
+                        let hover_actions = div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h_full()
+                            .invisible()
+                            .group_hover(REFLOG_ROW_GROUP, |s| s.visible())
+                            .bg(editor_bg)
+                            .child(actions);
 
                         div()
                             .id(ElementId::NamedInteger("reflog-entry".into(), i as u64))
+                            .group(REFLOG_ROW_GROUP)
+                            .relative()
                             .h_flex()
                             .h(px(row_height))
                             .w_full()
+                            .px_3()
+                            .gap_3()
                             .bg(effective_bg)
-                            .border_b_1()
-                            .border_color(border_variant)
+                            .when(!is_selected && !is_highlighted, |el| {
+                                el.hover(move |s| s.bg(hover_bg))
+                            })
+                            .active(move |s| s.bg(active_bg))
+                            .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, _window: &mut Window, cx: &mut App| {
-                                    view_click
-                                        .update(cx, |this, cx| {
-                                            this.highlighted_row = Some(i);
-                                            this.selected_row = Some(i);
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                },
-                            )
+                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                let oid = entry_oid.clone();
+                                view_click
+                                    .update(cx, |this, cx| {
+                                        this.highlighted_row = Some(i);
+                                        this.selected_row = Some(i);
+                                        // Focus follows the click, so the row's
+                                        // keys work on it straight away.
+                                        this.focus_handle.focus(window, cx);
+                                        cx.emit(ReflogViewEvent::CommitSelected(oid));
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })
                             .child(
                                 div()
-                                    .id(ElementId::NamedInteger("reflog-new-sha".into(), i as u64))
-                                    .w(px(70.))
+                                    .w(px(64.))
                                     .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .pl(px(8.))
+                                    .font_family("Lilex")
                                     .text_xs()
-                                    .text_color(text_accent)
-                                    .cursor_pointer()
-                                    .on_click({
-                                        let entry_oid = entry_oid.clone();
-                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                            let oid = entry_oid.clone();
-                                            view_entry
-                                                .update(cx, |_this, cx| {
-                                                    cx.emit(ReflogViewEvent::CommitSelected(oid));
-                                                })
-                                                .ok();
-                                        }
-                                    })
+                                    .text_color(text_muted)
                                     .child(new_sha_display),
                             )
                             .child(
-                                div()
-                                    .w(px(60.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .px(px(6.))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .child(old_sha_display),
+                                div().w(px(112.)).flex_shrink_0().min_w_0().child(
+                                    Label::new(action_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_color)
-                                    .overflow_x_hidden()
-                                    .child(message_display),
+                                div().flex_1().min_w_0().child(
+                                    Label::new(message_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Default)
+                                        .truncate(),
+                                ),
                             )
                             .child(
-                                div()
-                                    .w(px(80.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .overflow_x_hidden()
-                                    .child(committer_display),
+                                div().w(px(120.)).flex_shrink_0().min_w_0().child(
+                                    Label::new(committer_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
                             )
                             .child(
-                                div()
-                                    .w(px(80.))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .px(px(8.))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .child(time_display),
+                                div().w(px(72.)).flex_shrink_0().flex().justify_end().child(
+                                    Label::new(time_display)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
                             )
+                            .child(hover_actions)
                             .into_any_element()
                     })
                     .collect()
@@ -363,7 +475,6 @@ impl Render for ReflogView {
         .flex_grow(1.0)
         .track_scroll(&self.scroll_handle);
 
-        let view_dismiss = view_for_dismiss;
         div()
             .id("reflog-view")
             .track_focus(&self.focus_handle)
@@ -376,50 +487,10 @@ impl Render for ReflogView {
                     Self::dispatch_command,
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                move |_: &MouseDownEvent, _: &mut Window, _cx: &mut App| {
-                    // Absorb stray left-clicks on the container background.
-                    let _ = view_dismiss;
-                },
-            )
             .v_flex()
             .size_full()
             .bg(editor_bg)
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .bg(colors.toolbar_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Icon::new(REFLOG_ICON)
-                            .size(IconSize::XSmall)
-                            .color(Color::Accent),
-                    )
-                    .child(
-                        Label::new(t!("reflog.title"))
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Default),
-                    )
-                    .child(
-                        Label::new(SharedString::from("HEAD"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(SharedString::from(format!("{} entries", count)))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
+            .child(self.render_header(Some(count), cx))
             .child(list)
             .into_any_element()
     }
@@ -437,6 +508,24 @@ impl ReflogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reflog_message_splits_into_its_operation_and_detail() {
+        assert_eq!(
+            split_reflog_message("checkout: moving from main to topic"),
+            (Some("checkout"), "moving from main to topic")
+        );
+        assert_eq!(
+            split_reflog_message("commit (amend): fix: typo"),
+            (Some("commit (amend)"), "fix: typo")
+        );
+    }
+
+    #[test]
+    fn a_reflog_message_without_an_operation_is_all_detail() {
+        assert_eq!(split_reflog_message("initial"), (None, "initial"));
+        assert_eq!(split_reflog_message(""), (None, ""));
+    }
 
     #[test]
     fn test_reflog_view_event_debug() {

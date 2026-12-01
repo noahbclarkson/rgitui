@@ -1,13 +1,14 @@
 use gpui::prelude::*;
-use gpui::{div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
-use rgitui_i18n::{key, t};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput,
-    TextInputEvent, TintColor,
+use gpui::{
+    div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
+    Window,
 };
+use rgitui_i18n::{key, t};
+use rgitui_theme::Color;
+use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
-use crate::keymap;
+use crate::dialog_frame::{field, field_note, Dialog, DIALOG_WIDTH_WIDE};
+use crate::ref_name::RefNameError;
 use crate::CommandId;
 
 /// Events emitted by the worktree creation dialog.
@@ -21,12 +22,33 @@ pub enum WorktreeDialogEvent {
     Dismissed,
 }
 
+/// Why the worktree name cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorktreeNameError {
+    /// Shares the branch-name wording for the rules both follow.
+    Ref(RefNameError),
+    /// A leading `.` or `/` would make git treat the name as a path.
+    Leading,
+}
+
+impl WorktreeNameError {
+    fn message(self) -> SharedString {
+        match self {
+            Self::Ref(error) => error.message(),
+            Self::Leading => t!("worktree_dialog.error.leading"),
+        }
+    }
+}
+
 /// A modal dialog for creating a new Git worktree.
 pub struct WorktreeDialog {
     name_editor: Entity<TextInput>,
     path_editor: Entity<TextInput>,
     branch_editor: Entity<TextInput>,
-    error_message: Option<String>,
+    name_error: Option<WorktreeNameError>,
+    /// Set when the user tried to create with no directory, so the field says
+    /// what is missing; cleared as soon as they type one.
+    path_missing: bool,
     visible: bool,
     /// Set when the dialog is opened without a `Window`, so the next render can
     /// take focus. Without it the dialog never enters the focus path, and gpui
@@ -58,17 +80,18 @@ impl WorktreeDialog {
             ti
         });
 
-        let focus_handle = cx.focus_handle();
-
         cx.subscribe(
             &name_editor,
             |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit => {
-                    this.try_create(cx);
-                }
+                TextInputEvent::Submit => this.try_create(cx),
                 TextInputEvent::Blurred => {}
                 TextInputEvent::Changed(text) => {
-                    this.error_message = Self::validate_name(text);
+                    this.name_error = if text.is_empty() {
+                        None
+                    } else {
+                        Self::validate_name(text).err()
+                    };
+                    this.sync_invalid(cx);
                     cx.notify();
                 }
             },
@@ -78,13 +101,23 @@ impl WorktreeDialog {
         cx.subscribe(
             &path_editor,
             |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Submit => {
-                    this.try_create(cx);
-                }
+                TextInputEvent::Submit => this.try_create(cx),
                 TextInputEvent::Blurred => {}
-                TextInputEvent::Changed(text) => {
-                    this.error_message = Self::validate_path(text);
+                TextInputEvent::Changed(_) => {
+                    this.path_missing = false;
+                    this.sync_invalid(cx);
                     cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        // Enter in the optional branch field submits, as it does in the others.
+        cx.subscribe(
+            &branch_editor,
+            |this: &mut Self, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submit = event {
+                    this.try_create(cx);
                 }
             },
         )
@@ -94,47 +127,29 @@ impl WorktreeDialog {
             name_editor,
             path_editor,
             branch_editor,
-            error_message: None,
+            name_error: None,
+            path_missing: false,
             visible: false,
             pending_focus: false,
-            focus_handle,
+            focus_handle: cx.focus_handle(),
         }
     }
 
-    /// Show the dialog, optionally pre-filling the branch.
-    pub fn show(&mut self, branch: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.visible = true;
-        self.name_editor.update(cx, |e, cx| e.clear(cx));
-        self.path_editor.update(cx, |e, cx| e.clear(cx));
-        self.branch_editor.update(cx, |e, cx| e.clear(cx));
-        if let Some(b) = branch {
-            self.branch_editor.update(cx, |e, cx| e.set_text(&b, cx));
-        }
-        self.error_message = None;
-        self.name_editor.update(cx, |e, cx| e.focus(window, cx));
-        cx.notify();
-    }
-
-    /// Show the dialog, taking focus on the next render.
+    /// Show the dialog, optionally pre-filling the branch, taking focus on the
+    /// next render.
     pub fn show_visible(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
         self.visible = true;
         self.pending_focus = true;
-        self.name_editor.update(cx, |e, cx| e.clear(cx));
-        self.path_editor.update(cx, |e, cx| e.clear(cx));
-        self.branch_editor.update(cx, |e, cx| e.clear(cx));
+        self.clear_fields(cx);
         if let Some(b) = branch {
             self.branch_editor.update(cx, |e, cx| e.set_text(&b, cx));
         }
-        self.error_message = None;
         cx.notify();
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
-        self.name_editor.update(cx, |e, cx| e.clear(cx));
-        self.path_editor.update(cx, |e, cx| e.clear(cx));
-        self.branch_editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.clear_fields(cx);
         cx.emit(WorktreeDialogEvent::Dismissed);
         cx.notify();
     }
@@ -143,58 +158,55 @@ impl WorktreeDialog {
         self.visible
     }
 
-    pub(crate) fn validate_name(name: &str) -> Option<String> {
-        if name.is_empty() {
-            return Some("Worktree name cannot be empty".to_string());
-        }
-        if name.contains(' ') {
-            return Some("Worktree name cannot contain spaces".to_string());
-        }
-        if name.starts_with('.') || name.starts_with('/') {
-            return Some("Worktree name cannot start with '.' or '/'".to_string());
-        }
-        if name.contains("//") {
-            return Some("Worktree name cannot contain consecutive slashes".to_string());
-        }
-        None
+    fn clear_fields(&mut self, cx: &mut Context<Self>) {
+        self.name_editor.update(cx, |e, cx| e.clear(cx));
+        self.path_editor.update(cx, |e, cx| e.clear(cx));
+        self.branch_editor.update(cx, |e, cx| e.clear(cx));
+        self.name_error = None;
+        self.path_missing = false;
+        self.sync_invalid(cx);
     }
 
-    pub(crate) fn validate_path(path: &str) -> Option<String> {
-        if path.is_empty() {
-            return Some("Directory path cannot be empty".to_string());
+    /// Gives each field the error border while its note shows a problem.
+    fn sync_invalid(&self, cx: &mut Context<Self>) {
+        let (name, path) = (self.name_error.is_some(), self.path_missing);
+        self.name_editor.update(cx, |e, cx| e.set_invalid(name, cx));
+        self.path_editor.update(cx, |e, cx| e.set_invalid(path, cx));
+    }
+
+    pub(crate) fn validate_name(name: &str) -> Result<(), WorktreeNameError> {
+        if name.is_empty() {
+            return Err(WorktreeNameError::Ref(RefNameError::Empty));
         }
-        None
+        if name.chars().any(char::is_whitespace) {
+            return Err(WorktreeNameError::Ref(RefNameError::Whitespace));
+        }
+        if name.starts_with('.') || name.starts_with('/') {
+            return Err(WorktreeNameError::Leading);
+        }
+        if name.contains("//") {
+            return Err(WorktreeNameError::Ref(RefNameError::DoubleSlash));
+        }
+        Ok(())
     }
 
     fn try_create(&mut self, cx: &mut Context<Self>) {
         let name = self.name_editor.read(cx).text().to_string();
-        let path = self.path_editor.read(cx).text().to_string();
-        let branch_text = self.branch_editor.read(cx).text().to_string();
-        let branch = if branch_text.is_empty() {
-            None
-        } else {
-            Some(branch_text)
-        };
+        let path = self.path_editor.read(cx).text().trim().to_string();
+        let branch_text = self.branch_editor.read(cx).text().trim().to_string();
+        let branch = (!branch_text.is_empty()).then_some(branch_text);
 
-        // Validate name
-        if let Some(err) = Self::validate_name(&name) {
-            self.error_message = Some(err);
-            cx.notify();
-            return;
-        }
-
-        // Validate path
-        if let Some(err) = Self::validate_path(&path) {
-            self.error_message = Some(err);
+        let name_result = Self::validate_name(&name);
+        self.name_error = name_result.err();
+        self.path_missing = path.is_empty();
+        if name_result.is_err() || self.path_missing {
+            self.sync_invalid(cx);
             cx.notify();
             return;
         }
 
         self.visible = false;
-        self.name_editor.update(cx, |e, cx| e.clear(cx));
-        self.path_editor.update(cx, |e, cx| e.clear(cx));
-        self.branch_editor.update(cx, |e, cx| e.clear(cx));
-        self.error_message = None;
+        self.clear_fields(cx);
         cx.emit(WorktreeDialogEvent::CreateWorktree { name, path, branch });
         cx.notify();
     }
@@ -222,183 +234,62 @@ impl Render for WorktreeDialog {
             self.name_editor.update(cx, |e, cx| e.focus(window, cx));
         }
 
-        let colors = cx.colors().clone();
-        let name_text = self.name_editor.read(cx).text().to_string();
-        let path_text = self.path_editor.read(cx).text().to_string();
-        let has_error = self.error_message.is_some();
-        let can_create = !name_text.is_empty() && !path_text.is_empty() && !has_error;
+        let can_create = !self.name_editor.read(cx).is_empty()
+            && !self.path_editor.read(cx).text().trim().is_empty()
+            && self.name_error.is_none();
+        let tab_order = vec![
+            self.name_editor.focus_handle(cx),
+            self.path_editor.focus_handle(cx),
+            self.branch_editor.focus_handle(cx),
+        ];
 
-        let accent_color = Color::Accent.color(cx);
-        let icon_bg = gpui::Hsla {
-            a: 0.12,
-            ..accent_color
-        };
-
-        let mut modal = div()
-            .id("worktree-dialog-modal")
-            .track_focus(&self.focus_handle)
-            .map(|el| {
-                keymap::bind_actions(el, "WorktreeDialog", &["Menu"], cx, Self::dispatch_command)
-            })
-            .v_flex()
-            .w(px(480.))
-            .elevation_3(cx)
-            .p(px(20.))
-            .gap(px(16.))
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            });
-
-        modal = modal.child(
-            div()
-                .id("worktree-dialog-header")
-                .v_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(40.))
-                        .h(px(40.))
-                        .rounded(px(8.))
-                        .bg(icon_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::GitBranch)
-                                .color(Color::Custom(accent_color))
-                                .size(IconSize::Medium),
-                        ),
-                )
-                .child(
-                    Label::new(t!("common.new_worktree"))
-                        .size(LabelSize::Large)
-                        .color(Color::Default),
-                ),
-        );
-
-        // Name field
-        modal = modal.child(
-            div()
-                .id("worktree-dialog-name-field")
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new(t!("common.name"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(self.name_editor.clone()),
-        );
-
-        // Path field
-        modal = modal.child(
-            div()
-                .id("worktree-dialog-path-field")
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new(t!("worktree_dialog.path"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(self.path_editor.clone()),
-        );
-
-        // Branch field
-        modal = modal.child(
-            div()
-                .id("worktree-dialog-branch-field")
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new(t!("worktree_dialog.branch"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(self.branch_editor.clone()),
-        );
-
-        // Error message
-        if let Some(ref err) = self.error_message {
-            modal = modal.child(
-                Label::new(err.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Error),
-            );
-        }
-
-        // Action buttons
-        modal = modal.child(
-            div()
-                .id("worktree-dialog-actions")
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("worktree-dialog-cancel", t!("common.cancel"))
-                        .style(ButtonStyle::Subtle)
-                        .size(ButtonSize::Compact)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.dismiss(cx);
-                        })),
-                )
-                .child(
-                    Button::new("worktree-dialog-create", t!("worktree_dialog.create"))
-                        .style(if can_create {
-                            ButtonStyle::Tinted(TintColor::Accent)
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .size(ButtonSize::Compact)
-                        .disabled(!can_create)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let name = this.name_editor.read(cx).text().to_string();
-                            let path = this.path_editor.read(cx).text().to_string();
-                            let branch_text = this.branch_editor.read(cx).text().to_string();
-                            let branch = if branch_text.is_empty() {
-                                None
-                            } else {
-                                Some(branch_text)
-                            };
-                            this.visible = false;
-                            this.name_editor.update(cx, |e, cx| e.clear(cx));
-                            this.path_editor.update(cx, |e, cx| e.clear(cx));
-                            this.branch_editor.update(cx, |e, cx| e.clear(cx));
-                            this.error_message = None;
-                            cx.emit(WorktreeDialogEvent::CreateWorktree { name, path, branch });
-                            cx.notify();
-                        })),
-                ),
-        );
-
-        div()
-            .id("worktree-dialog")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                a: 0.4,
-                ..colors.scrollbar_thumb_background
-            })
-            .when(self.visible, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(0.))
-                        .right(px(0.))
-                        .bottom(px(0.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(modal),
-                )
-            })
-            .into_any_element()
+        Dialog::new("worktree-dialog", t!("common.new_worktree"))
+            .icon(IconName::Folder)
+            .width(DIALOG_WIDTH_WIDE)
+            .tab_order(tab_order)
+            .child(
+                field(t!("common.name"), self.name_editor.clone()).child(field_note(
+                    None,
+                    self.name_error.map(WorktreeNameError::message),
+                )),
+            )
+            .child(
+                field(t!("worktree_dialog.path"), self.path_editor.clone()).child(field_note(
+                    None,
+                    self.path_missing
+                        .then(|| t!("worktree_dialog.error.path_missing")),
+                )),
+            )
+            .child(field(
+                t!("worktree_dialog.branch"),
+                self.branch_editor.clone(),
+            ))
+            .button(
+                Button::new("worktree-dialog-cancel", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dismiss(cx);
+                    })),
+            )
+            .button(
+                Button::new("worktree-dialog-create", t!("worktree_dialog.create"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Filled)
+                    .color(Color::Accent)
+                    .disabled(!can_create)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.try_create(cx);
+                    })),
+            )
+            .render(
+                &self.focus_handle,
+                "WorktreeDialog",
+                &["Menu"],
+                Self::dispatch_command,
+                Self::dismiss,
+                cx,
+            )
     }
 }
 
@@ -406,63 +297,24 @@ impl Render for WorktreeDialog {
 mod tests {
     use super::*;
 
-    // --- validate_name tests ---
-
     #[test]
-    fn validate_name_empty() {
-        let err = WorktreeDialog::validate_name("").unwrap();
-        assert!(err.contains("empty"));
+    fn ordinary_names_are_accepted() {
+        for name in ["feature-x", "feature_x", "feature-1", "team/feature"] {
+            assert_eq!(WorktreeDialog::validate_name(name), Ok(()), "{name}");
+        }
     }
 
     #[test]
-    fn validate_name_with_space() {
-        let err = WorktreeDialog::validate_name("feat x").unwrap();
-        assert!(err.contains("spaces"));
-    }
-
-    #[test]
-    fn validate_name_starts_with_dot() {
-        let err = WorktreeDialog::validate_name(".hidden").unwrap();
-        assert!(err.contains("'.'") || err.contains("cannot start"));
-    }
-
-    #[test]
-    fn validate_name_starts_with_slash() {
-        let err = WorktreeDialog::validate_name("/abs").unwrap();
-        assert!(err.contains("'/'") || err.contains("cannot start"));
-    }
-
-    #[test]
-    fn validate_name_consecutive_slashes() {
-        let err = WorktreeDialog::validate_name("feat//x").unwrap();
-        assert!(err.contains("consecutive slashes"));
-    }
-
-    #[test]
-    fn validate_name_valid_simple() {
-        assert!(WorktreeDialog::validate_name("feature-x").is_none());
-    }
-
-    #[test]
-    fn validate_name_valid_underscore() {
-        assert!(WorktreeDialog::validate_name("feature_x").is_none());
-    }
-
-    #[test]
-    fn validate_name_valid_with_numbers() {
-        assert!(WorktreeDialog::validate_name("feature-1").is_none());
-    }
-
-    // --- validate_path tests ---
-
-    #[test]
-    fn validate_path_empty() {
-        let err = WorktreeDialog::validate_path("").unwrap();
-        assert!(err.contains("empty"));
-    }
-
-    #[test]
-    fn validate_path_valid() {
-        assert!(WorktreeDialog::validate_path("/home/user/worktree").is_none());
+    fn each_name_rule_reports_its_problem() {
+        let cases = [
+            ("", WorktreeNameError::Ref(RefNameError::Empty)),
+            ("feat x", WorktreeNameError::Ref(RefNameError::Whitespace)),
+            (".hidden", WorktreeNameError::Leading),
+            ("/abs", WorktreeNameError::Leading),
+            ("feat//x", WorktreeNameError::Ref(RefNameError::DoubleSlash)),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(WorktreeDialog::validate_name(name), Err(expected), "{name}");
+        }
     }
 }

@@ -12,11 +12,9 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{GitProject, GitProjectEvent, StashEntry};
-use rgitui_i18n::t;
+use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{
-    Badge, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-};
+use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize};
 
 use crate::workspace::Workspace;
 
@@ -136,8 +134,9 @@ impl StashesPanel {
             return;
         };
         ws.update(cx, |ws, cx| {
+            let taken = ws.local_branch_names(cx);
             ws.dialogs.stash_branch_dialog.update(cx, |d, cx| {
-                d.show_visible(index, cx);
+                d.show_visible(index, taken, cx);
             });
         });
     }
@@ -161,7 +160,7 @@ impl Render for StashesPanel {
             .child(self.render_toolbar(cx, empty))
             .child({
                 if empty {
-                    self.render_empty_state(cx)
+                    self.render_empty_state()
                 } else {
                     self.render_stash_list(stashes, cx)
                 }
@@ -171,39 +170,35 @@ impl Render for StashesPanel {
 }
 
 impl StashesPanel {
+    /// The strip above the list. The tab above it already says "Stashes", so
+    /// the strip carries only the count and the refresh.
     fn render_toolbar(&self, cx: &mut Context<Self>, empty: bool) -> gpui::AnyElement {
         let colors = cx.colors();
-
-        let count: SharedString = format!("{}", self.stashes.len()).into();
 
         div()
             .id("stashes-toolbar")
             .h_flex()
             .w_full()
-            .h(px(36.))
-            .px(px(12.))
-            .gap(px(6.))
-            .items_center()
-            .bg(colors.surface_background)
+            .h(px(32.))
+            .pl_3()
+            .pr_1p5()
+            .gap_1()
+            .flex_shrink_0()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(
-                Icon::new(IconName::Stash)
-                    .size(IconSize::XSmall)
-                    .color(Color::Accent),
-            )
-            .child(
-                Label::new(t!("common.stashes"))
-                    .size(LabelSize::Small)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Default),
-            )
-            .when(!empty, |el| el.child(Badge::new(count).color(Color::Muted)))
+            .when(!empty, |el| {
+                el.child(
+                    Label::new(tp!("status_bar.stashes", self.stashes.len()))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+            })
             .child(div().flex_1())
             .child(
                 IconButton::new("stashes-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Subtle)
+                    .color(Color::Muted)
+                    .tooltip(t!("stashes.refresh.tooltip"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.refresh(cx);
                     })),
@@ -211,40 +206,11 @@ impl StashesPanel {
             .into_any_element()
     }
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
-
+    fn render_empty_state(&self) -> gpui::AnyElement {
         div()
             .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(32.))
-                    .py(px(24.))
-                    .rounded(px(12.))
-                    .bg(colors.ghost_element_background)
-                    .child(
-                        Icon::new(IconName::Stash)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        Label::new(t!("common.no_stashes"))
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("stashes.empty_hint"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
+            .p_4()
+            .child(EmptyState::new(t!("common.no_stashes")).description(t!("stashes.empty_hint")))
             .into_any_element()
     }
 
@@ -254,11 +220,8 @@ impl StashesPanel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = cx.colors();
-        // Clone everything the uniform_list closure needs — it requires 'static
-        let stash_bg = colors.panel_background;
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
-        let item_h = px(52.);
         let weak = cx.weak_entity();
 
         uniform_list(
@@ -270,141 +233,87 @@ impl StashesPanel {
                         let stash = &stashes[i];
                         let idx = stash.index;
                         let msg: SharedString = stash.message.clone().into();
-                        let oid_str: SharedString = format!("{:.7}", stash.oid).into();
+                        let meta: SharedString =
+                            format!("stash@{{{}}} · {:.7}", stash.index, stash.oid).into();
 
-                        let mut item = div()
+                        // The same actions, icons and order as the sidebar's
+                        // stash rows, quiet until needed; Drop stands apart.
+                        let action = |id: &'static str,
+                                      icon: IconName,
+                                      color: Color,
+                                      tooltip: SharedString,
+                                      run: fn(&StashesPanel, usize, &mut Context<StashesPanel>)| {
+                            let w = weak.clone();
+                            IconButton::new(ElementId::NamedInteger(id.into(), i as u64), icon)
+                                .size(ButtonSize::Compact)
+                                .color(color)
+                                .tooltip(tooltip)
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    w.update(cx, |this: &mut StashesPanel, cx| run(this, idx, cx))
+                                        .ok();
+                                })
+                        };
+
+                        div()
                             .id(ElementId::NamedInteger("stash-item".into(), i as u64))
                             .h_flex()
                             .w_full()
-                            .min_h(item_h)
-                            .px_3()
-                            .py_2()
+                            .h(px(48.))
+                            .pl_3()
+                            .pr_1p5()
                             .gap_2()
-                            .items_start()
-                            .bg(stash_bg)
-                            .hover(|s| s.bg(hover_bg))
-                            .active(|s| s.bg(active_bg));
-
-                        // Icon + message column
-                        item = item
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(active_bg))
                             .child(
-                                Icon::new(IconName::Stash)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(Label::new(msg).size(LabelSize::Small).truncate())
+                                    .child(
+                                        Label::new(meta)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_px()
-                                    .min_w_0()
-                                    .child(
-                                        Label::new(msg)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Default)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        Label::new(oid_str)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Placeholder),
-                                    ),
-                            );
-
-                        // Action buttons
-                        let btn_style = ButtonStyle::Subtle;
-                        let btn_size = ButtonSize::Compact;
-
-                        // Apply
-                        {
-                            let w = weak.clone();
-                            item = item.child(
-                                IconButton::new(
-                                    ElementId::NamedInteger("apply-stash".into(), i as u64),
-                                    IconName::Check,
-                                )
-                                .size(btn_size)
-                                .style(btn_style)
-                                .color(Color::Success)
-                                .tooltip(t!("stashes.apply_keep.tooltip"))
-                                .on_click(
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        let _ = w.update(cx, |this: &mut StashesPanel, cx| {
-                                            this.apply_stash(idx, cx);
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-
-                        // Pop
-                        {
-                            let w = weak.clone();
-                            item = item.child(
-                                IconButton::new(
-                                    ElementId::NamedInteger("pop-stash".into(), i as u64),
-                                    IconName::ArrowDown,
-                                )
-                                .size(btn_size)
-                                .style(btn_style)
-                                .color(Color::Accent)
-                                .tooltip(t!("stashes.pop_remove.tooltip"))
-                                .on_click(
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        let _ = w.update(cx, |this: &mut StashesPanel, cx| {
-                                            this.pop_stash(idx, cx);
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-
-                        // Branch
-                        {
-                            let w = weak.clone();
-                            item = item.child(
-                                IconButton::new(
-                                    ElementId::NamedInteger("branch-stash".into(), i as u64),
-                                    IconName::GitBranch,
-                                )
-                                .size(btn_size)
-                                .style(btn_style)
-                                .color(Color::Default)
-                                .tooltip(t!("common.stash_branch.tooltip"))
-                                .on_click(
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        let _ = w.update(cx, |this: &mut StashesPanel, cx| {
-                                            this.branch_stash(idx, cx);
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-
-                        // Drop
-                        {
-                            let w = weak.clone();
-                            item = item.child(
-                                IconButton::new(
-                                    ElementId::NamedInteger("drop-stash".into(), i as u64),
-                                    IconName::Trash,
-                                )
-                                .size(btn_size)
-                                .style(btn_style)
-                                .color(Color::Error)
-                                .tooltip(t!("common.drop_stash.tooltip"))
-                                .on_click(
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        let _ = w.update(cx, |this: &mut StashesPanel, cx| {
-                                            this.drop_stash(idx, cx);
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-
-                        item.into_any_element()
+                                    .h_flex()
+                                    .flex_shrink_0()
+                                    .gap_0p5()
+                                    .child(action(
+                                        "apply-stash",
+                                        IconName::Check,
+                                        Color::Default,
+                                        t!("stashes.apply_keep.tooltip"),
+                                        StashesPanel::apply_stash,
+                                    ))
+                                    .child(action(
+                                        "pop-stash",
+                                        IconName::Undo,
+                                        Color::Muted,
+                                        t!("stashes.pop_remove.tooltip"),
+                                        StashesPanel::pop_stash,
+                                    ))
+                                    .child(action(
+                                        "branch-stash",
+                                        IconName::GitBranch,
+                                        Color::Muted,
+                                        t!("common.stash_branch.tooltip"),
+                                        StashesPanel::branch_stash,
+                                    ))
+                                    .child(div().w_1p5())
+                                    .child(action(
+                                        "drop-stash",
+                                        IconName::Trash,
+                                        Color::Deleted,
+                                        t!("common.drop_stash.tooltip"),
+                                        StashesPanel::drop_stash,
+                                    )),
+                            )
+                            .into_any_element()
                     })
                     .collect()
             },

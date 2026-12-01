@@ -120,6 +120,7 @@ impl SessionConfig {
             Mode::Replay(path) => {
                 let scenario = Scenario::load(path)?;
                 scenario.validate_marks()?;
+                scenario.validate_screenshots()?;
                 Some(scenario)
             }
             Mode::Record => None,

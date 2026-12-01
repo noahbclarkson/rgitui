@@ -1,22 +1,24 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, Bounds, ClickEvent, Context, Entity, FocusHandle, Pixels, Render, Subscription, Window,
+    div, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels, Render, Subscription, Window,
 };
 use rgitui_settings::{SavedWindowBounds, SettingsState};
 use rgitui_theme::{ActiveTheme, StyledExt, ThemeState};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName};
 
 use super::events::SettingsViewEvent;
 use super::view::SettingsView;
 
 /// Top-level entity rendered into a dedicated OS window that hosts the
 /// shared `SettingsView`. Keeps the inner view focused, repaints on global
-/// theme/settings changes, and provides its own Close affordance and Esc
-/// handling — independent of the main workspace window.
+/// theme/settings changes, and handles Esc — independent of the main
+/// workspace window.
 pub struct SettingsWindow {
     view: Entity<SettingsView>,
     focus: FocusHandle,
     last_saved_bounds: Option<Bounds<Pixels>>,
+    /// The same UI font the main window draws in; this window is its own
+    /// root, so it inherits nothing from the workspace.
+    ui_font: crate::ui_font::UiFontCache,
     _theme_observer: Subscription,
     _settings_observer: Subscription,
     _view_subscription: Subscription,
@@ -48,10 +50,20 @@ impl SettingsWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
+        // The caption's close button and the system's own close do not go
+        // through `close`, and a field still focused has not committed.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |this, cx| this.commit_pending_edits(cx))
+                .ok();
+            true
+        });
+
         Self {
             view,
             focus,
             last_saved_bounds: None,
+            ui_font: Default::default(),
             _theme_observer: theme_observer,
             _settings_observer: settings_observer,
             _view_subscription: view_subscription,
@@ -145,7 +157,7 @@ impl Render for SettingsWindow {
         self.persist_bounds_if_changed(window, cx);
 
         let background = cx.colors().background;
-        let border_variant = cx.colors().border_variant;
+        let ui_font = self.ui_font.font(cx);
         let body = self
             .view
             .update(cx, |view, cx| view.render_window_body(window, cx));
@@ -156,28 +168,37 @@ impl Render for SettingsWindow {
             .map(|el| {
                 keymap::bind_actions(el, "SettingsWindow", &["Menu"], cx, Self::dispatch_command)
             })
+            // Tab and Shift+Tab walk the window's controls in order: the page
+            // list, then every field, toggle, dropdown and button on the page.
+            // Nothing else here binds Tab, and the window holds only this page.
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                let modifiers = keystroke.modifiers;
+                if keystroke.key != "tab"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                {
+                    return;
+                }
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            })
             .v_flex()
             .size_full()
+            .font(ui_font)
             .bg(background)
+            .when(crate::CLIENT_CAPTION, |el| {
+                el.child(crate::TitleBar::window_caption(
+                    crate::settings_window_title(),
+                ))
+            })
+            // No footer: the window has a title bar with a close button, and
+            // Esc closes it too.
             .child(div().flex_1().min_h_0().child(body))
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap(px(8.))
-                    .p_3()
-                    .border_t_1()
-                    .border_color(border_variant)
-                    .child(
-                        Button::new("settings-window-close", "Close")
-                            .style(ButtonStyle::Subtle)
-                            .size(ButtonSize::Default)
-                            .icon(IconName::X)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    ),
-            )
     }
 }

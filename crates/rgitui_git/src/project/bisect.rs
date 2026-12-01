@@ -54,9 +54,16 @@ fn parse_bisect_line(line: &str) -> Option<BisectLogEntry> {
         _ => return None,
     };
 
-    // Format: "<sha> <subject>" or just "<sha>"
+    // Format: "<sha> <subject>" or just "<sha>". git writes the sha in
+    // brackets ("# bad: [<sha>] <subject>"); left on, the brackets made the
+    // sha unparseable, so the bisect view could not reveal the commit.
     let parts: Vec<&str> = after_sha.splitn(2, ' ').collect();
-    let sha = parts.first().unwrap_or(&"").to_string();
+    let sha = parts
+        .first()
+        .unwrap_or(&"")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     let subject = parts.get(1).map(|s| s.to_string());
 
     Some(BisectLogEntry {
@@ -159,5 +166,12 @@ mod tests {
         assert!(parse_bisect_line("not a comment").is_none());
         assert!(parse_bisect_line("# some other comment").is_none());
         assert!(parse_bisect_line("").is_none());
+    }
+
+    #[test]
+    fn the_sha_git_writes_in_brackets_is_unwrapped() {
+        let entry = parse_bisect_line("# bad: [193310c2a4bad2faf55] feat(ui): begin").unwrap();
+        assert_eq!(entry.sha, "193310c2a4bad2faf55");
+        assert_eq!(entry.subject.as_deref(), Some("feat(ui): begin"));
     }
 }

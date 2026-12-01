@@ -76,6 +76,24 @@ This will:
 4. Save to `test_output/screenshot_TIMESTAMP.png`
 5. Kill the app
 
+### On Windows, and for named before/after screenshots
+
+`scripts/screenshot.ps1` replays a scenario against a build with the scripted
+driver compiled in and saves one PNG per `screenshot` step, named by the step:
+
+```powershell
+cargo build -p rgitui --features perf
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\screenshot.ps1 -OutDir test_output\before
+```
+
+With no arguments it runs `crates/rgitui_perf/scenarios/screens.json` — a tour
+of the main view, the palette, the dialogs and settings — against this
+repository. The window is captured off-screen, and the run keeps its settings in
+a throwaway directory, so it does not touch yours. Run it again after a change
+with a different `-OutDir` and the two directories pair up by file name. Write a
+scenario of your own (`-Scenario`) to reach other states; the step format is in
+`docs/PERFORMANCE.md`.
+
 ## Configuration
 
 Copy `.env` and adjust:

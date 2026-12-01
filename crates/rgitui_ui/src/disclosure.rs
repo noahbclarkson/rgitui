@@ -1,8 +1,69 @@
 use gpui::prelude::*;
-use gpui::{div, px, App, ElementId, MouseButton, SharedString, StyleRefinement, Window};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use gpui::{
+    div, px, radians, svg, AnimationExt, AnyElement, App, ElementId, MouseButton, SharedString,
+    StyleRefinement, Transformation, Window,
+};
+use rgitui_theme::motion::{self, lerp};
+use rgitui_theme::{ActiveTheme, Color, MotionDuration, MotionEasing, StyledExt};
 
-use crate::{ClickHandler, Icon, IconName, IconSize, Label, LabelSize};
+use crate::{ClickHandler, IconName, IconSize, Label, LabelSize};
+
+/// How far a disclosure chevron is turned, in radians, at eased progress
+/// `delta` of a change to `open`: a right-pointing chevron turned a quarter
+/// turn clockwise points down.
+fn chevron_angle(open: bool, delta: f32) -> f32 {
+    let quarter_turn = std::f32::consts::FRAC_PI_2;
+    let (from, to) = if open {
+        (0.0, quarter_turn)
+    } else {
+        (quarter_turn, 0.0)
+    };
+    lerp(from, to, delta)
+}
+
+/// A disclosure chevron: pointing right when closed, down when open.
+///
+/// With `animate`, the chevron turns between the two over
+/// [`MotionDuration::Fast`], which shows that the click toggled the section.
+/// Pass `animate` only for the one disclosure the user just toggled, never for
+/// every row of a list: the turn runs when the chevron first renders in its
+/// new state, so a chevron mounting already open (a list scrolling, a panel
+/// opening) would otherwise turn for no reason.
+pub fn disclosure_chevron(
+    id: impl Into<ElementId>,
+    open: bool,
+    animate: bool,
+    size: IconSize,
+    color: Color,
+    cx: &App,
+) -> AnyElement {
+    let size = size.rems();
+    let chevron = svg()
+        .path(IconName::ChevronRight.path())
+        .text_color(color.icon_color(cx))
+        .size(size)
+        .flex_shrink_0()
+        .min_w(size)
+        .min_h(size);
+    if animate {
+        let id: ElementId = id.into();
+        chevron
+            .with_animation(
+                (id, if open { "open" } else { "closed" }),
+                motion::animation(MotionDuration::Fast, MotionEasing::Move),
+                move |chevron, delta| {
+                    chevron.with_transformation(Transformation::rotate(radians(chevron_angle(
+                        open, delta,
+                    ))))
+                },
+            )
+            .into_any_element()
+    } else {
+        chevron
+            .with_transformation(Transformation::rotate(radians(chevron_angle(open, 1.0))))
+            .into_any_element()
+    }
+}
 
 /// A reusable disclosure (collapsible section header) component.
 ///
@@ -15,6 +76,7 @@ use crate::{ClickHandler, Icon, IconName, IconSize, Label, LabelSize};
 pub struct Disclosure {
     id: ElementId,
     is_open: bool,
+    animate: bool,
     label: SharedString,
     tab_index: isize,
     on_toggle: Option<ClickHandler>,
@@ -25,10 +87,18 @@ impl Disclosure {
         Self {
             id: id.into(),
             is_open,
+            animate: false,
             label: label.into(),
             tab_index: 0,
             on_toggle: None,
         }
+    }
+
+    /// Turns the chevron to its new state instead of snapping to it. Set it
+    /// for the disclosure the user just toggled; see [`disclosure_chevron`].
+    pub fn animate(mut self, animate: bool) -> Self {
+        self.animate = animate;
+        self
     }
 
     /// Sets the keyboard tab order for the header. Defaults to `0`.
@@ -53,11 +123,14 @@ impl RenderOnce for Disclosure {
         let active_bg = colors.ghost_element_active;
         let focus_color = colors.border_focused;
 
-        let chevron = if self.is_open {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
+        let chevron = disclosure_chevron(
+            self.id.clone(),
+            self.is_open,
+            self.animate,
+            IconSize::XSmall,
+            Color::Muted,
+            cx,
+        );
 
         let mut row = div()
             .id(self.id)
@@ -72,15 +145,10 @@ impl RenderOnce for Disclosure {
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .focus_visible(move |s: StyleRefinement| s.border_color(focus_color))
-            .child(
-                Icon::new(chevron)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
+            .child(chevron)
             .child(
                 Label::new(self.label)
                     .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD)
                     .color(Color::Muted),
             );
 
@@ -93,5 +161,24 @@ impl RenderOnce for Disclosure {
         }
 
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chevron_turns_a_quarter_turn_each_way() {
+        let quarter = std::f32::consts::FRAC_PI_2;
+        assert_eq!(
+            chevron_angle(true, 0.0),
+            0.0,
+            "opening starts pointing right"
+        );
+        assert_eq!(chevron_angle(true, 1.0), quarter, "and ends pointing down");
+        assert_eq!(chevron_angle(false, 0.0), quarter);
+        assert_eq!(chevron_angle(false, 1.0), 0.0);
+        assert_eq!(chevron_angle(true, 0.5), quarter / 2.0);
     }
 }

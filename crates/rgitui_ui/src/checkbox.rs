@@ -100,6 +100,7 @@ impl RenderOnce for Checkbox {
 
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
+        let focus_color = colors.border_focused;
 
         let mut box_el = div()
             .flex()
@@ -128,7 +129,11 @@ impl RenderOnce for Checkbox {
                 .gap_2()
                 .px(px(6.))
                 .py(px(4.))
-                .rounded(px(4.))
+                .rounded_sm()
+                // Transparent until keyboard focus arrives, so the focus ring
+                // does not move the row.
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .child(box_el)
                 .child(Label::new(label).size(LabelSize::Small));
 
@@ -143,7 +148,9 @@ impl RenderOnce for Checkbox {
                 let on_toggle = self.on_toggle;
 
                 if let Some(handle) = self.focus_handle {
-                    row = row.track_focus(&handle);
+                    row = row
+                        .track_focus(&handle)
+                        .focus_visible(move |s| s.border_color(focus_color));
                     if let Some(toggle) = on_toggle.clone() {
                         row = row.on_key_down(move |event: &KeyDownEvent, window, cx| {
                             if matches!(event.keystroke.key.as_str(), "space" | "enter") {
@@ -170,12 +177,42 @@ impl RenderOnce for Checkbox {
         if self.disabled {
             container = container.opacity(0.5);
         } else {
-            container = container
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg));
+            // Hover must never repaint the box's fill: a checked box under the
+            // pointer would read as unchecked right after the click that
+            // checked it. A filled box dims slightly; an empty one firms up
+            // its border.
+            container = container.cursor(CursorStyle::PointingHand);
+            container = if self.state == CheckState::Unchecked {
+                let hover_border = colors.text_muted;
+                container
+                    .hover(move |s| s.border_color(hover_border))
+                    .active(move |s| s.bg(active_bg))
+            } else {
+                container
+                    .hover(|s| s.opacity(0.85))
+                    .active(|s| s.opacity(0.7))
+            };
 
-            if let Some(on_click) = self.on_click {
+            // A box that does something is a tab stop with a visible focus
+            // ring, and gpui clicks a focused element on Enter or Space, so it
+            // works from the keyboard as well as the pointer. The ring is a
+            // spread shadow: no layout shift, and it shows on a checked box
+            // whose border already has the accent colour.
+            let has_action = self.on_click.is_some() || self.on_toggle.is_some();
+            if has_action {
+                container = container.tab_index(0).focus_visible(move |s| {
+                    s.shadow(vec![gpui::BoxShadow {
+                        color: focus_color,
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                });
+            }
+            if let Some(toggle) = self.on_toggle {
+                container = container.on_click(move |_event, window, cx| toggle(window, cx));
+            } else if let Some(on_click) = self.on_click {
                 container = container.on_click(on_click);
             }
         }

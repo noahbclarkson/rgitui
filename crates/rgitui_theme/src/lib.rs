@@ -1,8 +1,11 @@
 mod colors;
+pub mod contrast;
 pub mod json_theme;
+pub mod motion;
 mod theme;
 
 pub use colors::*;
+pub use motion::{MotionDuration, MotionEasing};
 pub use theme::*;
 
 /// Set the active theme by name. Convenience wrapper around ThemeState.

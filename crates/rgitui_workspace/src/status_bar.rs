@@ -1,8 +1,38 @@
+use std::path::{Path, MAIN_SEPARATOR};
+
 use gpui::prelude::*;
-use gpui::{div, px, App, SharedString, Window};
-use rgitui_i18n::t;
+use gpui::{div, px, App, ClickEvent, SharedString, Window};
+use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize};
+use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Spinner, SpinnerSize, Tooltip};
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Height of the status bar.
+const STATUS_BAR_HEIGHT: f32 = 26.0;
+
+/// `path` with the home directory written as `~`, the way a shell prompt shows
+/// it. A path outside the home directory is returned unchanged.
+///
+/// The separator after `~` follows the path's own, so a Windows path that git
+/// reports with forward slashes does not come back with a backslash in front.
+fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return path.to_owned();
+    };
+    match Path::new(path).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => {
+            let separator = if path.contains('/') {
+                '/'
+            } else {
+                MAIN_SEPARATOR
+            };
+            format!("~{separator}{}", rest.display())
+        }
+        Err(_) => path.to_owned(),
+    }
+}
 
 /// The bottom status bar.
 #[derive(IntoElement)]
@@ -17,8 +47,8 @@ pub struct StatusBar {
     is_loading: bool,
     is_error: bool,
     head_detached: bool,
-    repo_state_label: Option<SharedString>,
     repo_path: Option<SharedString>,
+    on_path_click: Option<ClickHandler>,
 }
 
 impl Default for StatusBar {
@@ -40,8 +70,8 @@ impl StatusBar {
             is_loading: false,
             is_error: false,
             head_detached: false,
-            repo_state_label: None,
             repo_path: None,
+            on_path_click: None,
         }
     }
 
@@ -72,6 +102,15 @@ impl StatusBar {
         self
     }
 
+    /// Runs when the repository path is clicked; the workspace copies it.
+    pub fn on_path_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_path_click = Some(Box::new(handler));
+        self
+    }
+
     pub fn operation_message(mut self, msg: impl Into<String>) -> Self {
         self.operation_message = Some(msg.into());
         self
@@ -92,158 +131,145 @@ impl StatusBar {
         self
     }
 
-    pub fn repo_state_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.repo_state_label = Some(label.into());
-        self
+    fn separator(colors: &rgitui_theme::ThemeColors) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .w(px(1.))
+            .h(px(12.))
+            .bg(colors.border_variant)
+    }
+
+    /// An icon followed by a short value, the unit every status item is made of.
+    fn item(icon: IconName, text: SharedString, color: Color) -> gpui::Div {
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+            .child(Label::new(text).size(LabelSize::XSmall).color(color))
     }
 
     fn render_left_section(&self, colors: &rgitui_theme::ThemeColors) -> gpui::Div {
-        let has_branch = !self.branch_name.is_empty();
-        let branch_color = if self.head_detached {
-            Color::Warning
-        } else {
-            Color::Accent
-        };
+        let mut left = div().h_flex().flex_1().min_w_0().gap(px(10.));
 
-        let mut left = div().h_flex().items_center().gap(px(10.));
-
-        if has_branch {
-            let mut branch_row = div()
-                .h_flex()
-                .gap(px(4.))
-                .items_center()
-                .child(
-                    Icon::new(IconName::GitBranch)
-                        .size(IconSize::XSmall)
-                        .color(branch_color),
-                )
-                .child(
-                    Label::new(self.branch_name.clone())
-                        .size(LabelSize::XSmall)
-                        .color(branch_color)
-                        .weight(gpui::FontWeight::SEMIBOLD),
-                );
-            if self.head_detached {
-                branch_row = branch_row.child(
-                    Label::new(t!("status_bar.detached"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Warning),
-                );
-            }
-            left = left.child(branch_row);
-        }
-
-        if let Some(ref state_label) = self.repo_state_label {
+        if !self.branch_name.is_empty() {
+            let branch_color = if self.head_detached {
+                Color::Warning
+            } else {
+                Color::Default
+            };
             left = left.child(
                 div()
                     .h_flex()
-                    .h(px(18.))
-                    .px(px(6.))
-                    .gap(px(3.))
-                    .items_center()
-                    .rounded(px(3.))
-                    .bg(colors.ghost_element_selected)
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall).color(
+                        if self.head_detached {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        },
+                    ))
                     .child(
-                        Label::new(state_label.clone())
+                        Label::new(self.branch_name.clone())
                             .size(LabelSize::XSmall)
-                            .color(Color::Warning)
-                            .weight(gpui::FontWeight::SEMIBOLD),
-                    ),
-            );
-        }
-
-        if self.ahead > 0 || self.behind > 0 {
-            left = left.child(
-                div()
-                    .h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .when(self.ahead > 0, |el| {
-                        let ahead_text: SharedString = self.ahead.to_string().into();
+                            .color(branch_color),
+                    )
+                    .when(self.head_detached, |el| {
                         el.child(
-                            div()
-                                .h_flex()
-                                .gap(px(2.))
-                                .items_center()
-                                .child(
-                                    Icon::new(IconName::ArrowUp)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Success),
-                                )
-                                .child(
-                                    Label::new(ahead_text)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Success),
-                                ),
-                        )
-                    })
-                    .when(self.behind > 0, |el| {
-                        let behind_text: SharedString = self.behind.to_string().into();
-                        el.child(
-                            div()
-                                .h_flex()
-                                .gap(px(2.))
-                                .items_center()
-                                .child(
-                                    Icon::new(IconName::ArrowDown)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Warning),
-                                )
-                                .child(
-                                    Label::new(behind_text)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Warning),
-                                ),
+                            Label::new(t!("status_bar.detached"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning),
                         )
                     }),
             );
+
+            // Arrows and counts, without colour: being ahead or behind is a
+            // state to read, not a warning. The toolbar's Pull and Push carry
+            // the same numbers as a call to action.
+            if self.ahead > 0 || self.behind > 0 {
+                left = left.child(
+                    div()
+                        .id("status-ahead-behind")
+                        .h_flex()
+                        .flex_shrink_0()
+                        .gap(px(6.))
+                        .tooltip(Tooltip::text(t!(
+                            "status_bar.ahead_behind.tooltip",
+                            ahead = self.ahead,
+                            behind = self.behind
+                        )))
+                        .when(self.ahead > 0, |el| {
+                            el.child(Self::item(
+                                IconName::ArrowUp,
+                                self.ahead.to_string().into(),
+                                Color::Muted,
+                            ))
+                        })
+                        .when(self.behind > 0, |el| {
+                            el.child(Self::item(
+                                IconName::ArrowDown,
+                                self.behind.to_string().into(),
+                                Color::Muted,
+                            ))
+                        }),
+                );
+            }
         }
 
-        if has_branch && (self.operation_message.is_some() || self.stash_count > 0) {
-            left = left.child(div().w(px(1.)).h(px(14.)).bg(colors.border_variant));
+        if self.stash_count > 0 {
+            left = left.child(
+                div()
+                    .id("status-stashes")
+                    .flex_shrink_0()
+                    .tooltip(Tooltip::text(tp!("status_bar.stashes", self.stash_count)))
+                    .child(Self::item(
+                        IconName::Stash,
+                        self.stash_count.to_string().into(),
+                        Color::Muted,
+                    )),
+            );
         }
 
         if let Some(ref msg) = self.operation_message {
-            let (msg_color, msg_icon) = if self.is_error {
-                (Color::Error, Some(IconName::X))
-            } else if self.is_loading {
-                (Color::Info, Some(IconName::Refresh))
+            let (msg_color, indicator) = if self.is_loading {
+                (
+                    Color::Default,
+                    // Space for the spinner is kept from the start and it
+                    // shows after a moment, so a quick operation's message
+                    // appears without a spinner blinking beside it.
+                    Some(
+                        Spinner::new()
+                            .size(SpinnerSize::Small)
+                            .delayed()
+                            .into_any_element(),
+                    ),
+                )
+            } else if self.is_error {
+                (
+                    Color::Error,
+                    Some(
+                        Icon::new(IconName::XCircle)
+                            .size(IconSize::XSmall)
+                            .color(Color::Error)
+                            .into_any_element(),
+                    ),
+                )
             } else {
                 (Color::Muted, None)
             };
 
-            let mut msg_row = div().h_flex().gap(px(4.)).items_center();
-
-            if let Some(icon) = msg_icon {
-                msg_row = msg_row.child(Icon::new(icon).size(IconSize::XSmall).color(msg_color));
-            }
-
-            msg_row = msg_row.child(
-                Label::new(SharedString::from(msg.replace('\n', " ")))
-                    .size(LabelSize::XSmall)
-                    .color(msg_color)
-                    .truncate(),
-            );
-
-            left = left.child(msg_row);
-        }
-
-        if self.stash_count > 0 {
-            let stash_text: SharedString = self.stash_count.to_string().into();
-            left = left.child(
+            left = left.child(Self::separator(colors)).child(
                 div()
                     .h_flex()
-                    .gap(px(3.))
-                    .items_center()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .children(indicator)
                     .child(
-                        Icon::new(IconName::Stash)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(stash_text)
+                        Label::new(SharedString::from(msg.replace('\n', " ")))
                             .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                            .color(msg_color)
+                            .truncate(),
                     ),
             );
         }
@@ -251,99 +277,72 @@ impl StatusBar {
         left
     }
 
-    fn render_right_section(&self, colors: &rgitui_theme::ThemeColors) -> gpui::Div {
-        let has_branch = !self.branch_name.is_empty();
-
-        let mut right = div().h_flex().items_center().gap(px(10.));
+    fn render_right_section(
+        &mut self,
+        colors: &rgitui_theme::ThemeColors,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut right = div().id("status-right").h_flex().min_w_0().gap(px(10.));
 
         if self.staged_count > 0 {
-            let staged_text = t!("status_bar.staged", count = self.staged_count);
-            right = right.child(
-                div()
-                    .h_flex()
-                    .h(px(18.))
-                    .px(px(6.))
-                    .gap(px(3.))
-                    .items_center()
-                    .rounded(px(3.))
-                    .bg(colors.ghost_element_hover)
-                    .child(
-                        Icon::new(IconName::Check)
-                            .size(IconSize::XSmall)
-                            .color(Color::Added),
-                    )
-                    .child(
-                        Label::new(staged_text)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Added),
-                    ),
-            );
+            right = right.child(Self::item(
+                IconName::Check,
+                t!("status_bar.staged", count = self.staged_count),
+                Color::Added,
+            ));
         }
 
         if self.unstaged_count > 0 {
-            let unstaged_text = t!("status_bar.changed", count = self.unstaged_count);
-            right = right.child(
-                div()
-                    .h_flex()
-                    .h(px(18.))
-                    .px(px(6.))
-                    .gap(px(3.))
-                    .items_center()
-                    .rounded(px(3.))
-                    .bg(colors.ghost_element_hover)
-                    .child(
-                        Icon::new(IconName::Edit)
-                            .size(IconSize::XSmall)
-                            .color(Color::Modified),
-                    )
-                    .child(
-                        Label::new(unstaged_text)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Modified),
-                    ),
-            );
+            right = right.child(Self::item(
+                IconName::Edit,
+                t!("status_bar.changed", count = self.unstaged_count),
+                Color::Modified,
+            ));
         }
 
-        if self.staged_count == 0 && self.unstaged_count == 0 && has_branch {
-            right = right.child(
-                div()
-                    .h_flex()
-                    .gap(px(3.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Check)
-                            .size(IconSize::XSmall)
-                            .color(Color::Success),
-                    )
-                    .child(
-                        Label::new(t!("status_bar.clean"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            );
+        if self.staged_count == 0 && self.unstaged_count == 0 && !self.branch_name.is_empty() {
+            right = right.child(Self::item(
+                IconName::Check,
+                t!("status_bar.clean"),
+                Color::Muted,
+            ));
         }
 
-        if let Some(ref path) = self.repo_path {
-            right = right
-                .child(div().w(px(1.)).h(px(14.)).bg(colors.border_variant))
+        if let Some(path) = self.repo_path.take() {
+            let shown: SharedString = abbreviate_home(&path, dirs::home_dir().as_deref()).into();
+            let hover_bg = colors.ghost_element_hover;
+            let active_bg = colors.ghost_element_active;
+            let mut path_item = div()
+                .id("status-repo-path")
+                .h_flex()
+                .min_w_0()
+                .max_w(px(420.))
+                .h(px(20.))
+                .px(px(4.))
+                .gap(px(4.))
+                .rounded(px(3.))
+                .tooltip(Tooltip::with_meta(path, t!("status_bar.path.copy_hint")))
                 .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .overflow_hidden()
-                        .child(
-                            Icon::new(IconName::Folder)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(path.clone())
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                // Cut from the front: the end of a repository path names it.
+                .child(
+                    div().min_w_0().child(
+                        Label::new(shown)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate_start(),
+                    ),
                 );
+            if let Some(handler) = self.on_path_click.take() {
+                path_item = path_item
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .on_click(handler);
+            }
+            right = right.child(Self::separator(colors)).child(path_item);
         }
 
         right
@@ -351,7 +350,7 @@ impl StatusBar {
 }
 
 impl RenderOnce for StatusBar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
 
         let left = self.render_left_section(colors);
@@ -359,15 +358,70 @@ impl RenderOnce for StatusBar {
 
         div()
             .h_flex()
+            .flex_shrink_0()
             .w_full()
-            .h(px(28.))
+            .h(px(STATUS_BAR_HEIGHT))
             .bg(colors.status_bar_background)
             .border_t_1()
             .border_color(colors.border_variant)
-            .px(px(12.))
-            .items_center()
-            .justify_between()
+            .px(px(10.))
+            .gap(px(16.))
             .child(left)
             .child(right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::abbreviate_home;
+    use std::path::PathBuf;
+
+    fn home() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Users\dev")
+        } else {
+            PathBuf::from("/home/dev")
+        }
+    }
+
+    #[test]
+    fn a_path_under_home_starts_with_a_tilde() {
+        let path = if cfg!(windows) {
+            "C:/Users/dev/src/rgitui"
+        } else {
+            "/home/dev/src/rgitui"
+        };
+        assert_eq!(abbreviate_home(path, Some(&home())), "~/src/rgitui");
+    }
+
+    #[test]
+    fn home_itself_is_just_a_tilde() {
+        let path = home().display().to_string();
+        assert_eq!(abbreviate_home(&path, Some(&home())), "~");
+    }
+
+    #[test]
+    fn a_path_outside_home_is_unchanged() {
+        let path = if cfg!(windows) {
+            "D:/work/rgitui"
+        } else {
+            "/srv/work/rgitui"
+        };
+        assert_eq!(abbreviate_home(path, Some(&home())), path);
+    }
+
+    #[test]
+    fn a_sibling_that_shares_the_prefix_is_not_home() {
+        let path = if cfg!(windows) {
+            "C:/Users/developer/rgitui"
+        } else {
+            "/home/developer/rgitui"
+        };
+        assert_eq!(abbreviate_home(path, Some(&home())), path);
+    }
+
+    #[test]
+    fn no_home_directory_leaves_the_path_alone() {
+        assert_eq!(abbreviate_home("/home/dev/x", None), "/home/dev/x");
     }
 }

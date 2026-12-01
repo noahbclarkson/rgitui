@@ -1,12 +1,14 @@
 use gpui::prelude::*;
 use gpui::{
     canvas, div, px, App, Bounds, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render,
-    SharedString, WeakEntity, Window,
+    FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, SharedString,
+    WeakEntity, Window,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, Label, LabelSize, TextInput, Tooltip};
+use rgitui_ui::{
+    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput, Tooltip,
+};
 
 use crate::keymap;
 use crate::CommandId;
@@ -76,7 +78,10 @@ pub enum InteractiveRebaseEvent {
 pub struct InteractiveRebase {
     visible: bool,
     entries: Vec<RebaseEntry>,
-    target_ref: String,
+    /// The branch being rewritten; `None` with HEAD detached.
+    branch: Option<String>,
+    /// Short id of the commit the entries are replayed onto; it is not rewritten.
+    base: String,
     selected_index: usize,
     /// Index of the entry whose reword message is being edited, if any.
     ///
@@ -123,7 +128,8 @@ impl InteractiveRebase {
             visible: false,
             pending_focus: false,
             entries: Vec::new(),
-            target_ref: String::new(),
+            branch: None,
+            base: String::new(),
             selected_index: 0,
             editing_reword: None,
             reword_editor: cx.new(|cx| {
@@ -145,12 +151,14 @@ impl InteractiveRebase {
     pub fn show(
         &mut self,
         entries: Vec<RebaseEntry>,
-        target_ref: impl Into<String>,
+        branch: Option<String>,
+        base: impl Into<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.entries = entries;
-        self.target_ref = target_ref.into();
+        self.branch = branch;
+        self.base = base.into();
         self.selected_index = 0;
         self.editing_reword = None;
         self.dragging_index = None;
@@ -165,11 +173,13 @@ impl InteractiveRebase {
     pub fn show_visible(
         &mut self,
         entries: Vec<RebaseEntry>,
-        target_ref: impl Into<String>,
+        branch: Option<String>,
+        base: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
         self.entries = entries;
-        self.target_ref = target_ref.into();
+        self.branch = branch;
+        self.base = base.into();
         self.selected_index = 0;
         self.editing_reword = None;
         self.dragging_index = None;
@@ -480,7 +490,17 @@ impl Render for InteractiveRebase {
         }
 
         let entry_count = self.entries.len();
-        let header_text = tp!("rebase.header", entry_count, target = self.target_ref);
+        // States what will be rewritten: how many commits, on which branch, and
+        // the commit they sit on, which stays as it is.
+        let header_text = tp!(
+            "rebase.header",
+            entry_count,
+            branch = self
+                .branch
+                .clone()
+                .unwrap_or_else(|| t!("rebase.detached_head").to_string()),
+            base = self.base.clone()
+        );
 
         // Bounds tracker for the entries container
         let bounds_tracker = cx.weak_entity();
@@ -562,24 +582,10 @@ impl Render for InteractiveRebase {
             };
 
             // Row background: drag hover gets accent tint + drop line; dragging gets dimmed; selected normal
-            let row_bg = if is_hover_target {
-                colors.ghost_element_selected
-            } else if is_dragging {
-                gpui::Hsla {
-                    h: 0.0,
-                    s: 0.0,
-                    l: 0.0,
-                    a: 0.0,
-                }
-            } else if is_selected {
+            let row_bg = if is_hover_target || (is_selected && !is_dragging) {
                 colors.ghost_element_selected
             } else {
-                gpui::Hsla {
-                    h: 0.0,
-                    s: 0.0,
-                    l: 0.0,
-                    a: 0.0,
-                }
+                gpui::transparent_black()
             };
 
             // Drop indicator: 2px accent line at top of hovered row — shows where the
@@ -640,6 +646,11 @@ impl Render for InteractiveRebase {
                     .justify_center()
                     .cursor_grab()
                     .tooltip(Tooltip::text(t!("rebase.drag.tooltip")))
+                    .child(
+                        Icon::new(IconName::GripVertical)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
@@ -675,17 +686,17 @@ impl Render for InteractiveRebase {
                     .child(
                         Label::new(action_label)
                             .size(LabelSize::XSmall)
-                            .weight(FontWeight::BOLD)
                             .color(action_color),
                     ),
             );
 
             // OID
             row = row.child(
-                Label::new(oid_short)
-                    .size(LabelSize::XSmall)
-                    .weight(FontWeight::MEDIUM)
-                    .color(Color::Accent),
+                div().w(px(56.)).flex_shrink_0().child(
+                    Label::new(oid_short)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                ),
             );
 
             // Message (or reword editor)
@@ -693,32 +704,26 @@ impl Render for InteractiveRebase {
                 row = row.child(div().flex_1().child(self.reword_editor.clone()));
             } else {
                 // Strikethrough for dropped commits
-                if is_dropped {
-                    row = row.child(
-                        div().flex_1().child(
-                            Label::new(display_msg)
-                                .size(LabelSize::Small)
-                                .color(msg_color)
-                                .strikethrough(),
-                        ),
-                    );
+                let label = Label::new(display_msg)
+                    .size(LabelSize::Small)
+                    .color(msg_color)
+                    .truncate();
+                row = row.child(div().flex_1().min_w_0().child(if is_dropped {
+                    label.strikethrough()
                 } else {
-                    row = row.child(
-                        div().flex_1().child(
-                            Label::new(display_msg)
-                                .size(LabelSize::Small)
-                                .color(msg_color),
-                        ),
-                    );
-                }
+                    label
+                }));
             }
 
-            // Author
+            // Author, in a fixed column so the messages line up.
             let author: SharedString = entry.author.clone().into();
             row = row.child(
-                Label::new(author)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                div().w(px(120.)).flex_shrink_0().min_w_0().child(
+                    Label::new(author)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
             );
 
             rows = rows.child(row);
@@ -750,12 +755,7 @@ impl Render for InteractiveRebase {
             .p_4()
             .gap_3()
             // Title
-            .child(
-                Label::new(t!("common.interactive_rebase"))
-                    .size(LabelSize::Large)
-                    .weight(FontWeight::BOLD)
-                    .color(Color::Default),
-            )
+            .child(Label::new(t!("common.interactive_rebase")).color(Color::Default))
             // Subtitle
             .child(
                 Label::new(header_text)
@@ -834,10 +834,8 @@ impl Render for InteractiveRebase {
             .items_center()
             .justify_center()
             .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
                 a: 0.5,
+                ..colors.background
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.dismiss(cx);

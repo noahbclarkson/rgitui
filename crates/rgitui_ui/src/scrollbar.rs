@@ -370,10 +370,6 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
             return;
         }
 
-        let hovering = state.hitbox.is_hovered(window);
-        let thumb_color = if hovering { thumb_hover } else { thumb_bg };
-        window.paint_quad(fill(state.thumb, thumb_color).corner_radii(gpui::Corners::all(px(3.))));
-
         // Persist the thumb-local grab offset in GPUI element state so it survives
         // re-renders that occur mid-drag (hover events, watcher polls, cursor
         // blink). A per-paint cell would be reset to `None` by any such repaint —
@@ -387,6 +383,30 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
                 })
             })
             .unwrap_or_default();
+
+        // The thumb lights up under the pointer and stays lit while it is
+        // dragged, even once the pointer has left the 8px track.
+        let hovering = state.hitbox.is_hovered(window);
+        let thumb_color = if hovering || drag_state.get().is_some() {
+            thumb_hover
+        } else {
+            thumb_bg
+        };
+        window.paint_quad(fill(state.thumb, thumb_color).corner_radii(gpui::Corners::all(px(3.))));
+
+        // Nothing else redraws the owning view when the pointer merely crosses
+        // the track, so the hover colour would wait for an unrelated repaint.
+        // Only a change of hover state asks for one, never every move.
+        {
+            let hitbox = state.hitbox.clone();
+            let view = window.current_view();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) != hovering {
+                    cx.notify(view);
+                }
+            });
+        }
+
         let axis = self.axis;
         let handle = self.handle.clone();
         let thumb_bounds = state.thumb;

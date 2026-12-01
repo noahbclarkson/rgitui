@@ -373,7 +373,13 @@ pub fn load_from_content(content: &str, cx: &App) -> LoadedKeymap {
     // shows and the bindings gpui matches cannot disagree.
     let summary = KeymapSummary::build(&specs, &plan.keep, &report, KeystrokeStyle::platform());
 
-    let bindings = build_bindings(&pending, &plan.keep, &mut problems, cx);
+    // Text fields bring their own editing keys, in the `TextInput` context.
+    // They go first so a binding in the user's keymap can still override them,
+    // and because that context is deeper than any panel's, a focused field
+    // keeps Ctrl+Z, Home or Ctrl+A for itself instead of losing them to a
+    // global shortcut.
+    let mut bindings = rgitui_ui::text_input_key_bindings();
+    bindings.extend(build_bindings(&pending, &plan.keep, &mut problems, cx));
     LoadedKeymap {
         bindings,
         problems,
@@ -681,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             loaded.bindings.len(),
-            default_specs().len(),
+            default_specs().len() + rgitui_ui::text_input_key_bindings().len(),
             "some default bindings were dropped on the way to gpui"
         );
     }
@@ -707,7 +713,7 @@ mod tests {
         );
         assert_eq!(
             loaded.bindings.len(),
-            default_specs().len(),
+            default_specs().len() + rgitui_ui::text_input_key_bindings().len(),
             "the defaults must survive one bad user binding"
         );
     }

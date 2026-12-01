@@ -133,8 +133,9 @@ impl ButtonStyle {
         }
     }
 
-    /// Whether this style paints a solid (non-ghost) surface. Solid styles swap to
-    /// dedicated disabled colors; ghost styles dim with reduced opacity instead.
+    /// Whether this style paints a solid (non-ghost) surface. Solid styles swap
+    /// to the dedicated disabled surface when disabled, and keep their own
+    /// surface when selected; ghost styles take the selected background.
     fn is_solid(self) -> bool {
         matches!(
             self,
@@ -154,6 +155,7 @@ struct ButtonLike {
     style: ButtonStyle,
     size: ButtonSize,
     disabled: bool,
+    selected: bool,
     full_width: bool,
     fixed_size: bool,
     tab_index: isize,
@@ -169,6 +171,7 @@ impl ButtonLike {
             style: ButtonStyle::default(),
             size: ButtonSize::default(),
             disabled: false,
+            selected: false,
             full_width: false,
             fixed_size: false,
             tab_index: 0,
@@ -190,6 +193,11 @@ impl ButtonLike {
 
     fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
         self
     }
 
@@ -239,7 +247,16 @@ impl RenderOnce for ButtonLike {
             ButtonSize::None => px(4.),
         };
 
-        let mut container = div().id(self.id).h_flex().h(height).rounded_md();
+        // Every style carries a 1px border, transparent unless the style draws
+        // one, so the keyboard focus ring can recolour it without shifting the
+        // content by a pixel when focus arrives.
+        let mut container = div()
+            .id(self.id)
+            .h_flex()
+            .h(height)
+            .rounded_md()
+            .border_1()
+            .border_color(resolved.border.unwrap_or(gpui::transparent_black()));
 
         // Disabled controls are conventionally removed from the keyboard tab order.
         if !self.disabled {
@@ -257,40 +274,43 @@ impl RenderOnce for ButtonLike {
         }
 
         if self.disabled {
-            // Disabled affordance: dim or swap to dedicated disabled surface colors,
-            // and show the not-allowed cursor instead of the pointing hand.
+            // Disabled affordance: the label switches to the disabled text
+            // colour and the pointer to not-allowed. Ghost styles are not also
+            // faded: the disabled colour is already the dimmest readable tone,
+            // and halving it made labels such as "Create PR" all but vanish.
             if self.style.is_solid() {
-                container = container
-                    .bg(colors.element_disabled)
-                    .text_color(colors.text_disabled);
+                container = container.bg(colors.element_disabled);
                 if resolved.border.is_some() {
-                    container = container.border_1().border_color(colors.border_disabled);
+                    container = container.border_color(colors.border_disabled);
                 }
-            } else {
-                container = container.text_color(colors.text_disabled).opacity(0.5);
             }
-            container = container.cursor_not_allowed();
+            container = container
+                .text_color(colors.text_disabled)
+                .cursor_not_allowed();
         } else {
-            if let Some(background) = resolved.background {
+            let background = if self.selected && !self.style.is_solid() {
+                Some(colors.ghost_element_selected)
+            } else {
+                resolved.background
+            };
+            if let Some(background) = background {
                 container = container.bg(background);
-            }
-            if let Some(border) = resolved.border {
-                container = container.border_1().border_color(border);
             }
 
             container = container.cursor(CursorStyle::PointingHand);
 
-            // Keyboard-focus ring: recolor the border when the style draws one,
-            // otherwise fall back to the hover background so the ring is visible.
-            if resolved.border.is_some() {
-                let focus_color = colors.border_focused;
-                container =
-                    container.focus_visible(move |s: StyleRefinement| s.border_color(focus_color));
-            } else if let Some(hover) = resolved.hover {
-                container = container.focus_visible(move |s: StyleRefinement| s.bg(hover));
-            }
+            let focus_color = colors.border_focused;
+            container =
+                container.focus_visible(move |s: StyleRefinement| s.border_color(focus_color));
 
-            container = match (resolved.hover, resolved.active) {
+            // A selected ghost button keeps its selected background under the
+            // pointer; hover would otherwise hide the state it is showing.
+            let hover = if self.selected && !self.style.is_solid() {
+                None
+            } else {
+                resolved.hover
+            };
+            container = match (hover, resolved.active) {
                 (Some(hover), Some(active)) => container
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(active)),
@@ -455,6 +475,7 @@ impl RenderOnce for Button {
             .style(self.style)
             .size(self.size)
             .disabled(self.disabled)
+            .selected(self.selected)
             .full_width(self.full_width)
             .tab_index(self.tab_index)
             .on_click(self.on_click);
@@ -576,6 +597,7 @@ impl RenderOnce for IconButton {
             .style(self.style)
             .size(self.size)
             .disabled(self.disabled)
+            .selected(self.selected)
             .fixed_size(true)
             .tab_index(self.tab_index)
             .on_click(self.on_click);

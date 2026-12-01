@@ -11,13 +11,20 @@ use crate::github_api::GithubCollectionError;
 use crate::github_data_service::{
     GithubCollectionPayload, GithubDataKey, GithubDataService, GithubFetchPolicy,
 };
-use crate::markdown_view::render_markdown;
+use crate::github_view::{
+    comment_thread, comments_loading, error_state, github_item_url, loading_rows,
+    open_on_github_tooltip, parse_github_timestamp, small_avatar_url, CommentView, DetailHeader,
+    GithubLabel, ItemRow, ItemState, LoadError,
+};
+use crate::markdown_view::{
+    render_markdown_with, GithubRepoRef, MarkdownOptions, MarkdownSelection,
+};
 use gpui::Entity;
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{hex_to_hsla_strict, ActiveTheme, Color, StyledExt};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Badge, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, TextInput, TextInputEvent,
 };
 
 use crate::keymap;
@@ -30,9 +37,20 @@ pub struct Issue {
     pub body: Option<String>,
     pub state: IssueState,
     pub author: String,
-    pub created_at: String,
-    pub labels: Vec<IssueLabel>,
+    pub author_avatar: Option<String>,
+    /// When it was opened, in seconds since the epoch.
+    pub created: Option<i64>,
+    pub labels: Vec<GithubLabel>,
     pub comments_count: u32,
+}
+
+impl Issue {
+    fn item_state(&self) -> ItemState {
+        match self.state {
+            IssueState::Open => ItemState::IssueOpen,
+            IssueState::Closed => ItemState::IssueClosed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,16 +60,11 @@ pub enum IssueState {
 }
 
 #[derive(Clone, Debug)]
-pub struct IssueLabel {
-    pub name: String,
-    pub color: String,
-}
-
-#[derive(Clone, Debug)]
 pub struct IssueComment {
     pub author: String,
+    pub author_avatar: Option<String>,
     pub body: String,
-    pub created_at: String,
+    pub created: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +157,7 @@ pub struct IssuesPanel {
     issues: Arc<[Issue]>,
     selected_index: Option<usize>,
     is_loading: bool,
-    error_message: Option<String>,
+    error: Option<LoadError>,
     /// Set when a fetch failed with 401/403/404 and no token is configured —
     /// drives a "sign in" empty state instead of a raw error.
     auth_required: bool,
@@ -159,7 +172,7 @@ pub struct IssuesPanel {
     selected_comments: Vec<IssueComment>,
     comments_loading: bool,
     /// Detail-scoped error surfaced when an issue's comments fail to load. Kept
-    /// separate from `error_message` so a transient comment-fetch failure
+    /// separate from `error` so a transient comment-fetch failure
     /// renders inside the detail view instead of leaking into the list view.
     comments_error: Option<String>,
     last_fetched: Option<std::time::Instant>,
@@ -171,6 +184,10 @@ pub struct IssuesPanel {
     search_query: Option<String>,
     is_searching: bool,
     query_input: Entity<TextInput>,
+    /// Selection across the open issue's title, body and comments.
+    selection: MarkdownSelection,
+    /// When the description was last copied, for the button's check mark.
+    body_copied_at: Option<std::time::Instant>,
 }
 
 impl IssuesPanel {
@@ -180,7 +197,9 @@ impl IssuesPanel {
             issues: Vec::new().into(),
             selected_index: None,
             is_loading: false,
-            error_message: None,
+            error: None,
+            selection: MarkdownSelection::new(cx),
+            body_copied_at: None,
             auth_required: false,
             filter: IssueFilter::Open,
             scroll_handle: UniformListScrollHandle::new(),
@@ -286,7 +305,7 @@ impl IssuesPanel {
         self.github_token = None;
         self.github_owner.clear();
         self.github_repo.clear();
-        self.error_message = None;
+        self.error = None;
         self.auth_required = false;
         cx.notify();
     }
@@ -308,11 +327,11 @@ impl IssuesPanel {
         self.github_token = token;
         self.github_owner = owner;
         self.github_repo = repo;
-        // Clear the stale "No GitHub remote configured" error once a valid
-        // remote is known (it loads asynchronously after the tab opens). The
-        // panel fetches lazily when next viewed.
+        // Clear an error from the previous remote once a valid one is known
+        // (it loads asynchronously after the tab opens). The panel fetches
+        // lazily when next viewed.
         if now_configured {
-            self.error_message = None;
+            self.error = None;
             self.auth_required = false;
         }
         cx.notify();
@@ -335,8 +354,10 @@ impl IssuesPanel {
     }
 
     fn fetch_issues_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Without a GitHub remote there is nothing to ask for; the panel says
+        // so as an empty state rather than as an error with a Retry that
+        // cannot help.
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error_message = Some("No GitHub remote configured".into());
             cx.notify();
             return;
         }
@@ -372,7 +393,7 @@ impl IssuesPanel {
         }
 
         self.is_loading = true;
-        self.error_message = None;
+        self.error = None;
         self.auth_required = false;
         cx.notify();
 
@@ -434,7 +455,7 @@ impl IssuesPanel {
                         Err(e) => {
                             let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
                             panel.auth_required = e.auth_required && no_token;
-                            panel.error_message = Some(e.message);
+                            panel.error = Some(LoadError::from_collection(&e));
                         }
                     }
                     cx.notify();
@@ -451,6 +472,8 @@ impl IssuesPanel {
         };
         self.selected_index = Some(index);
         self.selected_issue = Some(issue.clone());
+        self.selection.clear();
+        self.body_copied_at = None;
         self.selected_comments = Vec::new();
         self.comments_error = None;
         self.comments_loading = true;
@@ -528,7 +551,9 @@ impl IssuesPanel {
         .detach();
     }
 
-    fn go_back(&mut self, cx: &mut Context<Self>) {
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.selection.clear();
         self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
         self.active_comments_request = None;
         self.comments_loading = false;
@@ -583,8 +608,10 @@ impl IssuesPanel {
     }
 
     fn do_search(&mut self, query: String, cx: &mut Context<Self>) {
+        // Without a GitHub remote there is nothing to ask for; the panel says
+        // so as an empty state rather than as an error with a Retry that
+        // cannot help.
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error_message = Some("No GitHub remote configured".into());
             cx.notify();
             return;
         }
@@ -601,7 +628,7 @@ impl IssuesPanel {
             return;
         }
         self.is_loading = true;
-        self.error_message = None;
+        self.error = None;
         self.auth_required = false;
         cx.notify();
         let owner = self.github_owner.clone();
@@ -657,7 +684,7 @@ impl IssuesPanel {
                         Err(e) => {
                             let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
                             panel.auth_required = e.auth_required && no_token;
-                            panel.error_message = Some(e.message);
+                            panel.error = Some(LoadError::from_collection(&e));
                         }
                     }
                     cx.notify();
@@ -668,10 +695,10 @@ impl IssuesPanel {
     }
 
     /// Runs a keyboard command scoped to the shared `List` group.
-    fn dispatch_command(&mut self, cmd: CommandId, _window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         if self.view_mode == IssuesPanelView::Detail {
             if cmd == CommandId::Cancel {
-                self.go_back(cx);
+                self.go_back(window, cx);
             }
             return;
         }
@@ -722,38 +749,14 @@ impl IssuesPanel {
         let colors = cx.colors();
 
         if self.view_mode == IssuesPanelView::Detail {
-            return div()
-                .h_flex()
-                .w_full()
-                .h(px(32.))
-                .px(px(12.))
-                .gap(px(6.))
-                .items_center()
-                .bg(colors.surface_background)
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .child(
-                    IconButton::new("issues-back", IconName::ChevronLeft)
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.go_back(cx);
-                        })),
-                )
-                .child(
-                    Label::new(t!("issues.detail"))
-                        .size(LabelSize::Small)
-                        .weight(gpui::FontWeight::SEMIBOLD)
-                        .color(Color::Default),
-                )
-                .into_any_element();
+            return self.render_detail_toolbar(cx);
         }
 
         let is_open = self.filter == IssueFilter::Open;
         let is_closed = self.filter == IssueFilter::Closed;
         let is_all = self.filter == IssueFilter::All;
 
-        let issue_count: SharedString = format!("{}", self.issues.len()).into();
+        let issue_count = self.issues.len();
         let search_query = self.search_query.clone();
 
         div()
@@ -766,32 +769,31 @@ impl IssuesPanel {
             .bg(colors.surface_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(
-                Icon::new(IconName::DotOutline)
-                    .size(IconSize::XSmall)
-                    .color(Color::Accent),
-            )
-            .child(
-                Label::new(t!("common.issues"))
-                    .size(LabelSize::Small)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Default),
-            )
-            .when(!self.issues.is_empty() && search_query.is_none(), |el| {
-                el.child(Badge::new(issue_count).color(Color::Muted))
-            })
-            .when(search_query.is_some(), |el| {
-                el.child(
-                    Label::new(format!("Search: '{}'", search_query.as_ref().unwrap()))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                )
-            })
-            .child(div().flex_1())
+            // The tab already names the panel, so the strip says how many are
+            // listed, or what was searched for; it gives way first in a narrow
+            // panel so the filter and the actions are never clipped.
+            .child(div().flex_1().min_w_0().map(|el| {
+                match search_query {
+                    Some(query) => el.child(
+                        Label::new(t!("issues.search.active", query = query))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                    None if issue_count > 0 => el.child(
+                        Label::new(tp!("issues.count", issue_count))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                    None => el,
+                }
+            }))
             .when(!self.is_searching, |el| {
                 el.child(
                     div()
                         .h_flex()
+                        .flex_none()
                         .h(px(22.))
                         .rounded(px(6.))
                         .border_1()
@@ -858,6 +860,7 @@ impl IssuesPanel {
                 IconButton::new("issues-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
+                    .tooltip(t!("common.refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         // Force a fresh fetch even within the cache window, and
                         // discard any active search so Refresh always restores
@@ -870,260 +873,224 @@ impl IssuesPanel {
             .into_any_element()
     }
 
-    fn render_detail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn github_ref(&self) -> Option<GithubRepoRef> {
+        (!self.github_owner.is_empty() && !self.github_repo.is_empty()).then(|| GithubRepoRef {
+            owner: self.github_owner.clone(),
+            repo: self.github_repo.clone(),
+        })
+    }
+
+    fn has_token(&self) -> bool {
+        self.github_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+    }
+
+    fn body_recently_copied(&self) -> bool {
+        self.body_copied_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+    }
+
+    fn copy_body(&mut self, cx: &mut Context<Self>) {
+        let Some(body) = self
+            .selected_issue
+            .as_ref()
+            .and_then(|issue| issue.body.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(body));
+        self.body_copied_at = Some(std::time::Instant::now());
+        cx.notify();
+        cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            },
+        )
+        .detach();
+    }
+
+    /// Back, then the item's own actions: copy its description, open it on
+    /// GitHub. The title lives in the header below, where it can wrap.
+    fn render_detail_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = cx.colors();
+        let issue = self.selected_issue.as_ref();
+        let url = issue.map(|issue| {
+            github_item_url(
+                &self.github_owner,
+                &self.github_repo,
+                "issues",
+                issue.number,
+            )
+        });
+        let has_body = issue
+            .and_then(|issue| issue.body.as_deref())
+            .is_some_and(|body| !body.trim().is_empty());
+        let copied = self.body_recently_copied();
+        div()
+            .h_flex()
+            .w_full()
+            .h(px(32.))
+            .px_1p5()
+            .gap_1()
+            .bg(colors.surface_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                IconButton::new("issues-back", IconName::ChevronLeft)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip_fn(keymap::command_tooltip(
+                        t!("github.back"),
+                        CommandId::Cancel,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.go_back(window, cx);
+                    })),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(t!("issues.detail"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            .when(has_body, |el| {
+                el.child(
+                    IconButton::new(
+                        "issues-copy-body",
+                        if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        },
+                    )
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .color(if copied { Color::Success } else { Color::Muted })
+                    .tooltip(t!("github.copy_body"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_body(cx))),
+                )
+            })
+            .when_some(url, |el, url| {
+                let tooltip_url = url.clone();
+                el.child(
+                    IconButton::new("issues-open-on-github", IconName::ExternalLink)
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .color(Color::Muted)
+                        .tooltip_fn(open_on_github_tooltip(&tooltip_url))
+                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(issue) = &self.selected_issue else {
             return div().into_any_element();
         };
+        let colors = cx.colors();
+        let github = self.github_ref();
 
-        let title: SharedString = issue.title.clone().into();
-        let number_text: SharedString = format!("#{}", issue.number).into();
-        let author: SharedString = issue.author.clone().into();
-        let created: SharedString = issue.created_at.clone().into();
-
-        let (state_label, state_icon, state_color) = match issue.state {
-            IssueState::Open => (
-                t!("common.filter.open"),
-                IconName::DotOutline,
-                Color::Success,
-            ),
-            IssueState::Closed => (
-                t!("common.filter.closed"),
-                IconName::CheckCircle,
-                Color::Accent,
-            ),
-        };
-
-        let mut content = div()
-            .id("issue-detail-scroll")
-            .v_flex()
-            .flex_1()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3();
-
-        let mut card = div()
+        let mut text = self
+            .selection
+            .container("issue-detail-text")
             .v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .gap(px(10.))
-            .bg(colors.elevated_surface_background)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border_variant);
+            .gap_3()
+            .child(
+                DetailHeader {
+                    title: &issue.title,
+                    number: issue.number,
+                    state: issue.item_state(),
+                    author: &issue.author,
+                    author_avatar: issue.author_avatar.as_deref(),
+                    created: issue.created,
+                    branches: None,
+                    labels: &issue.labels,
+                }
+                .render(&self.selection, cx),
+            );
 
-        card = card.child(
-            div()
-                .h_flex()
-                .gap_2()
-                .items_start()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Label::new(title)
-                            .size(LabelSize::Large)
-                            .weight(gpui::FontWeight::BOLD),
-                    ),
-                )
-                .child(
-                    Label::new(number_text)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                ),
-        );
-
-        card = card.child(
-            div()
-                .h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .child(
-                            Icon::new(state_icon)
-                                .size(IconSize::XSmall)
-                                .color(state_color),
-                        )
-                        .child(Badge::new(state_label).color(state_color)),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::User)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(author)
-                                .size(LabelSize::XSmall)
-                                .weight(gpui::FontWeight::SEMIBOLD),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::Clock)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(created)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                ),
-        );
-
-        if !issue.labels.is_empty() {
-            let mut labels_row = div().h_flex().gap(px(4.)).flex_wrap();
-            for label in &issue.labels {
-                let label_name: SharedString = label.name.clone().into();
-                labels_row = labels_row.child(Badge::new(label_name).color(label_color(label)));
-            }
-            card = card.child(labels_row);
+        if let Some(body) = issue.body.as_deref().filter(|body| !body.trim().is_empty()) {
+            let options = MarkdownOptions {
+                github: github.clone(),
+                load_remote_images: true,
+                selection: Some(self.selection.scope(1)),
+                ..MarkdownOptions::default()
+            };
+            text = text.child(
+                div()
+                    .w_full()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(render_markdown_with(body, &options, cx)),
+            );
         }
-
-        if let Some(body) = &issue.body {
-            if !body.is_empty() {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .pt_2()
-                        .mt_1()
-                        .border_t_1()
-                        .border_color(colors.border_variant)
-                        .child(render_markdown(body, window, cx)),
-                );
-            }
-        }
-
-        content = content.child(card);
 
         if self.comments_loading {
-            content = content.child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .py(px(16.))
-                    .gap(px(8.))
-                    .justify_center()
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Refresh)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("common.comments.loading"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            );
+            text = text.child(comments_loading());
         } else if let Some(err) = &self.comments_error {
-            let err_text = t!("common.comments.failed", error = err);
-            content = content.child(
+            text = text.child(
                 div()
-                    .h_flex()
-                    .w_full()
-                    .py(px(16.))
-                    .gap(px(8.))
-                    .justify_center()
+                    .flex()
+                    .flex_row()
                     .items_center()
+                    .gap_1p5()
                     .child(
                         Icon::new(IconName::AlertTriangle)
-                            .size(IconSize::Small)
+                            .size(IconSize::XSmall)
                             .color(Color::Error),
                     )
                     .child(
-                        Label::new(err_text)
-                            .size(LabelSize::Small)
+                        Label::new(t!("common.comments.failed", error = err))
+                            .size(LabelSize::XSmall)
                             .color(Color::Error),
                     ),
             );
         } else if !self.selected_comments.is_empty() {
-            let comment_count = self.selected_comments.len();
-            let comments_header = tp!("common.comments.count", comment_count);
-            content = content.child(
+            let comments: Vec<CommentView> = self
+                .selected_comments
+                .iter()
+                .map(|comment| CommentView {
+                    author: &comment.author,
+                    author_avatar: comment.author_avatar.as_deref(),
+                    created: comment.created,
+                    body: &comment.body,
+                })
+                .collect();
+            text = text.child(
                 div()
-                    .h_flex()
+                    .v_flex()
                     .w_full()
-                    .py(px(6.))
-                    .gap(px(6.))
-                    .items_center()
+                    .pt_2()
                     .child(
-                        Icon::new(IconName::GitCommit)
-                            .size(IconSize::XSmall)
+                        Label::new(tp!("common.comments.count", comments.len()))
+                            .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(comments_header)
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
+                    .child(div().pt_2().child(comment_thread(
+                        &comments,
+                        &self.selection,
+                        github,
+                        cx,
+                    ))),
             );
-
-            for (i, comment) in self.selected_comments.iter().enumerate() {
-                let comment_author: SharedString = comment.author.clone().into();
-                let comment_date: SharedString = comment.created_at.clone().into();
-
-                content = content.child(
-                    div()
-                        .id(ElementId::NamedInteger("issue-comment".into(), i as u64))
-                        .v_flex()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(12.))
-                        .gap(px(8.))
-                        .bg(colors.elevated_surface_background)
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(20.))
-                                        .rounded_full()
-                                        .bg(colors.ghost_element_selected)
-                                        .child(
-                                            Icon::new(IconName::User)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                )
-                                .child(
-                                    Label::new(comment_author)
-                                        .size(LabelSize::XSmall)
-                                        .weight(gpui::FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    Label::new(comment_date)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                        .child(render_markdown(&comment.body, window, cx)),
-                );
-            }
         }
 
-        content.into_any_element()
+        div()
+            .id("issue-detail-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(div().v_flex().w_full().p_3().child(text))
+            .into_any_element()
     }
 
     fn render_empty_state(
@@ -1131,67 +1098,11 @@ impl IssuesPanel {
         icon: IconName,
         title: SharedString,
         subtitle: SharedString,
-        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let colors = cx.colors();
         div()
             .flex_1()
             .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(32.))
-                    .py(px(24.))
-                    .rounded(px(12.))
-                    .bg(colors.ghost_element_background)
-                    .child(
-                        Icon::new(icon)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        Label::new(SharedString::from(title.to_string()))
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(SharedString::from(subtitle.to_string()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_loading_skeleton(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
-        let skeleton_bg = colors.ghost_element_background;
-
-        div()
-            .v_flex()
-            .flex_1()
-            .w_full()
-            .p_2()
-            .gap(px(2.))
-            .children((0..6).map(move |i| {
-                div()
-                    .id(ElementId::NamedInteger("skeleton-row".into(), i))
-                    .h_flex()
-                    .w_full()
-                    .h(px(36.))
-                    .px_3()
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .child(div().size(px(8.)).rounded_full().bg(skeleton_bg))
-                    .child(div().w(px(40.)).h(px(12.)).rounded(px(4.)).bg(skeleton_bg))
-                    .child(div().flex_1().h(px(12.)).rounded(px(4.)).bg(skeleton_bg))
-            }))
+            .child(EmptyState::new(title).icon(icon).description(subtitle))
             .into_any_element()
     }
 }
@@ -1199,10 +1110,6 @@ impl IssuesPanel {
 impl Render for IssuesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel_bg = cx.colors().panel_background;
-        let ghost_selected = cx.colors().ghost_element_selected;
-        let text_accent = cx.colors().text_accent;
-        let ghost_hover = cx.colors().ghost_element_hover;
-        let border_transparent = cx.colors().border_transparent;
 
         let mut panel = div()
             .id("issues-panel")
@@ -1223,70 +1130,44 @@ impl Render for IssuesPanel {
         panel = panel.child(self.render_toolbar(cx));
 
         if self.view_mode == IssuesPanelView::Detail {
-            panel = panel.child(self.render_detail(window, cx));
+            panel = panel.child(self.render_detail(cx));
             return panel.into_any_element();
         }
 
-        if self.auth_required && self.github_token.as_deref().unwrap_or("").is_empty() {
+        if self.github_owner.is_empty() || self.github_repo.is_empty() {
+            return panel
+                .child(self.render_empty_state(
+                    IconName::Info,
+                    t!("issues.no_remote"),
+                    t!("issues.no_remote.description"),
+                ))
+                .into_any_element();
+        }
+
+        if self.auth_required && !self.has_token() {
             return panel
                 .child(self.render_empty_state(
                     IconName::Settings,
                     t!("issues.sign_in"),
                     t!("common.github_auth.description"),
-                    cx,
                 ))
                 .into_any_element();
         }
 
         if self.is_loading {
             return panel
-                .child(self.render_loading_skeleton(cx))
+                .child(loading_rows("issues-loading", cx))
                 .into_any_element();
         }
 
-        if let Some(err) = &self.error_message {
-            let err_text: SharedString = err.clone().into();
+        if let Some(error) = &self.error {
             return panel
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .child(
-                            div()
-                                .v_flex()
-                                .w_full()
-                                .max_w(px(480.))
-                                .items_center()
-                                .gap(px(12.))
-                                .px(px(32.))
-                                .py(px(24.))
-                                .child(
-                                    Icon::new(IconName::AlertTriangle)
-                                        .size(IconSize::Large)
-                                        .color(Color::Error),
-                                )
-                                .child(
-                                    div().w_full().text_center().child(
-                                        Label::new(err_text)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Error),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("retry-issues", t!("common.retry"))
-                                        .icon(IconName::Refresh)
-                                        .size(ButtonSize::Default)
-                                        .style(ButtonStyle::Filled)
-                                        .color(Color::Accent)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.retry_current_request(cx);
-                                        })),
-                                ),
-                        ),
-                )
+                .child(error_state(
+                    t!("github.load_failed.issues"),
+                    error.description(self.has_token()),
+                    "retry-issues",
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.retry_current_request(cx)),
+                ))
                 .into_any_element();
         }
 
@@ -1301,155 +1182,53 @@ impl Render for IssuesPanel {
                     IconName::CheckCircle,
                     empty_msg,
                     t!("common.try_another_filter"),
-                    cx,
                 ))
                 .into_any_element();
         }
 
         let issues_snapshot: Arc<[Issue]> = self.issues.clone();
         let selected_index = self.selected_index;
+        let list_focused = self.focus_handle.contains_focused(window, cx);
         let weak = cx.weak_entity();
-
-        let selected_bg = ghost_selected;
-        let selected_border = text_accent;
-        let hover_bg = ghost_hover;
-        let transparent_border = border_transparent;
 
         panel = panel.child(
             uniform_list(
                 "issues-list",
                 issues_snapshot.len(),
-                move |range: std::ops::Range<usize>, _window: &mut Window, _cx: &mut App| {
+                move |range: std::ops::Range<usize>, _window: &mut Window, cx: &mut App| {
                     range
                         .map(|ix| {
                             let issue = &issues_snapshot[ix];
-                            let selected = selected_index == Some(ix);
                             let weak = weak.clone();
-
-                            let (state_icon, state_color) = match issue.state {
-                                IssueState::Open => (IconName::DotOutline, Color::Success),
-                                IssueState::Closed => (IconName::CheckCircle, Color::Accent),
-                            };
-
-                            let number_text: SharedString = format!("#{}", issue.number).into();
-                            let title: SharedString = issue.title.clone().into();
-                            let author: SharedString = issue.author.clone().into();
-                            let timestamp: SharedString = issue.created_at.clone().into();
-                            let labels = issue.labels.clone();
-                            let comments_count = issue.comments_count;
-
-                            let mut row = div()
-                                .id(ElementId::NamedInteger("issue-row".into(), ix as u64))
-                                .h_flex()
-                                .w_full()
-                                .h(px(36.))
-                                .px_3()
-                                .gap(px(8.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .rounded(px(6.))
-                                .mx_1()
-                                .border_l_2()
-                                .when(selected, |el| {
-                                    el.bg(selected_bg).border_color(selected_border)
-                                })
-                                .when(!selected, |el| el.border_color(transparent_border))
-                                .hover(move |s| s.bg(hover_bg))
-                                .cursor_pointer()
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            ItemRow {
+                                id: ElementId::NamedInteger("issue-row".into(), ix as u64),
+                                number: issue.number,
+                                title: &issue.title,
+                                state: issue.item_state(),
+                                author: &issue.author,
+                                created: issue.created,
+                                labels: &issue.labels,
+                                comments: issue.comments_count,
+                                selected: selected_index == Some(ix),
+                                list_focused,
+                            }
+                            .render(
+                                cx,
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                                     weak.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
                                         this.select_issue(ix, cx);
                                     })
                                     .ok();
-                                })
-                                .child(
-                                    Icon::new(state_icon)
-                                        .size(IconSize::XSmall)
-                                        .color(state_color),
-                                )
-                                .child(
-                                    Label::new(number_text)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(6.))
-                                        .overflow_hidden()
-                                        .child(
-                                            Label::new(title).size(LabelSize::XSmall).truncate(),
-                                        ),
-                                );
-
-                            if !labels.is_empty() {
-                                let mut labels_row = div().h_flex().gap(px(3.)).flex_shrink_0();
-                                for label in labels.iter().take(2) {
-                                    let label_name: SharedString = label.name.clone().into();
-                                    labels_row = labels_row
-                                        .child(Badge::new(label_name).color(label_color(label)));
-                                }
-                                if labels.len() > 2 {
-                                    let more: SharedString =
-                                        format!("+{}", labels.len() - 2).into();
-                                    labels_row = labels_row.child(
-                                        Label::new(more)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    );
-                                }
-                                row = row.child(labels_row);
-                            }
-
-                            row = row.child(
-                                div()
-                                    .h_flex()
-                                    .gap(px(4.))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .child(
-                                        Label::new(author)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    ),
-                            );
-
-                            row = row.child(
-                                Label::new(timestamp)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Placeholder),
-                            );
-
-                            if comments_count > 0 {
-                                let count_text: SharedString = format!("{}", comments_count).into();
-                                row = row.child(
-                                    div()
-                                        .h_flex()
-                                        .gap(px(2.))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .child(
-                                            Icon::new(IconName::GitCommit)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                        .child(
-                                            Label::new(count_text)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                );
-                            }
-
-                            row.into_any_element()
+                                },
+                            )
                         })
                         .collect()
                 },
             )
             .flex_1()
             .size_full()
+            .p_1()
             .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
             .track_scroll(&self.scroll_handle),
         );
@@ -1465,6 +1244,68 @@ pub(crate) fn github_issues_url(owner: &str, repo: &str, state: &str) -> String 
     )
 }
 
+/// One issue from the REST API, or `None` for a pull request, which the
+/// issues endpoints also return.
+fn parse_issue_item(item: &serde_json::Value) -> Option<Issue> {
+    if item.get("pull_request").is_some() {
+        return None;
+    }
+    let state = match item.get("state").and_then(|v| v.as_str()) {
+        Some("closed") => IssueState::Closed,
+        _ => IssueState::Open,
+    };
+    Some(Issue {
+        number: item.get("number").and_then(|v| v.as_u64()).unwrap_or(0),
+        title: item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        body: item
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        state,
+        author: item
+            .get("user")
+            .and_then(|u| u.get("login"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        author_avatar: item
+            .get("user")
+            .and_then(|u| u.get("avatar_url"))
+            .and_then(|v| v.as_str())
+            .map(small_avatar_url),
+        created: item
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_github_timestamp),
+        labels: item
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|labels| {
+                labels
+                    .iter()
+                    .map(|label| GithubLabel {
+                        name: label
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        color: label
+                            .get("color")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cccccc")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        comments_count: item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+    })
+}
+
 fn parse_github_issues(bodies: &[String]) -> Result<Vec<Issue>, GithubCollectionError> {
     let mut issues = Vec::new();
     for body in bodies {
@@ -1473,73 +1314,8 @@ fn parse_github_issues(bodies: &[String]) -> Result<Vec<Issue>, GithubCollection
         let items = json
             .as_array()
             .ok_or_else(|| GithubCollectionError::transport("Expected JSON array".into()))?;
-
-        for item in items {
-            if item.get("pull_request").is_some() {
-                continue;
-            }
-
-            let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let body_text = item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let state_str = item.get("state").and_then(|v| v.as_str()).unwrap_or("open");
-            let state = if state_str == "closed" {
-                IssueState::Closed
-            } else {
-                IssueState::Open
-            };
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let created_at = item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let comments_count = item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
-            let mut labels = Vec::new();
-            if let Some(label_array) = item.get("labels").and_then(|v| v.as_array()) {
-                for label_item in label_array {
-                    let name = label_item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let color = label_item
-                        .get("color")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("cccccc")
-                        .to_string();
-                    labels.push(IssueLabel { name, color });
-                }
-            }
-
-            let created_display = format_github_date(&created_at);
-
-            issues.push(Issue {
-                number,
-                title,
-                body: body_text,
-                state,
-                author,
-                created_at: created_display,
-                labels,
-                comments_count,
-            });
-        }
+        issues.extend(items.iter().filter_map(parse_issue_item));
     }
-
     Ok(issues)
 }
 
@@ -1563,74 +1339,8 @@ fn parse_github_issue_search(bodies: &[String]) -> Result<Vec<Issue>, GithubColl
             .ok_or_else(|| {
                 GithubCollectionError::transport("Expected 'items' array in search response".into())
             })?;
-
-        for item in items {
-            // Filter out pull requests from issue search results
-            if item.get("pull_request").is_some() {
-                continue;
-            }
-
-            let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let body_text = item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let state_str = item.get("state").and_then(|v| v.as_str()).unwrap_or("open");
-            let state = if state_str == "closed" {
-                IssueState::Closed
-            } else {
-                IssueState::Open
-            };
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let created_at = item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let comments_count = item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
-            let mut labels = Vec::new();
-            if let Some(label_array) = item.get("labels").and_then(|v| v.as_array()) {
-                for label_item in label_array {
-                    let name = label_item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let color = label_item
-                        .get("color")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("cccccc")
-                        .to_string();
-                    labels.push(IssueLabel { name, color });
-                }
-            }
-
-            let created_display = format_github_date(&created_at);
-
-            issues.push(Issue {
-                number,
-                title,
-                body: body_text,
-                state,
-                author,
-                created_at: created_display,
-                labels,
-                comments_count,
-            });
-        }
+        issues.extend(items.iter().filter_map(parse_issue_item));
     }
-
     Ok(issues)
 }
 
@@ -1654,23 +1364,26 @@ fn parse_github_comments(bodies: &[String]) -> Result<Vec<IssueComment>, String>
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            let author_avatar = item
+                .get("user")
+                .and_then(|u| u.get("avatar_url"))
+                .and_then(|v| v.as_str())
+                .map(small_avatar_url);
             let body_text = item
                 .get("body")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let created_at = item
+            let created = item
                 .get("created_at")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let created_display = format_github_date(&created_at);
+                .and_then(parse_github_timestamp);
 
             comments.push(IssueComment {
                 author,
+                author_avatar,
                 body: body_text,
-                created_at: created_display,
+                created,
             });
         }
     }
@@ -1685,22 +1398,6 @@ fn log_payload_metadata(resource: &str, payload: &GithubCollectionPayload) {
         payload.rate_limit.remaining,
         payload.rate_limit.reset_epoch_seconds
     );
-}
-
-/// Resolve a GitHub label's stored hex color into a renderable `Color`.
-/// Falls back to `Color::Info` when the hex string is missing or malformed.
-fn label_color(label: &IssueLabel) -> Color {
-    hex_to_hsla_strict(&label.color)
-        .map(Color::Custom)
-        .unwrap_or(Color::Info)
-}
-
-fn format_github_date(date_str: &str) -> String {
-    if date_str.len() >= 10 {
-        date_str[..10].to_string()
-    } else {
-        date_str.to_string()
-    }
 }
 
 fn token_fingerprint(token: Option<&str>) -> Option<u64> {
@@ -1857,13 +1554,25 @@ mod tests {
     }
 
     #[test]
-    fn test_format_github_date() {
-        assert_eq!(format_github_date("2024-01-15T10:30:00Z"), "2024-01-15");
-        assert_eq!(format_github_date("2024-03-20"), "2024-03-20");
-        assert_eq!(format_github_date(""), "");
-        assert_eq!(format_github_date("2024-01"), "2024-01");
-        assert_eq!(format_github_date("2024-03-20T14:22:00Z"), "2024-03-20");
-        assert_eq!(format_github_date("2024-06-01T08:00:00.000Z"), "2024-06-01");
+    fn issues_parse_with_avatar_time_and_labels_and_skip_pull_requests() {
+        let body = r#"[
+            {"number": 7, "title": "Crash", "state": "open", "body": "It **crashes**",
+             "user": {"login": "ada", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"},
+             "created_at": "2026-10-15T09:34:31Z", "comments": 2,
+             "labels": [{"name": "bug", "color": "d73a4a"}]},
+            {"number": 8, "title": "A PR", "state": "open", "pull_request": {}}
+        ]"#;
+        let issues = parse_github_issues(&[body.to_string()]).expect("parses");
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.number, 7);
+        assert_eq!(issue.created, Some(1_792_056_871));
+        assert_eq!(
+            issue.author_avatar.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1?v=4&s=48")
+        );
+        assert_eq!(issue.labels[0].name, "bug");
+        assert_eq!(issue.comments_count, 2);
     }
 
     #[test]
@@ -1911,5 +1620,89 @@ mod tests {
             parse_github_owner_repo("https://gitlab.com/owner/repo"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use gpui::{div, point, px, Context, Entity, MouseButton, Render, Window};
+    use rgitui_test_support::ViewTest;
+
+    use super::*;
+
+    fn issue() -> Issue {
+        Issue {
+            number: 7,
+            title: "Crash when opening a bare repository".into(),
+            body: Some(
+                "Steps:\n\n1. Open a bare repo\n2. See the crash\n\n```\npanic at src/lib.rs\n```"
+                    .into(),
+            ),
+            state: IssueState::Open,
+            author: "ada".into(),
+            author_avatar: None,
+            created: parse_github_timestamp("2026-10-15T09:34:31Z"),
+            labels: vec![GithubLabel {
+                name: "bug".into(),
+                color: "d73a4a".into(),
+            }],
+            comments_count: 0,
+        }
+    }
+
+    struct Host {
+        panel: Entity<IssuesPanel>,
+    }
+
+    impl Host {
+        fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+            rgitui_settings::init_test(cx);
+            let bindings = crate::keymap::loader::load_from_content("", cx).bindings;
+            cx.bind_keys(bindings);
+            let github_data = cx.new(|_| GithubDataService::new());
+            let panel = cx.new(|cx| {
+                let mut panel = IssuesPanel::new(cx, github_data);
+                panel.github_owner = "noahbclarkson".into();
+                panel.github_repo = "rgitui".into();
+                panel.issues = vec![issue()].into();
+                panel.selected_index = Some(0);
+                panel.selected_issue = Some(issue());
+                panel.view_mode = IssuesPanelView::Detail;
+                panel
+            });
+            Self { panel }
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Workspace")
+                .w(px(430.))
+                .h(px(800.))
+                .child(self.panel.clone())
+        }
+    }
+
+    #[test]
+    fn the_issue_body_is_selectable_and_escape_goes_back() {
+        let mut host = ViewTest::open(Host::new);
+        host.draw();
+        host.simulate_click(point(px(24.), px(56.)), MouseButton::Left);
+        host.simulate_keystroke("secondary-a");
+        host.simulate_keystroke("secondary-c");
+        let copied = host
+            .read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("something was copied");
+        assert!(
+            copied.starts_with("Crash when opening a bare repository"),
+            "{copied:?}"
+        );
+        assert!(copied.ends_with("panic at src/lib.rs"), "{copied:?}");
+
+        host.simulate_keystroke("escape");
+        host.simulate_keystroke("escape");
+        let back = host.read(|host, cx| host.panel.read(cx).view_mode == IssuesPanelView::List);
+        assert!(back);
     }
 }

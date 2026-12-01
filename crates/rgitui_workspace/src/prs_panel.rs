@@ -15,13 +15,20 @@ use crate::github_api::{format_github_detail_error, GithubCollectionError};
 use crate::github_data_service::{
     GithubCollectionPayload, GithubDataKey, GithubDataService, GithubFetchPolicy,
 };
-use crate::markdown_view::render_markdown;
+use crate::github_view::{
+    comment_thread, error_state, github_item_url, loading_rows, open_on_github_tooltip,
+    parse_github_timestamp, small_avatar_url, CommentView, DetailHeader, GithubLabel, ItemRow,
+    ItemState, LoadError,
+};
+use crate::markdown_view::{
+    render_markdown_with, GithubRepoRef, MarkdownOptions, MarkdownSelection,
+};
 use crate::Workspace;
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{hex_to_hsla_strict, ActiveTheme, Color, StyledExt};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Badge, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    TextInput, TintColor,
+    Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, TextInput, TintColor,
 };
 
 use crate::keymap;
@@ -34,8 +41,10 @@ pub struct PullRequest {
     pub body: Option<String>,
     pub state: PrState,
     pub author: String,
-    pub created_at: String,
-    pub labels: Vec<PrLabel>,
+    pub author_avatar: Option<String>,
+    /// When it was opened, in seconds since the epoch.
+    pub created: Option<i64>,
+    pub labels: Vec<GithubLabel>,
     pub head_branch: String,
     pub base_branch: String,
     pub draft: bool,
@@ -71,17 +80,23 @@ impl FromStr for PrState {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct PrLabel {
-    pub name: String,
-    pub color: String,
+impl PullRequest {
+    fn item_state(&self) -> ItemState {
+        match self.state {
+            PrState::Open if self.draft => ItemState::PullDraft,
+            PrState::Open => ItemState::PullOpen,
+            PrState::Closed => ItemState::PullClosed,
+            PrState::Merged => ItemState::PullMerged,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PrComment {
     pub author: String,
+    pub author_avatar: Option<String>,
     pub body: String,
-    pub created_at: String,
+    pub created: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +196,7 @@ pub struct PrsPanel {
     prs: Arc<[PullRequest]>,
     selected_index: Option<usize>,
     is_loading: bool,
-    error_message: Option<String>,
+    error: Option<LoadError>,
     /// Set when a fetch failed with 401/403/404 and no token is configured —
     /// drives a "sign in" empty state instead of a raw error.
     auth_required: bool,
@@ -196,7 +211,7 @@ pub struct PrsPanel {
     selected_comments: Vec<PrComment>,
     comments_loading: bool,
     /// Detail-scoped error surfaced when a PR's comments fail to load. Kept
-    /// separate from `error_message` so a transient comment-fetch failure
+    /// separate from `error` so a transient comment-fetch failure
     /// renders inside the detail view instead of leaking into the list view.
     comments_error: Option<String>,
     workspace: WeakEntity<Workspace>,
@@ -209,6 +224,10 @@ pub struct PrsPanel {
     review_submitting: bool,
     review_comment_input: Entity<TextInput>,
     review_result: Option<String>,
+    /// Selection across the open pull request's title, body and comments.
+    selection: MarkdownSelection,
+    /// When the description was last copied, for the button's check mark.
+    body_copied_at: Option<std::time::Instant>,
 }
 
 impl PrsPanel {
@@ -222,7 +241,7 @@ impl PrsPanel {
             prs: Vec::new().into(),
             selected_index: None,
             is_loading: false,
-            error_message: None,
+            error: None,
             auth_required: false,
             filter: PrFilter::Open,
             scroll_handle: UniformListScrollHandle::new(),
@@ -249,6 +268,8 @@ impl PrsPanel {
                 ti
             }),
             review_result: None,
+            selection: MarkdownSelection::new(cx),
+            body_copied_at: None,
         }
     }
 
@@ -333,7 +354,7 @@ impl PrsPanel {
         self.github_token = None;
         self.github_owner.clear();
         self.github_repo.clear();
-        self.error_message = None;
+        self.error = None;
         self.auth_required = false;
         cx.notify();
     }
@@ -355,11 +376,11 @@ impl PrsPanel {
         self.github_token = token;
         self.github_owner = owner;
         self.github_repo = repo;
-        // Clear the stale "No GitHub remote configured" error once a valid
-        // remote is known (it loads asynchronously after the tab opens). The
-        // panel fetches lazily when next viewed.
+        // Clear an error from the previous remote once a valid one is known
+        // (it loads asynchronously after the tab opens). The panel fetches
+        // lazily when next viewed.
         if now_configured {
-            self.error_message = None;
+            self.error = None;
             self.auth_required = false;
         }
         cx.notify();
@@ -376,8 +397,10 @@ impl PrsPanel {
     }
 
     fn fetch_prs_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+        // Without a GitHub remote there is nothing to ask for; the panel says
+        // so as an empty state rather than as an error with a Retry that
+        // cannot help.
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error_message = Some("No GitHub remote configured".into());
             cx.notify();
             return;
         }
@@ -406,7 +429,7 @@ impl PrsPanel {
         }
 
         self.is_loading = true;
-        self.error_message = None;
+        self.error = None;
         self.auth_required = false;
         cx.notify();
 
@@ -469,7 +492,7 @@ impl PrsPanel {
                         Err(e) => {
                             let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
                             panel.auth_required = e.auth_required && no_token;
-                            panel.error_message = Some(e.message);
+                            panel.error = Some(LoadError::from_collection(&e));
                         }
                     }
                     cx.notify();
@@ -486,6 +509,8 @@ impl PrsPanel {
         };
         self.selected_index = Some(index);
         self.selected_pr = Some(pr.clone());
+        self.selection.clear();
+        self.body_copied_at = None;
         self.selected_comments = Vec::new();
         self.comments_error = None;
         self.comments_loading = true;
@@ -563,7 +588,9 @@ impl PrsPanel {
         .detach();
     }
 
-    fn go_back(&mut self, cx: &mut Context<Self>) {
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.selection.clear();
         self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
         self.active_comments_request = None;
         self.comments_loading = false;
@@ -742,10 +769,10 @@ impl PrsPanel {
     }
 
     /// Runs a keyboard command scoped to the shared `List` group.
-    fn dispatch_command(&mut self, cmd: CommandId, _window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         if self.view_mode == PrsPanelView::Detail {
             if cmd == CommandId::Cancel {
-                self.go_back(cx);
+                self.go_back(window, cx);
             }
             return;
         }
@@ -787,38 +814,14 @@ impl PrsPanel {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.view_mode == PrsPanelView::Detail {
-            return div()
-                .h_flex()
-                .w_full()
-                .h(px(32.))
-                .px(px(12.))
-                .gap(px(6.))
-                .items_center()
-                .bg(cx.colors().surface_background)
-                .border_b_1()
-                .border_color(cx.colors().border_variant)
-                .child(
-                    IconButton::new("prs-back", IconName::ChevronLeft)
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.go_back(cx);
-                        })),
-                )
-                .child(
-                    Label::new(t!("prs.detail"))
-                        .size(LabelSize::Small)
-                        .weight(gpui::FontWeight::SEMIBOLD)
-                        .color(Color::Default),
-                )
-                .into_any_element();
+            return self.render_detail_toolbar(cx);
         }
 
         let is_open = self.filter == PrFilter::Open;
         let is_closed = self.filter == PrFilter::Closed;
         let is_all = self.filter == PrFilter::All;
 
-        let pr_count: SharedString = format!("{}", self.prs.len()).into();
+        let pr_count = self.prs.len();
 
         div()
             .h_flex()
@@ -830,24 +833,21 @@ impl PrsPanel {
             .bg(cx.colors().surface_background)
             .border_b_1()
             .border_color(cx.colors().border_variant)
-            .child(
-                Icon::new(IconName::GitPullRequest)
-                    .size(IconSize::XSmall)
-                    .color(Color::Accent),
-            )
-            .child(
-                Label::new(t!("prs.title"))
-                    .size(LabelSize::Small)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .color(Color::Default),
-            )
-            .when(!self.prs.is_empty(), |el| {
-                el.child(Badge::new(pr_count).color(Color::Muted))
-            })
-            .child(div().flex_1())
+            // The tab already names the panel, so the strip says how many are
+            // listed; it gives way first in a narrow panel so the filter and
+            // the actions are never clipped.
+            .child(div().flex_1().min_w_0().when(pr_count > 0, |el| {
+                el.child(
+                    Label::new(tp!("prs.count", pr_count))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+            }))
             .child(
                 div()
                     .h_flex()
+                    .flex_none()
                     .h(px(22.))
                     .rounded(px(6.))
                     .border_1()
@@ -891,10 +891,10 @@ impl PrsPanel {
                     ),
             )
             .child(
-                Button::new("prs-new", t!("prs.new"))
+                IconButton::new("prs-new", IconName::Plus)
                     .size(ButtonSize::Compact)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip(t!("prs.new"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_create_pr_dialog(cx);
                     })),
@@ -903,6 +903,7 @@ impl PrsPanel {
                 IconButton::new("prs-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
+                    .tooltip(t!("common.refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.force_fetch_prs(cx);
                     })),
@@ -910,354 +911,235 @@ impl PrsPanel {
             .into_any_element()
     }
 
-    fn render_detail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn github_ref(&self) -> Option<GithubRepoRef> {
+        (!self.github_owner.is_empty() && !self.github_repo.is_empty()).then(|| GithubRepoRef {
+            owner: self.github_owner.clone(),
+            repo: self.github_repo.clone(),
+        })
+    }
+
+    fn has_token(&self) -> bool {
+        self.github_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+    }
+
+    fn body_recently_copied(&self) -> bool {
+        self.body_copied_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+    }
+
+    fn copy_body(&mut self, cx: &mut Context<Self>) {
+        let Some(body) = self.selected_pr.as_ref().and_then(|pr| pr.body.clone()) else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(body));
+        self.body_copied_at = Some(std::time::Instant::now());
+        cx.notify();
+        cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            },
+        )
+        .detach();
+    }
+
+    /// Back, then the item's own actions: copy its description, open it on
+    /// GitHub. The title lives in the header below, where it can wrap.
+    fn render_detail_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = cx.colors();
+        let pr = self.selected_pr.as_ref();
+        let url =
+            pr.map(|pr| github_item_url(&self.github_owner, &self.github_repo, "pull", pr.number));
+        let has_body = pr
+            .and_then(|pr| pr.body.as_deref())
+            .is_some_and(|body| !body.trim().is_empty());
+        let copied = self.body_recently_copied();
+        div()
+            .h_flex()
+            .w_full()
+            .h(px(32.))
+            .px_1p5()
+            .gap_1()
+            .bg(colors.surface_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                IconButton::new("prs-back", IconName::ChevronLeft)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .tooltip_fn(keymap::command_tooltip(
+                        t!("github.back"),
+                        CommandId::Cancel,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.go_back(window, cx);
+                    })),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(t!("prs.detail"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            .when(has_body, |el| {
+                el.child(
+                    IconButton::new(
+                        "prs-copy-body",
+                        if copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        },
+                    )
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .color(if copied { Color::Success } else { Color::Muted })
+                    .tooltip(t!("github.copy_body"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_body(cx))),
+                )
+            })
+            .when_some(url, |el, url| {
+                let tooltip_url = url.clone();
+                el.child(
+                    IconButton::new("prs-open-on-github", IconName::ExternalLink)
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .color(Color::Muted)
+                        .tooltip_fn(open_on_github_tooltip(&tooltip_url))
+                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(pr) = &self.selected_pr else {
             return div().into_any_element();
         };
+        let colors = cx.colors();
+        let github = self.github_ref();
 
-        // We'll get colors inline to avoid borrow conflicts with render_review_actions
-        let title: SharedString = pr.title.clone().into();
-        let number_text: SharedString = format!("#{}", pr.number).into();
-        let author: SharedString = pr.author.clone().into();
-        let created: SharedString = pr.created_at.clone().into();
-
-        let (state_label, state_icon, state_color) = match pr.state {
-            PrState::Open => (
-                t!("common.filter.open"),
-                IconName::GitPullRequest,
-                Color::Success,
-            ),
-            PrState::Closed => (
-                t!("common.filter.closed"),
-                IconName::GitPullRequest,
-                Color::Error,
-            ),
-            PrState::Merged => (t!("prs.state.merged"), IconName::GitMerge, Color::Accent),
-        };
-
-        let mut content = div()
-            .id("pr-detail-scroll")
-            .v_flex()
-            .flex_1()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3();
-
-        let mut card = div()
+        let mut text = self
+            .selection
+            .container("pr-detail-text")
             .v_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .gap(px(10.))
-            .bg(cx.colors().elevated_surface_background)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(cx.colors().border_variant);
-
-        card = card.child(
-            div()
-                .h_flex()
-                .gap_2()
-                .items_start()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Label::new(title)
-                            .size(LabelSize::Large)
-                            .weight(gpui::FontWeight::BOLD),
-                    ),
-                )
-                .child(
-                    Label::new(number_text)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                ),
-        );
-
-        // State + draft badge + author + date row
-        let mut meta_row = div().h_flex().gap_2().items_center().child(
-            div()
-                .h_flex()
-                .gap(px(4.))
-                .items_center()
-                .child(
-                    Icon::new(state_icon)
-                        .size(IconSize::XSmall)
-                        .color(state_color),
-                )
-                .child(Badge::new(state_label).color(state_color)),
-        );
-
-        if pr.draft {
-            meta_row = meta_row.child(Badge::new(t!("prs.draft")).color(Color::Muted));
-        }
-
-        meta_row = meta_row
+            .gap_3()
             .child(
-                div()
-                    .h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::User)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(author)
-                            .size(LabelSize::XSmall)
-                            .weight(gpui::FontWeight::SEMIBOLD),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(created)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
+                DetailHeader {
+                    title: &pr.title,
+                    number: pr.number,
+                    state: pr.item_state(),
+                    author: &pr.author,
+                    author_avatar: pr.author_avatar.as_deref(),
+                    created: pr.created,
+                    branches: Some((&pr.head_branch, &pr.base_branch)),
+                    labels: &pr.labels,
+                }
+                .render(&self.selection, cx),
             );
 
-        card = card.child(meta_row);
-
-        // Branch info
-        let branch_text: SharedString = format!("{} -> {}", pr.head_branch, pr.base_branch).into();
-        card = card.child(
-            div()
-                .h_flex()
-                .gap(px(4.))
-                .items_center()
-                .child(
-                    Icon::new(IconName::GitBranch)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
-                )
-                .child(
-                    Label::new(branch_text)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-        );
-
-        if !pr.labels.is_empty() {
-            let mut labels_row = div().h_flex().gap(px(4.)).flex_wrap();
-            for label in &pr.labels {
-                let label_name: SharedString = label.name.clone().into();
-                labels_row = labels_row.child(Badge::new(label_name).color(label_color(label)));
-            }
-            card = card.child(labels_row);
-        }
-
-        if let Some(body) = &pr.body {
-            if !body.is_empty() {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .pt_2()
-                        .mt_1()
-                        .border_t_1()
-                        .border_color(cx.colors().border_variant)
-                        .child(render_markdown(body, window, cx)),
-                );
-            }
-        }
-
-        content = content.child(card);
-
-        // Review actions — only for open PRs
-        if matches!(pr.state, PrState::Open) {
-            content = content.child(self.render_review_actions(cx));
+        if let Some(body) = pr.body.as_deref().filter(|body| !body.trim().is_empty()) {
+            let options = MarkdownOptions {
+                github: github.clone(),
+                load_remote_images: true,
+                selection: Some(self.selection.scope(1)),
+                ..MarkdownOptions::default()
+            };
+            text = text.child(
+                div()
+                    .w_full()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(render_markdown_with(body, &options, cx)),
+            );
         }
 
         if self.comments_loading {
-            content = content.child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .py(px(16.))
-                    .gap(px(8.))
-                    .justify_center()
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Refresh)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("common.comments.loading"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            );
+            text = text.child(crate::github_view::comments_loading());
         } else if let Some(err) = &self.comments_error {
-            let err_text = t!("common.comments.failed", error = err);
-            content = content.child(
+            text = text.child(
                 div()
-                    .h_flex()
-                    .w_full()
-                    .py(px(16.))
-                    .gap(px(8.))
-                    .justify_center()
+                    .flex()
+                    .flex_row()
                     .items_center()
+                    .gap_1p5()
                     .child(
                         Icon::new(IconName::AlertTriangle)
-                            .size(IconSize::Small)
+                            .size(IconSize::XSmall)
                             .color(Color::Error),
                     )
                     .child(
-                        Label::new(err_text)
-                            .size(LabelSize::Small)
+                        Label::new(t!("common.comments.failed", error = err))
+                            .size(LabelSize::XSmall)
                             .color(Color::Error),
                     ),
             );
         } else if !self.selected_comments.is_empty() {
-            let comment_count = self.selected_comments.len();
-            let comments_header = tp!("common.comments.count", comment_count);
-            content = content.child(
+            let comments: Vec<CommentView> = self
+                .selected_comments
+                .iter()
+                .map(|comment| CommentView {
+                    author: &comment.author,
+                    author_avatar: comment.author_avatar.as_deref(),
+                    created: comment.created,
+                    body: &comment.body,
+                })
+                .collect();
+            text = text.child(
                 div()
-                    .h_flex()
+                    .v_flex()
                     .w_full()
-                    .py(px(6.))
-                    .gap(px(6.))
-                    .items_center()
+                    .pt_2()
                     .child(
-                        Icon::new(IconName::GitCommit)
-                            .size(IconSize::XSmall)
+                        Label::new(tp!("common.comments.count", comments.len()))
+                            .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(comments_header)
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
+                    .child(div().pt_2().child(comment_thread(
+                        &comments,
+                        &self.selection,
+                        github,
+                        cx,
+                    ))),
             );
-
-            for (i, comment) in self.selected_comments.iter().enumerate() {
-                let comment_author: SharedString = comment.author.clone().into();
-                let comment_date: SharedString = comment.created_at.clone().into();
-
-                content = content.child(
-                    div()
-                        .id(ElementId::NamedInteger("pr-comment".into(), i as u64))
-                        .v_flex()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(12.))
-                        .gap(px(8.))
-                        .bg(cx.colors().elevated_surface_background)
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(cx.colors().border_variant)
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(20.))
-                                        .rounded_full()
-                                        .bg(cx.colors().ghost_element_selected)
-                                        .child(
-                                            Icon::new(IconName::User)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                )
-                                .child(
-                                    Label::new(comment_author)
-                                        .size(LabelSize::XSmall)
-                                        .weight(gpui::FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    Label::new(comment_date)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                        .child(render_markdown(&comment.body, window, cx)),
-                );
-            }
         }
 
-        content.into_any_element()
+        let mut content = div().v_flex().w_full().p_3().gap_3().child(text);
+        // Reviews need a token; without one the buttons could only fail.
+        if matches!(pr.state, PrState::Open) && self.has_token() {
+            content = content.child(self.render_review_actions(cx));
+        }
+
+        div()
+            .id("pr-detail-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content)
+            .into_any_element()
     }
 
+    /// A quiet empty state: what is missing and, when there is one, what to
+    /// do about it. No card behind it, and the description wraps within the
+    /// panel instead of running past both edges of a narrow one.
     fn render_empty_state(
         &self,
         icon: IconName,
         title: SharedString,
         subtitle: SharedString,
-        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         div()
             .flex_1()
             .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(32.))
-                    .py(px(24.))
-                    .rounded(px(12.))
-                    .bg(cx.colors().ghost_element_background)
-                    .child(
-                        Icon::new(icon)
-                            .size(IconSize::Large)
-                            .color(Color::Placeholder),
-                    )
-                    .child(
-                        Label::new(SharedString::from(title.to_string()))
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(SharedString::from(subtitle.to_string()))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Placeholder),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_loading_skeleton(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let skeleton_bg = cx.colors().ghost_element_background;
-
-        div()
-            .v_flex()
-            .flex_1()
-            .w_full()
-            .p_2()
-            .gap(px(2.))
-            .children((0..6).map(move |i| {
-                div()
-                    .id(ElementId::NamedInteger("pr-skeleton-row".into(), i))
-                    .h_flex()
-                    .w_full()
-                    .h(px(36.))
-                    .px_3()
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .child(div().size(px(8.)).rounded_full().bg(skeleton_bg))
-                    .child(div().w(px(40.)).h(px(12.)).rounded(px(4.)).bg(skeleton_bg))
-                    .child(div().flex_1().h(px(12.)).rounded(px(4.)).bg(skeleton_bg))
-            }))
+            .child(EmptyState::new(title).icon(icon).description(subtitle))
             .into_any_element()
     }
 }
@@ -1265,10 +1147,6 @@ impl PrsPanel {
 impl Render for PrsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel_bg = cx.colors().panel_background;
-        let ghost_selected = cx.colors().ghost_element_selected;
-        let text_accent = cx.colors().text_accent;
-        let ghost_hover = cx.colors().ghost_element_hover;
-        let border_transparent = cx.colors().border_transparent;
 
         let mut panel = div()
             .id("prs-panel")
@@ -1283,70 +1161,44 @@ impl Render for PrsPanel {
         panel = panel.child(self.render_toolbar(cx));
 
         if self.view_mode == PrsPanelView::Detail {
-            panel = panel.child(self.render_detail(window, cx));
+            panel = panel.child(self.render_detail(cx));
             return panel.into_any_element();
         }
 
-        if self.auth_required && self.github_token.as_deref().unwrap_or("").is_empty() {
+        if self.github_owner.is_empty() || self.github_repo.is_empty() {
+            return panel
+                .child(self.render_empty_state(
+                    IconName::GitPullRequest,
+                    t!("prs.no_remote"),
+                    t!("prs.no_remote.description"),
+                ))
+                .into_any_element();
+        }
+
+        if self.auth_required && !self.has_token() {
             return panel
                 .child(self.render_empty_state(
                     IconName::Settings,
                     t!("prs.sign_in"),
                     t!("common.github_auth.description"),
-                    cx,
                 ))
                 .into_any_element();
         }
 
         if self.is_loading {
             return panel
-                .child(self.render_loading_skeleton(cx))
+                .child(loading_rows("prs-loading", cx))
                 .into_any_element();
         }
 
-        if let Some(err) = &self.error_message {
-            let err_text: SharedString = err.clone().into();
+        if let Some(error) = &self.error {
             return panel
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .child(
-                            div()
-                                .v_flex()
-                                .w_full()
-                                .max_w(px(480.))
-                                .items_center()
-                                .gap(px(12.))
-                                .px(px(32.))
-                                .py(px(24.))
-                                .child(
-                                    Icon::new(IconName::AlertTriangle)
-                                        .size(IconSize::Large)
-                                        .color(Color::Error),
-                                )
-                                .child(
-                                    div().w_full().text_center().child(
-                                        Label::new(err_text)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Error),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("retry-prs", t!("common.retry"))
-                                        .icon(IconName::Refresh)
-                                        .size(ButtonSize::Default)
-                                        .style(ButtonStyle::Filled)
-                                        .color(Color::Accent)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.force_fetch_prs(cx);
-                                        })),
-                                ),
-                        ),
-                )
+                .child(error_state(
+                    t!("github.load_failed.prs"),
+                    error.description(self.has_token()),
+                    "retry-prs",
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.force_fetch_prs(cx)),
+                ))
                 .into_any_element();
         }
 
@@ -1361,161 +1213,53 @@ impl Render for PrsPanel {
                     IconName::CheckCircle,
                     empty_msg,
                     t!("common.try_another_filter"),
-                    cx,
                 ))
                 .into_any_element();
         }
 
         let prs_snapshot: Arc<[PullRequest]> = self.prs.clone();
         let selected_index = self.selected_index;
+        let list_focused = self.focus_handle.contains_focused(window, cx);
         let weak = cx.weak_entity();
-
-        let selected_bg = ghost_selected;
-        let selected_border = text_accent;
-        let hover_bg = ghost_hover;
-        let transparent_border = border_transparent;
 
         panel = panel.child(
             uniform_list(
                 "prs-list",
                 prs_snapshot.len(),
-                move |range: std::ops::Range<usize>, _window: &mut Window, _cx: &mut App| {
+                move |range: std::ops::Range<usize>, _window: &mut Window, cx: &mut App| {
                     range
                         .map(|ix| {
                             let pr = &prs_snapshot[ix];
-                            let selected = selected_index == Some(ix);
                             let weak = weak.clone();
-
-                            let (state_icon, state_color) = match pr.state {
-                                PrState::Open => (IconName::GitPullRequest, Color::Success),
-                                PrState::Closed => (IconName::GitPullRequest, Color::Error),
-                                PrState::Merged => (IconName::GitMerge, Color::Accent),
-                            };
-
-                            let number_text: SharedString = format!("#{}", pr.number).into();
-                            let title: SharedString = pr.title.clone().into();
-                            let author: SharedString = pr.author.clone().into();
-                            let timestamp: SharedString = pr.created_at.clone().into();
-                            let labels = pr.labels.clone();
-                            let comments_count = pr.comments_count;
-                            let is_draft = pr.draft;
-
-                            let mut row = div()
-                                .id(ElementId::NamedInteger("pr-row".into(), ix as u64))
-                                .h_flex()
-                                .w_full()
-                                .h(px(36.))
-                                .px_3()
-                                .gap(px(8.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .rounded(px(6.))
-                                .mx_1()
-                                .border_l_2()
-                                .when(selected, |el| {
-                                    el.bg(selected_bg).border_color(selected_border)
-                                })
-                                .when(!selected, |el| el.border_color(transparent_border))
-                                .hover(move |s| s.bg(hover_bg))
-                                .cursor_pointer()
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            ItemRow {
+                                id: ElementId::NamedInteger("pr-row".into(), ix as u64),
+                                number: pr.number,
+                                title: &pr.title,
+                                state: pr.item_state(),
+                                author: &pr.author,
+                                created: pr.created,
+                                labels: &pr.labels,
+                                comments: pr.comments_count,
+                                selected: selected_index == Some(ix),
+                                list_focused,
+                            }
+                            .render(
+                                cx,
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                                     weak.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
                                         this.select_pr(ix, cx);
                                     })
                                     .ok();
-                                })
-                                .child(
-                                    Icon::new(state_icon)
-                                        .size(IconSize::XSmall)
-                                        .color(state_color),
-                                )
-                                .child(
-                                    Label::new(number_text)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(6.))
-                                        .overflow_hidden()
-                                        .child(
-                                            Label::new(title).size(LabelSize::XSmall).truncate(),
-                                        ),
-                                );
-
-                            if is_draft {
-                                row = row.child(Badge::new(t!("prs.draft")).color(Color::Muted));
-                            }
-
-                            if !labels.is_empty() {
-                                let mut labels_row = div().h_flex().gap(px(3.)).flex_shrink_0();
-                                for label in labels.iter().take(2) {
-                                    let label_name: SharedString = label.name.clone().into();
-                                    labels_row = labels_row
-                                        .child(Badge::new(label_name).color(label_color(label)));
-                                }
-                                if labels.len() > 2 {
-                                    let more: SharedString =
-                                        format!("+{}", labels.len() - 2).into();
-                                    labels_row = labels_row.child(
-                                        Label::new(more)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    );
-                                }
-                                row = row.child(labels_row);
-                            }
-
-                            row = row.child(
-                                div()
-                                    .h_flex()
-                                    .gap(px(4.))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .child(
-                                        Label::new(author)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    ),
-                            );
-
-                            row = row.child(
-                                Label::new(timestamp)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Placeholder),
-                            );
-
-                            if comments_count > 0 {
-                                let count_text: SharedString = format!("{}", comments_count).into();
-                                row = row.child(
-                                    div()
-                                        .h_flex()
-                                        .gap(px(2.))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .child(
-                                            Icon::new(IconName::GitCommit)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                        .child(
-                                            Label::new(count_text)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                );
-                            }
-
-                            row.into_any_element()
+                                },
+                            )
                         })
                         .collect()
                 },
             )
             .flex_1()
             .size_full()
+            .p_1()
             .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
             .track_scroll(&self.scroll_handle),
         );
@@ -1566,11 +1310,15 @@ fn parse_github_prs(bodies: &[String]) -> Result<Vec<PullRequest>, GithubCollect
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let created_at = item
+            let author_avatar = item
+                .get("user")
+                .and_then(|u| u.get("avatar_url"))
+                .and_then(|v| v.as_str())
+                .map(small_avatar_url);
+            let created = item
                 .get("created_at")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .and_then(parse_github_timestamp);
             let draft = item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
             let comments_count = item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
@@ -1600,11 +1348,9 @@ fn parse_github_prs(bodies: &[String]) -> Result<Vec<PullRequest>, GithubCollect
                         .and_then(|v| v.as_str())
                         .unwrap_or("cccccc")
                         .to_string();
-                    labels.push(PrLabel { name, color });
+                    labels.push(GithubLabel { name, color });
                 }
             }
-
-            let created_display = format_github_date(&created_at);
 
             prs.push(PullRequest {
                 number,
@@ -1612,7 +1358,8 @@ fn parse_github_prs(bodies: &[String]) -> Result<Vec<PullRequest>, GithubCollect
                 body: body_text,
                 state,
                 author,
-                created_at: created_display,
+                author_avatar,
+                created,
                 labels,
                 head_branch,
                 base_branch,
@@ -1639,23 +1386,26 @@ fn parse_pr_comments(bodies: &[String]) -> Result<Vec<PrComment>, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            let author_avatar = item
+                .get("user")
+                .and_then(|u| u.get("avatar_url"))
+                .and_then(|v| v.as_str())
+                .map(small_avatar_url);
             let body_text = item
                 .get("body")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let created_at = item
+            let created = item
                 .get("created_at")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let created_display = format_github_date(&created_at);
+                .and_then(parse_github_timestamp);
 
             comments.push(PrComment {
                 author,
+                author_avatar,
                 body: body_text,
-                created_at: created_display,
+                created,
             });
         }
     }
@@ -1670,22 +1420,6 @@ fn log_payload_metadata(resource: &str, payload: &GithubCollectionPayload) {
         payload.rate_limit.remaining,
         payload.rate_limit.reset_epoch_seconds
     );
-}
-
-/// Resolve a GitHub label's stored hex color into a renderable `Color`.
-/// Falls back to `Color::Info` when the hex string is missing or malformed.
-fn label_color(label: &PrLabel) -> Color {
-    hex_to_hsla_strict(&label.color)
-        .map(Color::Custom)
-        .unwrap_or(Color::Info)
-}
-
-fn format_github_date(date_str: &str) -> String {
-    if date_str.len() >= 10 {
-        date_str[..10].to_string()
-    } else {
-        date_str.to_string()
-    }
 }
 
 fn token_fingerprint(token: Option<&str>) -> Option<u64> {
@@ -1857,40 +1591,6 @@ mod tests {
         assert!(!request_is_current(None, 11, &key));
     }
 
-    // format_github_date
-
-    #[test]
-    fn format_github_date_full_iso() {
-        assert_eq!(format_github_date("2024-01-15T10:30:00Z"), "2024-01-15");
-    }
-
-    #[test]
-    fn format_github_date_already_short() {
-        assert_eq!(format_github_date("2024-01-15"), "2024-01-15");
-    }
-
-    #[test]
-    fn format_github_date_empty() {
-        assert_eq!(format_github_date(""), "");
-    }
-
-    #[test]
-    fn format_github_date_truncated() {
-        // len < 10, returns as-is
-        assert_eq!(format_github_date("2024-1-5"), "2024-1-5");
-    }
-
-    #[test]
-    fn format_github_date_exactly_10_chars() {
-        assert_eq!(format_github_date("2024-01-15"), "2024-01-15");
-    }
-
-    #[test]
-    fn format_github_date_much_longer() {
-        // longer than 10, slices first 10
-        assert_eq!(format_github_date("2024-01-15T10:30:00Z"), "2024-01-15");
-    }
-
     // ReviewAction::to_string
 
     #[test]
@@ -1945,18 +1645,6 @@ mod tests {
         assert_eq!(PrState::from_str("banana"), Err(()));
     }
 
-    // PrLabel
-
-    #[test]
-    fn pr_label_creation() {
-        let label = PrLabel {
-            name: "bug".into(),
-            color: "ff0000".into(),
-        };
-        assert_eq!(label.name, "bug");
-        assert_eq!(label.color, "ff0000");
-    }
-
     // PullRequest
 
     #[test]
@@ -1967,8 +1655,9 @@ mod tests {
             body: Some("Implementation details".into()),
             state: PrState::Open,
             author: "alice".into(),
-            created_at: "2024-01-15T10:30:00Z".into(),
-            labels: vec![PrLabel {
+            author_avatar: None,
+            created: parse_github_timestamp("2024-01-15T10:30:00Z"),
+            labels: vec![GithubLabel {
                 name: "enhancement".into(),
                 color: "00ff00".into(),
             }],
@@ -1993,9 +1682,126 @@ mod tests {
         let comment = PrComment {
             body: "Looks good!".into(),
             author: "bob".into(),
-            created_at: "2024-02-01T12:00:00Z".into(),
+            author_avatar: None,
+            created: parse_github_timestamp("2024-02-01T12:00:00Z"),
         };
         assert_eq!(comment.body, "Looks good!");
         assert_eq!(comment.author, "bob");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use gpui::{div, point, px, Context, Entity, MouseButton, Render, WeakEntity, Window};
+    use rgitui_test_support::ViewTest;
+
+    use super::*;
+
+    fn pull_request() -> PullRequest {
+        PullRequest {
+            number: 92,
+            title: "feat(i18n): translate what git operations report".into(),
+            body: Some(
+                "## Verified\n\n- `cargo clippy --workspace --all-targets -D warnings`: clean.\n\
+                 - Tests: all passing."
+                    .into(),
+            ),
+            state: PrState::Merged,
+            author: "noahbclarkson".into(),
+            author_avatar: None,
+            created: parse_github_timestamp("2026-10-15T09:34:31Z"),
+            labels: vec![GithubLabel {
+                name: "i18n".into(),
+                color: "fbca04".into(),
+            }],
+            head_branch: "feat/i18n-git-messages".into(),
+            base_branch: "main".into(),
+            draft: false,
+            comments_count: 1,
+        }
+    }
+
+    /// The panel as the workspace mounts it, showing one pull request that
+    /// was opened from the list, with a comment loaded.
+    struct Host {
+        panel: Entity<PrsPanel>,
+    }
+
+    impl Host {
+        fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+            rgitui_settings::init_test(cx);
+            let bindings = crate::keymap::loader::load_from_content("", cx).bindings;
+            cx.bind_keys(bindings);
+            let github_data = cx.new(|_| GithubDataService::new());
+            let panel = cx.new(|cx| {
+                let mut panel = PrsPanel::new(cx, WeakEntity::new_invalid(), github_data);
+                panel.github_owner = "noahbclarkson".into();
+                panel.github_repo = "rgitui".into();
+                panel.prs = vec![pull_request()].into();
+                panel.selected_index = Some(0);
+                panel.selected_pr = Some(pull_request());
+                panel.selected_comments = vec![PrComment {
+                    author: "reviewer".into(),
+                    author_avatar: None,
+                    body: "Looks **good**.".into(),
+                    created: parse_github_timestamp("2026-10-16T10:00:00Z"),
+                }];
+                panel.view_mode = PrsPanelView::Detail;
+                panel
+            });
+            Self { panel }
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Workspace")
+                .w(px(430.))
+                .h(px(800.))
+                .child(self.panel.clone())
+        }
+    }
+
+    fn clipboard(host: &ViewTest<Host>) -> Option<String> {
+        host.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    /// Title, description and comment are one selectable text: a click in the
+    /// title, select all and copy takes all three, as they read.
+    #[test]
+    fn the_whole_pull_request_can_be_selected_and_copied() {
+        let mut host = ViewTest::open(Host::new);
+        host.draw();
+        host.simulate_click(point(px(24.), px(56.)), MouseButton::Left);
+
+        host.simulate_keystroke("secondary-a");
+        host.simulate_keystroke("secondary-c");
+
+        let copied = clipboard(&host).expect("something was copied");
+        assert!(
+            copied.starts_with("feat(i18n): translate what git operations report"),
+            "{copied:?}"
+        );
+        assert!(copied.contains("Verified\n\ncargo clippy --workspace --all-targets -D warnings: clean.\nTests: all passing."), "{copied:?}");
+        assert!(copied.ends_with("Looks good."), "{copied:?}");
+    }
+
+    /// Escape clears a selection first, and only then goes back to the list.
+    #[test]
+    fn escape_clears_the_selection_then_returns_to_the_list() {
+        let mut host = ViewTest::open(Host::new);
+        host.draw();
+        host.simulate_click(point(px(24.), px(56.)), MouseButton::Left);
+        host.simulate_keystroke("secondary-a");
+
+        host.simulate_keystroke("escape");
+        let still_detail =
+            host.read(|host, cx| host.panel.read(cx).view_mode == PrsPanelView::Detail);
+        assert!(still_detail, "the first Escape only clears the selection");
+
+        host.simulate_keystroke("escape");
+        let back = host.read(|host, cx| host.panel.read(cx).view_mode == PrsPanelView::List);
+        assert!(back, "the second Escape goes back to the list");
     }
 }

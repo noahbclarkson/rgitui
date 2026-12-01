@@ -1,5 +1,6 @@
-//! Turning a graph multi-selection into an interactive-rebase plan that squashes
-//! the selected commits together.
+//! Turning the graph's selection into an interactive-rebase plan: the range an
+//! interactive rebase rewrites ([`plan_rebase`]), and the plan that squashes a
+//! multi-selection together ([`plan_squash`]).
 //!
 //! [`GitProject::rebase_interactive`](rgitui_git::GitProject::rebase_interactive)
 //! accepts a plan only when its commit set is *exactly* HEAD's contiguous
@@ -14,9 +15,160 @@
 //! repository — so the rules are unit-tested without a display or a fixture repo.
 
 use git2::Oid;
-use rgitui_git::CommitInfo;
+use gpui::SharedString;
+use rgitui_git::{CommitInfo, RefLabel};
+use rgitui_i18n::t;
 
 use crate::interactive_rebase::{RebaseAction, RebaseEntry};
+
+/// Most commits an interactive rebase offers when nothing is selected and no
+/// branch point stops the walk sooner.
+const DEFAULT_REBASE_LIMIT: usize = 20;
+
+/// The commits an interactive rebase will rewrite, ready for the dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RebasePlan {
+    /// The rewritten commits, newest first, all `pick`.
+    pub entries: Vec<RebaseEntry>,
+    /// Short id of the commit they are replayed onto, which stays untouched.
+    pub base_label: String,
+}
+
+/// Why no interactive rebase can be offered for the selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RebaseRejection {
+    /// The selected commit is HEAD, so nothing comes after it.
+    NothingAfterHead,
+    /// The selected commit is not on HEAD's first-parent line, or not loaded.
+    NotOnHeadChain(String),
+    /// A merge commit sits between the selected commit and HEAD.
+    CrossesMerge(String),
+    /// The range would have to rewrite the repository's first commit.
+    ReachesRootCommit,
+    /// HEAD is not among the loaded commits.
+    HeadNotLoaded,
+}
+
+impl RebaseRejection {
+    /// An actionable explanation for a toast.
+    pub(crate) fn message(&self) -> SharedString {
+        match self {
+            RebaseRejection::NothingAfterHead => t!("rebase.reject.nothing_after_head"),
+            RebaseRejection::NotOnHeadChain(short_id) => {
+                t!("rebase.reject.not_on_branch", commit = short_id.clone())
+            }
+            RebaseRejection::CrossesMerge(short_id) => {
+                t!("rebase.reject.crosses_merge", commit = short_id.clone())
+            }
+            RebaseRejection::ReachesRootCommit => t!("rebase.reject.root"),
+            RebaseRejection::HeadNotLoaded => t!("rebase.reject.head_not_loaded"),
+        }
+    }
+}
+
+/// Whether a commit carries a ref that marks where another line of work starts:
+/// any branch, local or remote, or a tag. HEAD's own branch does not count.
+fn starts_other_work(commit: &CommitInfo, head_branch: Option<&str>) -> bool {
+    commit.refs.iter().any(|label| match label {
+        RefLabel::Head => false,
+        RefLabel::LocalBranch(name) => Some(name.as_str()) != head_branch,
+        RefLabel::RemoteBranch(_) | RefLabel::Tag(_) => true,
+    })
+}
+
+/// The range an interactive rebase rewrites, as `git rebase -i <base>` would.
+///
+/// With `target`, the commits *after* it on HEAD's first-parent line: the
+/// selected commit is the base and stays as it is. Without one, the commits
+/// that belong to this branch alone — HEAD back to, not including, the first
+/// commit another branch, a remote branch or a tag points at (where the branch
+/// left its parent, or what was already pushed) — capped at
+/// [`DEFAULT_REBASE_LIMIT`] and at the first merge.
+///
+/// The plan is built from HEAD's first-parent chain, never from the graph's
+/// date-ordered list of every ref: the rebase layer accepts only that exact
+/// range, so a list taken from the graph used to fail as soon as another
+/// branch's commit was interleaved.
+pub(crate) fn plan_rebase(
+    commits: &[CommitInfo],
+    head_oid: Oid,
+    head_branch: Option<&str>,
+    target: Option<Oid>,
+) -> Result<RebasePlan, RebaseRejection> {
+    let chain = first_parent_chain(commits, head_oid);
+    if chain.is_empty() {
+        return Err(RebaseRejection::HeadNotLoaded);
+    }
+
+    let covered: &[&CommitInfo] = match target {
+        Some(target) => {
+            let Some(position) = chain.iter().position(|commit| commit.oid == target) else {
+                let short_id = commits
+                    .iter()
+                    .find(|commit| commit.oid == target)
+                    .map(|commit| commit.short_id.clone())
+                    .unwrap_or_else(|| target.to_string()[..7].to_owned());
+                return Err(RebaseRejection::NotOnHeadChain(short_id));
+            };
+            if position == 0 {
+                return Err(RebaseRejection::NothingAfterHead);
+            }
+            let covered = &chain[..position];
+            if let Some(merge) = covered.iter().find(|commit| commit.parent_oids.len() > 1) {
+                return Err(RebaseRejection::CrossesMerge(merge.short_id.clone()));
+            }
+            covered
+        }
+        None => {
+            if chain[0].parent_oids.len() > 1 {
+                return Err(RebaseRejection::CrossesMerge(chain[0].short_id.clone()));
+            }
+            let end = chain
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(DEFAULT_REBASE_LIMIT - 1)
+                .find(|(_, commit)| {
+                    commit.parent_oids.len() > 1 || starts_other_work(commit, head_branch)
+                })
+                .map_or(chain.len().min(DEFAULT_REBASE_LIMIT), |(index, _)| index);
+            // The repository's first commit has nothing to be replayed onto;
+            // when the range runs down to it, it is the base instead.
+            let end = if end > 1 && chain[end - 1].parent_oids.is_empty() {
+                end - 1
+            } else {
+                end
+            };
+            &chain[..end]
+        }
+    };
+
+    let Some(base_oid) = covered
+        .last()
+        .and_then(|commit| commit.parent_oids.first())
+        .copied()
+    else {
+        return Err(RebaseRejection::ReachesRootCommit);
+    };
+    let base_label = commits
+        .iter()
+        .find(|commit| commit.oid == base_oid)
+        .map(|commit| commit.short_id.clone())
+        .unwrap_or_else(|| base_oid.to_string()[..7].to_owned());
+
+    Ok(RebasePlan {
+        entries: covered
+            .iter()
+            .map(|commit| RebaseEntry {
+                oid: commit.oid.to_string(),
+                original_message: commit.summary.clone(),
+                author: commit.author.name.clone(),
+                action: RebaseAction::Pick,
+            })
+            .collect(),
+        base_label,
+    })
+}
 
 /// A validated squash, ready to pre-fill the interactive rebase dialog.
 #[derive(Debug, Clone, PartialEq)]
@@ -393,6 +545,128 @@ mod tests {
         commits[2].refs = vec![RefLabel::Head];
         let plan = plan_squash(&commits, oid(5), &[oid(5), oid(4)]).unwrap();
         assert_eq!(plan.entries.len(), 2);
+    }
+
+    // ── plan_rebase ──────────────────────────────────────────────
+
+    fn oids(plan: &RebasePlan) -> Vec<String> {
+        plan.entries.iter().map(|entry| entry.oid.clone()).collect()
+    }
+
+    #[test]
+    fn a_selected_commit_is_the_base_and_only_newer_commits_are_rewritten() {
+        let commits = linear_history();
+        let plan = plan_rebase(&commits, oid(5), None, Some(oid(3))).unwrap();
+        assert_eq!(oids(&plan), vec![oid(5).to_string(), oid(4).to_string()]);
+        assert_eq!(plan.base_label, commits[2].short_id);
+    }
+
+    #[test]
+    fn selecting_head_leaves_nothing_to_rebase() {
+        let commits = linear_history();
+        assert_eq!(
+            plan_rebase(&commits, oid(5), None, Some(oid(5))),
+            Err(RebaseRejection::NothingAfterHead)
+        );
+    }
+
+    #[test]
+    fn a_commit_on_another_branch_is_not_a_base() {
+        // 9 is a side branch off 3; HEAD is 5.
+        let mut commits = linear_history();
+        commits.insert(1, commit(9, &[3]));
+        assert_eq!(
+            plan_rebase(&commits, oid(5), None, Some(oid(9))),
+            Err(RebaseRejection::NotOnHeadChain(commits[1].short_id.clone()))
+        );
+    }
+
+    /// The old palette route took the newest twenty commits of the date-ordered
+    /// list, side branches included, which the rebase layer then refused.
+    #[test]
+    fn interleaved_commits_from_other_branches_never_enter_the_plan() {
+        let mut commits = linear_history();
+        commits.insert(1, commit(9, &[3]));
+        let plan = plan_rebase(&commits, oid(5), None, Some(oid(2))).unwrap();
+        assert_eq!(
+            oids(&plan),
+            vec![oid(5).to_string(), oid(4).to_string(), oid(3).to_string()]
+        );
+    }
+
+    #[test]
+    fn without_a_selection_the_branch_stops_at_the_next_ref() {
+        let mut commits = linear_history();
+        commits[0].refs = vec![RefLabel::Head, RefLabel::LocalBranch("topic".into())];
+        commits[2].refs = vec![RefLabel::LocalBranch("main".into())];
+        let plan = plan_rebase(&commits, oid(5), Some("topic"), None).unwrap();
+        assert_eq!(oids(&plan), vec![oid(5).to_string(), oid(4).to_string()]);
+        assert_eq!(plan.base_label, commits[2].short_id);
+    }
+
+    #[test]
+    fn without_a_selection_already_pushed_commits_are_left_alone() {
+        let mut commits = linear_history();
+        commits[1].refs = vec![RefLabel::RemoteBranch("origin/topic".into())];
+        let plan = plan_rebase(&commits, oid(5), Some("topic"), None).unwrap();
+        assert_eq!(oids(&plan), vec![oid(5).to_string()]);
+    }
+
+    #[test]
+    fn without_a_selection_the_default_is_capped() {
+        let mut commits: Vec<CommitInfo> =
+            (1..=40_u8).rev().map(|id| commit(id, &[id - 1])).collect();
+        commits.push(commit(0, &[]));
+        let plan = plan_rebase(&commits, oid(40), None, None).unwrap();
+        assert_eq!(plan.entries.len(), DEFAULT_REBASE_LIMIT);
+    }
+
+    #[test]
+    fn a_merge_between_the_selection_and_head_is_refused() {
+        let commits = vec![
+            commit(5, &[4]),
+            commit(4, &[3, 8]),
+            commit(3, &[2]),
+            commit(2, &[1]),
+            commit(1, &[]),
+        ];
+        assert_eq!(
+            plan_rebase(&commits, oid(5), None, Some(oid(2))),
+            Err(RebaseRejection::CrossesMerge(commits[1].short_id.clone()))
+        );
+        // The default stops short of the merge instead.
+        let plan = plan_rebase(&commits, oid(5), None, None).unwrap();
+        assert_eq!(oids(&plan), vec![oid(5).to_string()]);
+    }
+
+    #[test]
+    fn rewriting_the_root_commit_is_refused() {
+        let commits = vec![commit(1, &[])];
+        assert_eq!(
+            plan_rebase(&commits, oid(1), None, None),
+            Err(RebaseRejection::ReachesRootCommit)
+        );
+    }
+
+    #[test]
+    fn a_branch_that_runs_down_to_the_first_commit_is_replayed_onto_it() {
+        let commits = vec![commit(3, &[2]), commit(2, &[1]), commit(1, &[])];
+        let plan = plan_rebase(&commits, oid(3), None, None).expect("a plan");
+        assert_eq!(oids(&plan), vec![oid(3).to_string(), oid(2).to_string()]);
+        assert_eq!(plan.base_label, commits[2].short_id);
+    }
+
+    #[test]
+    fn every_rebase_rejection_explains_itself() {
+        for rejection in [
+            RebaseRejection::NothingAfterHead,
+            RebaseRejection::NotOnHeadChain("abc1234".into()),
+            RebaseRejection::CrossesMerge("abc1234".into()),
+            RebaseRejection::ReachesRootCommit,
+            RebaseRejection::HeadNotLoaded,
+        ] {
+            assert!(!rejection.message().is_empty(), "{rejection:?}");
+        }
     }
 
     #[test]

@@ -336,6 +336,13 @@ const FADE_DURATION: Duration = Duration::from_millis(1000);
 
 impl SplashScreen {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // With "Reduce motion" on, the splash is drawn once at its final
+        // frame and nothing ticks.
+        if cx.reduce_motion() {
+            return Self {
+                start: Instant::now(),
+            };
+        }
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
             cx.background_executor().timer(ANIM_TICK).await;
             let done = this
@@ -379,7 +386,11 @@ fn typewriter_text(
 
 impl Render for SplashScreen {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = self.start.elapsed();
+        let elapsed = if cx.reduce_motion() {
+            ANIM_DURATION
+        } else {
+            self.start.elapsed()
+        };
         let raw_t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0);
         let graph_progress = ease_out_cubic(raw_t);
 
@@ -392,8 +403,6 @@ impl Render for SplashScreen {
         let subtitle_t = ((elapsed.as_secs_f32() - 0.3).max(0.0) / 0.5).min(1.0);
 
         let colors = cx.colors();
-        // The splash can paint before settings finish loading, so fall
-        // back to English rather than requiring the global.
         let text_color = colors.text;
         let muted = colors.text_muted;
         let accent = colors.text_accent;
@@ -452,7 +461,6 @@ impl Render for SplashScreen {
             .bg(surface)
             .border_1()
             .border_color(border)
-            .rounded_b(px(8.))
             .v_flex()
             .items_center()
             .justify_center()

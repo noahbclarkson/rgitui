@@ -22,6 +22,8 @@ pub struct Label {
     strikethrough: bool,
     italic: bool,
     truncate: bool,
+    truncate_start: bool,
+    single_line: bool,
 }
 
 impl Label {
@@ -34,6 +36,8 @@ impl Label {
             strikethrough: false,
             italic: false,
             truncate: false,
+            truncate_start: false,
+            single_line: false,
         }
     }
 
@@ -62,8 +66,25 @@ impl Label {
         self
     }
 
+    /// Truncate with an ellipsis when the label is wider than its container.
+    /// Give the parents `min_w_0()` so the label is allowed to shrink.
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+
+    /// Truncate with a leading ellipsis, keeping the end of the text visible:
+    /// for paths, where the file or folder name matters most. Give the parents
+    /// `min_w_0()` so the label is allowed to shrink.
+    pub fn truncate_start(mut self) -> Self {
+        self.truncate_start = true;
+        self
+    }
+
+    /// Never wrap: keep the text on one line at its natural width. For short
+    /// values that must not break (shortcuts, counts, hashes).
+    pub fn single_line(mut self) -> Self {
+        self.single_line = true;
         self
     }
 }
@@ -99,6 +120,14 @@ impl RenderOnce for Label {
                 .overflow_x_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis();
+        } else if self.truncate_start {
+            el = el
+                .min_w_0()
+                .overflow_x_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_start();
+        } else if self.single_line {
+            el = el.whitespace_nowrap();
         }
 
         el.child(self.text)

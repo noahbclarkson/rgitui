@@ -14,6 +14,7 @@ use gpui::{
     FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, Render, ScrollStrategy, SharedString,
     Stateful, UniformListScrollHandle, Window,
 };
+use rgitui_i18n::t;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
 use crate::{
@@ -291,7 +292,10 @@ impl Picker {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let query_editor = cx.new(|cx| {
             let mut input = TextInput::new(cx);
-            input.set_placeholder("Search by name or id…");
+            input.set_placeholder_message(rgitui_i18n::key!("settings.ai.picker.placeholder"));
+            // First Escape clears the search; Escape in an empty search
+            // dismisses the picker, as in every other filter field.
+            input.set_clear_on_escape(true);
             input
         });
 
@@ -532,12 +536,12 @@ fn custom_contents(entry: Stateful<Div>, id: &str) -> Stateful<Div> {
             .flex_1()
             .min_w_0()
             .child(
-                Label::new(format!("Use “{id}”"))
+                Label::new(t!("settings.ai.picker.custom.title", id = id))
                     .size(LabelSize::Small)
                     .truncate(),
             )
             .child(
-                Label::new("Not in this list — sent to the provider exactly as typed")
+                Label::new(t!("settings.ai.picker.custom.description"))
                     .size(LabelSize::XSmall)
                     .color(Color::Muted),
             ),
@@ -592,7 +596,9 @@ impl Render for Picker {
                     } else {
                         colors.element_background
                     })
-                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .when(!is_active, |chip| {
+                        chip.hover(|style| style.bg(colors.ghost_element_hover))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.select_chip(chip_id.clone(), cx);
@@ -644,10 +650,15 @@ impl Render for Picker {
                                 .h(px(ROW_HEIGHT))
                                 .px(px(10.))
                                 .cursor_pointer()
-                                .when(index == this.highlighted, |el| {
-                                    el.bg(colors.element_selected)
+                                // The highlighted row keeps its background
+                                // under the pointer; only the others hover.
+                                .map(|el| {
+                                    if index == this.highlighted {
+                                        el.bg(colors.ghost_element_selected)
+                                    } else {
+                                        el.hover(|style| style.bg(colors.ghost_element_hover))
+                                    }
                                 })
-                                .hover(|style| style.bg(colors.ghost_element_hover))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
                                     this.commit(index, cx);
@@ -680,11 +691,11 @@ impl Render for Picker {
         } else {
             let query = self.query_editor.read(cx).text().trim().to_string();
             let message = if total == 0 {
-                "No models loaded yet".to_string()
+                t!("settings.ai.picker.empty.none")
             } else if query.is_empty() {
-                "No models in this filter".to_string()
+                t!("settings.ai.picker.empty.filter")
             } else {
-                format!("No models match “{query}”")
+                t!("settings.ai.picker.empty.query", query = query)
             };
             div()
                 .flex()
@@ -700,7 +711,7 @@ impl Render for Picker {
                 )
                 .when(!self.active_chip.is_empty(), |el| {
                     el.child(
-                        Button::new("picker-clear-chip", "Search all models")
+                        Button::new("picker-clear-chip", t!("settings.ai.picker.search_all"))
                             .style(ButtonStyle::Subtle)
                             .size(ButtonSize::Compact)
                             .color(Color::Accent)
@@ -720,10 +731,6 @@ impl Render for Picker {
             .flex()
             .flex_col()
             .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
             .elevation_2(cx)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
@@ -746,7 +753,7 @@ impl Render for Picker {
                         IconButton::new("picker-refresh", IconName::Refresh)
                             .size(ButtonSize::Compact)
                             .color(Color::Muted)
-                            .tooltip("Refresh the model list")
+                            .tooltip(t!("settings.ai.picker.refresh.tooltip"))
                             .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 cx.emit(PickerEvent::RefreshRequested);
@@ -777,15 +784,20 @@ impl Render for Picker {
                     .border_t_1()
                     .border_color(colors.border_variant)
                     .child(
-                        Label::new("↑↓ navigate   ⏎ select   esc close")
+                        Label::new(t!("settings.ai.picker.hint"))
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
                     .child(div().flex_1())
                     .child(
                         Label::new(match &self.footer_note {
-                            Some(note) => format!("{shown} of {total} · {note}"),
-                            None => format!("{shown} of {total}"),
+                            Some(note) => t!(
+                                "settings.ai.picker.count_with_note",
+                                shown = shown,
+                                total = total,
+                                note = note
+                            ),
+                            None => t!("settings.ai.picker.count", shown = shown, total = total),
                         })
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),

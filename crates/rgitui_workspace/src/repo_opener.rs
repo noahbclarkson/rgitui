@@ -8,7 +8,8 @@ use gpui::{
 use rgitui_i18n::{key, t};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput, TextInputEvent,
+    Button, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize, TextInput,
+    TextInputEvent,
 };
 
 use crate::keymap;
@@ -27,6 +28,9 @@ pub struct RepoOpener {
     filtered_indices: Vec<usize>,
     selected_index: Option<usize>,
     visible: bool,
+    /// Set when the picker is opened without a window to hand focus over
+    /// with; the next render moves focus into the path field.
+    focus_requested: bool,
     focus_handle: FocusHandle,
 }
 
@@ -37,6 +41,8 @@ impl RepoOpener {
         let editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
             ti.set_placeholder_message(key!("repo_opener.enter_repo_path.placeholder"));
+            // It filters the recent list: Escape clears it first, then closes.
+            ti.set_clear_on_escape(true);
             ti
         });
         cx.subscribe(
@@ -60,6 +66,7 @@ impl RepoOpener {
             filtered_indices: Vec::new(),
             selected_index: None,
             visible: false,
+            focus_requested: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -84,8 +91,11 @@ impl RepoOpener {
         self.visible
     }
 
+    /// Opens or closes the picker from somewhere without a window. Opening it
+    /// still puts the cursor in the path field, on the next frame.
     pub fn toggle_visible(&mut self, cx: &mut Context<Self>) {
         self.visible = !self.visible;
+        self.focus_requested = self.visible;
         if self.visible {
             self.editor.update(cx, |e, cx| e.clear(cx));
             self.selected_index = None;
@@ -164,10 +174,11 @@ impl RepoOpener {
     }
 
     fn browse_folder(&mut self, cx: &mut Context<Self>) {
+        let title = t!("repo_opener.browse.title").to_string();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let folder = async {
                 rfd::AsyncFileDialog::new()
-                    .set_title("Select Git Repository")
+                    .set_title(title)
                     .pick_folder()
                     .await
                     .map(|handle| handle.path().to_path_buf())
@@ -230,9 +241,13 @@ impl RepoOpener {
 }
 
 impl Render for RepoOpener {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().id("repo-opener").into_any_element();
+        }
+        if std::mem::take(&mut self.focus_requested) {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
         }
 
         let colors = cx.colors().clone();
@@ -283,24 +298,15 @@ impl Render for RepoOpener {
                         ),
                 )
                 .child(
-                    div()
-                        .id("repo-opener-close-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.ghost_element_hover))
+                    IconButton::new("repo-opener-close-btn", IconName::X)
+                        .color(Color::Muted)
+                        .tooltip_fn(keymap::command_tooltip(
+                            t!("common.cancel"),
+                            CommandId::Cancel,
+                        ))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.dismiss(cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::X)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        ),
+                        })),
                 ),
         );
 

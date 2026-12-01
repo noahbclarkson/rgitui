@@ -1,9 +1,8 @@
 use gpui::prelude::*;
-use gpui::{div, px, Animation, AnimationExt, App, ClickEvent, SharedString, Window};
-use rgitui_theme::{ActiveTheme, StyledExt};
-use std::time::Duration;
+use gpui::{div, px, App, ClickEvent, SharedString, Window};
+use rgitui_theme::{ActiveTheme, MotionDuration, StyledExt};
 
-use crate::{Label, LabelSize};
+use crate::{EnterFrom, KeyBinding, Label, LabelSize, MotionExt};
 
 pub struct ContextMenuItem {
     label: SharedString,
@@ -93,63 +92,45 @@ impl ContextMenu {
     }
 }
 
-fn ease_out_quint(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(5)
-}
-
 impl RenderOnce for ContextMenu {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
+        let separator = colors.border_variant;
 
+        // Rows sit inset 4px inside the menu's edge, Zed-style, so their
+        // rounded hover background never touches the menu border.
         let mut menu = div()
             .v_flex()
             .min_w(px(self.min_width))
-            .py(px(4.))
-            .bg(colors.elevated_surface_background)
-            .border_1()
-            .border_color(colors.border)
-            .rounded_md()
-            .elevation_3(cx);
+            .p_1()
+            .elevation_2(cx);
 
         for (i, item) in self.items.into_iter().enumerate() {
             if item.is_separator {
-                menu = menu.child(
-                    div()
-                        .w_full()
-                        .h(px(1.))
-                        .my(px(4.))
-                        .bg(colors.border_variant),
-                );
+                menu = menu.child(div().mx_neg_1().my_1().h(px(1.)).bg(separator));
                 continue;
             }
 
-            let label = item.label.clone();
             let disabled = item.disabled;
-
-            let hover_bg = colors.ghost_element_hover;
-            let active_bg = colors.ghost_element_active;
-            let accent = colors.text_accent;
-
             let mut row = div()
                 .id(gpui::ElementId::NamedInteger("ctx-item".into(), i as u64))
                 .h_flex()
                 .w_full()
-                .h(px(28.))
-                .mx(px(4.))
-                .px(px(8.))
-                .gap_2()
-                .items_center()
-                .rounded(px(4.));
+                .h_7()
+                .px_2()
+                .gap_3()
+                .rounded_sm();
 
-            if !disabled {
+            if disabled {
+                row = row.cursor_not_allowed();
+            } else {
                 row = row
-                    .hover(move |s| s.bg(hover_bg).border_l_2().border_color(accent))
+                    .hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(active_bg))
                     .cursor_pointer();
-            }
-
-            if let Some(on_click) = item.on_click {
-                if !disabled {
+                if let Some(on_click) = item.on_click {
                     row = row.on_click(on_click);
                 }
             }
@@ -160,23 +141,30 @@ impl RenderOnce for ContextMenu {
                 crate::Color::Default
             };
 
-            row = row.child(Label::new(label).size(LabelSize::Small).color(text_color));
+            row = row.child(
+                div().flex_1().min_w_0().child(
+                    Label::new(item.label)
+                        .size(LabelSize::Small)
+                        .color(text_color)
+                        .truncate(),
+                ),
+            );
 
             if let Some(shortcut) = item.shortcut {
-                row = row.child(div().flex_1()).child(
-                    Label::new(shortcut)
-                        .size(LabelSize::XSmall)
-                        .color(crate::Color::Muted),
-                );
+                row = row.child(KeyBinding::new(shortcut).color(if disabled {
+                    crate::Color::Disabled
+                } else {
+                    crate::Color::Muted
+                }));
             }
 
             menu = menu.child(row);
         }
 
-        menu.with_animation(
+        menu.enter_from_with(
             "context-menu-entrance",
-            Animation::new(Duration::from_millis(100)).with_easing(ease_out_quint),
-            |el, delta| el.opacity(delta),
+            EnterFrom::Above,
+            MotionDuration::Fast,
         )
     }
 }

@@ -241,6 +241,10 @@ async fn execute(step: &Step, cx: &mut AsyncWindowContext) -> anyhow::Result<()>
             log::info!("dirtied {touched} tracked files");
         }
 
+        Step::Screenshot { screenshot } => {
+            request_screenshot(screenshot, cx).await?;
+        }
+
         Step::Snapshot { snapshot } => {
             cx.update(|_, cx| {
                 cx.update_global::<PerfSession, _>(|session, cx| {
@@ -251,6 +255,48 @@ async fn execute(step: &Step, cx: &mut AsyncWindowContext) -> anyhow::Result<()>
         }
     }
 
+    Ok(())
+}
+
+/// Environment variable naming the directory screenshot requests are written
+/// to. Unset, [`Step::Screenshot`] is skipped.
+pub const SHOTS_DIR_ENV: &str = "RGITUI_PERF_SHOTS";
+
+/// How long a screenshot request may go unanswered before the run fails.
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hands a named capture to the external watcher and waits for it to be taken.
+///
+/// Two frames are let through first so the capture shows the result of the
+/// step before it rather than the frame that step was dispatched on. A request
+/// nobody answers is an error: a scenario that carried on would finish having
+/// silently produced no images, which is the outcome the step exists to rule
+/// out. The name was checked when the scenario loaded, so joining it onto the
+/// directory cannot leave it.
+async fn request_screenshot(name: &str, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
+    let Some(directory) = std::env::var_os(SHOTS_DIR_ENV) else {
+        log::info!("screenshot {name:?} skipped: {SHOTS_DIR_ENV} is not set");
+        return Ok(());
+    };
+    cx.update(|window, _| window.refresh())?;
+    next_frame(cx).await;
+    next_frame(cx).await;
+
+    let request = std::path::PathBuf::from(directory).join(format!("{name}.request"));
+    std::fs::write(&request, name)?;
+
+    let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
+    while request.exists() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "nothing captured screenshot {name:?} within {}s — is a watcher running on {}?",
+            SCREENSHOT_TIMEOUT.as_secs(),
+            request.display()
+        );
+        cx.background_executor()
+            .timer(CONDITION_POLL_INTERVAL)
+            .await;
+    }
     Ok(())
 }
 

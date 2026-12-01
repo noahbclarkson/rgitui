@@ -18,8 +18,10 @@ pub fn settings_window_options(cx: &mut App) -> WindowOptions {
 
     WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("rgitui — Settings".into()),
-            appears_transparent: false,
+            title: Some(crate::settings_window_title()),
+            // Where the main window draws its own caption, so does this one
+            // (`SettingsWindow::render`), so the app's two windows match.
+            appears_transparent: crate::CLIENT_CAPTION,
             ..Default::default()
         }),
         window_min_size: Some(Size {

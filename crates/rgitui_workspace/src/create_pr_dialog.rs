@@ -4,17 +4,18 @@ use futures::AsyncReadExt;
 use gpui::http_client::AsyncBody;
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, SharedString, Window,
+    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
+    SharedString, Window,
 };
 use http_client::HttpClient;
 use rgitui_i18n::{key, t};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::Color;
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconName, IconSize, Label,
-    LabelSize, TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconName, Label, LabelSize, Spinner,
+    SpinnerSize, TextInput, TextInputEvent,
 };
 
-use crate::keymap;
+use crate::dialog_frame::{context_line, field, field_note, Dialog, DIALOG_WIDTH_WIDE};
 use crate::CommandId;
 
 /// Events emitted by the PR creation dialog.
@@ -28,6 +29,27 @@ pub enum CreatePrDialogEvent {
     Dismissed,
 }
 
+/// Why the pull request could not be created. Translated when drawn; the
+/// message GitHub returned is shown as it came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrError {
+    TitleMissing,
+    NoToken,
+    NoRemote,
+    Api(String),
+}
+
+impl PrError {
+    fn message(&self) -> SharedString {
+        match self {
+            Self::TitleMissing => t!("create_pr.error.title_missing"),
+            Self::NoToken => t!("create_pr.error.no_token"),
+            Self::NoRemote => t!("create_pr.error.no_remote"),
+            Self::Api(message) => message.clone().into(),
+        }
+    }
+}
+
 /// A modal dialog for creating a GitHub pull request.
 pub struct CreatePrDialog {
     title_input: Entity<TextInput>,
@@ -36,8 +58,11 @@ pub struct CreatePrDialog {
     base_branch: String,
     draft: bool,
     visible: bool,
+    /// True while the request is in flight. The dialog stays open, says so in
+    /// place of the error line, and ignores further submits so a second
+    /// Shift+Enter cannot open a second pull request.
     is_loading: bool,
-    error_message: Option<String>,
+    error: Option<PrError>,
     github_token: Option<String>,
     github_owner: String,
     github_repo: String,
@@ -64,17 +89,18 @@ impl CreatePrDialog {
             ti
         });
 
-        let focus_handle = cx.focus_handle();
-
         cx.subscribe(
             &title_input,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
-                if matches!(event, TextInputEvent::Submit)
-                    && this.title_input.read(cx).text().is_empty()
-                {
-                    this.error_message = Some("Title is required".to_string());
+            |this: &mut Self, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit if input.read(cx).text().trim().is_empty() => {
+                    this.error = Some(PrError::TitleMissing);
                     cx.notify();
                 }
+                TextInputEvent::Changed(_) if this.error == Some(PrError::TitleMissing) => {
+                    this.error = None;
+                    cx.notify();
+                }
+                _ => {}
             },
         )
         .detach();
@@ -88,11 +114,11 @@ impl CreatePrDialog {
             visible: false,
             pending_focus: false,
             is_loading: false,
-            error_message: None,
+            error: None,
             github_token: None,
             github_owner: String::new(),
             github_repo: String::new(),
-            focus_handle,
+            focus_handle: cx.focus_handle(),
         }
     }
 
@@ -110,27 +136,8 @@ impl CreatePrDialog {
         cx.notify();
     }
 
-    /// Show the dialog with the given head and base branches.
-    pub fn show(
-        &mut self,
-        head_branch: String,
-        base_branch: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.visible = true;
-        self.head_branch = head_branch;
-        self.base_branch = base_branch;
-        self.is_loading = false;
-        self.error_message = None;
-        self.title_input.update(cx, |e, cx| e.clear(cx));
-        self.body_input.update(cx, |e, cx| e.clear(cx));
-        self.draft = false;
-        self.title_input.update(cx, |e, cx| e.focus(window, cx));
-        cx.notify();
-    }
-
-    /// Show without Window (for contexts where Window is unavailable).
+    /// Show the dialog for `head_branch` into `base_branch`, focusing the
+    /// title on the next render.
     pub fn show_visible(
         &mut self,
         head_branch: String,
@@ -142,7 +149,7 @@ impl CreatePrDialog {
         self.head_branch = head_branch;
         self.base_branch = base_branch;
         self.is_loading = false;
-        self.error_message = None;
+        self.error = None;
         self.title_input.update(cx, |e, cx| e.clear(cx));
         self.body_input.update(cx, |e, cx| e.clear(cx));
         self.draft = false;
@@ -160,9 +167,12 @@ impl CreatePrDialog {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_loading {
+            return;
+        }
         let title = self.title_input.read(cx).text().trim().to_string();
         if title.is_empty() {
-            self.error_message = Some("Title is required".to_string());
+            self.error = Some(PrError::TitleMissing);
             cx.notify();
             return;
         }
@@ -170,22 +180,20 @@ impl CreatePrDialog {
         let token = match &self.github_token {
             Some(t) if !t.is_empty() => t.clone(),
             _ => {
-                self.error_message =
-                    Some("GitHub token not configured. Add one in Settings.".to_string());
+                self.error = Some(PrError::NoToken);
                 cx.notify();
                 return;
             }
         };
 
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error_message =
-                Some("No GitHub remote configured for this repository.".to_string());
+            self.error = Some(PrError::NoRemote);
             cx.notify();
             return;
         }
 
         self.is_loading = true;
-        self.error_message = None;
+        self.error = None;
         cx.notify();
 
         let owner = self.github_owner.clone();
@@ -221,7 +229,7 @@ impl CreatePrDialog {
                             });
                         }
                         Err(e) => {
-                            dialog.error_message = Some(e);
+                            dialog.error = Some(PrError::Api(e));
                         }
                     }
                     cx.notify();
@@ -261,299 +269,100 @@ impl Render for CreatePrDialog {
             self.title_input.update(cx, |e, cx| e.focus(window, cx));
         }
 
-        let colors = cx.colors().clone();
-        let head_label: SharedString = self.head_branch.clone().into();
-        let base_label: SharedString = self.base_branch.clone().into();
+        let tab_order = vec![
+            self.title_input.focus_handle(cx),
+            self.body_input.focus_handle(cx),
+        ];
+        let can_submit = !self.is_loading && !self.title_input.read(cx).text().trim().is_empty();
 
-        div()
-            .id("create-pr-dialog-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+        let draft = div()
             .flex()
+            .flex_row()
             .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.5,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.cancel(cx);
-            }))
+            .gap_2()
             .child(
-                div()
-                    .id("create-pr-dialog-modal")
-                    .track_focus(&self.focus_handle)
-                    .map(|el| {
-                        keymap::bind_actions(
-                            el,
-                            "CreatePrDialog",
-                            &["Menu", "CreatePrDialog"],
-                            cx,
-                            Self::dispatch_command,
-                        )
-                    })
-                    .v_flex()
-                    .w(px(520.))
-                    .max_h(px(600.))
-                    .elevation_3(cx)
-                    .p(px(20.))
-                    .gap(px(16.))
-                    .overflow_y_scroll()
-                    .on_click(|_: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(gpui::Hsla {
-                                        a: 0.12,
-                                        ..colors.text_accent
-                                    })
-                                    .child(
-                                        Icon::new(IconName::GitPullRequest)
-                                            .size(IconSize::Medium)
-                                            .color(Color::Accent),
-                                    ),
-                            )
-                            .child(
-                                Label::new(t!("create_pr.title"))
-                                    .size(LabelSize::Large)
-                                    .weight(gpui::FontWeight::BOLD),
-                            ),
-                    )
-                    // Branch info row
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .items_center()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(colors.ghost_element_background)
-                            .child(
-                                Icon::new(IconName::GitBranch)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(head_label)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Accent),
-                            )
-                            .child(
-                                Label::new(t!("create_pr.into"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(base_label)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Success),
-                            ),
-                    )
-                    // Title input
-                    .child(
-                        div().v_flex().gap_1().child(
-                            Label::new(t!("create_pr.pr_title"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .border_1()
-                            .border_color(colors.border_variant)
-                            .rounded(px(6.))
-                            .bg(colors.surface_background)
-                            .px_3()
-                            .py_2()
-                            .child(self.title_input.clone()),
-                    )
-                    // Body input
-                    .child(
-                        div().v_flex().gap_1().child(
-                            Label::new(t!("common.description"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .border_1()
-                            .border_color(colors.border_variant)
-                            .rounded(px(6.))
-                            .bg(colors.surface_background)
-                            .px_3()
-                            .py_2()
-                            .min_h(px(80.))
-                            .child(self.body_input.clone()),
-                    )
-                    // Draft toggle
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .items_center()
-                            .mt_1()
-                            .child(
-                                Checkbox::new(
-                                    "pr-draft-checkbox",
-                                    if self.draft {
-                                        CheckState::Checked
-                                    } else {
-                                        CheckState::Unchecked
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _: &ClickEvent, _, cx| {
-                                        this.set_draft(!this.draft, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                Label::new(t!("create_pr.draft_toggle"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    // Error message
-                    .when(self.error_message.is_some(), |el| {
-                        let err: SharedString =
-                            self.error_message.clone().unwrap_or_default().into();
-                        el.child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .items_center()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(gpui::Hsla {
-                                    h: 0.0,
-                                    s: 0.83,
-                                    l: 0.50,
-                                    a: 0.12,
-                                })
-                                .child(
-                                    Icon::new(IconName::AlertTriangle)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Error),
-                                )
-                                .child(Label::new(err).size(LabelSize::XSmall).color(Color::Error)),
-                        )
-                    })
-                    // Actions row
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(colors.border_variant)
-                            .v_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                Label::new(t!("create_pr.hint"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Placeholder),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .gap_2()
-                                    .flex_nowrap()
-                                    .justify_end()
-                                    .w_full()
-                                    .pr(px(4.))
-                                    .child(
-                                        Button::new("create-pr-cancel", t!("common.cancel"))
-                                            .size(ButtonSize::Default)
-                                            .style(ButtonStyle::Subtle)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.cancel(cx);
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("create-pr-submit", t!("create_pr.submit"))
-                                            .icon(IconName::GitPullRequest)
-                                            .size(ButtonSize::Default)
-                                            .style(if self.is_loading {
-                                                ButtonStyle::Subtle
-                                            } else {
-                                                ButtonStyle::Filled
-                                            })
-                                            .color(Color::Accent)
-                                            .disabled(self.is_loading)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.submit(cx);
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    )
-                    // Loading overlay
-                    .when(self.is_loading, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(gpui::Hsla {
-                                    h: 0.0,
-                                    s: 0.0,
-                                    l: 0.0,
-                                    a: 0.3,
-                                })
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .px_4()
-                                        .py_3()
-                                        .rounded(px(8.))
-                                        .elevation_3(cx)
-                                        .bg(colors.elevated_surface_background)
-                                        .child(
-                                            Icon::new(IconName::Refresh)
-                                                .size(IconSize::Small)
-                                                .color(Color::Accent),
-                                        )
-                                        .child(
-                                            Label::new(t!("create_pr.creating"))
-                                                .size(LabelSize::Small)
-                                                .color(Color::Default),
-                                        ),
-                                ),
-                        )
-                    }),
+                Checkbox::new(
+                    "pr-draft-checkbox",
+                    if self.draft {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Unchecked
+                    },
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_draft(!this.draft, cx);
+                })),
+            )
+            .child(Label::new(t!("create_pr.draft_toggle")).size(LabelSize::Small));
+
+        // Progress and failure share one line under the form: the request runs
+        // with the dialog open, and a failure keeps everything the user typed.
+        let status = if self.is_loading {
+            div()
+                .min_h(px(18.))
+                .child(
+                    Spinner::new()
+                        .size(SpinnerSize::Small)
+                        .label(t!("create_pr.creating")),
+                )
+                .into_any_element()
+        } else {
+            // Plain Enter is a new line in the description, so how to submit is
+            // not obvious; the line says so until there is an error to show.
+            field_note(
+                Some(t!("create_pr.hint")),
+                self.error.as_ref().map(PrError::message),
             )
             .into_any_element()
+        };
+
+        Dialog::new("create-pr-dialog", t!("create_pr.title"))
+            .icon(IconName::GitPullRequest)
+            .width(DIALOG_WIDTH_WIDE)
+            .tab_order(tab_order)
+            .child(context_line(
+                t!("create_pr.branches"),
+                IconName::GitBranch,
+                t!(
+                    "create_pr.head_into_base",
+                    head = self.head_branch.clone(),
+                    base = self.base_branch.clone()
+                ),
+            ))
+            .child(field(t!("create_pr.pr_title"), self.title_input.clone()))
+            .child(field(
+                t!("common.description"),
+                div().min_h(px(96.)).child(self.body_input.clone()),
+            ))
+            .child(draft)
+            .child(status)
+            .button(
+                Button::new("create-pr-cancel", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.cancel(cx);
+                    })),
+            )
+            .button(
+                Button::new("create-pr-submit", t!("create_pr.submit"))
+                    .icon(IconName::GitPullRequest)
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Filled)
+                    .color(Color::Accent)
+                    .disabled(!can_submit)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.submit(cx);
+                    })),
+            )
+            .render(
+                &self.focus_handle,
+                "CreatePrDialog",
+                &["Menu", "CreatePrDialog"],
+                Self::dispatch_command,
+                Self::cancel,
+                cx,
+            )
     }
 }
 
@@ -701,22 +510,6 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(r#"{"number": 7}"#).unwrap();
         let url = json.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
         assert_eq!(url, "");
-    }
-
-    #[test]
-    fn create_pr_dialog_has_visible_default() {
-        // Visible defaults to false — dialog must be explicitly shown
-        // This is tested via the Render impl returning an empty div when not visible
-    }
-
-    #[test]
-    fn draft_flag_defaults_to_false() {
-        // The draft field starts as false — user must explicitly opt in
-    }
-
-    #[test]
-    fn error_message_none_by_default() {
-        // Error message starts as None — only set when an error occurs
     }
 
     #[test]

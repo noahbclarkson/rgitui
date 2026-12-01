@@ -21,6 +21,56 @@ pub struct GraphRow {
     pub is_merge: bool,
 }
 
+impl GraphRow {
+    /// Where `edge` ends in this row: `Some(lane)` when it runs on to the
+    /// bottom of the row at `lane`, `None` when it ends at this row's node.
+    ///
+    /// The painter draws three kinds of edge, and this is the rule it follows:
+    /// an edge leaving the node (`from_lane == node_lane`) runs from the node
+    /// down to `to_lane` at the bottom; a pass-through (`from_lane == to_lane`)
+    /// runs top to bottom; anything else comes in from `from_lane` at the top
+    /// and converges into the node.
+    pub fn edge_exit_lane(&self, edge: &GraphEdge) -> Option<usize> {
+        if edge.from_lane == self.node_lane || edge.from_lane == edge.to_lane {
+            Some(edge.to_lane)
+        } else {
+            None
+        }
+    }
+
+    /// The lanes a line leaves this row through at its bottom edge, sorted
+    /// and without duplicates. Every one of them must be picked up at the top
+    /// of the next row, or the graph shows a line that stops in mid-air.
+    pub fn lanes_leaving_bottom(&self) -> Vec<usize> {
+        let mut lanes: Vec<usize> = self
+            .edges
+            .iter()
+            .filter_map(|edge| self.edge_exit_lane(edge))
+            .collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
+    }
+
+    /// The lanes a line enters this row through at its top edge, sorted and
+    /// without duplicates: pass-throughs, edges converging into the node, and
+    /// the node's own lane when it has a line coming in from above.
+    pub fn lanes_entering_top(&self) -> Vec<usize> {
+        let mut lanes: Vec<usize> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.from_lane != self.node_lane)
+            .map(|edge| edge.from_lane)
+            .collect();
+        if self.has_incoming {
+            lanes.push(self.node_lane);
+        }
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
+    }
+}
+
 /// An edge connecting two rows in the graph.
 #[derive(Debug, Clone)]
 pub struct GraphEdge {
@@ -548,12 +598,13 @@ pub fn compute_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
     // top of the graph, which is misleading when the newest commits are on
     // side branches. Strip pure lane-0 pass-throughs (`0 -> 0`) on rows
     // up to AND INCLUDING the first row that converges into lane 0 from
-    // another lane. The converging edge itself handles lane 0 inside that
-    // row (curving down to lane 0 at row_bottom + 4); the next row's
-    // pass-through picks up the line with the standard 4 px overlap. Below
-    // that row, lane 0 must remain drawn so the curve actually reaches
-    // main_tip's dot — otherwise the side-branch edge dangles in mid-air on
-    // lane 0 with no commit at its end.
+    // another lane. The converging edge itself carries lane 0 inside that
+    // row, curving down to lane 0 at the row's bottom edge, and the next row
+    // picks the line up there: a pass-through, or main_tip's own incoming
+    // segment when main_tip is the very next row. Below that row, lane 0 must
+    // remain drawn so the curve actually reaches main_tip's dot — otherwise
+    // the side-branch edge dangles in mid-air on lane 0 with no commit at its
+    // end.
     if reserve_lane_0 {
         if let Some(tip) = main_tip {
             if let Some(&tip_idx) = oid_to_idx.get(&tip) {
@@ -565,29 +616,15 @@ pub fn compute_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
                         .map(|i| (i + 1).min(tip_idx))
                         .unwrap_or(tip_idx);
 
-                    let mut last_stripped = None;
-                    for (idx, row) in rows.iter_mut().enumerate().take(strip_until) {
-                        let before = row.edges.len();
+                    for row in rows.iter_mut().take(strip_until) {
                         row.edges.retain(|e| !(e.from_lane == 0 && e.to_lane == 0));
-                        if row.edges.len() != before {
-                            last_stripped = Some(idx);
-                        }
-                    }
-                    // If we stripped the pass-through that feeds into main_tip's
-                    // row, main_tip no longer has a line coming in from above.
-                    // Suppress has_incoming to avoid a dangling 4px stub
-                    // painted by the rendering code above the dot.
-                    if last_stripped == Some(tip_idx - 1) {
-                        if let Some(tip_row) = rows.get_mut(tip_idx) {
-                            if tip_row.node_lane == 0 {
-                                tip_row.has_incoming = false;
-                            }
-                        }
                     }
                 }
             }
         }
     }
+
+    connect_nodes_to_the_row_above(&mut rows);
 
     log::debug!(
         "compute_graph complete in {:?}: {} rows",
@@ -595,6 +632,24 @@ pub fn compute_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
         rows.len()
     );
     rows
+}
+
+/// Gives each node a line in from the top of its row exactly when the row
+/// above sends one down its lane.
+///
+/// Lane assignment decides `has_incoming` as it places each node, but later
+/// passes rewrite edges (the ghost main lane above `main_tip` is trimmed), and
+/// a node whose first child reaches it from another lane, curving in at the
+/// bottom of the child's row, needs a segment from the top of its own row
+/// down to the dot or the curve stops short of the commit. The painter draws
+/// exactly what the rows say, so deriving the flag from what the row above
+/// actually leaves at its bottom keeps every lane continuous.
+fn connect_nodes_to_the_row_above(rows: &mut [GraphRow]) {
+    let mut lanes_from_above: Vec<usize> = Vec::new();
+    for row in rows.iter_mut() {
+        row.has_incoming = lanes_from_above.contains(&row.node_lane);
+        lanes_from_above = row.lanes_leaving_bottom();
+    }
 }
 
 /// Find a lane for a commit: exact OID match, ancestor match, or allocate new.
@@ -1050,6 +1105,295 @@ mod tests {
         assert!(!rows[1].has_incoming);
         // Row 2 (merge): expected by both previous commits, has incoming
         assert!(rows[2].has_incoming);
+    }
+
+    // ── lane continuity ─────────────────────────────────────────────
+    //
+    // Every line that leaves a row at its bottom edge must enter the next row
+    // at the same lane, and nothing may enter the first row from above. The
+    // painter draws exactly these edges, so a mismatch is a visible gap (a
+    // curve stopping short of a commit) or a stub (a line from nowhere).
+
+    fn assert_continuous(rows: &[GraphRow]) {
+        if let Some(first) = rows.first() {
+            assert!(
+                first.lanes_entering_top().is_empty(),
+                "the first row has lines coming in from above: {first:?}"
+            );
+        }
+        for pair in rows.windows(2) {
+            let (above, below) = (&pair[0], &pair[1]);
+            assert_eq!(
+                above.lanes_leaving_bottom(),
+                below.lanes_entering_top(),
+                "rows {} and {} do not join:\n  above: {above:?}\n  below: {below:?}",
+                above.commit_index,
+                below.commit_index,
+            );
+        }
+    }
+
+    fn main_branch() -> Vec<RefLabel> {
+        vec![RefLabel::LocalBranch("main".into())]
+    }
+
+    #[test]
+    fn a_branch_one_commit_ahead_of_main_reaches_mains_tip() {
+        // The owner's screenshot: HEAD is on a feature branch one commit
+        // ahead of main, so HEAD sits off lane 0 and its parent (main's tip)
+        // is on lane 0 in the very next row. The curve leaving HEAD ends at
+        // the bottom of HEAD's row on lane 0; main's tip must draw the rest
+        // of the line down to its dot.
+        let commits = vec![
+            make_commit(
+                10,
+                &[20],
+                vec![RefLabel::Head, RefLabel::LocalBranch("feature".into())],
+            ),
+            make_commit(20, &[30], main_branch()),
+            make_commit(30, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(rows[0].node_lane, 1, "HEAD stays off main's lane");
+        assert_eq!(rows[0].lanes_leaving_bottom(), vec![0]);
+        assert_eq!(rows[1].node_lane, 0);
+        assert!(
+            rows[1].has_incoming,
+            "main's tip must have the segment from its row's top down to the dot"
+        );
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn a_merge_joins_both_parents() {
+        let commits = vec![
+            make_commit(1, &[2, 3], vec![RefLabel::Head]),
+            make_commit(2, &[4], vec![]),
+            make_commit(3, &[4], vec![]),
+            make_commit(4, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(
+            rows[0].lanes_leaving_bottom().len(),
+            2,
+            "two parents leave the merge"
+        );
+        assert!(rows[0].edges.iter().any(|edge| edge.is_merge));
+        assert_eq!(
+            rows[2].lanes_leaving_bottom(),
+            vec![rows[3].node_lane],
+            "the second parent's line curves back into the fork point's lane"
+        );
+        assert!(rows[3].has_incoming);
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn a_branch_tip_starts_its_lane_and_the_branch_point_joins_it() {
+        let commits = vec![
+            make_commit(1, &[3], vec![RefLabel::Head]),
+            make_commit(2, &[3], vec![RefLabel::LocalBranch("feature".into())]),
+            make_commit(3, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert!(!rows[1].has_incoming, "a branch tip has nothing above it");
+        assert!(
+            rows[1].lanes_entering_top().contains(&rows[0].node_lane),
+            "HEAD's lane passes the tip's row on its way down"
+        );
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn a_root_commit_ends_every_line() {
+        let commits = vec![
+            make_commit(1, &[2], vec![RefLabel::Head]),
+            make_commit(2, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert!(rows[1].has_incoming);
+        assert!(
+            rows[1].lanes_leaving_bottom().is_empty(),
+            "nothing below a root"
+        );
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn two_roots_each_end_their_own_line() {
+        // An orphan branch: two unrelated histories in one graph.
+        let commits = vec![
+            make_commit(1, &[3], vec![RefLabel::Head]),
+            make_commit(2, &[4], vec![RefLabel::LocalBranch("orphan".into())]),
+            make_commit(3, &[], vec![]),
+            make_commit(4, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert!(rows[3].lanes_leaving_bottom().is_empty());
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn a_lane_passes_straight_through_rows_on_other_lanes() {
+        let commits = vec![
+            make_commit(1, &[3], vec![RefLabel::Head]),
+            make_commit(2, &[4], vec![RefLabel::LocalBranch("feature".into())]),
+            make_commit(3, &[5], vec![]),
+            make_commit(4, &[5], vec![]),
+            make_commit(5, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        let feature_lane = rows[1].node_lane;
+        assert!(
+            rows[2]
+                .edges
+                .iter()
+                .any(|edge| edge.from_lane == feature_lane && edge.to_lane == feature_lane),
+            "the feature lane passes through HEAD's parent's row"
+        );
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn an_octopus_merge_joins_every_parent() {
+        let commits = vec![
+            make_commit(1, &[2, 3, 4], vec![RefLabel::Head]),
+            make_commit(2, &[5], vec![]),
+            make_commit(3, &[5], vec![]),
+            make_commit(4, &[5], vec![]),
+            make_commit(5, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(rows[0].lanes_leaving_bottom().len(), 3);
+        assert!(rows[4].has_incoming, "the branches meet again at the base");
+        assert_continuous(&rows);
+    }
+
+    #[test]
+    fn a_criss_cross_merge_stays_connected() {
+        let commits = vec![
+            make_commit(1, &[3, 4], vec![RefLabel::Head]),
+            make_commit(2, &[4, 3], vec![RefLabel::LocalBranch("other".into())]),
+            make_commit(3, &[5], vec![]),
+            make_commit(4, &[5], vec![]),
+            make_commit(5, &[], vec![]),
+        ];
+        assert_continuous(&compute_graph(&commits));
+    }
+
+    #[test]
+    fn feature_branches_merged_into_main_stay_connected() {
+        // HEAD on a topic branch one ahead of main; main's tip merges a
+        // feature; a remote-only branch forks off below.
+        let commits = vec![
+            make_commit(
+                20,
+                &[1],
+                vec![RefLabel::Head, RefLabel::LocalBranch("topic".into())],
+            ),
+            make_commit(1, &[2, 4], main_branch()),
+            make_commit(2, &[3], vec![]),
+            make_commit(4, &[5], vec![]),
+            make_commit(6, &[3], vec![RefLabel::RemoteBranch("origin/old".into())]),
+            make_commit(5, &[3], vec![]),
+            make_commit(3, &[], vec![]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(rows[1].node_lane, 0, "main keeps lane 0");
+        assert!(rows[1].has_incoming, "HEAD's curve reaches main's merge");
+        assert_continuous(&rows);
+    }
+
+    /// A small deterministic generator, so the property test below needs no
+    /// dependency and every failure reproduces.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// A random history in topological order (children before parents):
+    /// mostly linear, with merges, octopus merges, extra roots and branch
+    /// refs scattered over it, and main somewhere in the upper half.
+    fn random_history(rng: &mut Lcg, len: u8) -> Vec<CommitInfo> {
+        let main_at = rng.below(u64::from(len) / 2) as u8;
+        (0..len)
+            .map(|i| {
+                let remaining = len - i - 1;
+                let parent_count: u8 = match rng.below(100) {
+                    _ if remaining == 0 => 0,
+                    0..=3 => 0,
+                    4..=17 => 2,
+                    18..=20 => 3,
+                    _ => 1,
+                };
+                let mut parents: Vec<u8> = Vec::new();
+                for _ in 0..parent_count.min(remaining) {
+                    let parent = i + 1 + rng.below(u64::from(remaining.min(6))) as u8;
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+                let mut refs = Vec::new();
+                if i == 0 {
+                    refs.push(RefLabel::Head);
+                }
+                if i == main_at {
+                    refs.push(RefLabel::LocalBranch("main".into()));
+                } else if rng.below(6) == 0 {
+                    refs.push(RefLabel::LocalBranch(format!("branch-{i}")));
+                }
+                // Oids are offset by one so none is the all-zero oid.
+                let parents: Vec<u8> = parents.iter().map(|parent| parent + 1).collect();
+                make_commit(i + 1, &parents, refs)
+            })
+            .collect()
+    }
+
+    fn describe_history(commits: &[CommitInfo]) -> Vec<String> {
+        commits
+            .iter()
+            .map(|commit| {
+                let parents: Vec<u8> = commit
+                    .parent_oids
+                    .iter()
+                    .map(|oid| oid.as_bytes()[0])
+                    .collect();
+                format!(
+                    "{} <- {:?} {:?}",
+                    commit.oid.as_bytes()[0],
+                    parents,
+                    commit.refs
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn random_histories_never_leave_a_gap_or_a_stub() {
+        let mut rng = Lcg(0x5eed);
+        for case in 0..400 {
+            let len = 4 + rng.below(40) as u8;
+            let commits = random_history(&mut rng, len);
+            let rows = compute_graph(&commits);
+            assert_eq!(rows.len(), commits.len(), "case {case}");
+            if std::panic::catch_unwind(|| assert_continuous(&rows)).is_err() {
+                panic!(
+                    "case {case} is not continuous; history: {:#?}",
+                    describe_history(&commits)
+                );
+            }
+        }
     }
 
     // ── is_ancestor_of tests ────────────────────────────────────────

@@ -8,14 +8,22 @@
 //! popover cannot support keyboard navigation, and the settings page had no
 //! keyboard support at all.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
 use gpui::prelude::*;
 use gpui::{
-    anchored, deferred, div, px, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, Render, SharedString, StyleRefinement, Window,
+    anchored, canvas, deferred, div, point, px, Anchor, App, Bounds, ClickEvent, Context,
+    ElementId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Render, ScrollHandle, SharedString, StyleRefinement, Window,
 };
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{ActiveTheme, Color, MotionDuration, StyledExt};
 
-use crate::{Icon, IconName, IconSize, Label, LabelSize};
+use crate::{EnterFrom, Icon, IconName, IconSize, Label, LabelSize, MotionExt};
+
+/// How long typed letters keep building one type-ahead prefix.
+const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectOption {
@@ -84,6 +92,29 @@ pub fn next_enabled_option(options: &[SelectOption], from: usize, delta: isize) 
     from.min(options.len().saturating_sub(1))
 }
 
+/// The option typing `prefix` leads to, ignoring case: the first enabled
+/// option whose label starts with it, searching from `from` and wrapping.
+/// Pressing the same letter again moves on to the next option with that
+/// initial, as in a native list, so "g g g" walks every "G…" option.
+pub fn type_ahead_match(options: &[SelectOption], prefix: &str, from: usize) -> Option<usize> {
+    let prefix = prefix.to_lowercase();
+    let mut chars = prefix.chars();
+    let first = chars.next()?;
+    let repeated = chars.all(|c| c == first);
+    let (needle, start) = if repeated {
+        (first.to_string(), from + 1)
+    } else {
+        (prefix.clone(), from)
+    };
+    let len = options.len();
+    (0..len)
+        .map(|step| (start + step) % len.max(1))
+        .find(|&index| {
+            let option = &options[index];
+            !option.disabled && option.label.to_lowercase().starts_with(&needle)
+        })
+}
+
 pub struct Select {
     id: ElementId,
     options: Vec<SelectOption>,
@@ -95,6 +126,12 @@ pub struct Select {
     disabled: bool,
     tab_index: isize,
     focus_handle: FocusHandle,
+    /// Where the trigger was last painted, so the menu can attach to it and
+    /// open above it when there is no room below.
+    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    menu_scroll: ScrollHandle,
+    type_ahead: String,
+    type_ahead_at: Option<Instant>,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -118,6 +155,10 @@ impl Select {
             disabled: false,
             tab_index: 0,
             focus_handle: cx.focus_handle(),
+            trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+            menu_scroll: ScrollHandle::new(),
+            type_ahead: String::new(),
+            type_ahead_at: None,
         }
     }
 
@@ -197,6 +238,7 @@ impl Select {
         self.open = !self.open;
         if self.open {
             self.highlighted = self.selected_index().unwrap_or(0);
+            self.menu_scroll.scroll_to_item(self.highlighted);
         } else {
             cx.emit(SelectEvent::Dismissed);
         }
@@ -230,10 +272,55 @@ impl Select {
         cx.notify();
     }
 
+    /// Moves the highlight to `index` and scrolls the menu to it.
+    fn highlight(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.highlighted = index;
+        self.menu_scroll.scroll_to_item(index);
+        cx.notify();
+    }
+
+    /// A typed letter: the next option starting with what has been typed in
+    /// the last second. Open, it moves the highlight; closed, it picks the
+    /// option, as a native dropdown does.
+    fn type_ahead(&mut self, typed: &str, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if self
+            .type_ahead_at
+            .is_none_or(|at| now.duration_since(at) > TYPE_AHEAD_TIMEOUT)
+        {
+            self.type_ahead.clear();
+        }
+        self.type_ahead_at = Some(now);
+        self.type_ahead.push_str(typed);
+        let from = if self.open {
+            self.highlighted
+        } else {
+            self.selected_index().unwrap_or(0)
+        };
+        let Some(index) = type_ahead_match(&self.options, &self.type_ahead, from) else {
+            return false;
+        };
+        if self.open {
+            self.highlight(index, cx);
+        } else if Some(index) != self.selected_index() {
+            self.commit(index, cx);
+        }
+        true
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let modifiers = keystroke.modifiers;
+        if let Some(typed) = keystroke.key_char.as_deref() {
+            let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+            if plain && key != "space" && !self.disabled && self.type_ahead(typed, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !self.open {
-            if matches!(key, "enter" | "space" | "down") {
+            if matches!(key, "enter" | "space" | "down" | "up") {
                 self.toggle(cx);
                 cx.stop_propagation();
             }
@@ -241,39 +328,40 @@ impl Select {
         }
 
         match key {
+            // Tab closes the menu and lets focus move on.
+            "tab" => {
+                self.close(cx);
+                return;
+            }
             "escape" => self.close(cx),
             "enter" => {
                 let index = self.highlighted;
                 self.commit(index, cx);
             }
             "down" => {
-                self.highlighted = next_enabled_option(&self.options, self.highlighted, 1);
-                cx.notify();
+                let next = next_enabled_option(&self.options, self.highlighted, 1);
+                self.highlight(next, cx);
             }
             "up" => {
-                self.highlighted = next_enabled_option(&self.options, self.highlighted, -1);
-                cx.notify();
+                let next = next_enabled_option(&self.options, self.highlighted, -1);
+                self.highlight(next, cx);
             }
-            "home" => {
-                self.highlighted = next_enabled_option(&self.options, 0, 0)
-                    .min(self.options.len().saturating_sub(1));
-                if self
-                    .options
-                    .get(self.highlighted)
-                    .is_some_and(|option| option.disabled)
-                {
-                    self.highlighted = next_enabled_option(&self.options, 0, 1);
-                }
-                cx.notify();
+            "home" | "pageup" => {
+                let first = if self.options.first().is_some_and(|o| o.disabled) {
+                    next_enabled_option(&self.options, 0, 1)
+                } else {
+                    0
+                };
+                self.highlight(first, cx);
             }
-            "end" => {
+            "end" | "pagedown" => {
                 let last = self.options.len().saturating_sub(1);
-                self.highlighted = if self.options.get(last).is_some_and(|o| o.disabled) {
+                let last = if self.options.get(last).is_some_and(|o| o.disabled) {
                     next_enabled_option(&self.options, last, -1)
                 } else {
                     last
                 };
-                cx.notify();
+                self.highlight(last, cx);
             }
             _ => return,
         }
@@ -287,6 +375,7 @@ impl Render for Select {
         let label = self.trigger_label();
         let is_placeholder = self.selected.is_none();
 
+        let trigger_bounds = self.trigger_bounds.clone();
         let mut trigger = div()
             .id(self.id.clone())
             .track_focus(&self.focus_handle)
@@ -297,7 +386,9 @@ impl Render for Select {
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .h(px(30.))
+            // Same height, padding and radius as `TextInput`, so a select and
+            // a text field side by side in a form line up.
+            .h(px(32.))
             .px(px(10.))
             .rounded(px(6.))
             .border_1()
@@ -332,6 +423,14 @@ impl Render for Select {
                 Icon::new(IconName::ChevronDown)
                     .size(IconSize::XSmall)
                     .color(Color::Muted),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| trigger_bounds.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             );
 
         if self.full_width {
@@ -343,7 +442,8 @@ impl Render for Select {
         if !self.disabled {
             trigger = trigger
                 .cursor_pointer()
-                .hover(|style| style.border_color(colors.border_focused))
+                // A hovered select must not look focused; see `TextInput`.
+                .hover(|style| style.border_color(colors.border_focused.opacity(0.5)))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.toggle(cx);
@@ -359,19 +459,24 @@ impl Render for Select {
             return container;
         }
 
+        let trigger = self.trigger_bounds.get();
         let mut menu = div()
             .id("select-menu")
             .flex()
             .flex_col()
-            .min_w(px(200.))
+            .min_w(trigger.size.width.max(px(200.)))
             .max_h(px(280.))
             .overflow_y_scroll()
-            .py(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
-            .elevation_2(cx);
+            .track_scroll(&self.menu_scroll)
+            .p_1()
+            .elevation_2(cx)
+            // A press anywhere else closes the menu. A press on the trigger is
+            // left to the trigger, whose click toggles it shut.
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Left && !trigger.contains(&event.position) {
+                    this.close(cx);
+                }
+            }));
 
         for (index, option) in self.options.iter().enumerate() {
             let is_selected = self.selected.as_ref() == Some(&option.id);
@@ -387,12 +492,11 @@ impl Render for Select {
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .mx(px(4.))
                 .px(px(8.))
                 .py(px(4.))
-                .rounded(px(4.))
+                .rounded_sm()
                 .when(is_highlighted && !disabled, |el| {
-                    el.bg(colors.element_selected)
+                    el.bg(colors.ghost_element_selected)
                 })
                 .when_some(option.icon, |el, icon| {
                     el.child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
@@ -429,22 +533,35 @@ impl Render for Select {
                 });
 
             if !disabled {
-                row = row
-                    .cursor_pointer()
-                    .hover(|style| style.bg(colors.ghost_element_hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                // The highlighted row keeps its background under the pointer.
+                if !is_highlighted {
+                    row = row.hover(|style| style.bg(colors.ghost_element_hover));
+                }
+                row = row.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.commit(index, cx);
-                    }));
+                    },
+                ));
             }
 
             menu = menu.child(row);
         }
 
+        // Attached to the trigger rather than offset inside it, so gpui knows
+        // the menu's real size and opens it above the trigger when the window
+        // has no room below.
         container.child(deferred(
             anchored()
+                .attach(trigger, Anchor::BottomLeft)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(0.), px(4.)))
                 .snap_to_window_with_margin(px(8.))
-                .child(div().absolute().top(px(34.)).child(menu)),
+                .child(menu.enter_from_with(
+                    "select-menu-entrance",
+                    EnterFrom::Above,
+                    MotionDuration::Fast,
+                )),
         ))
     }
 }
@@ -497,6 +614,37 @@ mod tests {
     fn a_run_of_disabled_rows_at_the_edge_leaves_the_highlight_where_it_was() {
         let specs = [("a", false), ("b", true), ("c", true)];
         assert_eq!(nav(&specs, 0, 1), 0);
+    }
+
+    #[test]
+    fn typing_jumps_to_the_first_option_with_that_prefix() {
+        let options = options(&[
+            ("Never", false),
+            ("Every 5 minutes", false),
+            ("Every 15 minutes", false),
+            ("Hourly", false),
+        ]);
+        assert_eq!(type_ahead_match(&options, "h", 0), Some(3));
+        assert_eq!(type_ahead_match(&options, "every 1", 0), Some(2));
+        assert_eq!(
+            type_ahead_match(&options, "EVERY 5", 3),
+            Some(1),
+            "wraps, ignores case"
+        );
+        assert_eq!(type_ahead_match(&options, "x", 0), None);
+        assert_eq!(type_ahead_match(&[], "a", 0), None);
+    }
+
+    #[test]
+    fn the_same_letter_again_cycles_through_its_options_and_skips_disabled_ones() {
+        let options = options(&[
+            ("Every 5", false),
+            ("Never", false),
+            ("Every 15", true),
+            ("Each", false),
+        ]);
+        assert_eq!(type_ahead_match(&options, "e", 0), Some(3));
+        assert_eq!(type_ahead_match(&options, "ee", 3), Some(0));
     }
 
     #[test]

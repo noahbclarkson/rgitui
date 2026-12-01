@@ -76,6 +76,17 @@ pub enum Step {
     EndMark { mark: String },
     /// Force a heap census sample and label it.
     Snapshot { snapshot: String },
+    /// Ask whatever is watching the run to capture the window as
+    /// `<screenshot>.png`.
+    ///
+    /// The app cannot read its own pixels back on every platform, so the
+    /// capture is done from outside — `scripts/screenshot.ps1` on Windows. The
+    /// step drops a `<screenshot>.request` file in the directory named by
+    /// `RGITUI_PERF_SHOTS` and waits for the watcher to delete it, which is how
+    /// a frame is tied to a moment in the scenario instead of to a guess at
+    /// how long the app took to get there. Without that variable set the step
+    /// does nothing, so a scenario with screenshots in it still measures.
+    Screenshot { screenshot: String },
     /// Append a line to `count` tracked files in the working tree.
     ///
     /// Without this no scenario can produce a dirty working tree at all: the
@@ -263,6 +274,41 @@ impl Scenario {
         );
         Ok(())
     }
+
+    /// Checks that every `screenshot` step has a usable, distinct name.
+    ///
+    /// The name becomes a file name, and two steps sharing one would leave a
+    /// single image behind with nothing to say which moment it shows — both
+    /// are caught here, before the app has drawn anything, rather than at the
+    /// step that trips over them.
+    pub fn validate_screenshots(&self) -> anyhow::Result<()> {
+        let mut seen: Vec<&str> = Vec::new();
+        for step in &self.steps {
+            let Step::Screenshot { screenshot } = step else {
+                continue;
+            };
+            anyhow::ensure!(
+                is_screenshot_name(screenshot),
+                "screenshot name {screenshot:?} must be letters, digits, '-' or '_' — it \
+                 becomes a file name"
+            );
+            anyhow::ensure!(
+                !seen.contains(&screenshot.as_str()),
+                "screenshot name {screenshot:?} is used twice, so the second would \
+                 overwrite the first"
+            );
+            seen.push(screenshot);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `name` is safe to use as the stem of a screenshot's file name.
+fn is_screenshot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// One recorded event from a live session.
@@ -395,6 +441,54 @@ mod tests {
             ],
         };
         assert_eq!(scenario.referenced_actions(), vec!["a::B"]);
+    }
+
+    fn scenario_with_screenshots(names: &[&str]) -> Scenario {
+        Scenario {
+            name: "s".into(),
+            description: String::new(),
+            corpus: None,
+            start_from: StartState::Cold,
+            steps: names
+                .iter()
+                .map(|name| Step::Screenshot {
+                    screenshot: (*name).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_screenshot_step_parses() {
+        let scenario = Scenario::from_json(
+            r#"{"name":"s","steps":[{"screenshot":{"screenshot":"01-main"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            scenario.steps,
+            vec![Step::Screenshot {
+                screenshot: "01-main".to_string()
+            }]
+        );
+        scenario.validate_screenshots().unwrap();
+    }
+
+    #[test]
+    fn screenshot_names_must_be_plain_file_stems() {
+        for name in ["", "a b", "../escape", "dir/name", "name.png"] {
+            let error = scenario_with_screenshots(&[name])
+                .validate_screenshots()
+                .unwrap_err();
+            assert!(error.to_string().contains("file name"), "{name:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn two_screenshots_cannot_share_a_name() {
+        let error = scenario_with_screenshots(&["main", "palette", "main"])
+            .validate_screenshots()
+            .unwrap_err();
+        assert!(error.to_string().contains("used twice"), "{error}");
     }
 
     #[test]
@@ -542,7 +636,8 @@ mod tests {
 mod shipped_scenario_tests {
     use super::Scenario;
 
-    /// Every scenario in `scenarios/` parses and has balanced marks.
+    /// Every scenario in `scenarios/` parses, has balanced marks and names its
+    /// screenshots usably.
     ///
     /// These files are only exercised by a real run, which needs a built app and
     /// a generated corpus — so without this a typo in a `settle` block, or a
@@ -564,6 +659,9 @@ mod shipped_scenario_tests {
             scenario
                 .validate_marks()
                 .unwrap_or_else(|error| panic!("{} has unbalanced marks: {error}", path.display()));
+            scenario
+                .validate_screenshots()
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert!(
                 !scenario.steps.is_empty(),
                 "{} has no steps",

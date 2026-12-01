@@ -1,14 +1,15 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Render,
-    SharedString, Window,
+    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent,
+    Render, SharedString, Window,
 };
 use rgitui_ai::CommitStyle;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_ui::text_actions;
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconButton, IconName, Label, LabelSize,
-    TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconButton, IconName, IconSize,
+    KeyBinding, Label, LabelSize, TextInput, TextInputEvent, Tooltip,
 };
 
 const COMMIT_PANEL_HEADER_HEIGHT: f32 = 34.0;
@@ -29,8 +30,13 @@ struct CoAuthor {
 }
 
 impl CoAuthor {
+    /// `Name <email>`, as the trailer names the co-author.
+    fn trailer_identity(&self) -> String {
+        format!("{} <{}>", self.name, self.email)
+    }
+
     fn trailer(&self) -> String {
-        format!("Co-Authored-By: {} <{}>", self.name, self.email)
+        format!("Co-Authored-By: {}", self.trailer_identity())
     }
 }
 
@@ -51,6 +57,10 @@ pub enum CommitPanelEvent {
     /// Nothing is configured for AI yet, and the user asked to fix that.
     OpenAiSettings,
     CollapsedChanged,
+    /// Amend was switched on with nothing written yet: the workspace answers
+    /// with [`CommitPanel::prefill_amend_message`], since only it knows which
+    /// commit HEAD is in the worktree being committed to.
+    AmendRequested,
 }
 
 /// Why the AI button cannot be used right now, or `None` when it can.
@@ -68,19 +78,19 @@ pub enum AiBlocker {
 impl AiBlocker {
     /// The button's own label. The reason belongs in the control, not only in
     /// a hover tooltip on something that reads as inert.
-    pub fn button_label(self) -> &'static str {
+    pub fn button_label(self) -> SharedString {
         match self {
-            AiBlocker::Disabled => "AI is off",
-            AiBlocker::NoApiKey => "Add an API key",
-            AiBlocker::NothingStaged => "Stage files to use AI",
+            AiBlocker::Disabled => t!("commit.ai.blocked.disabled"),
+            AiBlocker::NoApiKey => t!("commit.ai.blocked.no_key"),
+            AiBlocker::NothingStaged => t!("commit.ai.blocked.nothing_staged"),
         }
     }
 
-    pub fn tooltip(self) -> &'static str {
+    pub fn tooltip(self) -> SharedString {
         match self {
-            AiBlocker::Disabled => "AI is turned off — enable it in Settings > AI",
-            AiBlocker::NoApiKey => "No API key for the selected provider. Opens Settings > AI.",
-            AiBlocker::NothingStaged => "Stage changes first to generate an AI message",
+            AiBlocker::Disabled => t!("commit.ai.blocked.disabled.tooltip"),
+            AiBlocker::NoApiKey => t!("commit.ai.blocked.no_key.tooltip"),
+            AiBlocker::NothingStaged => t!("commit.ai.blocked.nothing_staged.tooltip"),
         }
     }
 
@@ -103,6 +113,27 @@ pub(crate) fn split_message(message: &str) -> (String, String) {
         ),
         None => (message.trim().to_string(), String::new()),
     }
+}
+
+/// A pasted commit message, split for the summary and description fields,
+/// or `None` when the paste is a single line and belongs in the summary as is.
+/// Leading blank lines are dropped, so a message copied with a trailing break
+/// or from the middle of a log still lands its first line in the summary.
+fn split_pasted_message(text: &str) -> Option<(String, String)> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if !text.contains('\n') {
+        return None;
+    }
+    Some(split_message(text))
+}
+
+/// How many lines of a commit body are longer than the 72 characters git
+/// tools wrap at.
+fn long_body_lines(body: &str) -> usize {
+    body.lines()
+        .filter(|line| line.chars().count() > 72)
+        .count()
 }
 
 /// Resolve whether AI generation can run. Pure, so all three entry points can
@@ -152,6 +183,9 @@ pub struct CommitPanel {
     new_author_name: Entity<TextInput>,
     new_author_email: Entity<TextInput>,
     collapsed: bool,
+    /// The HEAD message amend filled the editors with, so switching amend
+    /// back off can take it out again if it was left untouched.
+    amend_prefill: Option<String>,
 }
 
 /// A snapshot of the commit editors, taken before the AI overwrites them.
@@ -183,6 +217,7 @@ impl CommitPanel {
             let mut ti = TextInput::new(cx).multiline();
             ti.set_placeholder_message(key!("commit.description.placeholder"));
             ti.set_font_size(px(12.0));
+            ti.set_line_limits(4, 14);
             ti
         });
         let new_author_name = cx.new(|cx| {
@@ -196,21 +231,16 @@ impl CommitPanel {
             ti
         });
 
-        cx.subscribe(
-            &summary_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
+        // Enter in either co-author field adds the co-author, as the button
+        // beside them does.
+        for input in [&new_author_name, &new_author_email] {
+            cx.subscribe(input, |this: &mut Self, _, event: &TextInputEvent, cx| {
                 if let TextInputEvent::Submit = event {
-                    this.request_commit(cx);
+                    this.confirm_add_co_author(cx);
                 }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &description_editor,
-            |_this: &mut Self, _, _event: &TextInputEvent, _cx| {},
-        )
-        .detach();
+            })
+            .detach();
+        }
 
         Self {
             summary_editor,
@@ -226,6 +256,7 @@ impl CommitPanel {
             new_author_name,
             new_author_email,
             collapsed: false,
+            amend_prefill: None,
         }
     }
 
@@ -251,15 +282,20 @@ impl CommitPanel {
     }
 
     /// Whether a commit can be made right now: a summary has been typed and
-    /// something is staged.
+    /// there is something to commit. Amending needs nothing staged — rewording
+    /// the last commit is the most common reason to amend.
     pub fn can_commit(&self, cx: &Context<Self>) -> bool {
-        !self.summary_editor.read(cx).is_empty() && self.staged_count > 0
+        commit_ready(
+            !self.summary_editor.read(cx).is_empty(),
+            self.staged_count,
+            self.amend,
+        )
     }
 
     /// Emit a commit request and reset the panel.
     ///
-    /// Every entry point — the commit button, Enter in the summary field, and
-    /// the Ctrl+Enter command — routes through here so they cannot disagree
+    /// Every entry point — the commit button and the Ctrl+Enter command, from
+    /// the panel or from anywhere in the workspace — routes through here so they cannot disagree
     /// about the amend flag or the staged-changes guard. Returns whether the
     /// request was emitted.
     pub fn request_commit(&mut self, cx: &mut Context<Self>) -> bool {
@@ -277,10 +313,68 @@ impl CommitPanel {
         self.description_editor
             .update(cx, |e: &mut TextInput, cx| e.clear(cx));
         self.amend = false;
+        self.amend_prefill = None;
         self.co_authors.clear();
         self.adding_co_author = false;
         cx.notify();
         true
+    }
+
+    /// Puts back a message whose commit failed, so a missing signature, a GPG
+    /// error or a refused amend costs the user a retry rather than the text.
+    /// Leaves the editors alone if something has been typed since.
+    pub fn restore_failed_message(&mut self, message: String, amend: bool, cx: &mut Context<Self>) {
+        if !self.summary_editor.read(cx).is_empty() || !self.description_editor.read(cx).is_empty()
+        {
+            return;
+        }
+        let (summary, description) = split_message(&message);
+        self.summary_editor
+            .update(cx, |e: &mut TextInput, cx| e.set_text(summary, cx));
+        self.description_editor
+            .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
+        self.amend = amend;
+        cx.notify();
+    }
+
+    /// Switches amend on or off. Turning it on with empty editors asks the
+    /// workspace for HEAD's message, as `git commit --amend` would open with;
+    /// turning it off takes that message out again if it was not edited.
+    fn set_amend(&mut self, amend: bool, cx: &mut Context<Self>) {
+        self.amend = amend;
+        if amend {
+            if self.summary_editor.read(cx).is_empty()
+                && self.description_editor.read(cx).is_empty()
+            {
+                cx.emit(CommitPanelEvent::AmendRequested);
+            }
+        } else if let Some(prefill) = self.amend_prefill.take() {
+            if self.message(cx) == prefill {
+                self.summary_editor
+                    .update(cx, |e: &mut TextInput, cx| e.clear(cx));
+                self.description_editor
+                    .update(cx, |e: &mut TextInput, cx| e.clear(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Fills the editors with the message of the commit being amended, unless
+    /// amend was switched off again or something was typed in the meantime.
+    pub fn prefill_amend_message(&mut self, message: String, cx: &mut Context<Self>) {
+        if !self.amend
+            || !self.summary_editor.read(cx).is_empty()
+            || !self.description_editor.read(cx).is_empty()
+        {
+            return;
+        }
+        let (summary, description) = split_message(&message);
+        self.summary_editor
+            .update(cx, |e: &mut TextInput, cx| e.set_text(summary, cx));
+        self.description_editor
+            .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
+        self.amend_prefill = Some(self.message(cx));
+        cx.notify();
     }
 
     pub fn message(&self, cx: &Context<Self>) -> String {
@@ -339,11 +433,14 @@ impl CommitPanel {
         let previous = self.snapshot(cx);
         self.set_editors_read_only(false, cx);
 
+        // Undoable, so Ctrl+Z in either field also takes the generated text
+        // back to what the user had written there.
         let (summary, description) = split_message(&message);
         self.summary_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(summary, cx));
-        self.description_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
+            .update(cx, |e: &mut TextInput, cx| e.set_text_undoable(summary, cx));
+        self.description_editor.update(cx, |e: &mut TextInput, cx| {
+            e.set_text_undoable(description, cx)
+        });
         // Co-authors are the user's own attribution, never the model's to
         // remove.
         self.adding_co_author = false;
@@ -376,10 +473,11 @@ impl CommitPanel {
         let Some(previous) = self.ai_undo.take() else {
             return;
         };
-        self.summary_editor
-            .update(cx, |e: &mut TextInput, cx| e.set_text(previous.summary, cx));
+        self.summary_editor.update(cx, |e: &mut TextInput, cx| {
+            e.set_text_undoable(previous.summary, cx)
+        });
         self.description_editor.update(cx, |e: &mut TextInput, cx| {
-            e.set_text(previous.description, cx)
+            e.set_text_undoable(previous.description, cx)
         });
         self.co_authors = previous.co_authors;
         self.ai_state = AiState::Idle;
@@ -418,12 +516,94 @@ impl CommitPanel {
         self.focus_handle.contains_focused(window, cx)
     }
 
-    fn commit_button_label(&self, summary_empty: bool) -> SharedString {
-        if self.staged_count == 0 {
-            t!("commit.no_staged")
-        } else if summary_empty {
-            t!("commit.no_message")
-        } else if self.amend {
+    /// Commits, and if the panel had focus puts it back in the summary, ready
+    /// for the next message, rather than in whichever field was emptied.
+    fn commit_and_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.focus_handle.contains_focused(window, cx);
+        if self.request_commit(cx) && had_focus {
+            self.summary_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+        }
+    }
+
+    /// Enter, Down or Tab in the summary moves on to the description, as the
+    /// next line of the message. Committing is Ctrl+Enter from either field,
+    /// so a stray Enter never commits a half-written message.
+    fn on_summary_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+            return;
+        }
+        if matches!(keystroke.key.as_str(), "enter" | "down" | "tab") {
+            self.description_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+            cx.stop_propagation();
+        }
+    }
+
+    /// Shift+Tab in the description goes back to the summary.
+    fn on_description_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        if keystroke.key == "tab" && keystroke.modifiers.shift {
+            self.summary_editor
+                .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
+            cx.stop_propagation();
+        }
+    }
+
+    /// A whole message pasted into the summary: its first line goes in the
+    /// summary and the rest in the description, instead of the body being
+    /// flattened into one long summary line.
+    fn paste_into_summary(
+        &mut self,
+        _: &text_actions::Paste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let Some((summary, body)) = split_pasted_message(&text) else {
+            return;
+        };
+        // Both fields are read-only while a message is being generated; the
+        // field's own paste refuses, and so must this one.
+        if self.is_ai_generating() {
+            return;
+        }
+        cx.stop_propagation();
+        self.summary_editor.update(cx, |e: &mut TextInput, cx| {
+            e.insert_text(&summary, window, cx)
+        });
+        if !body.is_empty() {
+            self.description_editor.update(cx, |e: &mut TextInput, cx| {
+                let existing = e.text().trim().to_string();
+                let merged = if existing.is_empty() {
+                    body
+                } else {
+                    format!("{body}\n\n{existing}")
+                };
+                e.set_text_undoable(merged, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The button always names the action; why it is unavailable is said
+    /// beside it, in [`commit_blocker`], rather than replacing its label.
+    fn commit_button_label(&self) -> SharedString {
+        if self.amend {
             t!("commit.amend_commit")
         } else {
             t!("commit.commit")
@@ -450,8 +630,8 @@ impl CommitPanel {
                 // legible trace of what the model is actually doing.
                 let label: SharedString = match progress {
                     Some(description) => description.clone().into(),
-                    None if use_tools => "Generating (with tools)…".into(),
-                    None => "Generating…".into(),
+                    None if use_tools => t!("commit.ai.generating_tools"),
+                    None => t!("commit.ai.generating"),
                 };
                 div()
                     .h_flex()
@@ -480,7 +660,7 @@ impl CommitPanel {
                         IconButton::new("ai-cancel", IconName::X)
                             .size(ButtonSize::Compact)
                             .color(Color::Muted)
-                            .tooltip("Stop generating")
+                            .tooltip(t!("commit.ai.stop.tooltip"))
                             .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 cx.emit(CommitPanelEvent::CancelAiMessage);
@@ -504,7 +684,7 @@ impl CommitPanel {
                         .color(Color::Error),
                 )
                 .child(
-                    Button::new("ai-retry", "AI failed — retry")
+                    Button::new("ai-retry", t!("commit.ai.failed_retry"))
                         .icon(IconName::Refresh)
                         .size(ButtonSize::Compact)
                         .style(ButtonStyle::Outlined)
@@ -530,8 +710,8 @@ impl CommitPanel {
         let label = match blocker {
             Some(blocker) => blocker.button_label(),
             // Say plainly that this will replace what is already written.
-            None if summary_present => "Rewrite message",
-            None => "AI Message",
+            None if summary_present => t!("commit.ai.rewrite"),
+            None => t!("commit.ai.button"),
         };
 
         let mut button = Button::new("ai-btn", label)
@@ -549,7 +729,7 @@ impl CommitPanel {
             // Surface the shortcut. It was registered all along and never
             // shown, so the fastest path to the feature was invisible.
             None => button.tooltip_fn(crate::keymap::command_tooltip(
-                "Generate a commit message from the staged diff",
+                t!("commit.ai.generate.tooltip"),
                 crate::CommandId::AiMessage,
             )),
         };
@@ -580,7 +760,7 @@ impl CommitPanel {
             .gap(px(4.))
             .items_center()
             .child(
-                Button::new("ai-regenerate", "Regenerate")
+                Button::new("ai-regenerate", t!("commit.ai.regenerate"))
                     .icon(IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Outlined)
@@ -593,7 +773,7 @@ impl CommitPanel {
                 IconButton::new("ai-regenerate-menu", IconName::ChevronDown)
                     .size(ButtonSize::Compact)
                     .color(Color::Muted)
-                    .tooltip("Regenerate in a different style")
+                    .tooltip(t!("commit.ai.regenerate_style.tooltip"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.regenerate_menu_open = !this.regenerate_menu_open;
@@ -603,12 +783,12 @@ impl CommitPanel {
 
         if self.ai_undo.is_some() {
             row = row.child(
-                Button::new("ai-undo", "Undo")
+                Button::new("ai-undo", t!("commit.ai.undo"))
                     .icon(IconName::Undo)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
                     .color(Color::Muted)
-                    .tooltip("Restore the message the AI replaced")
+                    .tooltip(t!("commit.ai.undo.tooltip"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.undo_ai_message(cx);
@@ -620,7 +800,7 @@ impl CommitPanel {
             IconButton::new("ai-dismiss", IconName::X)
                 .size(ButtonSize::Compact)
                 .color(Color::Muted)
-                .tooltip("Dismiss")
+                .tooltip(t!("common.dismiss"))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.dismiss_ai_state(cx);
@@ -680,13 +860,21 @@ impl CommitPanel {
             .into_any_element()
     }
 
-    fn start_adding_co_author(&mut self, cx: &mut Context<Self>) {
+    fn start_adding_co_author(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adding_co_author = true;
         self.new_author_name
             .update(cx, |e: &mut TextInput, cx| e.clear(cx));
         self.new_author_email
             .update(cx, |e: &mut TextInput, cx| e.clear(cx));
+        // The form opened to be typed into.
+        self.new_author_name
+            .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
         cx.notify();
+    }
+
+    fn co_author_form_complete(&self, cx: &Context<Self>) -> bool {
+        !self.new_author_name.read(cx).text().trim().is_empty()
+            && !self.new_author_email.read(cx).text().trim().is_empty()
     }
 
     fn cancel_adding_co_author(&mut self, cx: &mut Context<Self>) {
@@ -712,11 +900,31 @@ impl CommitPanel {
     }
 }
 
+/// Whether the panel holds a committable message: a summary, and either
+/// something staged or an amend, which may only reword.
+fn commit_ready(has_summary: bool, staged_count: usize, amend: bool) -> bool {
+    has_summary && (staged_count > 0 || amend)
+}
+
+/// The summary's length counter: measured against the conventional 50
+/// characters while within them, then against the 72 git tools cut off at,
+/// so passing 50 changes both the colour and what the count is out of.
+fn summary_counter(len: usize) -> (SharedString, Color) {
+    if len > 72 {
+        (format!("{len}/72").into(), Color::Error)
+    } else if len > 50 {
+        (format!("{len}/72").into(), Color::Warning)
+    } else {
+        (format!("{len}/50").into(), Color::Muted)
+    }
+}
+
 impl Render for CommitPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let summary_empty = self.summary_editor.read(cx).is_empty();
-        let can_commit = !summary_empty && self.staged_count > 0;
+        let description_empty = self.description_editor.read(cx).is_empty();
+        let can_commit = commit_ready(!summary_empty, self.staged_count, self.amend);
         let summary_len = self.summary_editor.read(cx).text().chars().count();
         let description_len = self.description_editor.read(cx).text().chars().count();
         let description_lines = if description_len == 0 {
@@ -731,18 +939,17 @@ impl Render for CommitPanel {
             t!("commit.staged_none")
         };
 
-        // Conventional commits: 50 chars is the recommended limit, 72 is the hard wrap limit.
-        // Color: muted (≤50), warning (>50…72), error (>72).
-        let char_count_label: SharedString = format!("{}/50", summary_len).into();
-        let char_count_color = if summary_len > 72 {
-            Color::Error
-        } else if summary_len > 50 {
+        let (char_count_label, char_count_color) = summary_counter(summary_len);
+
+        let long_lines = long_body_lines(self.description_editor.read(cx).text());
+        let desc_count_color = if long_lines > 0 {
             Color::Warning
         } else {
             Color::Muted
         };
-
-        let desc_count_label = if description_len > 0 {
+        let desc_count_label = if long_lines > 0 {
+            tp!("commit.description.long_lines", long_lines)
+        } else if description_len > 0 {
             t!(
                 "commit.description_count",
                 chars = tp!("commit.description_chars", description_len),
@@ -752,7 +959,11 @@ impl Render for CommitPanel {
             SharedString::default()
         };
 
-        let commit_label = self.commit_button_label(summary_empty);
+        let commit_label = self.commit_button_label();
+        // Nothing staged is the one reason worth spelling out: an empty
+        // summary field already says what it wants with its placeholder.
+        let blocked_hint =
+            (self.staged_count == 0 && !self.amend).then(|| t!("commit.no_staged_hint"));
 
         // `has_ai_api_key()` reads the cached flag. The old
         // `ai_api_key().is_some()` deep-cloned the AI key, the HTTPS token and
@@ -779,6 +990,9 @@ impl Render for CommitPanel {
         let ai_control =
             (!self.collapsed).then(|| self.render_ai_control(blocker, ai_use_tools, cx));
 
+        let field_label =
+            |text: SharedString| Label::new(text).size(LabelSize::XSmall).color(Color::Muted);
+
         div()
             .v_flex()
             .size_full()
@@ -789,20 +1003,21 @@ impl Render for CommitPanel {
                     .h_flex()
                     .w_full()
                     .h(px(COMMIT_PANEL_HEADER_HEIGHT))
-                    .px(px(10.))
-                    .items_center()
+                    .pl_1()
+                    .pr_2()
+                    .gap_2()
                     .justify_between()
                     .flex_shrink_0()
                     .bg(colors.toolbar_background)
                     .border_b_1()
                     .border_color(colors.border_variant)
-                    // Left group: disclosure + label + badge
+                    // Left group: disclosure, title and what is staged — the
+                    // count as plain text, not another pill.
                     .child(
                         div()
                             .h_flex()
-                            .gap(px(4.))
-                            .items_center()
-                            .flex_shrink_0()
+                            .gap_1()
+                            .min_w_0()
                             .child(
                                 IconButton::new(
                                     "toggle-commit-panel",
@@ -826,31 +1041,14 @@ impl Render for CommitPanel {
                                     },
                                 )),
                             )
+                            .child(Label::new(t!("commit.commit")).size(LabelSize::Small))
                             .child(
-                                Label::new(t!("commit.commit"))
-                                    .size(LabelSize::XSmall)
-                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .h(px(18.))
-                                    .px(px(6.))
-                                    .rounded(px(3.))
-                                    .bg(if self.staged_count > 0 {
-                                        colors.ghost_element_selected
-                                    } else {
-                                        colors.element_disabled
-                                    })
-                                    .items_center()
-                                    .child(Label::new(staged_label).size(LabelSize::XSmall).color(
-                                        if self.staged_count > 0 {
-                                            Color::Added
-                                        } else {
-                                            Color::Muted
-                                        },
-                                    )),
+                                div().min_w_0().child(
+                                    Label::new(staged_label)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
                             ),
                     )
                     // Right group: the AI control, in whichever of its four
@@ -861,6 +1059,13 @@ impl Render for CommitPanel {
                 div()
                     .id("commit-content-area")
                     .track_focus(&self.focus_handle)
+                    // Ctrl+Enter from either field. Handled here rather than
+                    // only by the workspace so focus can go back to the summary.
+                    .on_action(cx.listener(
+                        |this, _: &crate::keymap::actions::Commit, window, cx| {
+                            this.commit_and_refocus(window, cx);
+                        },
+                    ))
                     .v_flex()
                     .flex_1()
                     .min_h(px(120.))
@@ -871,238 +1076,104 @@ impl Render for CommitPanel {
                             .id("commit-scroll-area")
                             .v_flex()
                             .flex_1()
-                            .px(px(12.))
-                            .pt(px(10.))
-                            .pb(px(6.))
-                            .gap(px(8.))
+                            .px_3()
+                            .pt_2()
+                            .pb_1p5()
+                            .gap_3()
                             .overflow_y_scroll()
                             .child(
                                 div()
                                     .v_flex()
-                                    .gap(px(4.))
+                                    .gap_1()
                                     .flex_shrink_0()
                                     .child(
                                         div()
                                             .h_flex()
-                                            .items_center()
-                                            .child(
-                                                Label::new(t!("commit.summary"))
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .weight(gpui::FontWeight::MEDIUM),
-                                            )
+                                            .child(field_label(t!("commit.summary")))
                                             .child(div().flex_1())
                                             .when(!summary_empty, |el| {
                                                 el.child(
-                                                    Label::new(char_count_label)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(char_count_color),
+                                                    div()
+                                                        .id("summary-length")
+                                                        .tooltip(Tooltip::text(t!(
+                                                            "commit.summary.length.tooltip"
+                                                        )))
+                                                        .child(
+                                                            Label::new(char_count_label)
+                                                                .size(LabelSize::XSmall)
+                                                                .color(char_count_color)
+                                                                .single_line(),
+                                                        ),
                                                 )
                                             }),
                                     )
-                                    .child(self.summary_editor.clone()),
+                                    .child(
+                                        div()
+                                            .on_key_down(cx.listener(Self::on_summary_key_down))
+                                            .capture_action(cx.listener(Self::paste_into_summary))
+                                            .child(self.summary_editor.clone()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .v_flex()
-                                    .gap(px(4.))
+                                    .gap_1()
                                     .flex_shrink_0()
                                     .min_h(px(50.))
                                     .child(
                                         div()
                                             .h_flex()
-                                            .items_center()
-                                            .child(
-                                                Label::new(t!("common.description"))
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .weight(gpui::FontWeight::MEDIUM),
-                                            )
+                                            .child(field_label(t!("common.description")))
                                             .child(div().flex_1())
                                             .when(description_len > 0, |el| {
                                                 el.child(
                                                     Label::new(desc_count_label)
                                                         .size(LabelSize::XSmall)
-                                                        .color(Color::Muted),
+                                                        .color(desc_count_color),
                                                 )
                                             }),
                                     )
-                                    .child(self.description_editor.clone()),
-                            )
-                            // Co-authors section
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap(px(4.))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .pt(px(4.))
-                                    .pl(px(12.))
                                     .child(
                                         div()
-                                            .h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .child(
-                                                Label::new(t!("commit.co_authors"))
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .weight(gpui::FontWeight::MEDIUM),
-                                            )
-                                            .child(div().flex_1())
-                                            .child(
-                                                Button::new(
-                                                    "add-co-author-btn",
-                                                    if self.adding_co_author {
-                                                        "Close"
-                                                    } else {
-                                                        "Add"
-                                                    },
-                                                )
-                                                .icon(if self.adding_co_author {
-                                                    IconName::X
-                                                } else {
-                                                    IconName::Plus
-                                                })
-                                                .size(ButtonSize::Compact)
-                                                .style(ButtonStyle::Subtle)
-                                                .color(if self.adding_co_author {
-                                                    Color::Muted
-                                                } else {
-                                                    Color::Accent
-                                                })
-                                                .on_click(cx.listener(
-                                                    |this, _: &ClickEvent, _, cx| {
-                                                        if this.adding_co_author {
-                                                            this.cancel_adding_co_author(cx);
-                                                        } else {
-                                                            this.start_adding_co_author(cx);
-                                                        }
-                                                    },
-                                                )),
-                                            ),
-                                    )
-                                    .when(!self.co_authors.is_empty(), |el| {
-                                        el.child(div().v_flex().gap(px(2.)).children(
-                                            self.co_authors.iter().enumerate().map(|(i, ca)| {
-                                                let idx = i;
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .px(px(4.))
-                                                    .child(
-                                                        rgitui_ui::Icon::new(IconName::User)
-                                                            .size(rgitui_ui::IconSize::XSmall)
-                                                            .color(Color::Muted),
-                                                    )
-                                                    .child(
-                                                        Label::new(format!(
-                                                            "{} <{}>",
-                                                            ca.name, ca.email
-                                                        ))
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Default),
-                                                    )
-                                                    .child(
-                                                        Button::new(
-                                                            ElementId::NamedInteger(
-                                                                "remove-co-author".into(),
-                                                                idx as u64,
-                                                            ),
-                                                            "",
-                                                        )
-                                                        .icon(IconName::X)
-                                                        .size(ButtonSize::Compact)
-                                                        .style(ButtonStyle::Subtle)
-                                                        .color(Color::Muted)
-                                                        .on_click(cx.listener(
-                                                            move |this, _: &ClickEvent, _, cx| {
-                                                                this.remove_co_author(idx, cx);
-                                                            },
-                                                        )),
-                                                    )
-                                            }),
-                                        ))
-                                    })
-                                    .when(self.adding_co_author, |el| {
-                                        el.child(
-                                            div()
-                                                .v_flex()
-                                                .gap(px(4.))
-                                                .p(px(8.))
-                                                .bg(colors.ghost_element_hover)
-                                                .rounded(px(4.))
-                                                .child(
-                                                    div()
-                                                        .v_flex()
-                                                        .gap(px(4.))
-                                                        .w_full()
-                                                        .child(self.new_author_name.clone())
-                                                        .child(self.new_author_email.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .h_flex()
-                                                        .gap_2()
-                                                        .child(
-                                                            Button::new(
-                                                                "confirm-co-author-btn",
-                                                                "Add Co-Author",
-                                                            )
-                                                            .size(ButtonSize::Compact)
-                                                            .style(ButtonStyle::Filled)
-                                                            .color(Color::Accent)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _, cx| {
-                                                                    this.confirm_add_co_author(cx);
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            Button::new(
-                                                                "cancel-co-author-btn",
-                                                                "Cancel",
-                                                            )
-                                                            .size(ButtonSize::Compact)
-                                                            .style(ButtonStyle::Subtle)
-                                                            .color(Color::Muted)
-                                                            .on_click(cx.listener(
-                                                                |this, _: &ClickEvent, _, cx| {
-                                                                    this.cancel_adding_co_author(
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                        ),
-                                                ),
-                                        )
-                                    }),
-                            ),
+                                            .on_key_down(cx.listener(Self::on_description_key_down))
+                                            .child(self.description_editor.clone()),
+                                    ),
+                            )
+                            .child(self.render_co_authors(cx)),
                     )
                     // Action row pinned at bottom (never scrolls away)
                     .child(
                         div()
                             .h_flex()
                             .w_full()
-                            .gap(px(8.))
-                            .items_center()
+                            .gap_2()
                             .flex_shrink_0()
-                            .px(px(12.))
-                            .py(px(6.))
+                            .px_3()
+                            .py_1p5()
                             .border_t_1()
                             .border_color(colors.border_variant)
                             .child(
                                 div()
                                     .id("amend-toggle")
                                     .h_flex()
-                                    .gap(px(4.))
-                                    .items_center()
+                                    .gap_1()
+                                    .px_0p5()
+                                    .rounded_sm()
                                     .cursor_pointer()
+                                    // Reachable with Tab and toggled with Space
+                                    // or Enter (gpui clicks a focused element).
+                                    .tab_index(0)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .focus_visible({
+                                        let focus = colors.border_focused;
+                                        move |s| s.border_color(focus)
+                                    })
+                                    .tooltip(Tooltip::text(t!("commit.amend.tooltip")))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.amend = !this.amend;
-                                        cx.notify();
+                                        let amend = !this.amend;
+                                        this.set_amend(amend, cx);
                                     }))
                                     .child(Checkbox::new(
                                         "amend-checkbox",
@@ -1118,51 +1189,37 @@ impl Render for CommitPanel {
                                             .color(Color::Muted),
                                     ),
                             )
-                            .when(
-                                !summary_empty || !self.description_editor.read(cx).is_empty(),
-                                |el| {
-                                    el.child(
-                                        Button::new("clear-btn", t!("common.clear"))
-                                            .icon(IconName::X)
-                                            .size(ButtonSize::Compact)
-                                            .style(ButtonStyle::Subtle)
-                                            .color(Color::Muted)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.summary_editor
-                                                        .update(cx, |e: &mut TextInput, cx| {
-                                                            e.clear(cx)
-                                                        });
-                                                    this.description_editor
-                                                        .update(cx, |e: &mut TextInput, cx| {
-                                                            e.clear(cx)
-                                                        });
-                                                    this.co_authors.clear();
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                },
-                            )
-                            .child(div().flex_1())
-                            .when(self.staged_count == 0, |el| {
+                            .when(!summary_empty || !description_empty, |el| {
                                 el.child(
-                                    Label::new(t!("commit.no_staged_hint"))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Warning),
+                                    // An icon, so the row keeps room for the
+                                    // shortcut and an "Amend Commit" label in a
+                                    // narrow right column.
+                                    IconButton::new("clear-btn", IconName::X)
+                                        .size(ButtonSize::Compact)
+                                        .color(Color::Muted)
+                                        .tooltip(t!("commit.clear.tooltip"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.summary_editor
+                                                .update(cx, |e: &mut TextInput, cx| e.clear(cx));
+                                            this.description_editor
+                                                .update(cx, |e: &mut TextInput, cx| e.clear(cx));
+                                            this.co_authors.clear();
+                                            this.amend_prefill = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when_some(blocked_hint, |el, hint| {
+                                el.child(
+                                    Label::new(hint).size(LabelSize::XSmall).color(Color::Muted),
                                 )
                             })
                             .when_some(
                                 crate::keymap::shortcut(crate::CommandId::Commit, cx)
                                     .filter(|_| can_commit),
-                                |el, keystrokes| {
-                                    el.child(
-                                        Label::new(SharedString::from(keystrokes))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                },
+                                |el, keystrokes| el.child(KeyBinding::new(keystrokes)),
                             )
                             .child(
                                 Button::new("commit-btn", commit_label)
@@ -1174,13 +1231,128 @@ impl Render for CommitPanel {
                                     })
                                     .size(ButtonSize::Default)
                                     .disabled(!can_commit)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.request_commit(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.commit_and_refocus(window, cx);
+                                        },
+                                    )),
                             ),
                     ),
             )
+    }
+}
+
+impl CommitPanel {
+    /// The co-authors section: its header with an Add button, one row per
+    /// co-author, and the inline form while one is being added.
+    fn render_co_authors(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let colors = cx.colors().clone();
+        let mut section = div().v_flex().gap_1().w_full().flex_shrink_0().child(
+            div()
+                .h_flex()
+                .w_full()
+                .h_6()
+                .child(
+                    Label::new(t!("commit.co_authors"))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1())
+                // The form has its own Cancel, so the header button only
+                // ever means "add".
+                .when(!self.adding_co_author, |el| {
+                    el.child(
+                        Button::new("add-co-author-btn", t!("commit.co_author.add"))
+                            .icon(IconName::Plus)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .color(Color::Muted)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.start_adding_co_author(window, cx);
+                            })),
+                    )
+                }),
+        );
+
+        for (index, co_author) in self.co_authors.iter().enumerate() {
+            section = section.child(
+                div()
+                    .h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(co_author.trailer_identity())
+                                .size(LabelSize::XSmall)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        IconButton::new(
+                            ElementId::NamedInteger("remove-co-author".into(), index as u64),
+                            IconName::X,
+                        )
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("commit.co_author.remove.tooltip"))
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.remove_co_author(index, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+
+        if self.adding_co_author {
+            section = section.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .child(self.new_author_name.clone())
+                    .child(self.new_author_email.clone())
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("cancel-co-author-btn", t!("common.cancel"))
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.cancel_adding_co_author(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(
+                                    "confirm-co-author-btn",
+                                    t!("commit.co_author.confirm"),
+                                )
+                                .size(ButtonSize::Compact)
+                                .style(ButtonStyle::Filled)
+                                .disabled(!self.co_author_form_complete(cx))
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.confirm_add_co_author(cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        section.into_any_element()
     }
 }
 
@@ -1285,6 +1457,56 @@ mod tests {
             assert!(!blocker.tooltip().is_empty());
             assert_ne!(blocker.button_label(), blocker.tooltip());
         }
+    }
+
+    // ── commit readiness ──────────────────────────────────────────
+
+    #[test]
+    fn a_commit_needs_a_summary_and_something_staged() {
+        assert!(commit_ready(true, 2, false));
+        assert!(!commit_ready(false, 2, false));
+        assert!(!commit_ready(true, 0, false));
+    }
+
+    /// Rewording the last commit stages nothing, so an amend is ready with
+    /// nothing staged.
+    #[test]
+    fn an_amend_may_only_reword() {
+        assert!(commit_ready(true, 0, true));
+        assert!(!commit_ready(false, 0, true));
+    }
+
+    #[test]
+    fn the_summary_counter_warns_past_50_and_errs_past_72() {
+        assert_eq!(summary_counter(50), ("50/50".into(), Color::Muted));
+        assert_eq!(summary_counter(51), ("51/72".into(), Color::Warning));
+        assert_eq!(summary_counter(72), ("72/72".into(), Color::Warning));
+        assert_eq!(summary_counter(73), ("73/72".into(), Color::Error));
+    }
+
+    #[test]
+    fn body_lines_past_72_characters_are_counted() {
+        assert_eq!(long_body_lines(""), 0);
+        assert_eq!(long_body_lines(&"x".repeat(72)), 0);
+        let body = format!("{}\nshort\n{}", "y".repeat(73), "é".repeat(80));
+        assert_eq!(long_body_lines(&body), 2);
+    }
+
+    #[test]
+    fn a_pasted_message_splits_into_summary_and_body() {
+        assert_eq!(split_pasted_message("fix: one line"), None);
+        assert_eq!(split_pasted_message("fix: one line\n"), None);
+        assert_eq!(
+            split_pasted_message("fix: caret\r\n\r\nPlace it by grapheme.\r\nTested.\r\n"),
+            Some((
+                "fix: caret".to_string(),
+                "Place it by grapheme.\nTested.".to_string()
+            ))
+        );
+        assert_eq!(
+            split_pasted_message("\n\nfeat: x\nbody"),
+            Some(("feat: x".to_string(), "body".to_string()))
+        );
     }
 
     // ── message splitting ─────────────────────────────────────────

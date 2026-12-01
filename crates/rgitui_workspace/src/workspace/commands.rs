@@ -101,6 +101,56 @@ impl Workspace {
         });
     }
 
+    /// Opens the interactive rebase dialog for the commits after `target`, or
+    /// for the current branch's own commits when there is no target. The range
+    /// is HEAD's first-parent line (see [`crate::squash::plan_rebase`]); a
+    /// selection that cannot be rebased is explained in a toast instead.
+    ///
+    /// Both routes end here: the command (palette or keybinding) and the
+    /// graph's context menu and drag-to-rebase grip.
+    pub(super) fn open_interactive_rebase(
+        &mut self,
+        target: Option<git2::Oid>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.project.clone())
+        else {
+            return;
+        };
+        let planned = {
+            let proj = project.read(cx);
+            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+                crate::squash::plan_rebase(
+                    proj.recent_commits(),
+                    head_oid,
+                    proj.head_branch(),
+                    target,
+                )
+            })
+        };
+        match planned {
+            Some(Ok(plan)) => {
+                let branch = project.read(cx).head_branch().map(str::to_string);
+                self.overlays.interactive_rebase.update(cx, |ir, cx| {
+                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                });
+            }
+            Some(Err(rejection)) => {
+                self.show_toast(rejection.message(), ToastKind::Warning, cx);
+            }
+            None => {
+                self.show_toast(
+                    crate::squash::RebaseRejection::HeadNotLoaded.message(),
+                    ToastKind::Warning,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Pre-fills the interactive rebase dialog with a plan that squashes the
     /// commits selected in the graph into the oldest of them.
     ///
@@ -129,12 +179,9 @@ impl Workspace {
 
         match planned {
             Some(Ok(plan)) => {
+                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(
-                        plan.entries,
-                        format!("{} (rebase onto)", plan.base_label),
-                        cx,
-                    );
+                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -161,6 +208,13 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match cmd {
+            CommandId::DiffShowBlame => return self.execute_command(CommandId::Blame, cx),
+            CommandId::DiffShowHistory => {
+                return self.execute_command(CommandId::FileHistory, cx);
+            }
+            _ => {}
+        }
         let Some(diff) = self
             .tabs
             .get(self.active_tab)
@@ -177,6 +231,9 @@ impl Workspace {
             CommandId::NextHunk => diff.select_next_hunk(cx),
             CommandId::PrevHunk => diff.select_prev_hunk(cx),
             CommandId::ToggleDiffDisplayMode => diff.toggle_display_mode(cx),
+            CommandId::DiffToggleFileView => diff.toggle_file_view(cx),
+            CommandId::DiffTogglePreview => diff.toggle_rendered(cx),
+            CommandId::DiffToggleImageZoom => diff.toggle_image_zoom(cx),
             CommandId::TogglePartialSelection => diff.toggle_partial_mode(cx),
             CommandId::StageSelection => diff.stage_selection(cx),
             CommandId::UnstageSelection => diff.unstage_selection(cx),
@@ -330,8 +387,9 @@ impl Workspace {
                 self.open_or_focus_settings(cx);
             }
             CommandId::CreateBranch => {
+                let taken = self.local_branch_names(cx);
                 self.dialogs.branch_dialog.update(cx, |bd, cx| {
-                    bd.show_visible(None, cx);
+                    bd.show_visible(None, taken, cx);
                 });
             }
             CommandId::OpenRepo => {
@@ -515,6 +573,16 @@ impl Workspace {
                     dv.toggle_display_mode(cx);
                 });
             }
+            CommandId::ToggleFileView => {
+                tab.diff_viewer.update(cx, |dv, cx| {
+                    dv.toggle_file_view(cx);
+                });
+            }
+            CommandId::TogglePreview => {
+                tab.diff_viewer.update(cx, |dv, cx| {
+                    dv.toggle_rendered(cx);
+                });
+            }
             CommandId::AiMessage => {
                 // Emitting the panel's own event routes through the same
                 // guarded handler the button uses, so the keyboard cannot
@@ -549,36 +617,15 @@ impl Workspace {
                     });
                 }
             }
+            // The graph's cursor, when it is on a commit, is the base: the
+            // commits after it are rewritten, as `git rebase -i <commit>` does.
             CommandId::InteractiveRebase => {
-                use crate::interactive_rebase::{RebaseAction, RebaseEntry};
-                let project = tab.project.read(cx);
-                let head_branch = project.head_branch().unwrap_or("HEAD").to_string();
-                let commits = project.recent_commits();
-                let entries: Vec<RebaseEntry> = commits
-                    .iter()
-                    .take(20)
-                    .map(|c| RebaseEntry {
-                        oid: c.oid.to_string(),
-                        original_message: c.summary.clone(),
-                        author: c.author.name.clone(),
-                        action: RebaseAction::Pick,
-                    })
-                    .collect();
-
-                if entries.is_empty() {
-                    self.status_message = Some(rgitui_i18n::Message::verbatim(
-                        "No commits available for interactive rebase.",
-                    ));
-                    self.show_toast(
-                        "No commits available for interactive rebase.",
-                        ToastKind::Info,
-                        cx,
-                    );
-                } else {
-                    self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                        ir.show_visible(entries, head_branch, cx);
-                    });
-                }
+                let target = tab
+                    .graph
+                    .read(cx)
+                    .selected_commit()
+                    .map(|commit| commit.oid);
+                self.open_interactive_rebase(target, cx);
             }
             CommandId::StashDrop => {
                 let has_stashes = !tab.project.read(cx).stashes().is_empty();
@@ -659,8 +706,9 @@ impl Workspace {
                 let proj = tab.project.read(cx);
                 if let Some(head) = proj.recent_commits().first() {
                     let oid = head.oid;
+                    let taken = self.tag_names(cx);
                     self.dialogs.tag_dialog.update(cx, |td, cx| {
-                        td.show_visible(oid, cx);
+                        td.show_visible(oid, taken, cx);
                     });
                 } else {
                     self.show_toast("No HEAD commit to tag", ToastKind::Error, cx);
@@ -685,8 +733,9 @@ impl Workspace {
                 let proj = tab.project.read(cx);
                 if let Some(head) = proj.head_branch() {
                     let name = head.to_string();
+                    let taken = self.local_branch_names(cx);
                     self.dialogs.rename_dialog.update(cx, |rd, cx| {
-                        rd.show_visible(name, cx);
+                        rd.show_visible(name, taken, cx);
                     });
                 } else {
                     self.show_toast("No branch to rename (detached HEAD)", ToastKind::Error, cx);
@@ -920,6 +969,11 @@ impl Workspace {
             | CommandId::NextHunk
             | CommandId::PrevHunk
             | CommandId::ToggleDiffDisplayMode
+            | CommandId::DiffToggleFileView
+            | CommandId::DiffTogglePreview
+            | CommandId::DiffToggleImageZoom
+            | CommandId::DiffShowBlame
+            | CommandId::DiffShowHistory
             | CommandId::TogglePartialSelection
             | CommandId::StageSelection
             | CommandId::UnstageSelection
@@ -949,6 +1003,10 @@ impl Workspace {
             | CommandId::BlameShowHistory
             | CommandId::HistoryShowDiff
             | CommandId::HistoryShowBlame
+            | CommandId::ReflogCopySha
+            | CommandId::ReflogCheckout
+            | CommandId::ReflogResetSoft
+            | CommandId::ReflogResetHard
             | CommandId::RebaseMoveUp
             | CommandId::RebaseMoveDown
             | CommandId::RebasePick
@@ -958,7 +1016,9 @@ impl Workspace {
             | CommandId::RebaseDrop
             | CommandId::ThemeEditorNextField
             | CommandId::ThemeEditorPrevField
-            | CommandId::SubmitPullRequest => {}
+            | CommandId::SubmitPullRequest
+            | CommandId::CopyText
+            | CommandId::SelectAllText => {}
         }
     }
 
@@ -1224,6 +1284,45 @@ impl Workspace {
         .detach();
     }
 
+    /// Bring an open Blame or History view up to date with the blame and
+    /// history just computed for `key`.
+    ///
+    /// A refresh of the file on screen leaves those views open (see
+    /// `diff_change_shows_diff` in `events.rs`); without this they would keep
+    /// showing the file as it was before the edit. Only a view already showing
+    /// `key`'s file, in the tab whose diff `key` describes, is touched.
+    fn show_refreshed_file_views(&mut self, key: &ViewCacheKey, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if tab.current_view_cache_key(cx).as_ref() != Some(key) {
+                continue;
+            }
+            match tab.bottom_panel_mode {
+                BottomPanelMode::Blame
+                    if tab.blame_view.read(cx).file_path() == Some(key.file_path.as_str()) =>
+                {
+                    let entry = tab.caches.blame.lock().ok().and_then(|mut c| c.get(key));
+                    if let Some(ViewCacheEntry::Ready(lines)) = entry {
+                        let path = key.file_path.clone();
+                        tab.blame_view
+                            .update(cx, |view, cx| view.set_blame(lines, path, cx));
+                    }
+                }
+                BottomPanelMode::FileHistory
+                    if tab.file_history_view.read(cx).file_path()
+                        == Some(key.file_path.as_str()) =>
+                {
+                    let entry = tab.caches.history.lock().ok().and_then(|mut c| c.get(key));
+                    if let Some(ViewCacheEntry::Ready(commits)) = entry {
+                        let path = key.file_path.clone();
+                        tab.file_history_view
+                            .update(cx, |view, cx| view.set_history(commits, path, cx));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Prefetch blame and file history for a file in the background.
     /// Called when a diff is opened so switching is near-instant.
     pub(super) fn prefetch_blame_and_history(
@@ -1242,6 +1341,7 @@ impl Workspace {
             .as_deref()
             .and_then(|oid| git2::Oid::from_str(oid).ok());
         let invalid_commit = cache_key.commit_id.is_some() && commit_oid.is_none();
+        let finished_key = cache_key.clone();
 
         // Reserve each missing entry before spawning. A click or a second
         // DiffChanged event now observes Loading instead of starting duplicate
@@ -1333,9 +1433,48 @@ impl Workspace {
 
                 blame_fut.await;
                 history_fut.await;
-                this.update(cx, |_workspace, cx| cx.notify()).ok();
+                this.update(cx, |workspace, cx| {
+                    workspace.show_refreshed_file_views(&finished_key, cx);
+                    cx.notify();
+                })
+                .ok();
             },
         )
         .detach();
+    }
+}
+
+/// Names a dialog must not reuse, read from the active repository so a clash
+/// is reported in the dialog instead of by git after it closes.
+impl Workspace {
+    /// The active repository's local branch names.
+    pub(crate) fn local_branch_names(&self, cx: &gpui::App) -> Vec<String> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                tab.project
+                    .read(cx)
+                    .branches()
+                    .iter()
+                    .filter(|branch| !branch.is_remote)
+                    .map(|branch| branch.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The active repository's tag names.
+    pub(crate) fn tag_names(&self, cx: &gpui::App) -> Vec<String> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                tab.project
+                    .read(cx)
+                    .tags()
+                    .iter()
+                    .map(|tag| tag.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }

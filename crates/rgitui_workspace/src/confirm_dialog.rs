@@ -1,11 +1,11 @@
 use gpui::prelude::*;
-use gpui::{div, px, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
+use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
 use rgitui_git::RepoState;
 use rgitui_i18n::t;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize};
+use rgitui_theme::Color;
+use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
 
-use crate::keymap;
+use crate::dialog_frame::{Dialog, DIALOG_WIDTH_WIDE};
 use crate::CommandId;
 
 /// The action that was confirmed (so the workspace knows what to do).
@@ -243,134 +243,49 @@ impl Render for ConfirmDialog {
             self.focus_handle.focus(window, cx);
         }
 
-        let colors = cx.colors().clone();
         let (title, message) = self.action.as_ref().map(Self::text).unwrap_or_default();
         let icon = self.severity_icon();
         let color = self.severity_color();
         let confirm_label = Self::confirm_label(&self.action);
         let is_destructive = self.is_destructive();
 
-        let icon_bg = color.color(cx);
-        let icon_bg_subtle = gpui::Hsla { a: 0.12, ..icon_bg };
-
-        div()
-            .id("confirm-dialog-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.5,
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.cancel(cx);
-            }))
-            .child(
-                div()
-                    .id("confirm-dialog-modal")
-                    .track_focus(&self.focus_handle)
-                    .map(|el| {
-                        keymap::bind_actions(
-                            el,
-                            "ConfirmDialog",
-                            &["Menu"],
-                            cx,
-                            Self::dispatch_command,
-                        )
-                    })
-                    .v_flex()
-                    .w(px(420.))
-                    .elevation_3(cx)
-                    .p(px(20.))
-                    .gap(px(16.))
-                    .on_click(|_: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(icon_bg_subtle)
-                                    .child(Icon::new(icon).size(IconSize::Medium).color(color)),
-                            )
-                            .child(
-                                Label::new(title)
-                                    .size(LabelSize::Large)
-                                    .weight(gpui::FontWeight::BOLD),
-                            ),
-                    )
-                    .child(
-                        div().pl(px(48.)).child(
-                            Label::new(message)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(colors.border_variant)
-                            .v_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                Label::new(t!("common.confirm_hint"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Placeholder),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .gap_2()
-                                    .flex_nowrap()
-                                    .justify_end()
-                                    .w_full()
-                                    .child(
-                                        Button::new("confirm-cancel", t!("common.cancel"))
-                                            .size(ButtonSize::Default)
-                                            .style(ButtonStyle::Subtle)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.cancel(cx);
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("confirm-ok", confirm_label)
-                                            .icon(icon)
-                                            .size(ButtonSize::Default)
-                                            .style(if is_destructive {
-                                                ButtonStyle::Tinted(rgitui_ui::TintColor::Error)
-                                            } else {
-                                                ButtonStyle::Filled
-                                            })
-                                            .color(color)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.confirm(cx);
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    ),
+        // Wide enough that the Enter/Esc hint is never cut short beside a
+        // long verb such as "Force Push": here Enter runs the destructive
+        // action, so the hint has to stay readable.
+        Dialog::new("confirm-dialog", title)
+            .icon(icon)
+            .width(DIALOG_WIDTH_WIDE)
+            .child(Label::new(message).size(LabelSize::Small))
+            .hint(t!("common.confirm_hint"))
+            .button(
+                Button::new("confirm-cancel", t!("common.cancel"))
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.cancel(cx);
+                    })),
             )
-            .into_any_element()
+            .button(
+                Button::new("confirm-ok", confirm_label)
+                    .size(ButtonSize::Default)
+                    .style(if is_destructive {
+                        ButtonStyle::Tinted(TintColor::Error)
+                    } else {
+                        ButtonStyle::Filled
+                    })
+                    .color(color)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.confirm(cx);
+                    })),
+            )
+            .render(
+                &self.focus_handle,
+                "ConfirmDialog",
+                &["Menu"],
+                Self::dispatch_command,
+                Self::cancel,
+                cx,
+            )
     }
 }
 
@@ -549,7 +464,7 @@ mod tests {
         let text = |action| ConfirmDialog::text(&action);
         assert_eq!(
             text(ConfirmAction::StashDrop(2)).1.as_ref(),
-            "Are you sure you want to drop stash@{2}? This cannot be undone."
+            "stash@{2} and the changes saved in it are deleted. This cannot be undone."
         );
         assert_eq!(
             text(ConfirmAction::ResetHard("HEAD".into())).1.as_ref(),
@@ -572,7 +487,7 @@ mod tests {
             text(ConfirmAction::BranchDelete("feature".into()))
                 .1
                 .as_ref(),
-            "Are you sure you want to delete branch 'feature'?"
+            "Branch feature is deleted. Commits that are only on it will no longer be on any branch."
         );
     }
 }

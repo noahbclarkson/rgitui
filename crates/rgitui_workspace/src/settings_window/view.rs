@@ -22,7 +22,7 @@ use rgitui_ai::catalog::{CatalogSource, ModelInfo};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
     config_dir, AiProvider, AppearanceMode, AutoFetchInterval, Compactness, DiffViewMode,
-    GitProviderSettings, GraphStyle, PullLocalChanges, SettingsState,
+    GitProviderSettings, GraphNodeStyle, GraphStyle, PullLocalChanges, SettingsState,
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt, ThemeState};
 use rgitui_ui::{
@@ -157,6 +157,25 @@ pub(super) enum SettingsSection {
     Ai,
     Auth,
     General,
+}
+
+impl SettingsSection {
+    /// The page's stable name, as stored in `settings_window_page` and used in
+    /// element ids (a translated label would change with the language).
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Theme => "appearance",
+            Self::Ai => "ai",
+            Self::Auth => "auth",
+            Self::General => "general",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        [Self::Theme, Self::Ai, Self::Auth, Self::General]
+            .into_iter()
+            .find(|section| section.id() == id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +468,8 @@ pub struct SettingsView {
     diff_view_mode: DiffViewMode,
     diff_wrap_lines: bool,
     graph_style: GraphStyle,
+    graph_node_style: GraphNodeStyle,
+    reduce_motion: bool,
     show_subject_column: bool,
     auto_fetch_interval: AutoFetchInterval,
     pull_local_changes: PullLocalChanges,
@@ -964,6 +985,21 @@ impl SettingsView {
         )
         .detach();
 
+        // The graph's own Display menu writes these two straight to the
+        // settings. This page saves every copy it holds, so its copies follow
+        // or the next change made here would put the old values back.
+        cx.observe_global::<SettingsState>(|this, cx| {
+            let settings = cx.global::<SettingsState>().settings();
+            let (node_style, subject_column) =
+                (settings.graph_node_style, settings.show_subject_column);
+            if this.graph_node_style != node_style || this.show_subject_column != subject_column {
+                this.graph_node_style = node_style;
+                this.show_subject_column = subject_column;
+                cx.notify();
+            }
+        })
+        .detach();
+
         // The picker keeps the notes it was handed, so it is rebuilt too.
         cx.observe_global::<rgitui_i18n::ActiveLanguage>(|this, cx| {
             this.translate_placeholders(cx);
@@ -972,7 +1008,12 @@ impl SettingsView {
         .detach();
 
         Self {
-            active_section: SettingsSection::Theme,
+            // Reopen on the page the user last had open.
+            active_section: settings
+                .settings_window_page
+                .as_deref()
+                .and_then(SettingsSection::from_id)
+                .unwrap_or(SettingsSection::Theme),
             selected_theme: settings.theme.clone(),
             available_themes,
             ai_provider: settings.ai.provider,
@@ -1026,6 +1067,8 @@ impl SettingsView {
             diff_view_mode: settings.diff_view_mode,
             diff_wrap_lines: settings.diff_wrap_lines,
             graph_style: settings.graph_style,
+            graph_node_style: settings.graph_node_style,
+            reduce_motion: settings.reduce_motion,
             show_subject_column: settings.show_subject_column,
             auto_fetch_interval: settings.auto_fetch_interval,
             auto_fetch_select,
@@ -1108,6 +1151,8 @@ impl SettingsView {
                 self.diff_view_mode = s.diff_view_mode;
                 self.diff_wrap_lines = s.diff_wrap_lines;
                 self.graph_style = s.graph_style;
+                self.graph_node_style = s.graph_node_style;
+                self.reduce_motion = s.reduce_motion;
                 self.show_subject_column = s.show_subject_column;
                 self.auto_fetch_interval = s.auto_fetch_interval;
                 self.pull_local_changes = s.pull_local_changes;
@@ -1371,6 +1416,8 @@ impl SettingsView {
             state.settings_mut().diff_view_mode = self.diff_view_mode;
             state.settings_mut().diff_wrap_lines = self.diff_wrap_lines;
             state.settings_mut().graph_style = self.graph_style;
+            state.settings_mut().graph_node_style = self.graph_node_style;
+            state.settings_mut().reduce_motion = self.reduce_motion;
             state.settings_mut().show_subject_column = self.show_subject_column;
             state.settings_mut().auto_fetch_interval = self.auto_fetch_interval;
             state.settings_mut().pull_local_changes = self.pull_local_changes;
@@ -1952,36 +1999,6 @@ impl SettingsView {
     }
 
     // ── Helper: section header with icon ────────────────────────────────
-    fn section_header(
-        icon: IconName,
-        title: impl Into<SharedString>,
-        subtitle: impl Into<SharedString>,
-    ) -> impl IntoElement {
-        div()
-            .v_flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(4.))
-            .pb(px(12.))
-            .child(
-                div()
-                    .h_flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .child(Icon::new(icon).size(IconSize::Medium).color(Color::Accent))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Large)
-                            .weight(FontWeight::BOLD),
-                    ),
-            )
-            .child(
-                Label::new(subtitle)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-    }
-
     // ── Helper: setting group card ──────────────────────────────────────
     pub(super) fn setting_card(cx: &Context<Self>) -> gpui::Div {
         let colors = cx.colors().clone();
@@ -2200,29 +2217,25 @@ impl SettingsView {
         // The element id is derived from the section, not the label: a
         // localized label would give the same nav item a different id per
         // language and reset its interaction state on a language switch.
-        let sections: [(SettingsSection, IconName, &str, SharedString); 4] = [
+        let sections: [(SettingsSection, IconName, SharedString); 4] = [
             (
                 SettingsSection::Theme,
                 IconName::Eye,
-                "appearance",
                 t!("settings.nav.appearance"),
             ),
             (
                 SettingsSection::Ai,
                 IconName::Sparkle,
-                "ai",
                 t!("settings.nav.ai"),
             ),
             (
                 SettingsSection::Auth,
                 IconName::GitBranch,
-                "auth",
                 t!("settings.nav.auth"),
             ),
             (
                 SettingsSection::General,
                 IconName::Settings,
-                "general",
                 t!("settings.nav.general"),
             ),
         ];
@@ -2261,7 +2274,8 @@ impl SettingsView {
                 ),
         );
 
-        for (index, (section, icon, id, label_str)) in sections.into_iter().enumerate() {
+        for (index, (section, icon, label_str)) in sections.into_iter().enumerate() {
+            let id = section.id();
             let is_active = section == self.active_section;
 
             sidebar = sidebar.child(
@@ -2296,6 +2310,13 @@ impl SettingsView {
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.active_section = section;
+                        cx.update_global::<SettingsState, _>(|state, _| {
+                            state.settings_mut().settings_window_page =
+                                Some(section.id().to_string());
+                            if let Err(error) = state.save() {
+                                log::warn!("settings: could not remember the open page: {error}");
+                            }
+                        });
                         // Always land at the top of the new section: a focused
                         // TextInput further down can otherwise trigger an
                         // auto-scroll-into-view and dump the user mid-content.
@@ -2329,15 +2350,9 @@ impl SettingsView {
 
     // ── Theme section ───────────────────────────────────────────────────
     fn render_theme_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors();
+        let colors = cx.colors().clone();
 
         let mut section = div().v_flex().w_full().gap(px(16.));
-
-        section = section.child(Self::section_header(
-            IconName::Eye,
-            t!("settings.appearance.title"),
-            t!("settings.appearance.subtitle"),
-        ));
 
         // Appearance Mode (Auto/Light/Dark)
         let mut app_card = Self::setting_card(cx);
@@ -2347,42 +2362,17 @@ impl SettingsView {
         ));
 
         let appearance_mode = cx.global::<SettingsState>().settings().appearance_mode;
-        let mut app_options = div().h_flex().w_full().gap(px(8.));
-
-        for (mode, label) in [
-            (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
-            (AppearanceMode::Light, t!("settings.appearance.mode.light")),
-            (AppearanceMode::Dark, t!("settings.appearance.mode.dark")),
-        ] {
-            let is_selected = mode == appearance_mode;
-            let colors_clone = colors.clone();
-
-            let mode_str = format!("appearance-mode-{}", mode);
-            app_options = app_options.child(
-                div()
-                    .id(mode_str)
-                    .h_flex()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(is_selected, |el| {
-                        el.bg(colors_clone.ghost_element_selected)
-                            .border_1()
-                            .border_color(colors_clone.border_focused)
-                    })
-                    .when(!is_selected, |el| {
-                        el.border_1()
-                            .border_color(colors_clone.border_variant)
-                            .hover(|s| s.bg(colors_clone.ghost_element_hover))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_appearance_mode(mode, cx);
-                    }))
-                    .child(Label::new(label).size(LabelSize::Small)),
-            );
-        }
+        let app_options = self.pill_group(
+            "appearance-mode",
+            &[
+                (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
+                (AppearanceMode::Light, t!("settings.appearance.mode.light")),
+                (AppearanceMode::Dark, t!("settings.appearance.mode.dark")),
+            ],
+            appearance_mode,
+            |this, mode, cx| this.set_appearance_mode(mode, cx),
+            cx,
+        );
         app_card = app_card.child(app_options);
         section = section.child(app_card);
 
@@ -2393,81 +2383,83 @@ impl SettingsView {
             t!("settings.appearance.theme.description"),
         ));
 
-        let mut theme_grid = div().v_flex().w_full().gap(px(6.));
+        let mut theme_grid = div().v_flex().w_full().gap_0p5();
 
+        let themes = cx.global::<ThemeState>().available_themes().to_vec();
         for (idx, theme_name) in self.available_themes.iter().enumerate() {
             let is_selected = *theme_name == self.selected_theme;
             let name: SharedString = theme_name.clone().into();
             let theme_name_owned = theme_name.clone();
+            // A preview of the theme itself — its background, text and
+            // accent — so the list can be compared without applying each.
+            let swatch = themes
+                .iter()
+                .find(|theme| theme.name == *theme_name)
+                .map(|theme| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .gap_0p5()
+                        .px_1()
+                        .h(px(18.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .bg(theme.colors.background)
+                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.text))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(theme.colors.text_accent),
+                        )
+                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.vc_added))
+                });
 
             theme_grid = theme_grid.child(
                 div()
                     .id(ElementId::NamedInteger("theme-option".into(), idx as u64))
-                    .h_flex()
-                    .w_full()
-                    .h(px(40.))
-                    .px(px(12.))
-                    .gap(px(10.))
+                    .flex()
+                    .flex_row()
                     .items_center()
-                    .rounded(px(8.))
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_3()
+                    .rounded_sm()
                     .cursor_pointer()
-                    .when(is_selected, |el| {
-                        el.bg(colors.ghost_element_selected)
-                            .border_1()
-                            .border_color(colors.border_focused)
-                    })
+                    .when(is_selected, |el| el.bg(colors.ghost_element_selected))
                     .when(!is_selected, |el| {
-                        el.border_1()
-                            .border_color(colors.border_variant)
-                            .hover(|s| s.bg(colors.ghost_element_hover))
+                        el.hover(|s| s.bg(colors.ghost_element_hover))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.apply_theme(theme_name_owned.clone(), cx);
                     }))
-                    // Color swatch
+                    .children(swatch)
                     .child(
                         div()
-                            .w(px(20.))
-                            .h(px(20.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(if is_selected {
-                                colors.border_focused
-                            } else {
-                                colors.border_variant
-                            })
-                            .bg(if is_selected {
-                                colors.text_accent
-                            } else {
-                                colors.element_background
-                            }),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(name).size(LabelSize::Small).truncate()),
                     )
-                    // Theme name
-                    .child(
-                        Label::new(name)
-                            .size(LabelSize::Small)
-                            .weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            }),
-                    )
-                    // Active badge
-                    .child(div().flex_1())
                     .when(is_selected, |el| {
                         el.child(
                             div()
-                                .h_flex()
-                                .h(px(22.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .bg(colors.hint_background)
+                                .flex()
+                                .flex_row()
                                 .items_center()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::Small)
+                                        .color(Color::Accent),
+                                )
                                 .child(
                                     Label::new(t!("settings.appearance.theme.active"))
                                         .size(LabelSize::XSmall)
-                                        .color(Color::Accent)
-                                        .weight(FontWeight::SEMIBOLD),
+                                        .color(Color::Muted),
                                 ),
                         )
                     }),
@@ -2489,6 +2481,7 @@ impl SettingsView {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 Label::new(t!("settings.appearance.theme_editor.label"))
@@ -2654,11 +2647,6 @@ impl SettingsView {
     fn render_git_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let mut section = div().v_flex().w_full().min_w_0().gap(px(16.));
-        section = section.child(Self::section_header(
-            IconName::GitBranch,
-            t!("settings.accounts.header"),
-            t!("settings.accounts.header_description"),
-        ));
 
         let mut quick_setup = Self::setting_card(cx);
         quick_setup = quick_setup
@@ -2977,6 +2965,7 @@ impl SettingsView {
                             div()
                                 .v_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .w(px(210.))
                                 .min_w(px(140.))
                                 .gap(px(2.))
@@ -3364,6 +3353,7 @@ impl SettingsView {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 Label::new(t!("settings.auth.sign_commits.title"))
@@ -3377,21 +3367,20 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div()
-                            .id("sign-commits-toggle")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        Checkbox::new(
+                            "sign-commits-toggle",
+                            if sign_commits {
+                                CheckState::Checked
+                            } else {
+                                CheckState::Unchecked
+                            },
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
                                 this.git_sign_commits = !this.git_sign_commits;
                                 this.save_settings(cx);
-                            }))
-                            .child(Checkbox::new(
-                                "sign-commits-cb",
-                                if sign_commits {
-                                    CheckState::Checked
-                                } else {
-                                    CheckState::Unchecked
-                                },
-                            )),
+                            },
+                        )),
                     ),
             )
             .child(Self::setting_label(
@@ -3438,12 +3427,6 @@ impl SettingsView {
 
         let mut section = div().v_flex().w_full().gap(px(16.));
 
-        section = section.child(Self::section_header(
-            IconName::Settings,
-            t!("settings.nav.general"),
-            t!("settings.general.description"),
-        ));
-
         // Recent repos card
         let mut repos_card = Self::setting_card(cx);
         repos_card = repos_card.child(
@@ -3455,6 +3438,7 @@ impl SettingsView {
                     div()
                         .v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             Label::new(t!("settings.max_recent.title"))
@@ -3593,6 +3577,51 @@ impl SettingsView {
         );
         section = section.child(density_card);
 
+        // Reduce motion card
+        let reduce_motion = self.reduce_motion;
+        let mut motion_card = Self::setting_card(cx);
+        motion_card = motion_card.child(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            Label::new(t!("settings.reduce_motion.title"))
+                                .size(LabelSize::Small)
+                                .weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            Label::new(t!("settings.reduce_motion.description"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                )
+                .child(
+                    Checkbox::new(
+                        "reduce-motion-toggle",
+                        if reduce_motion {
+                            CheckState::Checked
+                        } else {
+                            CheckState::Unchecked
+                        },
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.reduce_motion = !this.reduce_motion;
+                            this.save_settings(cx);
+                        },
+                    )),
+                ),
+        );
+        section = section.child(motion_card);
+
         // Font size card
         let current_font_size = self.font_size;
         let mut font_size_card = Self::setting_card(cx);
@@ -3605,6 +3634,7 @@ impl SettingsView {
                     div()
                         .v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             Label::new(t!("settings.font_size.title"))
@@ -3682,6 +3712,7 @@ impl SettingsView {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 Label::new(t!("settings.show_line_numbers.title"))
@@ -3695,21 +3726,20 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div()
-                            .id("show-line-numbers-toggle")
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        Checkbox::new(
+                            "show-line-numbers-toggle",
+                            if show_line_numbers {
+                                CheckState::Checked
+                            } else {
+                                CheckState::Unchecked
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
                                 this.show_line_numbers_in_diff = !this.show_line_numbers_in_diff;
                                 this.save_settings(cx);
-                            }))
-                            .child(Checkbox::new(
-                                "show-line-numbers-cb",
-                                if show_line_numbers {
-                                    CheckState::Checked
-                                } else {
-                                    CheckState::Unchecked
-                                },
-                            )),
+                            },
+                        )),
                     ),
             )
             .child(
@@ -3721,6 +3751,7 @@ impl SettingsView {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 Label::new(t!("settings.wrap_lines.title"))
@@ -3734,21 +3765,20 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div()
-                            .id("diff-wrap-lines-toggle")
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        Checkbox::new(
+                            "diff-wrap-lines-toggle",
+                            if wrap_lines {
+                                CheckState::Checked
+                            } else {
+                                CheckState::Unchecked
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
                                 this.diff_wrap_lines = !this.diff_wrap_lines;
                                 this.save_settings(cx);
-                            }))
-                            .child(Checkbox::new(
-                                "diff-wrap-lines-cb",
-                                if wrap_lines {
-                                    CheckState::Checked
-                                } else {
-                                    CheckState::Unchecked
-                                },
-                            )),
+                            },
+                        )),
                     ),
             )
             .child(
@@ -3802,6 +3832,26 @@ impl SettingsView {
                     },
                     cx,
                 ))
+                .child(Self::setting_label(
+                    t!("settings.graph.nodes.title"),
+                    t!("settings.graph.nodes.description"),
+                ))
+                .child(self.pill_group(
+                    "graph-node-style",
+                    &[
+                        (
+                            GraphNodeStyle::Avatars,
+                            t!("graph.display.node_style.avatars"),
+                        ),
+                        (GraphNodeStyle::Dots, t!("graph.display.node_style.dots")),
+                    ],
+                    self.graph_node_style,
+                    |this, value, cx| {
+                        this.graph_node_style = value;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ))
                 .child({
                     let show_subject = self.show_subject_column;
                     div()
@@ -3813,6 +3863,7 @@ impl SettingsView {
                             div()
                                 .v_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .gap(px(2.))
                                 .child(
                                     Label::new(t!("settings.show_subject.title"))
@@ -3826,21 +3877,20 @@ impl SettingsView {
                                 ),
                         )
                         .child(
-                            div()
-                                .id("show-subject-column-toggle")
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            Checkbox::new(
+                                "show-subject-column-toggle",
+                                if show_subject {
+                                    CheckState::Checked
+                                } else {
+                                    CheckState::Unchecked
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
                                     this.show_subject_column = !this.show_subject_column;
                                     this.save_settings(cx);
-                                }))
-                                .child(Checkbox::new(
-                                    "show-subject-column-cb",
-                                    if show_subject {
-                                        CheckState::Checked
-                                    } else {
-                                        CheckState::Unchecked
-                                    },
-                                )),
+                                },
+                            )),
                         )
                 }),
         );
@@ -3911,6 +3961,7 @@ impl SettingsView {
                     div()
                         .v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             Label::new(t!("settings.confirm_destructive.title"))
@@ -3924,22 +3975,21 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    div()
-                        .id("confirm-destructive-toggle")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    Checkbox::new(
+                        "confirm-destructive-toggle",
+                        if confirm_destructive {
+                            CheckState::Checked
+                        } else {
+                            CheckState::Unchecked
+                        },
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             this.confirm_destructive_operations =
                                 !this.confirm_destructive_operations;
                             this.save_settings(cx);
-                        }))
-                        .child(Checkbox::new(
-                            "confirm-destructive-cb",
-                            if confirm_destructive {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )),
+                        },
+                    )),
                 ),
         );
         section = section.child(confirm_card);
@@ -3956,6 +4006,7 @@ impl SettingsView {
                     div()
                         .v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             Label::new(t!("settings.check_updates.title"))
@@ -3969,21 +4020,20 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    div()
-                        .id("auto-check-updates-toggle")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    Checkbox::new(
+                        "auto-check-updates-toggle",
+                        if auto_check_updates {
+                            CheckState::Checked
+                        } else {
+                            CheckState::Unchecked
+                        },
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             this.auto_check_updates = !this.auto_check_updates;
                             this.save_settings(cx);
-                        }))
-                        .child(Checkbox::new(
-                            "auto-check-updates-cb",
-                            if auto_check_updates {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )),
+                        },
+                    )),
                 ),
         );
         section = section.child(updates_card);
@@ -4000,6 +4050,7 @@ impl SettingsView {
                     div()
                         .v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap(px(2.))
                         .child(
                             Label::new(t!("settings.watch_worktrees.title"))
@@ -4013,21 +4064,20 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    div()
-                        .id("watch-all-worktrees-toggle")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    Checkbox::new(
+                        "watch-all-worktrees-toggle",
+                        if watch_all_worktrees {
+                            CheckState::Checked
+                        } else {
+                            CheckState::Unchecked
+                        },
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             this.watch_all_worktrees = !this.watch_all_worktrees;
                             this.save_settings(cx);
-                        }))
-                        .child(Checkbox::new(
-                            "watch-all-worktrees-cb",
-                            if watch_all_worktrees {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )),
+                        },
+                    )),
                 ),
         );
         section = section.child(watch_card);
@@ -4501,11 +4551,13 @@ impl SettingsView {
                             .size(LabelSize::Large)
                             .weight(FontWeight::BOLD),
                     )
+                    // Wraps rather than truncates: in the monospace UI font a
+                    // one-line description no longer fits beside the save
+                    // feedback slot.
                     .child(
                         Label::new(page_subtitle)
                             .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
+                            .color(Color::Muted),
                     ),
             )
             // A fixed-height slot, so the confirmation cannot shift the page.
@@ -4577,6 +4629,7 @@ impl SettingsView {
                             .id("settings-content")
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .min_w_0()
                             .p(px(SETTINGS_CONTENT_PADDING))
@@ -4603,6 +4656,19 @@ mod tests {
                 "{id:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_page_round_trips_through_its_stored_name() {
+        for section in [
+            SettingsSection::Theme,
+            SettingsSection::Ai,
+            SettingsSection::Auth,
+            SettingsSection::General,
+        ] {
+            assert_eq!(SettingsSection::from_id(section.id()), Some(section));
+        }
+        assert_eq!(SettingsSection::from_id("removed-page"), None);
     }
 
     // ── pasted secrets ────────────────────────────────────────────
