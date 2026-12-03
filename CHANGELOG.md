@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- **A stranger's face on your commits.** When an author's email address had
+  no Gravatar, rgitui searched GitHub for an account with the same full name
+  and showed the first match, so commits by anyone with a common name carried
+  someone else's picture. An avatar now comes only from the author's email
+  address: a GitHub no-reply address, Gravatar, or the account GitHub itself
+  attributes that address's commits to. An author none of those know is shown
+  by their initials, and an author's name is no longer sent to GitHub. Avatars
+  remembered by earlier versions are looked up again. (#112, fixes #110)
+
 ## [0.6.0] - 2026-12-01
 
 An interface release. Every panel was reviewed: dialogs, hover, selection and

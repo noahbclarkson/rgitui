@@ -21,9 +21,9 @@ pub enum AvatarState {
 /// Render code reads from this via `cx.try_global::<AvatarCache>()`.
 /// Resolution tasks (spawned by the workspace) write to it and notify views.
 ///
-/// Optionally persisted to disk at `$CONFIG_DIR/rgitui/avatar_cache.txt`
-/// (one line per resolved entry: `email=url`). NotFound entries are not
-/// persisted — they are re-attempted on next startup up to 3 times.
+/// Persisted to disk at `$CONFIG_DIR/rgitui/avatars.txt` (one line per
+/// resolved entry: `email=url`). NotFound entries are not persisted — they
+/// are looked up again on the next startup.
 pub struct AvatarCache {
     cache: HashMap<String, AvatarState>,
     pending: HashSet<String>,
@@ -41,17 +41,26 @@ impl Default for AvatarCache {
 impl AvatarCache {
     const MAX_ENTRIES: usize = 2000;
 
+    /// The cache file of versions that also matched an author to a GitHub
+    /// account by name, or by an email address typed into a public profile.
+    /// Those guesses put strangers' pictures on commits, and nothing in the
+    /// file tells a guess from a sound entry, so it is deleted, not read.
+    const GUESSED_DISK_CACHE: &'static str = "avatar_cache.txt";
+
+    fn disk_cache_dir() -> path::PathBuf {
+        rgitui_settings::config_dir().join("rgitui")
+    }
+
     /// Returns the path where the avatar disk cache is stored.
     fn disk_cache_path() -> path::PathBuf {
-        rgitui_settings::config_dir()
-            .join("rgitui")
-            .join("avatar_cache.txt")
+        Self::disk_cache_dir().join("avatars.txt")
     }
 
     /// Load resolved avatar entries from the disk cache.
     /// Returns a HashMap of email → url for entries that were successfully resolved.
     /// Silently returns an empty map if the file does not exist or is unreadable.
     pub fn load_from_disk() -> HashMap<String, String> {
+        let _ = fs::remove_file(Self::disk_cache_dir().join(Self::GUESSED_DISK_CACHE));
         let path = Self::disk_cache_path();
         let Ok(content) = fs::read_to_string(&path) else {
             return HashMap::new();
