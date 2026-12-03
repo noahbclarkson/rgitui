@@ -26,8 +26,8 @@ use rgitui_settings::{
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt, ThemeState};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Icon, IconName,
-    IconSize, Label, LabelSize, Picker, TextInput, TextInputEvent,
+    scrollable, Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Icon,
+    IconName, IconSize, Label, LabelSize, Picker, Scrollbar, TextInput, TextInputEvent,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -4119,7 +4119,6 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .overflow_y_scroll()
                 .rounded(px(6.))
                 .bg(colors.element_background);
 
@@ -4180,7 +4179,8 @@ impl SettingsView {
 
                 list = list.child(row);
             }
-            terminal_section = terminal_section.child(list);
+            terminal_section =
+                terminal_section.child(scrollable("detected-terminals-scroll", list));
         }
 
         terminal_section = terminal_section.child(
@@ -4216,7 +4216,6 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .overflow_y_scroll()
                 .rounded(px(6.))
                 .bg(colors.element_background);
 
@@ -4274,7 +4273,7 @@ impl SettingsView {
 
                 list = list.child(row);
             }
-            editor_section = editor_section.child(list);
+            editor_section = editor_section.child(scrollable("detected-editors-scroll", list));
         }
 
         editor_section = editor_section.child(
@@ -4637,6 +4636,10 @@ impl SettingsView {
                             .overflow_x_hidden()
                             .track_scroll(&self.content_scroll)
                             .child(content_container),
+                    )
+                    .child(
+                        Scrollbar::vertical("settings-scrollbar", self.content_scroll.clone())
+                            .overlay(),
                     ),
             )
             .into_any_element()

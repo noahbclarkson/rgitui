@@ -6,8 +6,8 @@ use gpui::{
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, KeyBinding, Label,
-    LabelSize, SectionHeader, Tab, TabBar, Tooltip,
+    scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, KeyBinding,
+    Label, LabelSize, SectionHeader, Tab, TabBar, Tooltip,
 };
 
 use crate::keymap;
@@ -1982,22 +1982,24 @@ impl Workspace {
         // recents and hints exceed the window height the wrapper grows and the
         // outer container scrolls, keeping the top (logo/title) and bottom
         // (shortcut hints) reachable on short windows.
-        div()
-            .id("welcome-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(colors.background)
-            .child(
-                div()
-                    .min_h_full()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .py(px(24.))
-                    .child(content),
-            )
+        scrollable(
+            "welcome-scroll",
+            div()
+                .id("welcome-scroll")
+                .size_full()
+                .bg(colors.background)
+                .child(
+                    div()
+                        .min_h_full()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .py(px(24.))
+                        .child(content),
+                ),
+        )
     }
 
     /// One home-screen hint, or nothing when the command has no keystroke.

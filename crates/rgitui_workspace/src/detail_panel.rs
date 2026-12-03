@@ -16,8 +16,8 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon, IconButton, IconName,
-    IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
+    scrollable, AvatarCache, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon, IconButton,
+    IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -1495,7 +1495,6 @@ impl Render for DetailPanel {
         // panel is already a surface.
         let mut metadata = metadata_frame(self.file_count())
             .id("detail-metadata")
-            .overflow_y_scroll()
             .px(section_pad_h)
             .py(section_pad_v)
             .gap(section_gap);
@@ -1773,7 +1772,7 @@ impl Render for DetailPanel {
         }
 
         metadata = metadata.child(message);
-        content = content.child(metadata);
+        content = content.child(scrollable("detail-metadata-scroll", metadata));
 
         // -- Changed Files Section --
         if let (Some(diff), Some(cached)) = (&self.commit_diff, &self.cached_file_tree) {

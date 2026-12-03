@@ -11,7 +11,9 @@ use rgitui_git::ReflogEntryInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Tooltip};
+use rgitui_ui::{
+    ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Scrollbar, Tooltip,
+};
 
 use crate::keymap;
 use crate::CommandId;
@@ -492,6 +494,7 @@ impl Render for ReflogView {
             .bg(editor_bg)
             .child(self.render_header(Some(count), cx))
             .child(list)
+            .child(Scrollbar::vertical("reflog-scrollbar", self.scroll_handle.clone()).overlay())
             .into_any_element()
     }
 }

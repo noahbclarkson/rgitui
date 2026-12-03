@@ -11,8 +11,8 @@ use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, px, relative, uniform_list, Anchor, App, Bounds, ClickEvent,
     Context, ElementId, Entity, EventEmitter, FocusHandle, Hsla, ListSizingBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Size,
-    Subscription, UniformListScrollHandle, WeakEntity, Window,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, ScrollStrategy,
+    SharedString, Size, Subscription, UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{
     BranchInfo, FileChangeKind, FileStatus, RemoteInfo, StashEntry, TagInfo, WorktreeInfo,
@@ -427,6 +427,13 @@ pub struct Sidebar {
     row_menu: Option<RowMenuState>,
     /// Cached bounds of the sidebar panel container (updated via on_allocate).
     container_bounds: Bounds<Pixels>,
+    /// Scroll position of the whole panel, which scrolls once the sections no
+    /// longer fit it even at their smallest.
+    panel_scroll: ScrollHandle,
+    /// Whether the panel had anything to scroll when it was last drawn. That
+    /// is only known once the sections are laid out, so it is measured after
+    /// each draw and decides whether the next one shows the panel's scrollbar.
+    panel_overflows: bool,
     local_branches_scroll: UniformListScrollHandle,
     remotes_scroll: UniformListScrollHandle,
     remote_branches_scroll: UniformListScrollHandle,
@@ -595,6 +602,8 @@ impl Sidebar {
             current_user_email: None,
             row_menu: None,
             container_bounds: Bounds::new(Point::new(px(0.), px(0.)), Size::new(px(0.), px(0.))),
+            panel_scroll: ScrollHandle::new(),
+            panel_overflows: false,
             local_branches_scroll: UniformListScrollHandle::new(),
             remotes_scroll: UniformListScrollHandle::new(),
             remote_branches_scroll: UniformListScrollHandle::new(),
@@ -2504,6 +2513,12 @@ fn empty_row(text: SharedString) -> gpui::Div {
         )
 }
 
+/// Whether a panel that can scroll `max_offset` further has anything worth a
+/// scrollbar. Layout rounding can leave a fraction of a pixel to scroll.
+fn panel_overflows(max_offset: Pixels) -> bool {
+    max_offset > px(0.5)
+}
+
 /// A list sized to `height`, with a scrollbar beside it while its rows
 /// overflow.
 fn scrolling_list(
@@ -2699,13 +2714,54 @@ impl Render for Sidebar {
         let scroll_div = div()
             .id("sidebar-scroll")
             .v_flex()
-            .w_full()
             .flex_1()
+            .min_w_0()
+            .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.panel_scroll)
             .child(content);
 
+        // Drawn after the sections, so the handle already describes this
+        // frame. The panel's scrollbar sits in a track of its own beside the
+        // sections' scrollbars, not over them, and a track cannot come and go
+        // within a frame: a change is picked up by the next one.
+        let overflow_tracker = canvas(
+            {
+                let sidebar = cx.weak_entity();
+                let panel_scroll = self.panel_scroll.clone();
+                move |_: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+                    let overflows = panel_overflows(panel_scroll.max_offset().y);
+                    sidebar
+                        .update(cx, |this: &mut Sidebar, cx| {
+                            if this.panel_overflows != overflows {
+                                this.panel_overflows = overflows;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute();
+
         panel
-            .child(scroll_div)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(scroll_div)
+                    .when(self.panel_overflows, |el| {
+                        el.child(Scrollbar::vertical(
+                            "sidebar-scrollbar",
+                            self.panel_scroll.clone(),
+                        ))
+                    }),
+            )
+            .child(overflow_tracker)
             .children(self.render_row_menu(&colors, cx))
     }
 }
@@ -3026,90 +3082,93 @@ impl Sidebar {
         let keyboard_index = self.keyboard_index;
         let sidebar = cx.weak_entity();
 
-        content.child(
-            uniform_list(
-                "remotes-list",
-                flattened.len(),
-                move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
-                    range
-                        .map(|i| {
-                            let remote = &remotes[flattened[i]];
-                            let nav_index = nav_base + i;
-                            let name: SharedString = remote.name.clone().into();
-                            let url: SharedString =
-                                match remote.url.as_deref().or(remote.push_url.as_deref()) {
-                                    Some(url) => url.to_owned().into(),
-                                    None => t!("sidebar.remote.no_url"),
-                                };
-                            let w_click = sidebar.clone();
-                            style
-                                .row(
-                                    ElementId::NamedInteger("remote-item".into(), i as u64),
-                                    px(ROW_INSET),
-                                    false,
-                                    keyboard_index == Some(nav_index),
-                                )
-                                .tooltip(Tooltip::with_meta(name.clone(), url.clone()))
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    Self::place_cursor(&w_click, nav_index, cx);
-                                })
-                                .child(row_glyph(None))
-                                .child(div().flex_shrink_0().max_w(relative(0.6)).child(
+        let list = uniform_list(
+            "remotes-list",
+            flattened.len(),
+            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|i| {
+                        let remote = &remotes[flattened[i]];
+                        let nav_index = nav_base + i;
+                        let name: SharedString = remote.name.clone().into();
+                        let url: SharedString =
+                            match remote.url.as_deref().or(remote.push_url.as_deref()) {
+                                Some(url) => url.to_owned().into(),
+                                None => t!("sidebar.remote.no_url"),
+                            };
+                        let w_click = sidebar.clone();
+                        style
+                            .row(
+                                ElementId::NamedInteger("remote-item".into(), i as u64),
+                                px(ROW_INSET),
+                                false,
+                                keyboard_index == Some(nav_index),
+                            )
+                            .tooltip(Tooltip::with_meta(name.clone(), url.clone()))
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                Self::place_cursor(&w_click, nav_index, cx);
+                            })
+                            .child(row_glyph(None))
+                            .child(
+                                div().flex_shrink_0().max_w(relative(0.6)).child(
                                     Label::new(name.clone()).size(LabelSize::XSmall).truncate(),
-                                ))
-                                .child(row_name(url, Color::Muted, false))
-                                .child(style.hover_actions(
-                                    false,
-                                    [
-                                        row_action(
-                                            ElementId::NamedInteger(
-                                                "remote-fetch".into(),
-                                                i as u64,
-                                            ),
-                                            IconName::Refresh,
-                                            t!("common.fetch_remote.tooltip"),
-                                            Color::Muted,
-                                            &sidebar,
-                                            SidebarEvent::RemoteFetch(name.to_string()),
-                                        ),
-                                        row_action(
-                                            ElementId::NamedInteger("remote-pull".into(), i as u64),
-                                            IconName::ArrowDown,
-                                            t!("common.pull_remote.tooltip"),
-                                            Color::Muted,
-                                            &sidebar,
-                                            SidebarEvent::RemotePull(name.to_string()),
-                                        ),
-                                        row_action(
-                                            ElementId::NamedInteger("remote-push".into(), i as u64),
-                                            IconName::ArrowUp,
-                                            t!("common.push_remote.tooltip"),
-                                            Color::Muted,
-                                            &sidebar,
-                                            SidebarEvent::RemotePush(name.to_string()),
-                                        ),
-                                        destructive_gap(),
-                                        row_action(
-                                            ElementId::NamedInteger(
-                                                "remote-remove".into(),
-                                                i as u64,
-                                            ),
-                                            IconName::Trash,
-                                            t!("sidebar.remove_remote.tooltip"),
-                                            Color::Deleted,
-                                            &sidebar,
-                                            SidebarEvent::RemoteRemove(name.to_string()),
-                                        ),
-                                    ],
-                                ))
-                        })
-                        .collect()
-                },
-            )
-            .h(px(heights.remotes))
-            .with_sizing_behavior(ListSizingBehavior::Auto)
-            .track_scroll(&self.remotes_scroll),
+                                ),
+                            )
+                            .child(row_name(url, Color::Muted, false))
+                            .child(style.hover_actions(
+                                false,
+                                [
+                                    row_action(
+                                        ElementId::NamedInteger("remote-fetch".into(), i as u64),
+                                        IconName::Refresh,
+                                        t!("common.fetch_remote.tooltip"),
+                                        Color::Muted,
+                                        &sidebar,
+                                        SidebarEvent::RemoteFetch(name.to_string()),
+                                    ),
+                                    row_action(
+                                        ElementId::NamedInteger("remote-pull".into(), i as u64),
+                                        IconName::ArrowDown,
+                                        t!("common.pull_remote.tooltip"),
+                                        Color::Muted,
+                                        &sidebar,
+                                        SidebarEvent::RemotePull(name.to_string()),
+                                    ),
+                                    row_action(
+                                        ElementId::NamedInteger("remote-push".into(), i as u64),
+                                        IconName::ArrowUp,
+                                        t!("common.push_remote.tooltip"),
+                                        Color::Muted,
+                                        &sidebar,
+                                        SidebarEvent::RemotePush(name.to_string()),
+                                    ),
+                                    destructive_gap(),
+                                    row_action(
+                                        ElementId::NamedInteger("remote-remove".into(), i as u64),
+                                        IconName::Trash,
+                                        t!("sidebar.remove_remote.tooltip"),
+                                        Color::Deleted,
+                                        &sidebar,
+                                        SidebarEvent::RemoteRemove(name.to_string()),
+                                    ),
+                                ],
+                            ))
+                    })
+                    .collect()
+            },
         )
+        .h_full()
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(&self.remotes_scroll);
+
+        let overflows = self.flattened_remotes.len() as f32 * style.height > heights.remotes + 0.5;
+        content.child(scrolling_list(
+            list,
+            heights.remotes,
+            overflows,
+            "remotes-scrollbar",
+            &self.remotes_scroll,
+        ))
     }
 
     fn render_remote_branches(
@@ -3390,106 +3449,110 @@ impl Sidebar {
         let keyboard_index = self.keyboard_index;
         let sidebar = cx.weak_entity();
 
-        content.child(
-            uniform_list(
-                "stashes-list",
-                stashes.len(),
-                move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
-                    range
-                        .map(|i| {
-                            let stash = &stashes[i];
-                            let nav_index = nav_base + i;
-                            let selected = selected_stash == Some(stash.index);
-                            let message: SharedString = stash.message.clone().into();
-                            let stash_index = stash.index;
-                            let w_click = sidebar.clone();
-                            let w_menu = sidebar.clone();
-                            style
-                                .row(
-                                    ElementId::NamedInteger("stash-item".into(), i as u64),
-                                    px(ROW_INSET),
-                                    selected,
-                                    keyboard_index == Some(nav_index),
-                                )
-                                .tooltip(Tooltip::with_meta(
-                                    message.clone(),
-                                    SharedString::from(format!("stash@{{{stash_index}}}")),
-                                ))
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    Self::place_cursor(&w_click, nav_index, cx);
-                                    w_click
+        let list = uniform_list(
+            "stashes-list",
+            stashes.len(),
+            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|i| {
+                        let stash = &stashes[i];
+                        let nav_index = nav_base + i;
+                        let selected = selected_stash == Some(stash.index);
+                        let message: SharedString = stash.message.clone().into();
+                        let stash_index = stash.index;
+                        let w_click = sidebar.clone();
+                        let w_menu = sidebar.clone();
+                        style
+                            .row(
+                                ElementId::NamedInteger("stash-item".into(), i as u64),
+                                px(ROW_INSET),
+                                selected,
+                                keyboard_index == Some(nav_index),
+                            )
+                            .tooltip(Tooltip::with_meta(
+                                message.clone(),
+                                SharedString::from(format!("stash@{{{stash_index}}}")),
+                            ))
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                Self::place_cursor(&w_click, nav_index, cx);
+                                w_click
+                                    .update(cx, |this, cx| {
+                                        this.selected_stash = Some(stash_index);
+                                        cx.emit(SidebarEvent::StashSelected(stash_index));
+                                    })
+                                    .ok();
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                                    Self::place_cursor(&w_menu, nav_index, cx);
+                                    w_menu
                                         .update(cx, |this, cx| {
-                                            this.selected_stash = Some(stash_index);
-                                            cx.emit(SidebarEvent::StashSelected(stash_index));
+                                            this.show_row_menu(
+                                                RowMenuTarget::Stash(stash_index),
+                                                event.position,
+                                                cx,
+                                            );
                                         })
                                         .ok();
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                                        Self::place_cursor(&w_menu, nav_index, cx);
-                                        w_menu
-                                            .update(cx, |this, cx| {
-                                                this.show_row_menu(
-                                                    RowMenuTarget::Stash(stash_index),
-                                                    event.position,
-                                                    cx,
-                                                );
-                                            })
-                                            .ok();
-                                    },
-                                )
-                                .child(row_glyph(None))
-                                .child(row_name(message, Color::Default, false))
-                                .child(style.hover_actions(
-                                    selected,
-                                    [
-                                        row_action(
-                                            ElementId::NamedInteger("apply-stash".into(), i as u64),
-                                            IconName::Check,
-                                            t!("sidebar.apply_stash"),
-                                            Color::Default,
-                                            &sidebar,
-                                            SidebarEvent::StashApply(stash_index),
-                                        ),
-                                        row_action(
-                                            ElementId::NamedInteger("pop-stash".into(), i as u64),
-                                            IconName::Undo,
-                                            t!("sidebar.pop_stash"),
-                                            Color::Muted,
-                                            &sidebar,
-                                            SidebarEvent::StashPop(stash_index),
-                                        ),
-                                        row_action(
-                                            ElementId::NamedInteger(
-                                                "branch-stash".into(),
-                                                i as u64,
-                                            ),
-                                            IconName::GitBranch,
-                                            t!("common.stash_branch.tooltip"),
-                                            Color::Muted,
-                                            &sidebar,
-                                            SidebarEvent::StashBranch(stash_index),
-                                        ),
-                                        destructive_gap(),
-                                        row_action(
-                                            ElementId::NamedInteger("drop-stash".into(), i as u64),
-                                            IconName::Trash,
-                                            t!("common.drop_stash.tooltip"),
-                                            Color::Deleted,
-                                            &sidebar,
-                                            SidebarEvent::StashDrop(stash_index),
-                                        ),
-                                    ],
-                                ))
-                        })
-                        .collect()
-                },
-            )
-            .h(px(heights.stashes))
-            .with_sizing_behavior(ListSizingBehavior::Auto)
-            .track_scroll(&self.stashes_scroll),
+                                },
+                            )
+                            .child(row_glyph(None))
+                            .child(row_name(message, Color::Default, false))
+                            .child(style.hover_actions(
+                                selected,
+                                [
+                                    row_action(
+                                        ElementId::NamedInteger("apply-stash".into(), i as u64),
+                                        IconName::Check,
+                                        t!("sidebar.apply_stash"),
+                                        Color::Default,
+                                        &sidebar,
+                                        SidebarEvent::StashApply(stash_index),
+                                    ),
+                                    row_action(
+                                        ElementId::NamedInteger("pop-stash".into(), i as u64),
+                                        IconName::Undo,
+                                        t!("sidebar.pop_stash"),
+                                        Color::Muted,
+                                        &sidebar,
+                                        SidebarEvent::StashPop(stash_index),
+                                    ),
+                                    row_action(
+                                        ElementId::NamedInteger("branch-stash".into(), i as u64),
+                                        IconName::GitBranch,
+                                        t!("common.stash_branch.tooltip"),
+                                        Color::Muted,
+                                        &sidebar,
+                                        SidebarEvent::StashBranch(stash_index),
+                                    ),
+                                    destructive_gap(),
+                                    row_action(
+                                        ElementId::NamedInteger("drop-stash".into(), i as u64),
+                                        IconName::Trash,
+                                        t!("common.drop_stash.tooltip"),
+                                        Color::Deleted,
+                                        &sidebar,
+                                        SidebarEvent::StashDrop(stash_index),
+                                    ),
+                                ],
+                            ))
+                    })
+                    .collect()
+            },
         )
+        .h_full()
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(&self.stashes_scroll);
+
+        let overflows = self.stashes.len() as f32 * style.height > heights.stashes + 0.5;
+        content.child(scrolling_list(
+            list,
+            heights.stashes,
+            overflows,
+            "stashes-scrollbar",
+            &self.stashes_scroll,
+        ))
     }
 
     fn render_worktrees(
@@ -3541,82 +3604,89 @@ impl Sidebar {
         let keyboard_index = self.keyboard_index;
         let sidebar = cx.weak_entity();
 
-        content.child(
-            uniform_list(
-                "worktrees-list",
-                flattened.len(),
-                move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
-                    range
-                        .map(|i| {
-                            let worktree_index = flattened[i];
-                            let worktree = &worktrees[worktree_index];
-                            let nav_index = nav_base + i;
-                            let selected = selected_worktree == Some(worktree_index);
-                            let name: SharedString = worktree.name.clone().into();
-                            let path: SharedString = worktree.path.display().to_string().into();
-                            let w_click = sidebar.clone();
-                            style
-                                .row(
-                                    ElementId::NamedInteger("worktree-item".into(), i as u64),
-                                    px(ROW_INSET),
-                                    selected,
-                                    keyboard_index == Some(nav_index),
-                                )
-                                .tooltip(Tooltip::with_meta(name.clone(), path.clone()))
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    Self::place_cursor(&w_click, nav_index, cx);
-                                    w_click
-                                        .update(cx, |this, cx| {
-                                            this.selected_worktree = Some(worktree_index);
-                                            cx.emit(SidebarEvent::WorktreeSelected(worktree_index));
-                                        })
-                                        .ok();
-                                })
-                                .child(row_glyph(None))
-                                .child(div().flex_shrink_0().max_w(relative(0.6)).child(
+        let list = uniform_list(
+            "worktrees-list",
+            flattened.len(),
+            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|i| {
+                        let worktree_index = flattened[i];
+                        let worktree = &worktrees[worktree_index];
+                        let nav_index = nav_base + i;
+                        let selected = selected_worktree == Some(worktree_index);
+                        let name: SharedString = worktree.name.clone().into();
+                        let path: SharedString = worktree.path.display().to_string().into();
+                        let w_click = sidebar.clone();
+                        style
+                            .row(
+                                ElementId::NamedInteger("worktree-item".into(), i as u64),
+                                px(ROW_INSET),
+                                selected,
+                                keyboard_index == Some(nav_index),
+                            )
+                            .tooltip(Tooltip::with_meta(name.clone(), path.clone()))
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                Self::place_cursor(&w_click, nav_index, cx);
+                                w_click
+                                    .update(cx, |this, cx| {
+                                        this.selected_worktree = Some(worktree_index);
+                                        cx.emit(SidebarEvent::WorktreeSelected(worktree_index));
+                                    })
+                                    .ok();
+                            })
+                            .child(row_glyph(None))
+                            .child(
+                                div().flex_shrink_0().max_w(relative(0.6)).child(
                                     Label::new(name.clone()).size(LabelSize::XSmall).truncate(),
+                                ),
+                            )
+                            .when(worktree.is_current, |el| {
+                                el.child(
+                                    div().flex_shrink_0().child(
+                                        Label::new(t!("sidebar.current_tag"))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                            })
+                            .when(worktree.is_locked, |el| {
+                                el.child(
+                                    rgitui_ui::Icon::new(IconName::Lock)
+                                        .size(rgitui_ui::IconSize::XSmall)
+                                        .color(Color::Warning),
+                                )
+                            })
+                            .child(row_name(path, Color::Muted, false))
+                            .when(!worktree.is_current, |el| {
+                                el.child(style.hover_actions(
+                                    selected,
+                                    [row_action(
+                                        ElementId::NamedInteger("remove-worktree".into(), i as u64),
+                                        IconName::Trash,
+                                        t!("sidebar.remove_worktree.tooltip"),
+                                        Color::Deleted,
+                                        &sidebar,
+                                        SidebarEvent::WorktreeRemove(worktree_index),
+                                    )],
                                 ))
-                                .when(worktree.is_current, |el| {
-                                    el.child(
-                                        div().flex_shrink_0().child(
-                                            Label::new(t!("sidebar.current_tag"))
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                    )
-                                })
-                                .when(worktree.is_locked, |el| {
-                                    el.child(
-                                        rgitui_ui::Icon::new(IconName::Lock)
-                                            .size(rgitui_ui::IconSize::XSmall)
-                                            .color(Color::Warning),
-                                    )
-                                })
-                                .child(row_name(path, Color::Muted, false))
-                                .when(!worktree.is_current, |el| {
-                                    el.child(style.hover_actions(
-                                        selected,
-                                        [row_action(
-                                            ElementId::NamedInteger(
-                                                "remove-worktree".into(),
-                                                i as u64,
-                                            ),
-                                            IconName::Trash,
-                                            t!("sidebar.remove_worktree.tooltip"),
-                                            Color::Deleted,
-                                            &sidebar,
-                                            SidebarEvent::WorktreeRemove(worktree_index),
-                                        )],
-                                    ))
-                                })
-                        })
-                        .collect()
-                },
-            )
-            .h(px(heights.worktrees))
-            .with_sizing_behavior(ListSizingBehavior::Auto)
-            .track_scroll(&self.worktrees_scroll),
+                            })
+                    })
+                    .collect()
+            },
         )
+        .h_full()
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(&self.worktrees_scroll);
+
+        let overflows =
+            self.flattened_worktrees.len() as f32 * style.height > heights.worktrees + 0.5;
+        content.child(scrolling_list(
+            list,
+            heights.worktrees,
+            overflows,
+            "worktrees-scrollbar",
+            &self.worktrees_scroll,
+        ))
     }
 
     /// The Staged or Unstaged section: header, then the file tree.
@@ -3791,70 +3861,83 @@ impl Sidebar {
             "unstaged-file-list"
         };
 
-        content.child(
-            uniform_list(
-                list_id,
-                flattened.len(),
-                move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
-                    range
-                        .map(|i| {
-                            let nav_index = nav_base + i;
-                            let cursor = keyboard_index == Some(nav_index);
-                            match &flattened[i] {
-                                FlatFileItem::File { file_idx, indent } => {
-                                    rows.render(&files[*file_idx], i, nav_index, *indent, cursor)
-                                }
-                                FlatFileItem::Dir {
-                                    dir_key,
-                                    label,
-                                    file_count,
-                                    collapsed,
-                                    indent,
-                                } => {
-                                    let key = dir_key.clone();
-                                    let w_click = sidebar.clone();
-                                    style
-                                        .row(
-                                            SharedString::from(format!("dir-{dir_key}")),
-                                            *indent,
-                                            false,
-                                            cursor,
-                                        )
-                                        .on_click(
-                                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                                Self::place_cursor(&w_click, nav_index, cx);
-                                                let event = SidebarEvent::ToggleDir(key.clone());
-                                                w_click.update(cx, |_, cx| cx.emit(event)).ok();
-                                            },
-                                        )
-                                        .child(row_glyph(Some(
-                                            rgitui_ui::Icon::new(if *collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(rgitui_ui::IconSize::XSmall)
-                                            .color(Color::Muted)
-                                            .into_any_element(),
-                                        )))
-                                        .child(
-                                            rgitui_ui::Icon::new(IconName::Folder)
-                                                .size(rgitui_ui::IconSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                        .child(row_name(label.clone(), Color::Default, false))
-                                        .child(header_count(file_count.to_string().into(), false))
-                                        .into_any_element()
-                                }
+        let row_count = flattened.len();
+        let list = uniform_list(
+            list_id,
+            row_count,
+            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|i| {
+                        let nav_index = nav_base + i;
+                        let cursor = keyboard_index == Some(nav_index);
+                        match &flattened[i] {
+                            FlatFileItem::File { file_idx, indent } => {
+                                rows.render(&files[*file_idx], i, nav_index, *indent, cursor)
                             }
-                        })
-                        .collect::<Vec<_>>()
-                },
-            )
-            .h(px(list_height))
-            .with_sizing_behavior(ListSizingBehavior::Auto)
-            .track_scroll(scroll),
+                            FlatFileItem::Dir {
+                                dir_key,
+                                label,
+                                file_count,
+                                collapsed,
+                                indent,
+                            } => {
+                                let key = dir_key.clone();
+                                let w_click = sidebar.clone();
+                                style
+                                    .row(
+                                        SharedString::from(format!("dir-{dir_key}")),
+                                        *indent,
+                                        false,
+                                        cursor,
+                                    )
+                                    .on_click(
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            Self::place_cursor(&w_click, nav_index, cx);
+                                            let event = SidebarEvent::ToggleDir(key.clone());
+                                            w_click.update(cx, |_, cx| cx.emit(event)).ok();
+                                        },
+                                    )
+                                    .child(row_glyph(Some(
+                                        rgitui_ui::Icon::new(if *collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(rgitui_ui::IconSize::XSmall)
+                                        .color(Color::Muted)
+                                        .into_any_element(),
+                                    )))
+                                    .child(
+                                        rgitui_ui::Icon::new(IconName::Folder)
+                                            .size(rgitui_ui::IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(row_name(label.clone(), Color::Default, false))
+                                    .child(header_count(file_count.to_string().into(), false))
+                                    .into_any_element()
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            },
         )
+        .h_full()
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(scroll);
+
+        let overflows = row_count as f32 * style.height > list_height + 0.5;
+        let scrollbar_id = if staged {
+            "staged-files-scrollbar"
+        } else {
+            "unstaged-files-scrollbar"
+        };
+        content.child(scrolling_list(
+            list,
+            list_height,
+            overflows,
+            scrollbar_id,
+            scroll,
+        ))
     }
 }
 
@@ -4331,6 +4414,14 @@ mod tests {
     use super::*;
     use rgitui_git::{BranchInfo, FileChangeKind, FileStatus};
     use std::path::PathBuf;
+
+    #[test]
+    fn the_panel_scrollbar_ignores_a_rounding_sliver() {
+        assert!(!panel_overflows(px(0.)));
+        assert!(!panel_overflows(px(0.25)));
+        assert!(panel_overflows(px(1.)));
+        assert!(panel_overflows(px(240.)));
+    }
 
     #[test]
     fn list_heights_stay_content_sized_when_everything_fits() {

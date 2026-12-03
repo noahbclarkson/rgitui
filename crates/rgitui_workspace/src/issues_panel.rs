@@ -23,8 +23,8 @@ use gpui::Entity;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, TextInput, TextInputEvent,
+    scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
+    Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
 };
 
 use crate::keymap;
@@ -1084,13 +1084,15 @@ impl IssuesPanel {
             );
         }
 
-        div()
-            .id("issue-detail-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(div().v_flex().w_full().p_3().child(text))
-            .into_any_element()
+        scrollable(
+            "issue-detail-scroll",
+            div()
+                .id("issue-detail-scroll")
+                .flex_1()
+                .min_h_0()
+                .child(div().v_flex().w_full().p_3().child(text)),
+        )
+        .into_any_element()
     }
 
     fn render_empty_state(
@@ -1232,6 +1234,8 @@ impl Render for IssuesPanel {
             .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
             .track_scroll(&self.scroll_handle),
         );
+        panel = panel
+            .child(Scrollbar::vertical("issues-scrollbar", self.scroll_handle.clone()).overlay());
 
         panel.into_any_element()
     }

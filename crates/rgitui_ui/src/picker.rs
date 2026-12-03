@@ -19,7 +19,7 @@ use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
 use crate::{
     fuzzy_score, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, TextInput, TextInputEvent,
+    LabelSize, Scrollbar, TextInput, TextInputEvent,
 };
 
 /// One selectable row.
@@ -773,6 +773,9 @@ impl Render for Picker {
                 )
             })
             .child(body)
+            .children((entry_count > 0).then(|| {
+                Scrollbar::vertical("picker-scrollbar", self.scroll_handle.clone()).overlay()
+            }))
             .child(
                 div()
                     .flex()

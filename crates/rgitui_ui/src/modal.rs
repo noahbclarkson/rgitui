@@ -8,7 +8,8 @@ use smallvec::SmallVec;
 use std::rc::Rc;
 
 use crate::{
-    ButtonSize, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionExt,
+    scrollable, ButtonSize, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+    MotionExt,
 };
 
 type DismissHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -218,12 +219,11 @@ impl RenderOnce for Modal {
             .min_h_0()
             .px_4()
             .py_3()
-            .gap_3()
-            .overflow_y_scroll();
+            .gap_3();
         for child in self.body {
             body = body.child(child);
         }
-        card = card.child(body);
+        card = card.child(scrollable("modal-body-scroll", body));
 
         if self.footer.is_some() || self.footer_start.is_some() {
             card = card.child(

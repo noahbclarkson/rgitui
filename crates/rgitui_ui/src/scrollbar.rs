@@ -1,11 +1,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui::prelude::*;
 use gpui::{
-    fill, hsla, point, px, size, Along, App, Axis, Bounds, DispatchPhase, Element, ElementId,
+    fill, hsla, point, px, size, Along, App, Axis, Bounds, DispatchPhase, Div, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, ListOffset, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Style,
-    UniformListScrollHandle, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Position,
+    ScrollHandle, Stateful, Style, UniformListScrollHandle, Window,
 };
 use rgitui_theme::ActiveTheme;
 
@@ -185,10 +186,36 @@ impl ScrollableHandle for EstimatedListScroll {
 /// 10px-thick track along `axis`. The thumb size and position are derived
 /// from the handle's viewport bounds and max offset each frame; drag on the
 /// thumb or click on the track to move the bound content.
+///
+/// [`Scrollbar::overlay`] draws it over the content's edge instead, where it
+/// takes no room in the layout.
 pub struct Scrollbar<H: ScrollableHandle> {
     id: ElementId,
     axis: Axis,
     handle: H,
+    overlay: bool,
+}
+
+/// The strip along the trailing edge of `viewport` that an overlaid scrollbar
+/// for `axis` occupies: the right edge for a vertical bar, the bottom edge for
+/// a horizontal one. Never wider than the viewport itself.
+fn overlay_track(viewport: Bounds<Pixels>, axis: Axis) -> Bounds<Pixels> {
+    match axis {
+        Axis::Vertical => {
+            let thickness = THICKNESS.min(viewport.size.width);
+            Bounds::new(
+                point(viewport.right() - thickness, viewport.top()),
+                size(thickness, viewport.size.height),
+            )
+        }
+        Axis::Horizontal => {
+            let thickness = THICKNESS.min(viewport.size.height);
+            Bounds::new(
+                point(viewport.left(), viewport.bottom() - thickness),
+                size(viewport.size.width, thickness),
+            )
+        }
+    }
 }
 
 impl<H: ScrollableHandle> Scrollbar<H> {
@@ -197,6 +224,7 @@ impl<H: ScrollableHandle> Scrollbar<H> {
             id: id.into(),
             axis: Axis::Horizontal,
             handle,
+            overlay: false,
         }
     }
 
@@ -205,7 +233,58 @@ impl<H: ScrollableHandle> Scrollbar<H> {
             id: id.into(),
             axis: Axis::Vertical,
             handle,
+            overlay: false,
         }
+    }
+
+    /// Draws the bar over the trailing edge of the content it scrolls, instead
+    /// of in a track of its own.
+    ///
+    /// The bar finds its place from the handle's viewport, so it needs no
+    /// wrapper around the scrolling element: add it to the same parent,
+    /// anywhere after that element, or make it the last child of a scrolling
+    /// `div` itself. It takes no room in the layout and shows only while
+    /// there is something to scroll, so the content's width does not change
+    /// as the bar comes and goes.
+    pub fn overlay(mut self) -> Self {
+        self.overlay = true;
+        self
+    }
+}
+
+/// A `div` that scrolls vertically, with a scrollbar over its right edge
+/// while its content overflows.
+///
+/// The scroll position lives with the element, as it does for a plain
+/// `overflow_y_scroll()`: it lasts for as long as the element keeps being
+/// drawn and starts again from the top when it comes back. A view that has to
+/// read or set the position holds a [`ScrollHandle`] itself and adds a
+/// [`Scrollbar::overlay`] beside the element it tracks.
+#[derive(IntoElement)]
+pub struct Scrollable {
+    id: ElementId,
+    content: Stateful<Div>,
+}
+
+/// Makes `content` scroll vertically and gives it a scrollbar. `id` names the
+/// scroll position among its siblings.
+pub fn scrollable(id: impl Into<ElementId>, content: Stateful<Div>) -> Scrollable {
+    Scrollable {
+        id: id.into(),
+        content,
+    }
+}
+
+impl RenderOnce for Scrollable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state((self.id, "scroll-position"), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        self.content
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .child(Scrollbar::vertical("scrollbar", handle).overlay())
     }
 }
 
@@ -238,15 +317,28 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let (width, height) = match self.axis {
-            Axis::Horizontal => (gpui::relative(1.).into(), THICKNESS.into()),
-            Axis::Vertical => (THICKNESS.into(), gpui::relative(1.).into()),
-        };
-        let style = Style {
-            flex_shrink: 0.,
-            flex_grow: 0.,
-            size: gpui::Size { width, height },
-            ..Default::default()
+        let style = if self.overlay {
+            // Out of the flow and without a size: the track is placed over the
+            // viewport in `prepaint`, wherever the parent's layout put this.
+            Style {
+                position: Position::Absolute,
+                size: gpui::Size {
+                    width: Pixels::ZERO.into(),
+                    height: Pixels::ZERO.into(),
+                },
+                ..Default::default()
+            }
+        } else {
+            let (width, height) = match self.axis {
+                Axis::Horizontal => (gpui::relative(1.).into(), THICKNESS.into()),
+                Axis::Vertical => (THICKNESS.into(), gpui::relative(1.).into()),
+            };
+            Style {
+                flex_shrink: 0.,
+                flex_grow: 0.,
+                size: gpui::Size { width, height },
+                ..Default::default()
+            }
         };
         (window.request_layout(style, None, cx), ())
     }
@@ -263,6 +355,11 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
         let viewport = self.handle.viewport();
         let max_offset = self.handle.max_offset();
         let axis = self.axis;
+        let bounds = if self.overlay {
+            overlay_track(viewport, axis)
+        } else {
+            bounds
+        };
 
         let viewport_size = viewport.size.along(axis);
         let max = max_offset.along(axis);
@@ -334,7 +431,16 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
             thumb,
         );
 
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        // An overlaid bar lies on top of the content's own rows and buttons.
+        // Taking the pointer from them keeps a row from lighting up, or
+        // showing its tooltip, under a thumb that is about to be dragged; the
+        // wheel still reaches the content.
+        let behavior = if self.overlay {
+            HitboxBehavior::BlockMouseExceptScroll
+        } else {
+            HitboxBehavior::Normal
+        };
+        let hitbox = window.insert_hitbox(bounds, behavior);
 
         Some(ScrollbarPrepaint {
             track: bounds,
@@ -514,5 +620,36 @@ impl<H: ScrollableHandle> Element for Scrollbar<H> {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewport() -> Bounds<Pixels> {
+        Bounds::new(point(px(100.), px(40.)), size(px(300.), px(200.)))
+    }
+
+    #[test]
+    fn an_overlaid_vertical_bar_lies_on_the_viewports_right_edge() {
+        let track = overlay_track(viewport(), Axis::Vertical);
+        assert_eq!(track.origin, point(px(390.), px(40.)));
+        assert_eq!(track.size, size(THICKNESS, px(200.)));
+    }
+
+    #[test]
+    fn an_overlaid_horizontal_bar_lies_on_the_viewports_bottom_edge() {
+        let track = overlay_track(viewport(), Axis::Horizontal);
+        assert_eq!(track.origin, point(px(100.), px(230.)));
+        assert_eq!(track.size, size(px(300.), THICKNESS));
+    }
+
+    #[test]
+    fn an_overlaid_bar_stays_inside_a_viewport_narrower_than_itself() {
+        let narrow = Bounds::new(point(px(10.), px(10.)), size(px(4.), px(50.)));
+        let track = overlay_track(narrow, Axis::Vertical);
+        assert_eq!(track.origin, narrow.origin);
+        assert_eq!(track.size, narrow.size);
     }
 }

@@ -14,7 +14,7 @@ use gpui::{
 use rgitui_git::{GitProject, GitProjectEvent, StashEntry};
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize};
+use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Scrollbar};
 
 use crate::workspace::Workspace;
 
@@ -165,6 +165,9 @@ impl Render for StashesPanel {
                     self.render_stash_list(stashes, cx)
                 }
             })
+            .children((!empty).then(|| {
+                Scrollbar::vertical("stashes-scrollbar", self.scroll_handle.clone()).overlay()
+            }))
             .into_any_element()
     }
 }

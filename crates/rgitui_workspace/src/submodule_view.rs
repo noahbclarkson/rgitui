@@ -10,7 +10,9 @@ use gpui::{
 use rgitui_git::SubmoduleInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Tooltip};
+use rgitui_ui::{
+    Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Scrollbar, Tooltip,
+};
 
 use crate::keymap;
 use crate::CommandId;
@@ -381,6 +383,7 @@ impl Render for SubmoduleView {
             .bg(editor_bg)
             .child(self.render_header(Some(count), cx))
             .child(list)
+            .child(Scrollbar::vertical("submodule-scrollbar", self.scroll_handle.clone()).overlay())
             .into_any_element()
     }
 }

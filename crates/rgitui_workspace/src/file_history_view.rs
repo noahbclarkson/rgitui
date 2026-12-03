@@ -11,7 +11,7 @@ use rgitui_git::CommitInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, StyledExt};
-use rgitui_ui::{EmptyState, Tooltip};
+use rgitui_ui::{EmptyState, Scrollbar, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
@@ -314,6 +314,9 @@ impl Render for FileHistoryView {
                 cx,
             ))
             .child(list)
+            .child(
+                Scrollbar::vertical("file-history-scrollbar", self.scroll_handle.clone()).overlay(),
+            )
             .into_any_element()
     }
 }

@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Added
+
+- **A scrollbar wherever something scrolls.** Only the diff and a few
+  sidebar lists had one. The commit list, the Settings pages, dialogs, the
+  command palette, pickers and menus, the commit details and the commit
+  form, issues and pull requests, blame, file history, the reflog, search
+  results, stashes, branch health and submodules now show a scrollbar while
+  they hold more than fits. Drag it, or click its track to jump there. It is
+  drawn over the edge of the content, so nothing shifts when it appears. In
+  the sidebar, Remotes, Stashes, Worktrees and the Staged and Unstaged file
+  lists get the scrollbar the branch lists have, and the sidebar itself gets
+  one when its sections no longer fit the window. (#113, closes #111)
+
 ### Fixed
 
 - **A stranger's face on your commits.** When an author's email address had

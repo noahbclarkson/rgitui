@@ -11,7 +11,7 @@ use rgitui_git::{BisectDecision, BisectLogEntry};
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{EmptyState, Label, LabelSize, Tooltip};
+use rgitui_ui::{EmptyState, Label, LabelSize, Scrollbar, Tooltip};
 
 use crate::keymap;
 use crate::CommandId;
@@ -342,6 +342,7 @@ impl Render for BisectView {
             .bg(editor_bg)
             .child(self.render_header(cx, count))
             .child(list)
+            .child(Scrollbar::vertical("bisect-scrollbar", self.scroll_handle.clone()).overlay())
             .into_any_element()
     }
 }
