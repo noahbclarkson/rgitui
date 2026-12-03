@@ -23,7 +23,7 @@ use gpui::prelude::*;
 use gpui::{
     div, px, rems, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
+    Rems, Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
 };
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius};
 use unicode_segmentation::UnicodeSegmentation;
@@ -259,7 +259,7 @@ pub struct TextInput {
     placeholder: Placeholder,
     focus_handle: FocusHandle,
     masked: bool,
-    font_size: Option<Pixels>,
+    font_size: Option<Rems>,
     compact: bool,
     disabled: bool,
     read_only: bool,
@@ -369,7 +369,10 @@ impl TextInput {
         self.placeholder = Placeholder::Message(key);
     }
 
-    pub fn set_font_size(&mut self, size: Pixels) {
+    /// Draw the text at `size` instead of the default body size. In rems, so
+    /// it follows the UI font size: `rems_from_px(12.)` for 12px at the
+    /// default size.
+    pub fn set_font_size(&mut self, size: Rems) {
         self.font_size = Some(size);
     }
 
@@ -524,7 +527,8 @@ impl TextInput {
 
     fn font_size(&self, window: &Window) -> Pixels {
         self.font_size
-            .unwrap_or_else(|| rems(0.875).to_pixels(window.rem_size()))
+            .unwrap_or(rems(0.875))
+            .to_pixels(window.rem_size())
     }
 
     fn line_height(&self, window: &Window) -> Pixels {

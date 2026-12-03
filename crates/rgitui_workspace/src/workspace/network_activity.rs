@@ -161,6 +161,12 @@ impl RepoNetworkState {
                 self.failure_reported = true;
                 Observation { announce }
             }
+            // Only an operation the user started can be cancelled, and they
+            // are told it stopped.
+            GitOperationState::Cancelled => {
+                self.running.remove(&id);
+                Observation { announce: true }
+            }
         }
     }
 }
@@ -407,6 +413,19 @@ mod tests {
         // The user's own fetch is announced as always.
         repo.observe(8, FETCH, RUNNING, false);
         assert!(repo.observe(8, FETCH, DONE, false).announce);
+    }
+
+    #[test]
+    fn a_cancelled_operation_is_announced_and_stops_running() {
+        let mut repo = RepoNetworkState::default();
+        let commit = GitOperationKind::Commit;
+        repo.observe(3, commit, RUNNING, false);
+        assert!(repo.has_running_operation());
+        assert!(
+            repo.observe(3, commit, GitOperationState::Cancelled, false)
+                .announce
+        );
+        assert!(!repo.has_running_operation());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent,
-    Render, SharedString, Window,
+    Pixels, Render, SharedString, Window,
 };
 use rgitui_ai::{format_tokens, CommitStyle, TokenUsage};
 use rgitui_i18n::{key, t, tp, Message};
@@ -12,11 +12,17 @@ use rgitui_ui::{
     IconSize, KeyBinding, Label, LabelSize, TextInput, TextInputEvent, Tooltip,
 };
 
+/// The header's height at the default UI font size; it grows with the font.
 const COMMIT_PANEL_HEADER_HEIGHT: f32 = 34.0;
 
-pub(crate) fn commit_panel_height(expanded_height: f32, collapsed: bool) -> f32 {
+/// The panel's height in pixels: the height the user dragged it to, or only
+/// its header, scaled to the window's `rem_size`, while it is collapsed.
+pub(crate) fn commit_panel_height(expanded_height: f32, collapsed: bool, rem_size: Pixels) -> f32 {
     if collapsed {
-        COMMIT_PANEL_HEADER_HEIGHT
+        f32::from(rgitui_theme::scaled_px(
+            COMMIT_PANEL_HEADER_HEIGHT,
+            rem_size,
+        ))
     } else {
         expanded_height
     }
@@ -268,7 +274,7 @@ impl CommitPanel {
         let description_editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx).multiline();
             ti.set_placeholder_message(key!("commit.description.placeholder"));
-            ti.set_font_size(px(12.0));
+            ti.set_font_size(rgitui_theme::rems_from_px(12.0));
             ti.set_line_limits(4, 14);
             ti
         });
@@ -809,10 +815,10 @@ impl CommitPanel {
                 let chip = div()
                     .h_flex()
                     .flex_shrink_0()
-                    .h(px(22.))
+                    .h(rgitui_theme::rems_from_px(22.))
                     .pl(px(8.))
                     .pr(px(2.))
-                    .rounded(px(3.))
+                    .rounded_small()
                     .bg(colors.ghost_element_selected)
                     .items_center()
                     .gap(px(4.))
@@ -1030,10 +1036,6 @@ impl CommitPanel {
             .flex_col()
             .min_w(px(150.))
             .py(px(4.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
             .elevation_2(cx);
 
         let menu_item = |id: ElementId, label: SharedString| {
@@ -1042,10 +1044,10 @@ impl CommitPanel {
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(26.))
+                .h(rgitui_theme::rems_from_px(26.))
                 .mx(px(4.))
                 .px(px(8.))
-                .rounded(px(4.))
+                .rounded_medium()
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.ghost_element_hover))
                 .child(
@@ -1149,7 +1151,7 @@ impl CommitPanel {
                     .min_w_0()
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded_medium()
                     .border_1()
                     .border_color(colors.border_variant)
                     .cursor_pointer()
@@ -1321,8 +1323,7 @@ impl Render for CommitPanel {
         let ai_control = (!collapsed).then(|| self.render_ai_control(blocker, ai_use_tools, cx));
         let alternatives = self.render_alternatives(cx);
 
-        let field_label =
-            |text: SharedString| Label::new(text).size(LabelSize::XSmall).color(Color::Muted);
+        let field_label = |text: SharedString| Label::new(text).caption().color(Color::Muted);
 
         div()
             .v_flex()
@@ -1333,7 +1334,7 @@ impl Render for CommitPanel {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(COMMIT_PANEL_HEADER_HEIGHT))
+                    .h(rgitui_theme::rems_from_px(COMMIT_PANEL_HEADER_HEIGHT))
                     .pl_1()
                     .pr_2()
                     .gap_2()
@@ -1379,7 +1380,7 @@ impl Render for CommitPanel {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .child(Label::new(t!("commit.commit")).size(LabelSize::Small)),
+                                    .child(Label::new(t!("commit.commit")).title()),
                             )
                             .child(
                                 div().min_w_0().child(
@@ -1502,7 +1503,7 @@ impl Render for CommitPanel {
                                     .overflow_hidden()
                                     .gap_1()
                                     .px_0p5()
-                                    .rounded_sm()
+                                    .rounded_small()
                                     .cursor_pointer()
                                     // Reachable with Tab and toggled with Space
                                     // or Enter (gpui clicks a focused element).
@@ -1530,7 +1531,8 @@ impl Render for CommitPanel {
                                     .child(
                                         Label::new(t!("commit.amend"))
                                             .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
+                                            .color(Color::Muted)
+                                            .truncate(),
                                     ),
                             )
                             .child({
@@ -1538,9 +1540,13 @@ impl Render for CommitPanel {
                                 div()
                                     .id("skip-hooks-toggle")
                                     .h_flex()
+                                    // Gives way before the Commit button does:
+                                    // its label truncates in a narrow column.
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .gap_1()
                                     .px_0p5()
-                                    .rounded_sm()
+                                    .rounded_small()
                                     .cursor_pointer()
                                     .tab_index(0)
                                     .border_1()
@@ -1566,7 +1572,8 @@ impl Render for CommitPanel {
                                     .child(
                                         Label::new(t!("commit.skip_hooks"))
                                             .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
+                                            .color(Color::Muted)
+                                            .truncate(),
                                     )
                             })
                             .when(!summary_empty || !description_empty, |el| {
@@ -1610,11 +1617,7 @@ impl Render for CommitPanel {
                                 div().flex_shrink_0().child(
                                     Button::new("commit-btn", commit_label)
                                         .icon(IconName::GitCommit)
-                                        .style(if can_commit {
-                                            ButtonStyle::Filled
-                                        } else {
-                                            ButtonStyle::Outlined
-                                        })
+                                        .style(ButtonStyle::Primary)
                                         .size(ButtonSize::Default)
                                         .disabled(!can_commit)
                                         .on_click(cx.listener(
@@ -1703,7 +1706,7 @@ impl CommitPanel {
                     .v_flex()
                     .gap_2()
                     .p_2()
-                    .rounded_md()
+                    .rounded_medium()
                     .border_1()
                     .border_color(colors.border_variant)
                     .child(self.new_author_name.clone())
@@ -1749,8 +1752,17 @@ mod tests {
 
     #[test]
     fn collapsed_panel_uses_only_header_height() {
-        assert_eq!(commit_panel_height(420.0, true), 34.0);
-        assert_eq!(commit_panel_height(420.0, false), 420.0);
+        let rem = px(rgitui_theme::typography::BASE_REM_PX);
+        assert_eq!(commit_panel_height(420.0, true, rem), 34.0);
+        assert_eq!(commit_panel_height(420.0, false, rem), 420.0);
+    }
+
+    #[test]
+    fn collapsed_header_grows_with_the_ui_font() {
+        let rem = px(rgitui_theme::typography::BASE_REM_PX * 20. / 14.);
+        let collapsed = commit_panel_height(420.0, true, rem);
+        assert!((collapsed - 34.0 * 20. / 14.).abs() < 0.01, "{collapsed}");
+        assert_eq!(commit_panel_height(420.0, false, rem), 420.0);
     }
 
     #[test]

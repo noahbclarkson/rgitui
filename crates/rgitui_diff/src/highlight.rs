@@ -8,15 +8,254 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
-use gpui::{App, HighlightStyle};
-use rgitui_theme::Appearance;
-use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
+use gpui::{App, HighlightStyle, Hsla, Rgba};
+use rgitui_theme::{Appearance, SyntaxColors};
+use syntect::highlighting::{
+    Color as SyntectColor, FontStyle as SyntectFontStyle, HighlightIterator, HighlightState,
+    Highlighter, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
+};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
 use crate::{DiffViewer, SyntaxLineHighlighter, SYNTAX_ASSETS};
+
+/// The bundled syntax themes, each parsed the first time it is asked for.
+static THEMES: LazyLock<EmbeddedLazyThemeSet> = LazyLock::new(two_face::theme::extra);
+
+/// The colours code is drawn in now, for code drawn outside a diff viewer:
+/// the code blocks of rendered Markdown.
+static ACTIVE_STYLE: RwLock<Option<Arc<SyntaxStyle>>> = RwLock::new(None);
+
+/// Bundled themes that colour by terminal palette index rather than by
+/// colour, which nothing here can draw.
+const TERMINAL_THEMES: [EmbeddedThemeName; 3] = [
+    EmbeddedThemeName::Ansi,
+    EmbeddedThemeName::Base16,
+    EmbeddedThemeName::Base16_256,
+];
+
+/// The names of the bundled syntax themes a reader can choose instead of the
+/// colours derived from the UI theme, as the `syntax_theme` setting stores
+/// them.
+pub fn syntax_theme_names() -> Vec<&'static str> {
+    EmbeddedLazyThemeSet::theme_names()
+        .iter()
+        .filter(|name| !TERMINAL_THEMES.contains(name))
+        .map(|name| name.as_name())
+        .collect()
+}
+
+/// The bundled theme stored as `name`, if there is one a reader can choose.
+fn bundled_theme(name: &str) -> Option<EmbeddedThemeName> {
+    EmbeddedLazyThemeSet::theme_names()
+        .iter()
+        .copied()
+        .filter(|theme| !TERMINAL_THEMES.contains(theme))
+        .find(|theme| theme.as_name() == name)
+}
+
+/// Where a [`SyntaxStyle`]'s colours come from.
+#[derive(Debug, Clone, PartialEq)]
+enum StyleSource {
+    Derived(Box<SyntaxColors>),
+    Bundled(EmbeddedThemeName),
+}
+
+/// The colours code is drawn in, as the syntax highlighter takes them. The
+/// theme is built the first time it is used, which is on a background thread.
+#[derive(Debug)]
+pub(crate) struct SyntaxStyle {
+    key: u64,
+    source: StyleSource,
+    theme: OnceLock<Theme>,
+}
+
+impl SyntaxStyle {
+    /// The style the `syntax_theme` setting asks for under the UI theme
+    /// `theme`: a bundled theme by name, or else colours derived from the UI
+    /// theme.
+    pub fn for_setting(setting: &str, theme: &rgitui_theme::Theme) -> Self {
+        match bundled_theme(setting) {
+            Some(name) => Self::bundled(name),
+            None => Self::derived(SyntaxColors::for_theme(theme)),
+        }
+    }
+
+    fn derived(colors: SyntaxColors) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "derived".hash(&mut hasher);
+        for (name, color, _) in colors.tokens() {
+            name.hash(&mut hasher);
+            [color.h, color.s, color.l, color.a]
+                .map(f32::to_bits)
+                .hash(&mut hasher);
+        }
+        Self {
+            key: hasher.finish(),
+            source: StyleSource::Derived(Box::new(colors)),
+            theme: OnceLock::new(),
+        }
+    }
+
+    fn bundled(name: EmbeddedThemeName) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "bundled".hash(&mut hasher);
+        name.as_name().hash(&mut hasher);
+        Self {
+            key: hasher.finish(),
+            source: StyleSource::Bundled(name),
+            theme: OnceLock::new(),
+        }
+    }
+
+    /// The style code blocks fall back on before any diff viewer has said
+    /// which colours the interface uses.
+    fn fallback(appearance: Appearance) -> Arc<Self> {
+        static DARK: LazyLock<Arc<SyntaxStyle>> =
+            LazyLock::new(|| Arc::new(SyntaxStyle::bundled(EmbeddedThemeName::Base16OceanDark)));
+        static LIGHT: LazyLock<Arc<SyntaxStyle>> =
+            LazyLock::new(|| Arc::new(SyntaxStyle::bundled(EmbeddedThemeName::Base16OceanLight)));
+        match appearance {
+            Appearance::Dark => Arc::clone(&DARK),
+            Appearance::Light => Arc::clone(&LIGHT),
+        }
+    }
+
+    /// Identifies the colours: two styles with the same key colour code the
+    /// same.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The syntect theme, built or parsed on first use. Not for the UI thread
+    /// the first time: a bundled theme is decompressed and parsed.
+    pub fn theme(&self) -> &Theme {
+        self.theme.get_or_init(|| match &self.source {
+            StyleSource::Derived(colors) => derived_theme(colors),
+            StyleSource::Bundled(name) => THEMES.get(*name).clone(),
+        })
+    }
+
+    /// A highlighter for this style. Building one walks and sorts the
+    /// theme's selectors, so it is made once per file or batch of lines, not
+    /// per line.
+    pub fn highlighter(&self) -> Highlighter<'_> {
+        Highlighter::new(self.theme())
+    }
+}
+
+/// Make `style` the one code outside a diff viewer is drawn in.
+pub(crate) fn set_active_style(style: Arc<SyntaxStyle>) {
+    let mut active = ACTIVE_STYLE.write().unwrap_or_else(PoisonError::into_inner);
+    if active
+        .as_ref()
+        .is_none_or(|current| current.key != style.key)
+    {
+        *active = Some(style);
+    }
+}
+
+/// A syntect colour for `color`, opaque.
+fn syntect_color(color: Hsla) -> SyntectColor {
+    let rgba = Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    SyntectColor {
+        r: channel(rgba.r),
+        g: channel(rgba.g),
+        b: channel(rgba.b),
+        a: 255,
+    }
+}
+
+/// A syntect theme that colours each kind of token as `colors` says, by the
+/// scope names the bundled grammars give them.
+fn derived_theme(colors: &SyntaxColors) -> Theme {
+    let rules: [(&str, Hsla, SyntectFontStyle); 14] = [
+        (
+            "comment, punctuation.definition.comment",
+            colors.comment,
+            SyntectFontStyle::ITALIC,
+        ),
+        (
+            "keyword, storage.type, storage.modifier, keyword.control",
+            colors.keyword,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "keyword.operator, punctuation.separator.key-value",
+            colors.operator,
+            SyntectFontStyle::empty(),
+        ),
+        ("punctuation", colors.punctuation, SyntectFontStyle::empty()),
+        (
+            "string, punctuation.definition.string, markup.inserted",
+            colors.string,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "constant.character.escape, string.regexp",
+            colors.escape,
+            SyntectFontStyle::empty(),
+        ),
+        ("constant.numeric", colors.number, SyntectFontStyle::empty()),
+        (
+            "constant.language, constant.other, support.constant, variable.other.constant",
+            colors.constant,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, \
+             entity.name.trait, entity.name.namespace, support.type, support.class, \
+             storage.type.primitive",
+            colors.type_name,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "entity.name.function, support.function, variable.function, markup.heading",
+            colors.function,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "entity.name.tag, markup.deleted",
+            colors.tag,
+            SyntectFontStyle::empty(),
+        ),
+        (
+            "entity.other.attribute-name, meta.attribute, meta.annotation, \
+             punctuation.definition.annotation",
+            colors.attribute,
+            SyntectFontStyle::empty(),
+        ),
+        ("invalid", colors.invalid, SyntectFontStyle::empty()),
+        ("markup.bold", colors.text, SyntectFontStyle::BOLD),
+    ];
+    let scopes = rules
+        .into_iter()
+        .filter_map(|(selectors, color, font_style)| {
+            Some(ThemeItem {
+                scope: ScopeSelectors::from_str(selectors).ok()?,
+                style: StyleModifier {
+                    foreground: Some(syntect_color(color)),
+                    background: None,
+                    font_style: (!font_style.is_empty()).then_some(font_style),
+                },
+            })
+        })
+        .collect();
+    Theme {
+        name: Some("rgitui".into()),
+        author: None,
+        settings: ThemeSettings {
+            foreground: Some(syntect_color(colors.text)),
+            ..ThemeSettings::default()
+        },
+        scopes,
+    }
+}
 
 /// The most source [`highlight_code_block`] will colour. Past it the cost has
 /// no bound but the block's length, and the caller draws on the UI thread.
@@ -39,7 +278,8 @@ pub type BlockHighlights = Arc<[(Range<usize>, HighlightStyle)]>;
 struct CachedBlock {
     code: Box<str>,
     token: Box<str>,
-    appearance: Appearance,
+    /// The [`SyntaxStyle::key`] of the colours.
+    style: u64,
     highlights: BlockHighlights,
     /// When the block was last asked for, on the cache's own clock.
     last_used: u64,
@@ -63,10 +303,11 @@ static PRELOAD_STARTED: AtomicBool = AtomicBool::new(false);
 /// a background thread: the first load takes tens of milliseconds.
 pub fn load_syntax_assets() {
     DiffViewer::syntax_assets();
-    // The highlighters are derived from the themes once each; deriving them
-    // here keeps that off the first frame that colours a code block too.
-    DiffViewer::syntax_highlighter(Appearance::Dark);
-    DiffViewer::syntax_highlighter(Appearance::Light);
+    // Parsing the themes code blocks fall back on here keeps that off the
+    // first frame that colours one.
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        SyntaxStyle::fallback(appearance).theme();
+    }
 }
 
 /// Start loading the syntax assets on a background thread, once, and redraw
@@ -86,9 +327,12 @@ pub(crate) fn preload_syntax_assets(cx: &mut App) {
 }
 
 /// A highlighter that remembers where the previous line left the parser.
+///
+/// It is handed the [`Highlighter`] with each line rather than keeping one,
+/// so it can be kept across the background steps that colour a long file
+/// while the highlighter is built once per step.
 pub(crate) struct DocumentHighlighter {
     syntax_set: &'static SyntaxSet,
-    highlighter: &'static Highlighter<'static>,
     parse_state: ParseState,
     highlight_state: HighlightState,
     /// The line with its newline put back, reused between lines.
@@ -98,12 +342,10 @@ pub(crate) struct DocumentHighlighter {
 impl DocumentHighlighter {
     /// A highlighter for the grammar of the file at `path`, or `None` when
     /// there is no grammar for it.
-    pub fn for_path(path: &str, appearance: Appearance) -> Option<Self> {
-        match DiffViewer::syntax_line_highlighter(path, appearance) {
+    pub fn for_path(path: &str, highlighter: &Highlighter) -> Option<Self> {
+        match DiffViewer::syntax_line_highlighter(path, highlighter) {
             SyntaxLineHighlighter::Syntect {
-                syntax_set,
-                syntax,
-                highlighter,
+                syntax_set, syntax, ..
             } => Some(Self::new(syntax_set, syntax, highlighter)),
             SyntaxLineHighlighter::Plain => None,
         }
@@ -112,11 +354,10 @@ impl DocumentHighlighter {
     fn new(
         syntax_set: &'static SyntaxSet,
         syntax: &'static SyntaxReference,
-        highlighter: &'static Highlighter<'static>,
+        highlighter: &Highlighter,
     ) -> Self {
         Self {
             syntax_set,
-            highlighter,
             parse_state: ParseState::new(syntax),
             highlight_state: HighlightState::new(highlighter, ScopeStack::new()),
             buffer: String::new(),
@@ -124,8 +365,13 @@ impl DocumentHighlighter {
     }
 
     /// The colours of the next line, as byte ranges into `line`, which is
-    /// given without its line terminator.
-    pub fn line(&mut self, line: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+    /// given without its line terminator. `highlighter` is of the style the
+    /// document was started with.
+    pub fn line(
+        &mut self,
+        line: &str,
+        highlighter: &Highlighter,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
         // The bundled grammars expect each line to end in its newline.
         self.buffer.clear();
         self.buffer.push_str(line);
@@ -139,7 +385,7 @@ impl DocumentHighlighter {
             &mut self.highlight_state,
             &operations,
             &self.buffer,
-            self.highlighter,
+            highlighter,
         ) {
             // Clipped to the line: a span may reach into the newline, and gpui
             // rejects a run that runs past its text.
@@ -154,9 +400,9 @@ impl DocumentHighlighter {
     }
 
     /// Step past a line without colouring it, for one too long to parse.
-    pub fn skip_line(&mut self) {
+    pub fn skip_line(&mut self, highlighter: &Highlighter) {
         // Feeding an empty line keeps the state moving without the cost.
-        let _ = self.line("");
+        let _ = self.line("", highlighter);
     }
 }
 
@@ -168,6 +414,9 @@ impl DocumentHighlighter {
 /// empty one, or a block over 64 KiB comes back with no colours: the text is
 /// still the caller's to draw.
 ///
+/// The colours are the ones the diff draws code in; `appearance` picks the
+/// bundled theme used before a diff viewer has said what those are.
+///
 /// The last few blocks are remembered, so a view that draws the same block on
 /// every frame parses it once.
 ///
@@ -175,6 +424,16 @@ impl DocumentHighlighter {
 /// first diff viewer is made — blocks come back plain; the windows are
 /// redrawn when the load finishes, and asked again then.
 pub fn highlight_code_block(code: &str, language: &str, appearance: Appearance) -> BlockHighlights {
+    let style = ACTIVE_STYLE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| SyntaxStyle::fallback(appearance));
+    highlight_block_in(code, language, &style)
+}
+
+/// [`highlight_code_block`] in the colours of `style`.
+fn highlight_block_in(code: &str, language: &str, style: &SyntaxStyle) -> BlockHighlights {
     let token = language
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | ':'))
         .next()
@@ -186,10 +445,10 @@ pub fn highlight_code_block(code: &str, language: &str, appearance: Appearance) 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
     token.hash(&mut hasher);
-    (appearance == Appearance::Dark).hash(&mut hasher);
+    style.key().hash(&mut hasher);
     let hash = hasher.finish();
     let is_this_block = |block: &CachedBlock| {
-        block.appearance == appearance && &*block.token == token && &*block.code == code
+        block.style == style.key() && &*block.token == token && &*block.code == code
     };
     {
         let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -205,14 +464,14 @@ pub fn highlight_code_block(code: &str, language: &str, appearance: Appearance) 
         }
     }
 
-    let highlights: BlockHighlights = parse_code_block(code, token, appearance).into();
+    let highlights: BlockHighlights = parse_code_block(code, token, style).into();
     let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     cache.insert(
         hash,
         CachedBlock {
             code: code.into(),
             token: token.into(),
-            appearance,
+            style: style.key(),
             highlights: Arc::clone(&highlights),
             last_used: 0,
         },
@@ -253,7 +512,7 @@ impl BlockCache {
 fn parse_code_block(
     code: &str,
     token: &str,
-    appearance: Appearance,
+    style: &SyntaxStyle,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let assets = DiffViewer::syntax_assets();
     let Some(syntax) = assets
@@ -263,11 +522,8 @@ fn parse_code_block(
     else {
         return Vec::new();
     };
-    let mut document = DocumentHighlighter::new(
-        &assets.syntax_set,
-        syntax,
-        DiffViewer::syntax_highlighter(appearance),
-    );
+    let highlighter = style.highlighter();
+    let mut document = DocumentHighlighter::new(&assets.syntax_set, syntax, &highlighter);
     let mut highlights = Vec::new();
     let mut offset = 0usize;
     for with_terminator in code.split_inclusive('\n') {
@@ -277,7 +533,7 @@ fn parse_code_block(
             .unwrap_or(with_terminator);
         highlights.extend(
             document
-                .line(line)
+                .line(line, &highlighter)
                 .into_iter()
                 .map(|(range, style)| (offset + range.start..offset + range.end, style)),
         );
@@ -325,27 +581,67 @@ mod tests {
     #[test]
     fn a_block_asked_for_again_gets_the_same_colours_for_its_own_text() {
         load_syntax_assets();
+        let dark = SyntaxStyle::fallback(Appearance::Dark);
+        let light = SyntaxStyle::fallback(Appearance::Light);
         let code = "let remembered = 1; // a block no other test colours";
-        let first = highlight_code_block(code, "rust", Appearance::Dark);
-        let again = highlight_code_block(code, "rust", Appearance::Dark);
+        let first = highlight_block_in(code, "rust", &dark);
+        let again = highlight_block_in(code, "rust", &dark);
         assert!(Arc::ptr_eq(&first, &again), "a hit shares the colours");
         assert_eq!(
             first.to_vec(),
-            parse_code_block(code, "rust", Appearance::Dark),
+            parse_code_block(code, "rust", &dark),
             "a remembered block is what parsing it gives"
         );
 
-        // The same text under another language or appearance is another block.
-        let as_toml = highlight_code_block(code, "toml", Appearance::Dark);
+        // The same text under another language or style is another block.
+        let as_toml = highlight_block_in(code, "toml", &dark);
+        assert_eq!(as_toml.to_vec(), parse_code_block(code, "toml", &dark));
+        let in_light = highlight_block_in(code, "rust", &light);
+        assert_eq!(in_light.to_vec(), parse_code_block(code, "rust", &light));
+        assert_ne!(in_light.to_vec(), first.to_vec());
+    }
+
+    #[test]
+    fn code_derived_from_a_ui_theme_is_coloured_in_that_theme() {
+        load_syntax_assets();
+        let themes = rgitui_theme::builtin_themes();
+        let theme = themes
+            .iter()
+            .find(|theme| theme.name == "Catppuccin Latte")
+            .expect("Latte is built in");
+        let style = SyntaxStyle::for_setting(rgitui_settings::AUTO_SYNTAX_THEME, theme);
+        let colors = SyntaxColors::for_theme(theme);
+        let code = "let s = \"text\";";
+        let highlights = parse_code_block(code, "rust", &style);
+        let string = code.find('"').expect("string");
+        let colour = highlights
+            .iter()
+            .find(|(range, _)| range.contains(&string))
+            .and_then(|(_, style)| style.color)
+            .expect("the string is coloured");
+        let expected = syntect_color(colors.string);
+        let drawn = syntect_color(colour);
         assert_eq!(
-            as_toml.to_vec(),
-            parse_code_block(code, "toml", Appearance::Dark)
+            (drawn.r, drawn.g, drawn.b),
+            (expected.r, expected.g, expected.b)
         );
-        let light = highlight_code_block(code, "rust", Appearance::Light);
-        assert_eq!(
-            light.to_vec(),
-            parse_code_block(code, "rust", Appearance::Light)
-        );
+        // Another UI theme is another style.
+        let other = SyntaxStyle::for_setting("auto", &themes[0]);
+        assert_ne!(other.key(), style.key());
+    }
+
+    #[test]
+    fn a_bundled_theme_is_chosen_by_name_and_an_unknown_name_derives() {
+        let names = syntax_theme_names();
+        assert!(names.contains(&"Nord") && names.contains(&"base16-ocean.dark"));
+        assert!(!names.contains(&"ansi"), "terminal themes are left out");
+        let theme = &rgitui_theme::builtin_themes()[0];
+        let nord = SyntaxStyle::for_setting("Nord", theme);
+        assert_eq!(nord.source, StyleSource::Bundled(EmbeddedThemeName::Nord));
+        assert!(matches!(
+            SyntaxStyle::for_setting("no such theme", theme).source,
+            StyleSource::Derived(_)
+        ));
     }
 
     #[test]
@@ -353,7 +649,7 @@ mod tests {
         let block = |code: &str| CachedBlock {
             code: code.into(),
             token: "rust".into(),
-            appearance: Appearance::Dark,
+            style: 0,
             highlights: BlockHighlights::default(),
             last_used: 0,
         };

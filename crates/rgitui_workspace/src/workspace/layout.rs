@@ -383,6 +383,19 @@ impl Render for Workspace {
             self.focus_panel(FocusedPanel::DiffViewer, window, cx);
         }
 
+        // The bottom panel draws one of its views at a time. Switching view
+        // while the old one holds focus (the diff, then the worktrees
+        // overview) would strand the keyboard the same way; the view now
+        // showing takes it.
+        if !self.any_overlay_active(cx)
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.bottom_focus_stranded(window, cx))
+        {
+            self.focus_panel(FocusedPanel::DiffViewer, window, cx);
+        }
+
         // Every route that changes the right column's view ends in a render,
         // so the choice is remembered for the workspace here.
         if let Some(mode) = self
@@ -466,6 +479,12 @@ impl Render for Workspace {
             cx.notify();
             return div().into_any_element();
         };
+        // While the overview is on screen every worktree is watched, whatever
+        // the setting says, so its rows stay live. A no-op once in step.
+        let overview_open = active_tab.bottom_panel_mode == BottomPanelMode::Worktrees;
+        active_tab.project.update(cx, |project, _| {
+            project.set_watch_all_worktrees_requested(overview_open)
+        });
         let project = active_tab.project.read(cx);
         // While a worktree is being inspected the whole window shows *that*
         // checkout, so the title bar has to name it too. Reporting the main
@@ -610,6 +629,8 @@ impl Render for Workspace {
                 // The same mark the title bar puts beside the branch: this
                 // repository has uncommitted changes.
                 .dirty(tab.project.read(cx).has_changes())
+                // A worktree changed since the user last looked at it.
+                .unseen(!tab.unseen_worktrees.is_empty())
                 // The full path tells two repositories with the same folder
                 // name apart.
                 .tooltip(tab.effective_repo_path(cx).display().to_string())
@@ -658,6 +679,29 @@ impl Render for Workspace {
                 label
             }
         });
+        // A commit whose hooks are running can be stopped from here.
+        if let Some(id) = self
+            .operations
+            .active_operations
+            .last()
+            .map(|op| op.id)
+            .filter(|id| {
+                self.operations
+                    .active_git_operation
+                    .as_ref()
+                    .is_some_and(|op| {
+                        op.id == *id && op.kind == rgitui_git::GitOperationKind::Commit
+                    })
+                    && active_tab.project.read(cx).can_cancel_operation(*id)
+            })
+        {
+            let project = active_tab.project.downgrade();
+            status_bar = status_bar.on_cancel(move |_, _, cx| {
+                project
+                    .update(cx, |project, _| project.cancel_operation(id))
+                    .ok();
+            });
+        }
         if let Some(label) = running_label {
             status_bar = status_bar.operation_message(label.to_string());
         } else if !self.operations.active_operations.is_empty() {
@@ -847,12 +891,9 @@ impl Render for Workspace {
                     this.reveal_head(window, cx);
                 }))
             } else {
-                let sidebar = active_tab.sidebar.clone();
-                title.on_branch_click(move |_, window, cx| {
-                    sidebar.update(cx, |sb, cx| {
-                        sb.ensure_branches_visible(window, cx);
-                    });
-                })
+                title.on_branch_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_ref_picker(crate::ref_picker::RefPickerMode::Switch, cx);
+                }))
             };
             if !repo_state.is_clean() {
                 title = title.repo_state(repo_state.label().translated());
@@ -1278,7 +1319,7 @@ impl Render for Workspace {
                                 let tab_bar = div()
                                     .h_flex()
                                     .w_full()
-                                    .h(px(26.))
+                                    .h(rgitui_theme::rems_from_px(26.))
                                     .bg(tab_bar_bg)
                                     .border_b_1()
                                     .border_color(tab_border)
@@ -1388,6 +1429,27 @@ impl Render for Workspace {
                                             },
                                         ),
                                     )
+                                    .child(
+                                        make_tab(
+                                            "bottom-tab-worktrees",
+                                            t!("workspace.bottom.worktrees"),
+                                            BottomPanelMode::Worktrees,
+                                            bottom_panel_mode,
+                                            true,
+                                            t!("workspace.bottom.worktrees.tooltip"),
+                                        )
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.toggle_worktrees_overview(cx);
+                                        }))
+                                        // The overview counts what changed
+                                        // since the user last looked.
+                                        .when(
+                                            !active_tab.unseen_worktrees.is_empty(),
+                                            |tab| {
+                                                tab.child(rgitui_ui::Indicator::dot(Color::Accent))
+                                            },
+                                        ),
+                                    )
                                     .children(self.render_extra_bottom_tab(bottom_panel_mode, cx))
                                     .child(div().flex_1())
                                     .child(graph_toggle);
@@ -1438,6 +1500,9 @@ impl Render for Workspace {
                                     .when(bottom_panel_mode == BottomPanelMode::Bisect, |el| {
                                         el.child(active_tab.bisect_view.clone())
                                     })
+                                    .when(bottom_panel_mode == BottomPanelMode::Worktrees, |el| {
+                                        el.child(active_tab.worktrees_panel.clone())
+                                    })
                                     .children(diff_focused.then(|| focus_rail(focus_accent)))
                             }),
                     )
@@ -1449,6 +1514,7 @@ impl Render for Workspace {
                             let commit_input_height = crate::commit_panel::commit_panel_height(
                                 self.layout.commit_input_height,
                                 commit_panel_collapsed,
+                                window.rem_size(),
                             );
                             div()
                                 .relative()
@@ -1653,6 +1719,7 @@ impl Render for Workspace {
             // Shortcuts help overlay
             .child(self.overlays.shortcuts_help.clone())
             .child(self.overlays.workspace_switcher.clone())
+            .child(self.overlays.ref_picker.clone())
             .child(self.dialogs.workspace_dialog.clone());
 
         root.child(title_bar).child(body).into_any_element()
@@ -1748,12 +1815,8 @@ impl Workspace {
                 "detached-head-switch",
                 t!("workspace.detached.switch_branch"),
             )
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                if let Some(tab) = this.tabs.get(this.active_tab) {
-                    tab.sidebar.update(cx, |sidebar, cx| {
-                        sidebar.ensure_branches_visible(window, cx)
-                    });
-                }
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_ref_picker(crate::ref_picker::RefPickerMode::Switch, cx);
             })),
         }
         .size(ButtonSize::Compact)
@@ -3022,7 +3085,7 @@ impl Workspace {
         div()
             .relative()
             .w_full()
-            .h(px(26.))
+            .h(rgitui_theme::rems_from_px(26.))
             .flex_shrink_0()
             .bg(colors.toolbar_background)
             .border_b_1()
@@ -3059,9 +3122,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         let label = match mode {
-            BottomPanelMode::Diff | BottomPanelMode::Blame | BottomPanelMode::FileHistory => {
-                return None
-            }
+            BottomPanelMode::Diff
+            | BottomPanelMode::Blame
+            | BottomPanelMode::FileHistory
+            | BottomPanelMode::Worktrees => return None,
             BottomPanelMode::Reflog => t!("reflog.title"),
             BottomPanelMode::Submodules => t!("submodules.title"),
             BottomPanelMode::GlobalSearch => t!("workspace.bottom.search"),

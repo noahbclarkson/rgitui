@@ -150,8 +150,7 @@ impl Workspace {
                     .pb(px(6.))
                     .child(
                         div()
-                            .font_family("Lilex")
-                            .text_xs()
+                            .code_text(cx)
                             .text_color(colors.text_muted)
                             .whitespace_nowrap()
                             .child(full_output),

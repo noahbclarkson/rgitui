@@ -1229,7 +1229,7 @@ impl SettingsView {
             .min_w_0()
             .gap(px(8.))
             .p(px(12.))
-            .rounded(px(8.))
+            .rounded_large()
             .bg(colors.element_background)
             .border_1()
             .border_color(if highlighted {
@@ -1299,7 +1299,7 @@ impl SettingsView {
                                     .child(
                                         div()
                                             .size(px(8.))
-                                            .rounded(px(4.))
+                                            .rounded_full()
                                             .bg(status_color.color(cx)),
                                     )
                                     .child(
@@ -1523,7 +1523,7 @@ impl SettingsView {
             .w_full()
             .gap(px(8.))
             .p(px(12.))
-            .rounded(px(8.))
+            .rounded_large()
             .bg(colors.surface_background)
             .border_1()
             .border_color(colors.border_focused);
@@ -1559,7 +1559,7 @@ impl SettingsView {
                                 div()
                                     .px(px(14.))
                                     .py(px(6.))
-                                    .rounded(px(6.))
+                                    .rounded_medium()
                                     .bg(colors.element_background)
                                     .border_1()
                                     .border_color(colors.border_variant)
@@ -2269,7 +2269,7 @@ fn chip(text: SharedString, color: Color, cx: &mut Context<SettingsView>) -> imp
     div()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(999.))
+        .rounded_small()
         .bg(cx.colors().surface_background)
         .border_1()
         .border_color(cx.colors().border_variant)
@@ -2309,7 +2309,7 @@ fn key_choice(
         .gap(px(8.))
         .px(px(8.))
         .py(px(4.))
-        .rounded(px(6.))
+        .rounded_medium()
         .cursor_pointer()
         .on_click(on_click)
         .child(

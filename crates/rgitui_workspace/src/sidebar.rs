@@ -54,6 +54,18 @@ pub enum SidebarEvent {
     WorktreeSelected(usize),
     WorktreeCreate,
     WorktreeRemove(usize),
+    /// Remove the worktree and delete the branch it has checked out.
+    WorktreeRemoveWithBranch(usize),
+    /// Show what the worktree changed since it forked from the trunk.
+    WorktreeReview(usize),
+    WorktreeOpenTerminal(usize),
+    WorktreeOpenEditor(usize),
+    WorktreeCreatePr(usize),
+    WorktreeSetLocked(usize, bool),
+    /// Forget the worktrees whose folders are gone.
+    WorktreePrune,
+    /// Show what the branch changed since it forked from the trunk.
+    BranchReview(String),
     FileSelected {
         path: String,
         staged: bool,
@@ -217,6 +229,8 @@ const SIDEBAR_EMPTY_ROW_HEIGHT: f32 = 28.0;
 /// Height of the rule between the ref sections and the file-change sections:
 /// a 1px line plus 4px of margin above and below.
 const SIDEBAR_SEPARATOR_HEIGHT: f32 = 9.0;
+/// A worktree row holds two lines: 40px against the other rows' 24px.
+const WORKTREE_ROW_HEIGHT_RATIO: f32 = 40.0 / 24.0;
 const BRANCH_FILTER_POPOVER_WIDTH: f32 = 248.0;
 const CHANGE_LIST_POPOVER_WIDTH: f32 = 200.0;
 
@@ -446,8 +460,12 @@ pub struct Sidebar {
     my_branches_active: bool,
     /// Current user email for "My Branches" filtering.
     current_user_email: Option<String>,
-    /// The right-click menu of a branch or stash row, while open.
+    /// The right-click menu of a branch, stash or worktree row, while open.
     row_menu: Option<RowMenuState>,
+    /// Worktrees that changed since the user last inspected or reviewed them.
+    unseen_worktrees: HashSet<PathBuf>,
+    /// Open pull requests by branch name, as `#N`, for the branch rows.
+    pull_requests: HashMap<String, u64>,
     /// Cached bounds of the sidebar panel container (updated via on_allocate).
     container_bounds: Bounds<Pixels>,
     /// Scroll position of the whole panel, which scrolls once the sections no
@@ -618,6 +636,8 @@ impl Sidebar {
             my_branches_active: false,
             current_user_email: None,
             row_menu: None,
+            unseen_worktrees: HashSet::new(),
+            pull_requests: HashMap::new(),
             container_bounds: Bounds::new(Point::new(px(0.), px(0.)), Size::new(px(0.), px(0.))),
             panel_scroll: ScrollHandle::new(),
             panel_overflows: false,
@@ -1320,6 +1340,26 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Marks the worktrees at `paths` as changed since the user last looked.
+    pub fn set_unseen_worktrees(&mut self, paths: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        if self.unseen_worktrees != paths {
+            self.unseen_worktrees = paths;
+            cx.notify();
+        }
+    }
+
+    /// The open pull request of each branch, by branch name, for its `#N`.
+    pub fn set_pull_requests(
+        &mut self,
+        pull_requests: HashMap<String, u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pull_requests != pull_requests {
+            self.pull_requests = pull_requests;
+            cx.notify();
+        }
+    }
+
     pub fn set_selected_worktree_by_path(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
         let next = path.and_then(|path| {
             self.worktrees
@@ -1353,19 +1393,6 @@ impl Sidebar {
         self.rebuild_flattened_branches();
 
         self.rebuild_nav_items();
-        cx.notify();
-    }
-
-    /// Expand the Local Branches section and focus the sidebar for branch switching.
-    pub fn ensure_branches_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .expanded_sections
-            .contains(&SidebarSection::LocalBranches)
-        {
-            self.expanded_sections.push(SidebarSection::LocalBranches);
-            self.rebuild_nav_items();
-        }
-        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -1596,7 +1623,7 @@ impl Sidebar {
             .h_flex()
             .h(px(16.))
             .px(px(4.))
-            .rounded(px(3.))
+            .rounded_small()
             .border_1()
             .border_color(border)
             .when(hidden, |el| el.opacity(0.45))
@@ -1812,7 +1839,9 @@ impl Sidebar {
             ),
             rows(SidebarSection::Tags, self.flattened_tags.len()),
             rows(SidebarSection::Stashes, self.stashes.len()),
-            rows(SidebarSection::Worktrees, self.flattened_worktrees.len()),
+            // Worktree rows are two lines tall.
+            rows(SidebarSection::Worktrees, self.flattened_worktrees.len())
+                * WORKTREE_ROW_HEIGHT_RATIO,
             rows(SidebarSection::StagedChanges, self.flattened_staged.len()),
             rows(
                 SidebarSection::UnstagedChanges,
@@ -2005,11 +2034,11 @@ impl Sidebar {
                     ))
                     .h_flex()
                     .w_full()
-                    .h(px(24.))
+                    .h(rgitui_theme::rems_from_px(24.))
                     .px_2()
                     .gap_1()
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .when(selected, |el| el.bg(selected_bg))
                     .hover(move |el| el.bg(hover_bg))
                     .cursor_pointer()
@@ -2045,11 +2074,11 @@ impl Sidebar {
                     .id("my-branches-filter")
                     .h_flex()
                     .w_full()
-                    .h(px(26.))
+                    .h(rgitui_theme::rems_from_px(26.))
                     .px_2()
                     .gap_2()
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .when(self.my_branches_active, |el| el.bg(selected_bg))
                     .hover(move |el| el.bg(hover_bg))
                     .cursor_pointer()
@@ -2170,8 +2199,18 @@ struct SectionHeader {
 /// The row a right-click menu was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowMenuTarget {
-    Branch { name: String, is_head: bool },
+    Branch {
+        name: String,
+        is_head: bool,
+    },
     Stash(usize),
+    Worktree {
+        index: usize,
+        is_current: bool,
+        has_branch: bool,
+        is_locked: bool,
+        is_missing: bool,
+    },
 }
 
 /// One entry of a row menu.
@@ -2213,8 +2252,14 @@ impl RowMenuTarget {
                     t!("sidebar.copy_branch.tooltip"),
                     SidebarEvent::BranchCopyName(name.clone()),
                 );
+                let review = RowMenuItem::new(
+                    IconName::GitCompare,
+                    t!("sidebar.review_changes"),
+                    SidebarEvent::BranchReview(name.clone()),
+                );
                 if *is_head {
                     return vec![
+                        review,
                         RowMenuItem::new(
                             IconName::Edit,
                             t!("sidebar.rename_branch.tooltip"),
@@ -2224,6 +2269,7 @@ impl RowMenuTarget {
                     ];
                 }
                 vec![
+                    review,
                     RowMenuItem::new(
                         IconName::Check,
                         t!("sidebar.checkout_branch.tooltip"),
@@ -2271,8 +2317,88 @@ impl RowMenuTarget {
                     SidebarEvent::StashDrop(*index),
                 ),
             ],
+            RowMenuTarget::Worktree {
+                index,
+                is_current,
+                has_branch,
+                is_locked,
+                is_missing,
+            } => worktree_menu_items(*index, *is_current, *has_branch, *is_locked, *is_missing),
         }
     }
+}
+
+/// A worktree row's menu. A missing worktree has nothing to open or review,
+/// only to prune; the current one cannot be removed from inside itself.
+fn worktree_menu_items(
+    index: usize,
+    is_current: bool,
+    has_branch: bool,
+    is_locked: bool,
+    is_missing: bool,
+) -> Vec<Option<RowMenuItem>> {
+    if is_missing {
+        return vec![RowMenuItem::new(
+            IconName::Trash,
+            t!("sidebar.worktree.prune"),
+            SidebarEvent::WorktreePrune,
+        )];
+    }
+    let mut items = vec![
+        RowMenuItem::new(
+            IconName::Eye,
+            t!("sidebar.worktree.inspect"),
+            SidebarEvent::WorktreeSelected(index),
+        ),
+        RowMenuItem::new(
+            IconName::GitCompare,
+            t!("sidebar.review_changes"),
+            SidebarEvent::WorktreeReview(index),
+        ),
+        RowMenuItem::new(
+            IconName::Terminal,
+            t!("sidebar.worktree.open_terminal"),
+            SidebarEvent::WorktreeOpenTerminal(index),
+        ),
+        RowMenuItem::new(
+            IconName::ExternalLink,
+            t!("sidebar.worktree.open_editor"),
+            SidebarEvent::WorktreeOpenEditor(index),
+        ),
+    ];
+    if has_branch {
+        items.push(RowMenuItem::new(
+            IconName::GitPullRequest,
+            t!("sidebar.worktree.create_pr"),
+            SidebarEvent::WorktreeCreatePr(index),
+        ));
+    }
+    if is_current {
+        return items;
+    }
+    items.push(RowMenuItem::new(
+        IconName::Lock,
+        if is_locked {
+            t!("sidebar.worktree.unlock")
+        } else {
+            t!("sidebar.worktree.lock")
+        },
+        SidebarEvent::WorktreeSetLocked(index, !is_locked),
+    ));
+    items.push(None);
+    items.push(RowMenuItem::destructive(
+        IconName::Trash,
+        t!("sidebar.remove_worktree.tooltip"),
+        SidebarEvent::WorktreeRemove(index),
+    ));
+    if has_branch {
+        items.push(RowMenuItem::destructive(
+            IconName::Trash,
+            t!("sidebar.worktree.remove_with_branch"),
+            SidebarEvent::WorktreeRemoveWithBranch(index),
+        ));
+    }
+    items
 }
 
 /// An open right-click menu.
@@ -2308,6 +2434,15 @@ fn row_menu_size(items: &[Option<RowMenuItem>]) -> Size<Pixels> {
         px(ROW_MENU_WIDTH),
         px(height + 2.0 * ROW_MENU_VERTICAL_PADDING + 2.0),
     )
+}
+
+/// How a worktree row is marked.
+#[derive(Clone, Copy)]
+struct WorktreeRowState {
+    selected: bool,
+    cursor: bool,
+    /// Changed since the user last inspected or reviewed it.
+    unseen: bool,
 }
 
 /// Group every sidebar row joins, so its hover-only actions can show while the
@@ -2670,7 +2805,10 @@ impl Render for Sidebar {
 
         let colors = cx.colors().clone();
         let compactness = cx.global::<SettingsState>().settings().compactness;
-        let item_h = compactness.spacing(24.0);
+        let item_h = f32::from(rgitui_theme::scaled_px(
+            compactness.spacing(24.0),
+            window.rem_size(),
+        ));
         let list_heights = self.plan_list_heights(item_h);
         let style = RowStyle::new(
             item_h,
@@ -2876,6 +3014,7 @@ impl Sidebar {
         let flattened = self.flattened_local_branches.clone();
         let branches = self.local_branches.clone();
         let keyboard_index = self.keyboard_index;
+        let pull_requests = Rc::new(self.pull_requests.clone());
         let list_height = heights.local_branches;
         let overflows = flattened.len() as f32 * style.height > list_height + 0.5;
         let sidebar = cx.weak_entity();
@@ -2889,6 +3028,7 @@ impl Sidebar {
                         let branch = &branches[flattened[i]];
                         Self::render_local_branch_row(
                             branch,
+                            pull_requests.get(&branch.name).copied(),
                             i,
                             nav_base + i,
                             keyboard_index == Some(nav_base + i),
@@ -2914,6 +3054,7 @@ impl Sidebar {
 
     fn render_local_branch_row(
         branch: &BranchInfo,
+        pull_request: Option<u64>,
         i: usize,
         nav_index: usize,
         cursor: bool,
@@ -2964,6 +3105,22 @@ impl Sidebar {
                         rgitui_ui::Icon::new(IconName::GitMerge)
                             .size(rgitui_ui::IconSize::XSmall)
                             .color(Color::Muted),
+                    ),
+            );
+        }
+        if let Some(number) = pull_request {
+            row = row.child(
+                div()
+                    .id(ElementId::NamedInteger("branch-pr".into(), i as u64))
+                    .flex_shrink_0()
+                    .tooltip(Tooltip::text(t!(
+                        "sidebar.branch.pull_request.tooltip",
+                        number = number
+                    )))
+                    .child(
+                        Label::new(t!("sidebar.branch.pull_request", number = number))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent),
                     ),
             );
         }
@@ -3569,23 +3726,48 @@ impl Sidebar {
     ) -> gpui::Stateful<gpui::Div> {
         let header_nav = *nav_idx;
         *nav_idx += 1;
-        let new_worktree = IconButton::new("new-worktree", IconName::Plus)
-            .size(ButtonSize::Compact)
-            .color(Color::Muted)
-            .tooltip(t!("common.new_worktree"))
-            .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                cx.emit(SidebarEvent::WorktreeCreate);
-            }))
-            .into_any_element();
+        let mut actions = Vec::new();
+        // Offered only when there is something for it to do.
+        if self.worktrees.iter().any(|worktree| worktree.is_missing) {
+            actions.push(
+                IconButton::new("prune-worktrees", IconName::Trash)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Warning)
+                    .tooltip(t!("sidebar.worktree.prune_tooltip"))
+                    .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(SidebarEvent::WorktreePrune);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        actions.push(
+            IconButton::new("new-worktree", IconName::Plus)
+                .size(ButtonSize::Compact)
+                .color(Color::Muted)
+                .tooltip(t!("common.new_worktree"))
+                .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SidebarEvent::WorktreeCreate);
+                }))
+                .into_any_element(),
+        );
+        let any_unseen = !self.unseen_worktrees.is_empty();
         let header = self.render_section_header(
             SectionHeader {
                 section: SidebarSection::Worktrees,
                 id: "section-worktrees",
                 title: t!("sidebar.worktrees"),
-                extra: None,
-                actions: vec![new_worktree],
-                count: header_count(self.worktrees.len().to_string().into(), false),
+                extra: any_unseen.then(|| {
+                    div()
+                        .id("worktrees-unseen")
+                        .flex_shrink_0()
+                        .tooltip(Tooltip::text(t!("sidebar.worktree.unseen")))
+                        .child(rgitui_ui::Indicator::dot(Color::Accent))
+                        .into_any_element()
+                }),
+                actions,
+                count: header_count(self.worktrees.len().to_string().into(), any_unseen),
             },
             header_nav,
             style,
@@ -3604,9 +3786,14 @@ impl Sidebar {
         *nav_idx += self.flattened_worktrees.len();
         let flattened = self.flattened_worktrees.clone();
         let worktrees = self.worktrees.clone();
+        let unseen = Rc::new(self.unseen_worktrees.clone());
         let selected_worktree = self.selected_worktree;
         let keyboard_index = self.keyboard_index;
         let sidebar = cx.weak_entity();
+        let row_style = RowStyle {
+            height: style.height * WORKTREE_ROW_HEIGHT_RATIO,
+            ..style
+        };
 
         let list = uniform_list(
             "worktrees-list",
@@ -3615,65 +3802,19 @@ impl Sidebar {
                 range
                     .map(|i| {
                         let worktree_index = flattened[i];
-                        let worktree = &worktrees[worktree_index];
-                        let nav_index = nav_base + i;
-                        let selected = selected_worktree == Some(worktree_index);
-                        let name: SharedString = worktree.name.clone().into();
-                        let path: SharedString = worktree.path.display().to_string().into();
-                        let w_click = sidebar.clone();
-                        style
-                            .row(
-                                ElementId::NamedInteger("worktree-item".into(), i as u64),
-                                px(ROW_INSET),
-                                selected,
-                                keyboard_index == Some(nav_index),
-                            )
-                            .tooltip(Tooltip::with_meta(name.clone(), path.clone()))
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                Self::place_cursor(&w_click, nav_index, cx);
-                                w_click
-                                    .update(cx, |this, cx| {
-                                        this.selected_worktree = Some(worktree_index);
-                                        cx.emit(SidebarEvent::WorktreeSelected(worktree_index));
-                                    })
-                                    .ok();
-                            })
-                            .child(row_glyph(None))
-                            .child(
-                                div().flex_shrink_0().max_w(relative(0.6)).child(
-                                    Label::new(name.clone()).size(LabelSize::XSmall).truncate(),
-                                ),
-                            )
-                            .when(worktree.is_current, |el| {
-                                el.child(
-                                    div().flex_shrink_0().child(
-                                        Label::new(t!("sidebar.current_tag"))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    ),
-                                )
-                            })
-                            .when(worktree.is_locked, |el| {
-                                el.child(
-                                    rgitui_ui::Icon::new(IconName::Lock)
-                                        .size(rgitui_ui::IconSize::XSmall)
-                                        .color(Color::Warning),
-                                )
-                            })
-                            .child(row_name(path, Color::Muted, false))
-                            .when(!worktree.is_current, |el| {
-                                el.child(style.hover_actions(
-                                    selected,
-                                    [row_action(
-                                        ElementId::NamedInteger("remove-worktree".into(), i as u64),
-                                        IconName::Trash,
-                                        t!("sidebar.remove_worktree.tooltip"),
-                                        Color::Deleted,
-                                        &sidebar,
-                                        SidebarEvent::WorktreeRemove(worktree_index),
-                                    )],
-                                ))
-                            })
+                        Self::render_worktree_row(
+                            &worktrees[worktree_index],
+                            worktree_index,
+                            i,
+                            nav_base + i,
+                            WorktreeRowState {
+                                selected: selected_worktree == Some(worktree_index),
+                                cursor: keyboard_index == Some(nav_base + i),
+                                unseen: unseen.contains(&worktrees[worktree_index].path),
+                            },
+                            row_style,
+                            &sidebar,
+                        )
                     })
                     .collect()
             },
@@ -3683,7 +3824,7 @@ impl Sidebar {
         .track_scroll(&self.worktrees_scroll);
 
         let overflows =
-            self.flattened_worktrees.len() as f32 * style.height > heights.worktrees + 0.5;
+            self.flattened_worktrees.len() as f32 * row_style.height > heights.worktrees + 0.5;
         content.child(scrolling_list(
             list,
             heights.worktrees,
@@ -3691,6 +3832,199 @@ impl Sidebar {
             "worktrees-scrollbar",
             &self.worktrees_scroll,
         ))
+    }
+
+    /// A worktree's two-line row: its name and branch, then what it holds —
+    /// changed files and lines, an operation in progress, how long ago it was
+    /// last edited — or that its folder is gone.
+    fn render_worktree_row(
+        worktree: &WorktreeInfo,
+        worktree_index: usize,
+        i: usize,
+        nav_index: usize,
+        state: WorktreeRowState,
+        style: RowStyle,
+        sidebar: &WeakEntity<Sidebar>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let name: SharedString = worktree.name.clone().into();
+        let path: SharedString = worktree.path.display().to_string().into();
+        let branch: SharedString = match (&worktree.branch, worktree.head_detached) {
+            (Some(branch), _) => branch.clone().into(),
+            (None, true) => t!("sidebar.worktree.detached"),
+            (None, false) => SharedString::default(),
+        };
+
+        let first_line = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .child(
+                div().flex_shrink_0().max_w(relative(0.6)).child(
+                    Label::new(name.clone())
+                        .size(LabelSize::XSmall)
+                        .when(worktree.is_current, |label| {
+                            label.weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .truncate(),
+                ),
+            )
+            .child(row_name(branch, Color::Muted, false))
+            .when(worktree.is_locked, |el| {
+                el.child(
+                    rgitui_ui::Icon::new(IconName::Lock)
+                        .size(rgitui_ui::IconSize::XSmall)
+                        .color(Color::Warning),
+                )
+            });
+
+        let mut second_line = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .overflow_hidden();
+        if worktree.is_missing {
+            second_line = second_line.child(
+                Label::new(t!("sidebar.worktree.missing"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Warning)
+                    .truncate(),
+            );
+        } else {
+            let summary = worktree
+                .status
+                .as_ref()
+                .map(|status| status.summary())
+                .unwrap_or_default();
+            second_line = second_line.child(
+                div().flex_shrink_0().child(
+                    Label::new(if summary.files == 0 {
+                        t!("sidebar.worktree.clean")
+                    } else {
+                        rgitui_i18n::tp!("sidebar.worktree.files", summary.files)
+                    })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+                ),
+            );
+            if summary.additions + summary.deletions > 0 {
+                second_line = second_line.child(
+                    DiffStat::new(summary.additions, summary.deletions)
+                        .count_changes(ElementId::NamedInteger("worktree-stat".into(), i as u64)),
+                );
+            }
+            if summary.conflicted > 0 {
+                second_line = second_line.child(
+                    div().flex_shrink_0().child(
+                        Label::new(rgitui_i18n::tp!(
+                            "sidebar.worktree.conflicts",
+                            summary.conflicted
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
+                    ),
+                );
+            }
+            if !worktree.state.is_clean() {
+                second_line = second_line.child(
+                    div().flex_shrink_0().child(
+                        rgitui_ui::Badge::new(worktree.state.label().translated())
+                            .color(Color::Warning),
+                    ),
+                );
+            }
+            if let Some(edited) = worktree.last_modified {
+                second_line = second_line.child(
+                    div().flex_shrink_0().child(
+                        Label::new(crate::time::format_relative_time_abbreviated(edited))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+                );
+            }
+        }
+
+        let w_click = sidebar.clone();
+        let w_menu = sidebar.clone();
+        let menu_target = RowMenuTarget::Worktree {
+            index: worktree_index,
+            is_current: worktree.is_current,
+            has_branch: worktree.branch.is_some(),
+            is_locked: worktree.is_locked,
+            is_missing: worktree.is_missing,
+        };
+        let mut actions = vec![row_action(
+            ElementId::NamedInteger("review-worktree".into(), i as u64),
+            IconName::GitCompare,
+            t!("sidebar.review_changes"),
+            Color::Muted,
+            sidebar,
+            SidebarEvent::WorktreeReview(worktree_index),
+        )];
+        if !worktree.is_current {
+            actions.extend([
+                destructive_gap(),
+                row_action(
+                    ElementId::NamedInteger("remove-worktree".into(), i as u64),
+                    IconName::Trash,
+                    t!("sidebar.remove_worktree.tooltip"),
+                    Color::Deleted,
+                    sidebar,
+                    SidebarEvent::WorktreeRemove(worktree_index),
+                ),
+            ]);
+        }
+
+        style
+            .row(
+                ElementId::NamedInteger("worktree-item".into(), i as u64),
+                px(ROW_INSET),
+                state.selected,
+                state.cursor,
+            )
+            .tooltip(Tooltip::with_meta(name, path))
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                Self::place_cursor(&w_click, nav_index, cx);
+                w_click
+                    .update(cx, |this, cx| {
+                        this.selected_worktree = Some(worktree_index);
+                        cx.emit(SidebarEvent::WorktreeSelected(worktree_index));
+                    })
+                    .ok();
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    Self::place_cursor(&w_menu, nav_index, cx);
+                    let target = menu_target.clone();
+                    w_menu
+                        .update(cx, |this, cx| {
+                            this.show_row_menu(target, event.position, cx)
+                        })
+                        .ok();
+                },
+            )
+            // The unseen dot sits where other rows put their leading glyph.
+            .child(row_glyph(state.unseen.then(|| {
+                rgitui_ui::Indicator::dot(Color::Accent).into_any_element()
+            })))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(first_line)
+                    .child(second_line),
+            )
+            .when(!worktree.is_missing, |el| {
+                el.child(style.hover_actions(state.selected, actions))
+            })
     }
 
     /// The Staged or Unstaged section: header, then the file tree.
@@ -4210,7 +4544,7 @@ impl Sidebar {
                     .h(px(ROW_MENU_ITEM_HEIGHT))
                     .px(px(8.))
                     .gap(px(8.))
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(active_bg))
@@ -4483,10 +4817,53 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                SidebarEvent::BranchReview("main".into()),
                 SidebarEvent::BranchRename("main".into()),
                 SidebarEvent::BranchCopyName("main".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_worktree_menu_offers_what_applies_to_that_worktree() {
+        let events = |items: Vec<Option<RowMenuItem>>| -> Vec<Option<SidebarEvent>> {
+            items
+                .into_iter()
+                .map(|item| item.map(|item| item.event))
+                .collect()
+        };
+        assert_eq!(
+            events(worktree_menu_items(2, false, true, false, true)),
+            vec![Some(SidebarEvent::WorktreePrune)],
+            "a missing worktree can only be pruned"
+        );
+
+        let current = events(worktree_menu_items(0, true, true, false, false));
+        assert!(current.contains(&Some(SidebarEvent::WorktreeReview(0))));
+        assert!(!current
+            .iter()
+            .flatten()
+            .any(|event| matches!(event, SidebarEvent::WorktreeRemove(_))));
+
+        let agent = worktree_menu_items(3, false, true, true, false);
+        let destructive: Vec<SidebarEvent> = agent
+            .iter()
+            .flatten()
+            .filter(|item| item.destructive)
+            .map(|item| item.event.clone())
+            .collect();
+        assert_eq!(
+            destructive,
+            vec![
+                SidebarEvent::WorktreeRemove(3),
+                SidebarEvent::WorktreeRemoveWithBranch(3)
+            ]
+        );
+        assert!(events(agent).contains(&Some(SidebarEvent::WorktreeSetLocked(3, false))));
+
+        let detached = events(worktree_menu_items(4, false, false, false, false));
+        assert!(!detached.contains(&Some(SidebarEvent::WorktreeRemoveWithBranch(4))));
+        assert!(!detached.contains(&Some(SidebarEvent::WorktreeCreatePr(4))));
     }
 
     #[test]

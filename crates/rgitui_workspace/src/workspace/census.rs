@@ -193,6 +193,13 @@ impl HeapSize for ViewCacheKey {
     }
 }
 
+/// A commit id and the options its diff was computed under: all inline.
+impl HeapSize for super::events::CommitDiffKey {
+    fn heap_size(&self, _census: &mut Census) -> usize {
+        0
+    }
+}
+
 impl<T: HeapSize> HeapSize for ViewCacheEntry<T> {
     fn heap_size(&self, census: &mut Census) -> usize {
         match self {

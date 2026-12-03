@@ -17,6 +17,73 @@
   front on that interval, quietly: no toast when it succeeds, one when it
   starts failing, and it stops asking a remote that refuses your credentials
   until a fetch, pull or push of yours succeeds.
+- **Select text in a diff.** Drag over code to select characters,
+  double-click a word, triple-click a line, shift-click to extend. The line
+  numbers and the `+`/`-` column still select whole rows for staging, and
+  the staging keys act on the lines a text selection covers. Right-click for
+  *Copy*, *Copy as Patch*, *Copy New Lines Only*, *Copy Old Lines Only* and
+  *Copy with Line Numbers*.
+- **Diff view options.** A *View* menu in the diff header, and an *Editor &
+  Diff* page in Settings: wrap lines, show whitespace, ignore whitespace,
+  context lines, word or character diff, tab width, the diff algorithm, and
+  line numbers. Syntax colours now follow the theme, with named alternatives
+  to choose from.
+- **More languages highlighted properly.** TypeScript and TSX, TOML, Kotlin,
+  Swift, Dart, Zig, Protobuf, Terraform, GraphQL, Dockerfile, Vue, Svelte and
+  Nix have grammars of their own instead of borrowing another language's.
+- **Seventeen more themes**, among them Tokyo Night, Nord, Gruvbox,
+  Solarized, Rosé Pine, GitHub Light, One Light and a neutral Graphite pair.
+  *Auto* follows the system between a light and a dark theme of your choice,
+  an accent colour can be set over any theme, and *Import Theme…* reads a Zed
+  theme file.
+- **Fonts.** The interface is set in IBM Plex Sans, with code, hashes and
+  diffs in a separate code font. Both families and sizes are settings, as are
+  code ligatures.
+- **A home screen that shows your repositories.** Recent repositories with
+  their branch, uncommitted changes, ahead and behind, and last commit; a
+  filter you can type into; workspaces beside them. Ctrl+H shows it over your
+  tabs and Escape takes you back to them.
+- **Workspaces you can manage.** Switch with Ctrl+Shift+O or from the title
+  bar, and rename, duplicate, pin or delete a workspace. Switching back to a
+  workspace you just left is immediate.
+- **Hide what you are not using.** Toggle the sidebar and the right panel,
+  or enter focus mode for the diff alone. The window reopens where and how
+  you left it.
+- **See what is happening in each worktree.** Worktree rows show their
+  branch, changed files and when they were last edited. A *Worktrees* tab
+  lists every worktree with how far it is from the main branch, its changes
+  and its last commit, and marks the ones that changed since you last looked.
+  *Review changes* shows everything a worktree or branch has that the main
+  branch does not, uncommitted work included. A worktree whose folder is gone
+  is marked, with *Prune* beside it, and a worktree can be removed together
+  with its branch.
+- **Commits written with an AI agent are marked** in the graph, from their
+  author and `Co-authored-by` lines, and a header button shows all commits,
+  only those, or only the rest.
+- **Commit hooks run.** `pre-commit`, `prepare-commit-msg`, `commit-msg` and
+  `post-commit` were skipped. They now run as git would run them, a hook that
+  refuses a commit shows its output, a slow one can be cancelled from the
+  status bar, and *Skip hooks* is there when you need it.
+- **Accounts.** The Auth page is now *Accounts*: who each account is signed
+  in as, its token's scopes and expiry, and whether GitHub accepted it. New
+  sections set your git name and email, choose how commits are signed (off,
+  as git is configured, GPG or SSH, with a test button), and list your SSH
+  keys.
+- **Sign in from a failed push.** A push, pull or fetch that fails for
+  authentication says why in a sentence and offers *Sign in to* the host,
+  then retries.
+- **More from AI commit messages.** Language, emoji, body length, subject
+  length, your own instructions, and recent commits as style examples;
+  *Suggest 3* for alternatives; a *Local / custom endpoint* provider for
+  Ollama, LM Studio and llama.cpp; and *Draft with AI* in the pull request
+  dialog.
+- **A branch picker.** *Switch Branch*, *Merge Branch* and *Delete Branch*
+  in the command palette, and the branch in the title bar, open a searchable
+  list of branches and tags.
+- **Small additions.** *Include untracked files* when stashing; file history
+  follows renames; a pull request's number on its branch, and *View PR* in
+  the toolbar when the current branch has one; the pull request description
+  starts from the repository's template.
 
 ### Changed
 
@@ -56,6 +123,21 @@
   and images in rendered Markdown are released when it is closed.
 - **Searching file contents stops at 5,000 matches** and says so, rather
   than reading every match of a very common string into memory.
+- **Force push uses `--force-with-lease`**, so it no longer overwrites work
+  pushed by someone else since your last fetch.
+- **Amending keeps the commit's author**, as git does. It used to replace
+  the author with you.
+- **Credentials are sent only where they belong.** A token saved for one
+  host is no longer offered to its parent domain, or to any host without an
+  account of its own.
+- **AI is told less.** Files that look like secrets are withheld from the
+  prompt, lockfiles and generated files are summarised, and what the model
+  sends back is cleaned of code fences and preambles before it reaches the
+  summary field. A saved key reads *Key saved* until it has been verified.
+- **The interface says things once.** The tab bar is hidden with one tab,
+  the sidebar no longer repeats the repository name, the commit panel folds
+  away while there is nothing to commit, and the status bar shows when you
+  last fetched instead of the branch.
 
 ### Fixed
 
@@ -67,6 +149,28 @@
   attributes that address's commits to. An author none of those know is shown
   by their initials, and an author's name is no longer sent to GitHub. Avatars
   remembered by earlier versions are looked up again. (#112, fixes #110)
+- **Menus and buttons in the default theme.** In Catppuccin Mocha and
+  Dracula, hovering a menu row showed nothing, filled buttons had no fill,
+  and a disabled button looked the same as an enabled one.
+- **Keyboard commands stopped working** after switching the bottom panel
+  away from a diff that had focus, until something was clicked.
+- **Signing commits with no key entered** failed every commit, although the
+  setting said to leave it empty to use git's default key. Signing follows
+  your git configuration by default now, and merge commits are signed too.
+- **Signing in to GitHub twice** added a second, empty account, which could
+  leave pull requests and issues unauthenticated.
+- **Whitespace-only changes were invisible** in a diff: lines differing only
+  in trailing spaces or line endings looked identical.
+- **Split view** showed stripes beside a wrapped line, and ignored the wrap
+  setting.
+- **Renamed files** appeared as a deletion and an addition.
+- ***Restore Last* on the home screen** always failed, and *New Workspace*
+  opened the repository picker.
+- **The commit details** kept showing the previous commit until the next
+  diff had loaded.
+- **Five command palette commands** only showed a hint to use the sidebar.
+- **A large font size** pushed the Commit button out of reach.
+- ***Show Line Numbers in Diff*** did nothing.
 
 ## [0.6.0] - 2026-12-01
 

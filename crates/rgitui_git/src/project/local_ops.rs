@@ -14,7 +14,7 @@ use super::auth::inject_https_credentials;
 use super::autostash::{
     keep_pending_autostash, pending_autostash, restore_autostash, AutostashRestore,
 };
-use super::hooks::{CommitHookKind, CommitHookPlan, Hooks};
+use super::hooks::{CommitHookKind, CommitHookPlan, HookCancel, Hooks};
 use super::identity::commit_signature;
 use super::signing::{resolve_sign_plan, sign_buffer, GitSigningConfig};
 use super::worktree_patch::{clean_worktree_bytes, smudge_canonical_bytes};
@@ -97,6 +97,81 @@ pub struct CommitOptions {
     pub skip_hooks: bool,
 }
 
+/// What a worktree operation reports while it runs, when it is done and when
+/// it fails.
+struct WorktreeMessages {
+    running: Message,
+    done: Message,
+    failed: Message,
+}
+
+/// `git worktree remove --force -- <path>`: forced so uncommitted changes, which
+/// the user was warned about, do not stop it.
+/// Stashes the changes of the worktree at `worktree_path` under `message`
+/// (`WIP` when there is none), taking untracked files too when
+/// `include_untracked` is set.
+fn stash_save_in(
+    worktree_path: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<()> {
+    let mut repo = Repository::open(worktree_path)?;
+    let sig = commit_signature(&repo)?;
+    let flags = include_untracked.then_some(git2::StashFlags::INCLUDE_UNTRACKED);
+    repo.stash_save(&sig, message.unwrap_or("WIP"), flags)?;
+    Ok(())
+}
+
+fn worktree_remove_args(path: &Path) -> Vec<String> {
+    vec![
+        "worktree".into(),
+        "remove".into(),
+        "--force".into(),
+        "--".into(),
+        path.display().to_string(),
+    ]
+}
+
+/// `git worktree lock|unlock -- <path>`.
+fn worktree_lock_args(path: &Path, locked: bool) -> Vec<String> {
+    vec![
+        "worktree".into(),
+        if locked { "lock" } else { "unlock" }.into(),
+        "--".into(),
+        path.display().to_string(),
+    ]
+}
+
+/// `git branch -D -- <branch>`: deletes the branch merged or not.
+fn branch_force_delete_args(branch: &str) -> Vec<String> {
+    vec!["branch".into(), "-D".into(), "--".into(), branch.into()]
+}
+
+/// `git worktree prune`.
+fn worktree_prune_args() -> Vec<String> {
+    vec!["worktree".into(), "prune".into()]
+}
+
+/// Run each of `commands` as a `git` invocation in `repo_path`, in order,
+/// stopping at the first that fails with what git said.
+fn run_git_commands(repo_path: &Path, commands: &[Vec<String>]) -> Result<()> {
+    for args in commands {
+        let output = super::git_command()
+            .current_dir(repo_path)
+            .args(args)
+            .output()
+            .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {} failed: {}",
+                args.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Everything about a commit object except its signature.
 struct NewCommit<'a> {
     author: &'a git2::Signature<'a>,
@@ -153,11 +228,13 @@ fn write_commit(
 /// Commit what is staged in `worktree_path` as `git commit -m` would: hooks
 /// around it, the identity checked first, and signing as configured. A commit
 /// made while a merge is stopped concludes the merge.
+/// `cancel` stops the commit while a hook runs.
 pub(super) fn commit_in_worktree(
     worktree_path: &Path,
     message: &str,
     options: CommitOptions,
     runtime: &rgitui_settings::GitAuthRuntime,
+    cancel: &HookCancel,
 ) -> Result<(git2::Oid, Option<AutostashRestore>)> {
     let repo = Repository::open(worktree_path)?;
 
@@ -202,7 +279,7 @@ pub(super) fn commit_in_worktree(
     };
     let finalizing_merge = !merge_parent_oids.is_empty();
 
-    let hooks = Hooks::for_repo(&repo)?;
+    let hooks = Hooks::for_repo(&repo)?.cancelled_by(cancel);
     let plan = CommitHookPlan::new(CommitHookKind::Commit, options.skip_hooks);
     hooks.run_pre(&plan)?;
 
@@ -830,58 +907,87 @@ impl GitProject {
             branch_name.clone(),
             cx,
         );
+        // Held while the commit runs, so its hooks can be stopped.
+        let cancel = HookCancel::default();
+        self.cancellable_operations
+            .insert(operation_id, cancel.clone());
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let task_cancel = cancel.clone();
             let result: anyhow::Result<(git2::Oid, Option<AutostashRestore>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
                     let runtime = current_git_auth_runtime();
-                    let (oid, autostash) =
-                        commit_in_worktree(&worktree_path, &task_message, options, &runtime)?;
+                    let (oid, autostash) = commit_in_worktree(
+                        &worktree_path,
+                        &task_message,
+                        options,
+                        &runtime,
+                        &task_cancel,
+                    )?;
                     let data = refresh.gather()?;
                     Ok((oid, autostash, data))
                 })
                 .await;
 
             cx.update(|cx| {
-                this.update(cx, |this, cx| match result {
-                    Ok((oid, autostash, data)) => {
-                        this.apply_operation_refresh(data, cx);
-                        this.complete_op(
-                            operation_id,
-                            GitOperationKind::Commit,
-                            if amend {
-                                msg!("git.amend.done", commit = &oid.to_string()[..7])
-                            } else {
-                                msg!("git.commit.done", commit = &oid.to_string()[..7])
-                            },
-                            (
-                                Some(Message::verbatim(commit_summary.clone())),
-                                None,
-                                branch_name.clone(),
-                            ),
-                            cx,
-                        );
-                        if let Some(restore) = autostash {
-                            this.report_autostash_restore(restore, branch_name.clone(), cx);
+                this.update(cx, |this, cx| {
+                    this.cancellable_operations.remove(&operation_id);
+                    match result {
+                        Ok((oid, autostash, data)) => {
+                            this.apply_operation_refresh(data, cx);
+                            this.complete_op(
+                                operation_id,
+                                GitOperationKind::Commit,
+                                if amend {
+                                    msg!("git.amend.done", commit = &oid.to_string()[..7])
+                                } else {
+                                    msg!("git.commit.done", commit = &oid.to_string()[..7])
+                                },
+                                (
+                                    Some(Message::verbatim(commit_summary.clone())),
+                                    None,
+                                    branch_name.clone(),
+                                ),
+                                cx,
+                            );
+                            if let Some(restore) = autostash {
+                                this.report_autostash_restore(restore, branch_name.clone(), cx);
+                            }
+                            cx.emit(GitProjectEvent::RepositoryChanged);
+                            cx.notify();
+                            Ok(oid)
                         }
-                        cx.emit(GitProjectEvent::RepositoryChanged);
-                        cx.notify();
-                        Ok(oid)
-                    }
-                    Err(e) => {
-                        this.fail_op_with_error(
-                            operation_id,
-                            GitOperationKind::Commit,
-                            if amend {
-                                msg!("git.amend.failed")
-                            } else {
-                                msg!("git.commit.failed")
-                            },
-                            &e,
-                            (None, branch_name.clone(), false),
-                            cx,
-                        );
-                        Err(e)
+                        // Stopped by the user while a hook ran: nothing was
+                        // written, and it is reported as cancelled, not failed.
+                        Err(e) if cancel.is_cancelled() => {
+                            this.cancelled_op(
+                                operation_id,
+                                GitOperationKind::Commit,
+                                if amend {
+                                    msg!("git.amend.cancelled")
+                                } else {
+                                    msg!("git.commit.cancelled")
+                                },
+                                branch_name.clone(),
+                                cx,
+                            );
+                            Err(e)
+                        }
+                        Err(e) => {
+                            this.fail_op_with_error(
+                                operation_id,
+                                GitOperationKind::Commit,
+                                if amend {
+                                    msg!("git.amend.failed")
+                                } else {
+                                    msg!("git.commit.failed")
+                                },
+                                &e,
+                                (None, branch_name.clone(), false),
+                                cx,
+                            );
+                            Err(e)
+                        }
                     }
                 })
             })?
@@ -1484,9 +1590,12 @@ impl GitProject {
 
     /// Save the given worktree to a stash. Stashes are stored in the shared
     /// object store, but the changes taken are those of `worktree_path`.
+    /// With `include_untracked`, untracked files go into the stash too and
+    /// are removed from the worktree, as `git stash push -u` does.
     pub fn stash_save_at(
         &mut self,
         message: Option<&str>,
+        include_untracked: bool,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
@@ -1506,9 +1615,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut repo = Repository::open(&worktree_path)?;
-                    let sig = repo.signature()?;
-                    repo.stash_save(&sig, message.as_deref().unwrap_or("WIP"), None)?;
+                    stash_save_in(&worktree_path, message.as_deref(), include_untracked)?;
                     refresh.gather()
                 })
                 .await;
@@ -1528,11 +1635,14 @@ impl GitProject {
                             cx.emit(GitProjectEvent::StatusChanged);
                         }
                         Err(e) => {
-                            this.fail_op(
+                            // With the error itself, so a missing identity
+                            // reaches the workspace typed, as it does for a
+                            // commit, and offers a way to set one.
+                            this.fail_op_with_error(
                                 operation_id,
                                 GitOperationKind::Stash,
                                 msg!("git.stash_save.failed"),
-                                error_message(&e),
+                                &e,
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
@@ -3536,31 +3646,124 @@ impl GitProject {
     pub fn remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Task<Result<()>> {
         log::info!("remove_worktree: path={}", path.display());
         let display_path = path.display().to_string();
+        self.run_worktree_commands(
+            vec![worktree_remove_args(&path)],
+            WorktreeMessages {
+                running: msg!("git.remove_worktree.running", path = &display_path),
+                done: msg!("git.remove_worktree.done", path = &display_path),
+                failed: msg!("git.remove_worktree.failed", path = &display_path),
+            },
+            cx,
+        )
+    }
+
+    /// Remove the worktree at `path`, then delete `branch`, the branch it had
+    /// checked out. The branch is deleted even if it is not merged: the user
+    /// was warned when it was not. Nothing is deleted if the removal fails.
+    pub fn remove_worktree_and_branch(
+        &mut self,
+        path: PathBuf,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        log::info!(
+            "remove_worktree_and_branch: path={} branch={}",
+            path.display(),
+            branch
+        );
+        let display_path = path.display().to_string();
+        self.run_worktree_commands(
+            vec![
+                worktree_remove_args(&path),
+                branch_force_delete_args(&branch),
+            ],
+            WorktreeMessages {
+                running: msg!(
+                    "git.remove_worktree_branch.running",
+                    path = &display_path,
+                    branch = &branch
+                ),
+                done: msg!(
+                    "git.remove_worktree_branch.done",
+                    path = &display_path,
+                    branch = &branch
+                ),
+                failed: msg!(
+                    "git.remove_worktree_branch.failed",
+                    path = &display_path,
+                    branch = &branch
+                ),
+            },
+            cx,
+        )
+    }
+
+    /// Forget every worktree whose directory is gone (`git worktree prune`).
+    /// Locked worktrees are kept, as git keeps them.
+    pub fn prune_worktrees(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.run_worktree_commands(
+            vec![worktree_prune_args()],
+            WorktreeMessages {
+                running: msg!("git.prune_worktrees.running"),
+                done: msg!("git.prune_worktrees.done"),
+                failed: msg!("git.prune_worktrees.failed"),
+            },
+            cx,
+        )
+    }
+
+    /// Lock or unlock the worktree at `path`. A locked worktree is never
+    /// pruned, and `git worktree remove` refuses it without a second `--force`.
+    pub fn set_worktree_locked(
+        &mut self,
+        path: PathBuf,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let display_path = path.display().to_string();
+        let messages = if locked {
+            WorktreeMessages {
+                running: msg!("git.lock_worktree.running", path = &display_path),
+                done: msg!("git.lock_worktree.done", path = &display_path),
+                failed: msg!("git.lock_worktree.failed", path = &display_path),
+            }
+        } else {
+            WorktreeMessages {
+                running: msg!("git.unlock_worktree.running", path = &display_path),
+                done: msg!("git.unlock_worktree.done", path = &display_path),
+                failed: msg!("git.unlock_worktree.failed", path = &display_path),
+            }
+        };
+        self.run_worktree_commands(vec![worktree_lock_args(&path, locked)], messages, cx)
+    }
+
+    /// Run `commands` as `git` invocations in the repository, in order and
+    /// stopping at the first failure, as one worktree operation.
+    fn run_worktree_commands(
+        &mut self,
+        commands: Vec<Vec<String>>,
+        messages: WorktreeMessages,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let WorktreeMessages {
+            running,
+            done,
+            failed,
+        } = messages;
         let operation_id = self.begin_operation(
             GitOperationKind::Worktree,
-            msg!("git.remove_worktree.running", path = &display_path),
+            running,
             None,
             self.head_branch.clone(),
             cx,
         );
         let repo_path = self.repo_path.clone();
         let refresh = self.operation_refresh(&self.repo_path);
-        let display_path_async = display_path.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let output = super::git_command()
-                        .current_dir(&repo_path)
-                        .args(["worktree", "remove", "--force", &display_path_async])
-                        .output()
-                        .context("Failed to execute git worktree remove")?;
-
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !output.status.success() {
-                        anyhow::bail!("git worktree remove failed: {}", stderr.trim());
-                    }
-
+                    run_git_commands(&repo_path, &commands)?;
                     refresh.gather()
                 })
                 .await;
@@ -3573,7 +3776,7 @@ impl GitProject {
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Worktree,
-                                msg!("git.remove_worktree.done", path = &display_path),
+                                done,
                                 (None, None, this.head_branch.clone()),
                                 cx,
                             );
@@ -3583,7 +3786,7 @@ impl GitProject {
                             this.fail_op(
                                 operation_id,
                                 GitOperationKind::Worktree,
-                                msg!("git.remove_worktree.failed", path = &display_path),
+                                failed,
                                 error_message(&e),
                                 (None, this.head_branch.clone(), false),
                                 cx,
@@ -7309,6 +7512,52 @@ mod tests {
     }
 
     #[test]
+    fn a_stash_with_untracked_files_takes_them_and_gives_them_back() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("tracked.txt", "one\n", "initial");
+        fixture.write_file("tracked.txt", "two\n");
+        fixture.write_file("new.txt", "untracked\n");
+
+        super::stash_save_in(fixture.path(), Some("with untracked"), true).unwrap();
+        assert!(!fixture.path().join("new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.path().join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+
+        let mut repo = git2::Repository::open(fixture.path()).unwrap();
+        repo.stash_pop(0, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.path().join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+    }
+
+    #[test]
+    fn a_plain_stash_leaves_untracked_files_where_they_are() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("tracked.txt", "one\n", "initial");
+        fixture.write_file("tracked.txt", "two\n");
+        fixture.write_file("new.txt", "untracked\n");
+
+        super::stash_save_in(fixture.path(), None, false).unwrap();
+        assert!(fixture.path().join("new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.path().join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+        let mut repo = git2::Repository::open(fixture.path()).unwrap();
+        let mut messages = Vec::new();
+        repo.stash_foreach(|_, message, _| {
+            messages.push(message.to_string());
+            true
+        })
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].ends_with("WIP"), "{}", messages[0]);
+    }
+
+    #[test]
     #[ignore = "git2's stash_apply requires clean index+working-tree AND checks index state match; the stash index differs from post-reset index causing 'uncommitted changes' error. Test git2 semantics, not application behavior."]
     fn stash_apply_keeps_stash() {
         let fixture = make_test_repo();
@@ -8190,7 +8439,14 @@ mod commit_tests {
     }
 
     fn commit(repo: &TempRepo, message: &str, options: CommitOptions) -> Result<git2::Oid> {
-        commit_in_worktree(repo.path(), message, options, &unsigned()).map(|(oid, _)| oid)
+        commit_in_worktree(
+            repo.path(),
+            message,
+            options,
+            &unsigned(),
+            &HookCancel::default(),
+        )
+        .map(|(oid, _)| oid)
     }
 
     fn head_message(repo: &TempRepo) -> String {
@@ -8220,6 +8476,28 @@ mod commit_tests {
             })
         );
         assert!(error.to_string().contains("lint failed: a.txt"));
+        assert_eq!(repo.head_oid(), head);
+    }
+
+    #[test]
+    fn a_cancelled_commit_writes_nothing() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let head = repo.head_oid();
+        install(repo.path(), "pre-commit", "sleep 30");
+        staged(&repo, "a.txt", "changed\n");
+        let cancel = HookCancel::default();
+        cancel.cancel();
+
+        let result = commit_in_worktree(
+            repo.path(),
+            "second",
+            CommitOptions::default(),
+            &unsigned(),
+            &cancel,
+        );
+
+        assert!(result.is_err());
         assert_eq!(repo.head_oid(), head);
     }
 
@@ -8340,8 +8618,14 @@ mod commit_tests {
             signing_mode: SigningMode::FollowGitConfig,
             ..Default::default()
         };
-        let error = commit_in_worktree(repo.path(), "second", CommitOptions::default(), &runtime)
-            .unwrap_err();
+        let error = commit_in_worktree(
+            repo.path(),
+            "second",
+            CommitOptions::default(),
+            &runtime,
+            &HookCancel::default(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("rgitui-no-such-gpg"), "{error}");
         assert_eq!(repo.head_oid(), head);
     }
@@ -8364,6 +8648,132 @@ mod commit_tests {
         assert_eq!(
             reflog.get(0).unwrap().message().unwrap(),
             Some("commit (initial): root")
+        );
+    }
+}
+
+#[cfg(test)]
+mod worktree_lifecycle_tests {
+    use super::*;
+    use rgitui_test_support::TempRepo;
+
+    /// A linked worktree named `name` on a new branch `name`, made the way
+    /// git makes one, in a folder of the fixture's own.
+    fn add_worktree(fixture: &TempRepo, name: &str) -> PathBuf {
+        let path = fixture.path().join("linked").join(name);
+        run_git_commands(
+            fixture.path(),
+            &[vec![
+                "worktree".into(),
+                "add".into(),
+                "-b".into(),
+                name.into(),
+                path.display().to_string(),
+            ]],
+        )
+        .unwrap();
+        path
+    }
+
+    fn registered(fixture: &TempRepo) -> Vec<String> {
+        let names = fixture.repo().worktrees().unwrap();
+        names
+            .iter()
+            .flatten()
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn prune_forgets_a_worktree_whose_folder_is_gone_and_keeps_the_rest() {
+        let fixture = TempRepo::with_commits(1);
+        let gone = add_worktree(&fixture, "gone");
+        let kept = add_worktree(&fixture, "kept");
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        run_git_commands(fixture.path(), &[worktree_prune_args()]).unwrap();
+
+        assert_eq!(registered(&fixture), vec!["kept".to_string()]);
+        std::fs::remove_dir_all(kept).ok();
+    }
+
+    #[test]
+    fn a_locked_worktree_survives_prune_until_unlocked() {
+        let fixture = TempRepo::with_commits(1);
+        let path = add_worktree(&fixture, "locked");
+        run_git_commands(fixture.path(), &[worktree_lock_args(&path, true)]).unwrap();
+        assert!(matches!(
+            fixture.repo().find_worktree("locked").unwrap().is_locked(),
+            Ok(git2::WorktreeLockStatus::Locked(_))
+        ));
+        std::fs::remove_dir_all(&path).unwrap();
+        run_git_commands(fixture.path(), &[worktree_prune_args()]).unwrap();
+        assert_eq!(registered(&fixture), vec!["locked".to_string()]);
+
+        run_git_commands(
+            fixture.path(),
+            &[worktree_lock_args(&path, false), worktree_prune_args()],
+        )
+        .unwrap();
+        assert!(registered(&fixture).is_empty());
+    }
+
+    #[test]
+    fn removing_a_worktree_and_its_branch_deletes_both_even_unmerged() {
+        let fixture = TempRepo::with_commits(1);
+        let path = add_worktree(&fixture, "agent");
+        std::fs::write(path.join("work.txt"), "uncommitted").unwrap();
+        run_git_commands(
+            &path,
+            &[
+                vec!["add".into(), "work.txt".into()],
+                vec![
+                    "-c".into(),
+                    "user.name=Agent".into(),
+                    "-c".into(),
+                    "user.email=agent@example.com".into(),
+                    "commit".into(),
+                    "-m".into(),
+                    "unmerged work".into(),
+                ],
+            ],
+        )
+        .unwrap();
+        std::fs::write(path.join("dirty.txt"), "not committed").unwrap();
+
+        run_git_commands(
+            fixture.path(),
+            &[
+                worktree_remove_args(&path),
+                branch_force_delete_args("agent"),
+            ],
+        )
+        .unwrap();
+
+        assert!(!path.exists());
+        assert!(registered(&fixture).is_empty());
+        assert!(fixture
+            .repo()
+            .find_branch("agent", git2::BranchType::Local)
+            .is_err());
+    }
+
+    #[test]
+    fn a_failed_command_stops_the_rest_and_says_why() {
+        let fixture = TempRepo::with_commits(1);
+        let missing = fixture.path().with_file_name("no-such-worktree");
+        let error = run_git_commands(
+            fixture.path(),
+            &[
+                worktree_remove_args(&missing),
+                branch_force_delete_args("main"),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().starts_with("git worktree remove failed"),
+            "{error}"
         );
     }
 }

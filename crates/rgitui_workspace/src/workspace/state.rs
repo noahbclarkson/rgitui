@@ -117,6 +117,7 @@ pub(crate) struct OverlayState {
     pub shortcuts_help: Entity<ShortcutsHelp>,
     pub theme_editor: Entity<ThemeEditorDialog>,
     pub workspace_switcher: Entity<crate::WorkspaceSwitcher>,
+    pub ref_picker: Entity<crate::ref_picker::RefPicker>,
 }
 
 /// The commit panel one AI generation belongs to, captured when the request is

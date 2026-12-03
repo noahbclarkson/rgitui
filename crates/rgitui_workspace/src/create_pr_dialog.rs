@@ -6,7 +6,7 @@ use gpui::http_client::AsyncBody;
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Window,
+    SharedString, Task, Window,
 };
 use http_client::HttpClient;
 use rgitui_ai::{AiEvent, AiGenerator, AiOutput, AiRequest, AiTask, GenerationId, PullRequestTask};
@@ -76,6 +76,85 @@ fn ai_draft_blocker(enabled: bool, credentials_ready: bool, has_repo: bool) -> O
     }
 }
 
+/// The largest pull request template read, in bytes. A template is a page of
+/// headings and checkboxes; anything far larger is not one.
+const MAX_TEMPLATE_BYTES: u64 = 64 * 1024;
+
+/// Which of `files` — paths relative to the worktree, with `/` separators —
+/// is the repository's pull request template, looked for where GitHub looks
+/// and in its order: `.github/`, the root, `docs/`, then the single file in
+/// `.github/PULL_REQUEST_TEMPLATE/`. Names match in any case. A template
+/// directory holding several files offers a choice GitHub asks about in its
+/// URL, so none of them is taken. Pure.
+pub(crate) fn pick_pr_template(files: &[String]) -> Option<&str> {
+    const SINGLE_FILES: [&str; 3] = [
+        ".github/pull_request_template.md",
+        "pull_request_template.md",
+        "docs/pull_request_template.md",
+    ];
+    let lower: Vec<String> = files.iter().map(|file| file.to_lowercase()).collect();
+    for wanted in SINGLE_FILES {
+        if let Some(index) = lower.iter().position(|file| file == wanted) {
+            return Some(&files[index]);
+        }
+    }
+    let mut in_directory = lower.iter().enumerate().filter(|(_, file)| {
+        file.strip_prefix(".github/pull_request_template/")
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    });
+    match (in_directory.next(), in_directory.next()) {
+        (Some((index, _)), None) => Some(&files[index]),
+        _ => None,
+    }
+}
+
+/// The files in the places a pull request template can be, relative to
+/// `worktree`. Reads the disk: call it off the UI thread.
+fn pr_template_candidates(worktree: &std::path::Path) -> Vec<String> {
+    fn files_in(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                out.push(format!("{prefix}{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    files_in(worktree, "", &mut files);
+    for dir in [".github", "docs"] {
+        files_in(&worktree.join(dir), &format!("{dir}/"), &mut files);
+    }
+    if let Ok(entries) = std::fs::read_dir(worktree.join(".github")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && name.eq_ignore_ascii_case("pull_request_template")
+            {
+                files_in(&entry.path(), &format!(".github/{name}/"), &mut files);
+            }
+        }
+    }
+    files
+}
+
+/// The text of the repository's pull request template, if it has one. Reads
+/// the disk: call it off the UI thread.
+fn read_pr_template(worktree: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let files = pr_template_candidates(worktree);
+    let path = worktree.join(pick_pr_template(&files)?);
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TEMPLATE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim_end().to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// A modal dialog for creating a GitHub pull request.
 pub struct CreatePrDialog {
     title_input: Entity<TextInput>,
@@ -105,6 +184,8 @@ pub struct CreatePrDialog {
     /// dialog that never focuses cannot receive `menu::Cancel` (Esc).
     pending_focus: bool,
     focus_handle: FocusHandle,
+    /// Reading the pull request template for the branch the dialog shows.
+    template_task: Option<Task<()>>,
 }
 
 impl EventEmitter<CreatePrDialogEvent> for CreatePrDialog {}
@@ -163,6 +244,7 @@ impl CreatePrDialog {
             github_owner: String::new(),
             github_repo: String::new(),
             focus_handle: cx.focus_handle(),
+            template_task: None,
         }
     }
 
@@ -202,7 +284,35 @@ impl CreatePrDialog {
         self.title_input.update(cx, |e, cx| e.clear(cx));
         self.body_input.update(cx, |e, cx| e.clear(cx));
         self.draft = false;
+        self.load_template(cx);
         cx.notify();
+    }
+
+    /// Starts the description with the repository's pull request template,
+    /// read off the UI thread. Anything typed before it arrives is kept.
+    fn load_template(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.repo_path.clone() else {
+            self.template_task = None;
+            return;
+        };
+        self.template_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let read_path = repo_path.clone();
+            let template = cx
+                .background_executor()
+                .spawn(async move { read_pr_template(&read_path) })
+                .await;
+            let Some(template) = template else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let same_dialog = this.visible && this.repo_path.as_ref() == Some(&repo_path);
+                if same_dialog && this.body_input.read(cx).text().is_empty() {
+                    this.body_input
+                        .update(cx, |input, cx| input.set_text(template, cx));
+                }
+            })
+            .ok();
+        }));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -595,8 +705,7 @@ impl Render for CreatePrDialog {
                 Button::new("create-pr-submit", t!("create_pr.submit"))
                     .icon(IconName::GitPullRequest)
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_submit)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.submit(cx);
@@ -689,6 +798,86 @@ async fn create_github_pr(req: CreatePrRequest<'_>) -> Result<(u64, String), Str
         .to_string();
 
     Ok((number, url_str))
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::{pick_pr_template, read_pr_template};
+    use rgitui_test_support::TempRepo;
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn the_github_folder_comes_first_then_the_root_then_docs() {
+        let all = files(&[
+            "docs/pull_request_template.md",
+            "PULL_REQUEST_TEMPLATE.md",
+            ".github/pull_request_template.md",
+        ]);
+        assert_eq!(
+            pick_pr_template(&all),
+            Some(".github/pull_request_template.md")
+        );
+        assert_eq!(
+            pick_pr_template(&all[..2]),
+            Some("PULL_REQUEST_TEMPLATE.md")
+        );
+        assert_eq!(
+            pick_pr_template(&all[..1]),
+            Some("docs/pull_request_template.md")
+        );
+    }
+
+    #[test]
+    fn names_match_in_any_case() {
+        assert_eq!(
+            pick_pr_template(&files(&["Docs/Pull_Request_Template.MD"])),
+            Some("Docs/Pull_Request_Template.MD")
+        );
+    }
+
+    #[test]
+    fn a_template_folder_counts_only_when_it_holds_one_file() {
+        assert_eq!(
+            pick_pr_template(&files(&[".github/PULL_REQUEST_TEMPLATE/feature.md"])),
+            Some(".github/PULL_REQUEST_TEMPLATE/feature.md")
+        );
+        assert_eq!(
+            pick_pr_template(&files(&[
+                ".github/PULL_REQUEST_TEMPLATE/feature.md",
+                ".github/PULL_REQUEST_TEMPLATE/bugfix.md",
+            ])),
+            None
+        );
+        assert_eq!(
+            pick_pr_template(&files(&["README.md", ".github/CODEOWNERS"])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_template_is_read_from_the_worktree() {
+        let repo = TempRepo::init();
+        assert_eq!(read_pr_template(repo.path()), None);
+        repo.write_file(
+            ".github/PULL_REQUEST_TEMPLATE/only.md",
+            "## Summary\n\n- [ ] Tests\n\n",
+        );
+        assert_eq!(
+            read_pr_template(repo.path()).as_deref(),
+            Some("## Summary\n\n- [ ] Tests")
+        );
+        repo.write_file("docs/pull_request_template.md", "From docs\n");
+        assert_eq!(read_pr_template(repo.path()).as_deref(), Some("From docs"));
+        repo.write_file(".github/pull_request_template.md", "   \n");
+        assert_eq!(
+            read_pr_template(repo.path()),
+            None,
+            "a blank template starts nothing"
+        );
+    }
 }
 
 #[cfg(test)]

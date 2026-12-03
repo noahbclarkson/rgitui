@@ -112,9 +112,9 @@ commands! {
         CreateWorktree unbound;
         /// Open a pull request for the current branch.
         CreatePr unbound if has_github_token;
-        /// Cherry-pick a commit onto the current branch.
+        /// Cherry-pick the commit selected in the graph onto the current branch.
         CherryPick unbound if worktree_clean;
-        /// Revert a commit.
+        /// Revert the commit selected in the graph with a new commit.
         RevertCommit unbound if worktree_clean;
         /// Start an interactive rebase.
         InteractiveRebase unbound if worktree_clean;
@@ -170,7 +170,7 @@ commands! {
         ToggleFocusMode "secondary-alt-f" in "Workspace && !modal && !TextInput";
         /// Show the keyboard shortcut reference.
         Shortcuts "?" in "Workspace && !TextInput";
-        /// Focus the sidebar to switch branches.
+        /// Pick a branch or tag to check out.
         SwitchBranch "secondary-shift-b";
         /// Check out the branch HEAD was on before, like `git switch -`.
         SwitchToPreviousBranch unbound if has_previous_branch;
@@ -184,6 +184,12 @@ commands! {
         Reflog unbound;
         /// Show the submodule list.
         Submodules unbound;
+        /// Show every worktree: branch, drift from the trunk, changes, last edit.
+        WorktreesOverview unbound;
+        /// Review what the checkout in view changed since it forked from the trunk.
+        ReviewChanges unbound;
+        /// Forget the worktrees whose folders are gone.
+        PruneWorktrees unbound;
         /// Show the bisect log.
         Bisect unbound if is_bisecting;
         /// Start a bisect session.
@@ -379,6 +385,12 @@ commands! {
         CopyDiffOldLines unbound;
         /// Copy the selected diff lines with their line numbers.
         CopyDiffWithLineNumbers unbound;
+        /// Open the diff's View options: wrapping, whitespace, context lines and more.
+        DiffViewOptions unbound;
+        /// Wrap long lines in the diff, or stop wrapping them.
+        DiffToggleWrap unbound;
+        /// Mark whitespace in the diff, or stop marking it.
+        DiffToggleWhitespace unbound;
         /// Put Current into the selected conflict's Result.
         ConflictUseCurrent "1" in "ConflictResolver && !modal && !TextInput" [hidden];
         /// Put Incoming into the selected conflict's Result.
@@ -650,6 +662,12 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         parent: Some("Workspace"),
         modal: true,
         label: "the workspace switcher",
+    },
+    KeyContextNode {
+        context: "RefPicker",
+        parent: Some("Workspace"),
+        modal: true,
+        label: "the branch picker",
     },
     KeyContextNode {
         context: "WorkspaceDialog",

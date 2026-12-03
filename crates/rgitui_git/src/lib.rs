@@ -1,3 +1,4 @@
+pub mod agents;
 mod glance;
 mod graph;
 #[cfg(feature = "perf")]

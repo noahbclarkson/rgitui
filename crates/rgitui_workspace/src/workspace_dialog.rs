@@ -7,6 +7,7 @@ use rgitui_i18n::t;
 use rgitui_theme::Color;
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TextInput, TextInputEvent,
+    TintColor,
 };
 
 use crate::dialog_frame::{field, Dialog};
@@ -198,11 +199,16 @@ impl Render for WorkspaceDialog {
             .button(
                 Button::new("workspace-dialog-confirm", confirm_label)
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(if deleting {
-                        Color::Error
-                    } else {
-                        Color::Accent
+                    .map(|button| {
+                        // Deleting is tinted with its severity, as in the
+                        // confirm dialog, rather than given the accent.
+                        if deleting {
+                            button
+                                .style(ButtonStyle::Tinted(TintColor::Error))
+                                .color(Color::Error)
+                        } else {
+                            button.style(ButtonStyle::Primary)
+                        }
                     })
                     .disabled(!can_confirm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),

@@ -13,19 +13,21 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, img, linear_color_stop, linear_gradient, point, px, uniform_list, App, Background,
-    BorderStyle, Bounds, ClickEvent, ContentMask, Context, CursorStyle, ElementId, Entity,
-    EventEmitter, FocusHandle, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, PathBuilder, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Size, UniformListScrollHandle, WeakEntity, Window,
+    anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, point, px,
+    uniform_list, App, Background, BorderStyle, Bounds, ClickEvent, ContentMask, Context,
+    CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, ListSizingBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy,
+    SharedString, Size, UniformListScrollHandle, WeakEntity, Window,
 };
+use rgitui_git::agents::agent_identity;
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow};
 use rgitui_i18n::{key, t};
-use rgitui_settings::{AppSettings, GraphNodeStyle, GraphStyle, SettingsState};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_settings::{AgentPattern, AppSettings, GraphNodeStyle, GraphStyle, SettingsState};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, CheckState, Checkbox, EnterFrom, Icon, IconName, IconSize, Label,
-    LabelSize, MotionDuration, MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
+    AvatarCache, Badge, ButtonSize, CheckState, Checkbox, ContextMenu, ContextMenuItem, EnterFrom,
+    Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionDuration, MotionExt, Scrollbar,
+    Spinner, SpinnerSize, Tooltip,
 };
 
 pub use crate::refs::ref_chips;
@@ -82,17 +84,34 @@ impl ColumnWidths {
 
 /// What the graph was last laid out from.
 struct GraphSource {
-    /// Held to recognise the same list when it is handed over again.
+    /// The list as the workspace handed it over, before the author kind
+    /// filter: held to recognise the same list when it is handed over again,
+    /// and to filter again when the filter changes.
     commits: Arc<Vec<CommitInfo>>,
     graph_style: GraphStyle,
-    /// [`GraphView::compute_commits_hash`] of the two, to recognise a new list
-    /// with the same commits and refs.
+    author_kind_filter: AuthorKindFilter,
+    agent_patterns: Arc<Vec<AgentPattern>>,
+    /// [`GraphView::compute_commits_hash`] of the list and style, to recognise
+    /// a new list with the same commits and refs.
     hash: u64,
 }
 
 impl GraphSource {
-    fn is_same_list(&self, commits: &Arc<Vec<CommitInfo>>, graph_style: GraphStyle) -> bool {
-        Arc::ptr_eq(&self.commits, commits) && self.graph_style == graph_style
+    /// Whether the list was laid out with this filter and these patterns.
+    fn same_filter(&self, filter: AuthorKindFilter, agent_patterns: &[AgentPattern]) -> bool {
+        self.author_kind_filter == filter && self.agent_patterns.as_slice() == agent_patterns
+    }
+
+    fn is_same_list(
+        &self,
+        commits: &Arc<Vec<CommitInfo>>,
+        graph_style: GraphStyle,
+        filter: AuthorKindFilter,
+        agent_patterns: &[AgentPattern],
+    ) -> bool {
+        Arc::ptr_eq(&self.commits, commits)
+            && self.graph_style == graph_style
+            && self.same_filter(filter, agent_patterns)
     }
 }
 
@@ -112,10 +131,12 @@ struct CommitRowText {
     /// Shown on the avatar's disc while it has no image.
     initials: SharedString,
     short_id: SharedString,
+    /// The AI agent that wrote or co-wrote the commit, by its label.
+    agent: Option<SharedString>,
 }
 
 impl CommitRowText {
-    fn new(commit: &CommitInfo) -> Self {
+    fn new(commit: &CommitInfo, agent_patterns: &[AgentPattern]) -> Self {
         Self {
             summary: commit.summary.clone().into(),
             author: commit.author.name.clone().into(),
@@ -123,8 +144,86 @@ impl CommitRowText {
             author_with_email: format!("{} <{}>", commit.author.name, commit.author.email).into(),
             initials: author_initials(&commit.author.name).into(),
             short_id: commit.short_id.clone().into(),
+            agent: commit_agent(commit, agent_patterns).map(SharedString::from),
         }
     }
+}
+
+/// The agent behind `commit`, if any. See [`agent_identity`].
+fn commit_agent(commit: &CommitInfo, agent_patterns: &[AgentPattern]) -> Option<String> {
+    agent_identity(
+        &commit.author,
+        &commit.committer,
+        &commit.co_authors,
+        agent_patterns,
+    )
+}
+
+/// Which commits the graph lists, by who wrote them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AuthorKindFilter {
+    #[default]
+    All,
+    /// Commits an AI agent wrote or co-wrote.
+    Agents,
+    /// Commits with no agent in them.
+    Humans,
+}
+
+impl AuthorKindFilter {
+    /// The next filter the header button cycles to.
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Agents,
+            Self::Agents => Self::Humans,
+            Self::Humans => Self::All,
+        }
+    }
+
+    /// Whether a commit with `agent` passes.
+    fn admits(self, agent: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Agents => agent.is_some(),
+            Self::Humans => agent.is_none(),
+        }
+    }
+}
+
+/// `commits` narrowed by `filter`, with their row text, ready to lay out. The
+/// list is handed back untouched when nothing is filtered out.
+fn filter_by_author_kind(
+    commits: &Arc<Vec<CommitInfo>>,
+    filter: AuthorKindFilter,
+    agent_patterns: &[AgentPattern],
+) -> (Arc<Vec<CommitInfo>>, Vec<CommitRowText>) {
+    let text: Vec<CommitRowText> = commits
+        .iter()
+        .map(|commit| CommitRowText::new(commit, agent_patterns))
+        .collect();
+    if filter == AuthorKindFilter::All {
+        return (Arc::clone(commits), text);
+    }
+    let (kept, kept_text): (Vec<CommitInfo>, Vec<CommitRowText>) = commits
+        .iter()
+        .zip(text)
+        .filter(|(_, text)| filter.admits(text.agent.as_deref()))
+        .map(|(commit, text)| (commit.clone(), text))
+        .unzip();
+    (Arc::new(kept), kept_text)
+}
+
+/// Width of the hash column, at the default UI font size, for hashes
+/// `sha_length` characters long (0 for the short form).
+///
+/// The hash is drawn in the code font at caption size; a monospace digit is
+/// about 0.62em wide. The short form keeps the column at its old width.
+fn hash_column_width(sha_length: u8) -> f32 {
+    const CAPTION_PX: f32 = 12.0;
+    const MONO_ADVANCE: f32 = 0.62;
+    const PADDING: f32 = 14.0;
+    let chars = if sha_length == 0 { 7 } else { sha_length };
+    (f32::from(chars) * CAPTION_PX * MONO_ADVANCE + PADDING).max(SHORT_HASH_COLUMN_WIDTH)
 }
 
 /// The first letters of the first two words of `name`, upper-cased.
@@ -150,9 +249,21 @@ const GRAPH_COLUMN_LEFT_INSET: f32 = 8.0;
 /// Narrowest the message column gets squeezed before the graph gives way.
 const MIN_MESSAGE_COLUMN_WIDTH: f32 = 200.0;
 /// What a commit row spends outside its graph, message, author and date
-/// columns: the left inset, the 16px rebase grip, the 80px hash column and the
-/// 52px spacer under the header's two buttons.
-const ROW_FIXED_WIDTH: f32 = GRAPH_COLUMN_LEFT_INSET + 16.0 + 80.0 + 52.0;
+/// columns: the left inset, the 16px rebase grip, the hash column at its short
+/// width and the spacer under the header's buttons. A wider hash column is
+/// taken off the panel width before the budget is worked out.
+const ROW_FIXED_WIDTH: f32 =
+    GRAPH_COLUMN_LEFT_INSET + 16.0 + SHORT_HASH_COLUMN_WIDTH + HEADER_BUTTONS_WIDTH;
+/// Width of the hash column showing short hashes, at the default font size.
+const SHORT_HASH_COLUMN_WIDTH: f32 = 80.0;
+/// The header's three 22px buttons plus its 8px right padding, which every row
+/// mirrors with a spacer so the message column ends at the same place.
+const HEADER_BUTTONS_WIDTH: f32 = 3.0 * 22.0 + 8.0;
+/// Height of a commit row and of the header, at the default UI font size.
+const ROW_HEIGHT: f32 = 32.0;
+const HEADER_HEIGHT: f32 = 26.0;
+/// How often relative dates are redrawn while the graph is on screen.
+const DATE_TICK: Duration = Duration::from_secs(60);
 /// How far from the right edge of a clipped graph column lanes start fading.
 const GRAPH_FADE_WIDTH: f32 = 2.0 * LANE_WIDTH;
 /// Thickness of the lines between commits.
@@ -533,24 +644,6 @@ fn paint_pinned_marker(window: &mut Window, center: Point<Pixels>, color: gpui::
 
 /// Width of the commit graph context menu.
 const CONTEXT_MENU_WIDTH: f32 = 200.0;
-/// Height of a single context-menu action row (`.h(px(26.))`).
-const CONTEXT_MENU_ITEM_HEIGHT: f32 = 26.0;
-/// Effective height of one separator: `.h(px(1.))` plus `.my(px(2.))` top and bottom.
-const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 1.0 + 2.0 + 2.0;
-/// Combined top and bottom padding on the menu container (`.py(px(3.))`).
-const CONTEXT_MENU_VERTICAL_PADDING: f32 = 3.0 + 3.0;
-
-/// Natural rendered height of a context menu holding `items`.
-///
-/// Counted from the rows themselves rather than from a hand-maintained total, so
-/// adding or hiding an item cannot leave the menu mis-sized. Shared by the
-/// clamping and the dismiss hit-test, which have to agree on where the menu sits.
-fn context_menu_height(items: &[&GraphMenuItem]) -> f32 {
-    let separators = items.iter().filter(|item| item.separator_before).count();
-    items.len() as f32 * CONTEXT_MENU_ITEM_HEIGHT
-        + separators as f32 * CONTEXT_MENU_SEPARATOR_HEIGHT
-        + CONTEXT_MENU_VERTICAL_PADDING
-}
 
 /// What a commit graph context-menu row does when clicked.
 ///
@@ -823,11 +916,9 @@ struct WorktreeRowPosition {
 struct ContextMenuState {
     /// The index of the commit that was right-clicked.
     commit_index: usize,
-    /// Screen position where the menu should appear.
+    /// Window position of the press that opened it. The menu opens there and
+    /// is kept inside the window.
     position: Point<Pixels>,
-    /// Scroll position of the menu, which scrolls when the graph is too short
-    /// to show every item. New with each menu, so one always opens at its top.
-    scroll: ScrollHandle,
 }
 
 const DRAG_THRESHOLD: Pixels = px(6.);
@@ -1215,7 +1306,6 @@ pub struct GraphView {
     /// [`Self::selection`] projected onto list indices, so a row can test its own
     /// membership without walking the set on every frame.
     selected_rows: Arc<HashSet<usize>>,
-    row_height: f32,
     scroll_handle: UniformListScrollHandle,
     context_menu: Option<ContextMenuState>,
     show_search: bool,
@@ -1228,9 +1318,17 @@ pub struct GraphView {
     /// Commit to scroll to once the commit list is refreshed and it is present.
     /// Set when a commit is revealed before the page holding it has loaded.
     pending_scroll: Option<PendingScroll>,
-    /// Search query to re-run once more commits have been loaded.
-    /// Used when a search returns no matches but more commits are available.
-    pending_search_query: Option<SharedString>,
+    /// Whose commits are listed: everyone's, agents' or humans'. Applied to
+    /// whatever list the workspace hands over, so it survives refreshes and
+    /// paging.
+    author_kind_filter: AuthorKindFilter,
+    /// Whether the pointer is over the Display Settings button, whose own
+    /// click toggles the popover: a press there is left to the button rather
+    /// than closing the popover as a press outside it.
+    settings_button_hovered: bool,
+    /// Redraws the relative dates once a minute. Started by a render, so it
+    /// stops once the graph is no longer drawn.
+    date_tick: Option<gpui::Task<()>>,
     /// The commit list and graph style the graph was last laid out for.
     graph_source: Option<GraphSource>,
     /// The background layout of the newest commit list. Replacing it drops,
@@ -1292,6 +1390,7 @@ impl GraphView {
         let search_editor = cx.new(|cx| {
             let mut ti = rgitui_ui::TextInput::new(cx);
             ti.set_placeholder_message(key!("graph.search.placeholder"));
+            ti.set_compact(true);
             ti
         });
 
@@ -1320,7 +1419,6 @@ impl GraphView {
             selected_oid: None,
             selection: CommitSelection::default(),
             selected_rows: Arc::new(HashSet::new()),
-            row_height: 32.0,
             scroll_handle: UniformListScrollHandle::new(),
             context_menu: None,
             show_search: false,
@@ -1331,7 +1429,9 @@ impl GraphView {
             graph_focus: cx.focus_handle(),
             all_commits_loaded: false,
             pending_scroll: None,
-            pending_search_query: None,
+            author_kind_filter: AuthorKindFilter::All,
+            settings_button_hovered: false,
+            date_tick: None,
             graph_source: None,
             layout_task: None,
             search_debounce_task: None,
@@ -1415,26 +1515,55 @@ impl GraphView {
         self.my_commits_active
     }
 
-    pub fn set_commits(&mut self, commits: Arc<Vec<CommitInfo>>, cx: &mut Context<Self>) {
-        let graph_style = cx.global::<SettingsState>().settings().graph_style;
-        // The same list handed over again, which most refreshes do, is settled
-        // without looking at its contents.
-        if self
-            .graph_source
-            .as_ref()
-            .is_some_and(|source| source.is_same_list(&commits, graph_style))
-        {
+    /// Whose commits the graph lists.
+    pub fn author_kind_filter(&self) -> AuthorKindFilter {
+        self.author_kind_filter
+    }
+
+    /// Lists only agents' or humans' commits, or everyone's, laying the list
+    /// out again from the commits last handed over.
+    pub fn set_author_kind_filter(&mut self, filter: AuthorKindFilter, cx: &mut Context<Self>) {
+        if self.author_kind_filter == filter {
             return;
         }
-        // A new list with the same commits and refs lays out the same.
-        let new_hash = Self::compute_commits_hash(&commits, &graph_style);
-        let unchanged = self
+        self.author_kind_filter = filter;
+        if let Some(commits) = self
             .graph_source
             .as_ref()
-            .is_some_and(|source| source.hash == new_hash);
+            .map(|source| source.commits.clone())
+        {
+            self.set_commits(commits, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_commits(&mut self, commits: Arc<Vec<CommitInfo>>, cx: &mut Context<Self>) {
+        let settings = cx.global::<SettingsState>().settings();
+        let graph_style = settings.graph_style;
+        let filter = self.author_kind_filter;
+        // The same list handed over again, which most refreshes do, is settled
+        // without looking at its contents.
+        if self.graph_source.as_ref().is_some_and(|source| {
+            source.is_same_list(&commits, graph_style, filter, &settings.agent_patterns)
+        }) {
+            return;
+        }
+        let agent_patterns = match self.graph_source.as_ref() {
+            Some(source) if source.agent_patterns.as_slice() == settings.agent_patterns => {
+                source.agent_patterns.clone()
+            }
+            _ => Arc::new(settings.agent_patterns.clone()),
+        };
+        // A new list with the same commits and refs lays out the same.
+        let new_hash = Self::compute_commits_hash(&commits, &graph_style);
+        let unchanged = self.graph_source.as_ref().is_some_and(|source| {
+            source.hash == new_hash && source.same_filter(filter, &agent_patterns)
+        });
         self.graph_source = Some(GraphSource {
             commits: commits.clone(),
             graph_style,
+            author_kind_filter: filter,
+            agent_patterns: agent_patterns.clone(),
             hash: new_hash,
         });
         if unchanged {
@@ -1453,16 +1582,14 @@ impl GraphView {
 
         // Lay out on the background executor. Replacing the previous task
         // cancels a layout of a list this one supersedes.
-        let commits_for_bg = commits.clone();
-        let commits_for_apply = commits;
         self.layout_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let (graph_rows, row_text) = cx
+            let (commits_for_apply, graph_rows, row_text) = cx
                 .background_executor()
                 .spawn(async move {
-                    let graph_rows = compute_graph(&commits_for_bg);
-                    let row_text: Vec<CommitRowText> =
-                        commits_for_bg.iter().map(CommitRowText::new).collect();
-                    (graph_rows, row_text)
+                    let (shown, row_text) =
+                        filter_by_author_kind(&commits, filter, &agent_patterns);
+                    let graph_rows = compute_graph(&shown);
+                    (shown, graph_rows, row_text)
                 })
                 .await;
 
@@ -1593,7 +1720,20 @@ impl GraphView {
             load_until_found: true,
         };
         let head_loaded = self.commits.iter().any(|commit| commit.oid == head);
-        if !self.my_commits_active || head_loaded {
+        if head_loaded {
+            self.reveal_commit(target, cx);
+            return;
+        }
+        // The author kind filter may be what hides HEAD: lift it, and reveal
+        // HEAD once the unfiltered list is laid out.
+        if self.author_kind_filter != AuthorKindFilter::All {
+            self.pending_scroll = Some(target);
+            self.set_author_kind_filter(AuthorKindFilter::All, cx);
+            if !self.my_commits_active {
+                return;
+            }
+        }
+        if !self.my_commits_active {
             self.reveal_commit(target, cx);
             return;
         }
@@ -1607,30 +1747,6 @@ impl GraphView {
         // Its handler reloads history without the author filter.
         cx.emit(GraphViewEvent::ToggleMyCommits);
         cx.notify();
-    }
-
-    /// Compute the context menu's container-relative placement and visible size.
-    ///
-    /// Returns `(clamped_x, clamped_y, menu_w, visible_h)` where the position is
-    /// clamped to keep the menu inside the container and the height is capped to
-    /// the container height (the menu scrolls internally when it cannot fit).
-    /// Both the render path and the dismiss hit-test use this so they agree on
-    /// exactly where the menu sits, even when clamping or scrolling occurs.
-    fn context_menu_geometry(&self, click: Point<Pixels>) -> (Pixels, Pixels, Pixels, Pixels) {
-        let menu_w = px(CONTEXT_MENU_WIDTH);
-        let natural_h = px(context_menu_height(&self.context_menu_items()));
-        let bounds = self.container_bounds;
-        // Cap the visible height to the container so a short window scrolls
-        // rather than overflowing and clipping unreachable items.
-        let visible_h = natural_h.min(bounds.size.height.max(px(0.)));
-        // Convert the window-relative click into container-relative coordinates.
-        let rel_x = click.x - bounds.origin.x;
-        let rel_y = click.y - bounds.origin.y;
-        let max_x = (bounds.size.width - menu_w).max(px(0.));
-        let max_y = (bounds.size.height - visible_h).max(px(0.));
-        let clamped_x = rel_x.max(px(0.)).min(max_x);
-        let clamped_y = rel_y.max(px(0.)).min(max_y);
-        (clamped_x, clamped_y, menu_w, visible_h)
     }
 
     /// Update the worktree node data shown in the graph.
@@ -1843,7 +1959,6 @@ impl GraphView {
         self.context_menu = Some(ContextMenuState {
             commit_index: index,
             position,
-            scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -2206,7 +2321,6 @@ impl GraphView {
             self.filter_matches.clear();
             self.current_match = 0;
             self.filter_match_set_arc = Arc::new(HashSet::new());
-            self.pending_search_query = None;
             cx.notify();
             return;
         }
@@ -2246,13 +2360,10 @@ impl GraphView {
             self.filter_matches.len()
         );
 
-        // If no matches but more commits are available, auto-load more.
+        // No match yet but more history to search: load the next page, which
+        // re-runs the search when it arrives.
         if self.filter_matches.is_empty() && !self.all_commits_loaded {
-            self.pending_search_query = Some(query.into());
             cx.emit(GraphViewEvent::LoadMoreCommits);
-        } else {
-            // Matches found, or no more commits to load — clear any pending search.
-            self.pending_search_query = None;
         }
         if jump_to_first {
             self.jump_to_first_match(cx);
@@ -2404,6 +2515,10 @@ impl Render for GraphView {
             self.selected_index
         );
         let colors = cx.colors().clone();
+        // Fixed heights are designed at the default UI font size and grow with
+        // it, so a larger font never clips a row's text.
+        let rem_size = window.rem_size();
+        let header_h = scaled_px(HEADER_HEIGHT, rem_size);
 
         if self.total_list_items() == 0 {
             return div()
@@ -2416,7 +2531,7 @@ impl Render for GraphView {
                     div()
                         .h_flex()
                         .w_full()
-                        .h(px(26.))
+                        .h(header_h)
                         .pl(px(8.))
                         .pr(px(8.))
                         .gap(px(4.))
@@ -2539,7 +2654,25 @@ impl Render for GraphView {
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let graph_style = cx.global::<SettingsState>().settings().graph_style;
         let compact_mul = compactness.multiplier();
-        let row_height = compactness.spacing(self.row_height);
+        // A `uniform_list` needs every row the same height: the constant is
+        // scaled, not the rows measured.
+        let row_height = f32::from(scaled_px(compactness.spacing(ROW_HEIGHT), rem_size));
+        let hash_col_width = f32::from(scaled_px(
+            hash_column_width(self.sha_display_length),
+            rem_size,
+        ));
+        // Relative dates move on with the clock, and nothing else redraws a
+        // graph that sits idle.
+        if self.date_tick.is_none() {
+            self.date_tick = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+                smol::Timer::after(DATE_TICK).await;
+                this.update(cx, |this, cx| {
+                    this.date_tick = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
         // Column visibility settings
         let show_author_column = self.show_author_column;
         let show_date_column = self.show_date_column;
@@ -2559,6 +2692,7 @@ impl Render for GraphView {
         let date_col_width = column_widths.date;
         let show_author_email = self.show_author_email;
         let my_commits_active = self.my_commits_active;
+        let author_kind_filter = self.author_kind_filter;
         let author_width = if show_author_email {
             author_col_width.max(180.0)
         } else {
@@ -2566,12 +2700,20 @@ impl Render for GraphView {
         };
 
         let graph_max_width = column_widths.graph_max;
+        // The header's buttons are rem-sized; the rows mirror them with a
+        // spacer of the same width.
+        let buttons_width = f32::from(scaled_px(HEADER_BUTTONS_WIDTH - 8.0, rem_size)) + 8.0;
+        // The budget below counts the hash column and the buttons at their
+        // default widths; whatever they take beyond that comes off the panel.
+        let panel_width = f32::from(self.container_bounds.size.width)
+            - (hash_col_width - SHORT_HASH_COLUMN_WIDTH)
+            - (buttons_width - HEADER_BUTTONS_WIDTH);
         // In a narrow panel the subject is what must stay readable, so the
         // author and then the date columns stand down before it is squeezed
         // out. Measured against the graph's own width for the lanes on screen,
         // so the decision does not depend on the budget it feeds.
         let (show_author_column, show_date_column) = fit_meta_columns(
-            f32::from(self.container_bounds.size.width),
+            panel_width,
             if show_graph_lanes {
                 graph_column_width(self.shown_lanes, graph_max_width)
             } else {
@@ -2584,7 +2726,7 @@ impl Render for GraphView {
         // Worktree rows show their summary in a message column even when the
         // commit rows' one is hidden.
         let graph_budget = graph_width_budget(
-            f32::from(self.container_bounds.size.width),
+            panel_width,
             show_author_column.then_some(author_width),
             show_date_column.then_some(date_col_width),
             show_subject_column || !worktree_row_positions.is_empty(),
@@ -2601,12 +2743,13 @@ impl Render for GraphView {
         // Header row (not virtualized — always visible)
         let view_settings_toggle = cx.weak_entity();
         let view_my_commits_toggle = cx.weak_entity();
+        let view_author_kind_toggle = cx.weak_entity();
         let resize_line = colors.border_focused;
         let mut header = div()
             .h_flex()
             .items_center()
             .w_full()
-            .h(px(26.))
+            .h(header_h)
             .pl(px(8.))
             .pr(px(8.))
             .bg(colors.toolbar_background)
@@ -2615,7 +2758,7 @@ impl Render for GraphView {
             .on_drag_move::<AuthorColumnResize>(cx.listener(
                 move |this, e: &gpui::DragMoveEvent<AuthorColumnResize>, _, cx| {
                     let right_edge = this.container_bounds.right()
-                        - px(22.0 + 22.0 + 8.0 + 12.0)
+                        - px(buttons_width + 12.0)
                         - px(date_col_width)
                         - px(12.0);
                     let new_w = f32::from(e.event.position.x - (right_edge - px(author_col_width)))
@@ -2633,7 +2776,7 @@ impl Render for GraphView {
             ))
             .on_drag_move::<DateColumnResize>(cx.listener(
                 move |this, e: &gpui::DragMoveEvent<DateColumnResize>, _, cx| {
-                    let right_edge = this.container_bounds.right() - px(22.0 + 22.0 + 8.0);
+                    let right_edge = this.container_bounds.right() - px(buttons_width);
                     let new_w = f32::from(e.event.position.x - (right_edge - px(date_col_width)))
                         .clamp(50., 300.);
                     this.resize_columns(cx, |widths| widths.date = new_w);
@@ -2682,15 +2825,20 @@ impl Render for GraphView {
             // Hash header lines up with the hash column below it.
             .child(div().w(px(16.)).flex_shrink_0())
             .child(
-                div().w(px(80.)).flex_shrink_0().child(
+                div().w(px(hash_col_width)).flex_shrink_0().child(
                     Label::new(t!("graph.column.hash"))
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
                 ),
             )
             .when(show_subject_column, |el| {
-                // The "my commits" filter is stated where the list it narrows
-                // is labelled, not in a toast that is gone a moment later.
+                // The filters are stated where the list they narrow is
+                // labelled, not in a toast that is gone a moment later.
+                let author_kind_label = match author_kind_filter {
+                    AuthorKindFilter::All => None,
+                    AuthorKindFilter::Agents => Some(t!("graph.author_kind.agents_active")),
+                    AuthorKindFilter::Humans => Some(t!("graph.author_kind.humans_active")),
+                };
                 el.child(
                     div()
                         .flex_1()
@@ -2711,7 +2859,15 @@ impl Render for GraphView {
                                         .truncate(),
                                 ),
                             )
-                        }),
+                        })
+                        .children(author_kind_label.map(|label| {
+                            div().min_w_0().child(
+                                Label::new(label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Accent)
+                                    .truncate(),
+                            )
+                        })),
                 )
             });
 
@@ -2772,39 +2928,24 @@ impl Render for GraphView {
             );
         }
 
-        let my_commits_icon_color = if my_commits_active {
-            Color::Accent
-        } else {
-            Color::Muted
-        };
-
         let my_commits_tooltip: SharedString = if my_commits_active {
             t!("graph.my_commits.on")
         } else {
             t!("graph.my_commits.off")
         };
+        let author_kind_tooltip: SharedString = match author_kind_filter {
+            AuthorKindFilter::All => t!("graph.author_kind.all"),
+            AuthorKindFilter::Agents => t!("graph.author_kind.agents"),
+            AuthorKindFilter::Humans => t!("graph.author_kind.humans"),
+        };
 
         header = header
             .child(
-                div()
-                    .id("my-commits-btn")
-                    .flex_shrink_0()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(hover_bg))
-                    .active(|s| s.bg(active_bg))
-                    .tooltip(Tooltip::text(my_commits_tooltip))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                        },
-                    )
+                IconButton::new("my-commits-btn", IconName::User)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .selected(my_commits_active)
+                    .tooltip(my_commits_tooltip)
                     .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
                         view_my_commits_toggle
@@ -2814,46 +2955,46 @@ impl Render for GraphView {
                                 cx.notify();
                             })
                             .ok();
-                    })
-                    .child(
-                        Icon::new(IconName::User)
-                            .size(IconSize::XSmall)
-                            .color(my_commits_icon_color),
-                    ),
+                    }),
+            )
+            .child(
+                IconButton::new("author-kind-btn", IconName::Sparkle)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .selected(author_kind_filter != AuthorKindFilter::All)
+                    .tooltip(author_kind_tooltip)
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        view_author_kind_toggle
+                            .update(cx, |this: &mut GraphView, cx| {
+                                let next = this.author_kind_filter.next();
+                                this.set_author_kind_filter(next, cx);
+                            })
+                            .ok();
+                    }),
             )
             .child(
                 div()
-                    .id("settings-gear-btn")
+                    .id("settings-gear-slot")
                     .flex_shrink_0()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(|s| s.bg(hover_bg))
-                    .active(|s| s.bg(active_bg))
-                    .tooltip(Tooltip::text(t!("graph.display.title")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                        },
-                    )
-                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        view_settings_toggle
-                            .update(cx, |this: &mut GraphView, cx| {
-                                this.show_settings_popover = !this.show_settings_popover;
-                                cx.notify();
-                            })
-                            .ok();
-                    })
+                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                        this.settings_button_hovered = *hovered;
+                    }))
                     .child(
-                        Icon::new(IconName::Settings)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
+                        IconButton::new("settings-gear-btn", IconName::Settings)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .selected(self.show_settings_popover)
+                            .tooltip(t!("graph.display.title"))
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                                view_settings_toggle
+                                    .update(cx, |this: &mut GraphView, cx| {
+                                        this.show_settings_popover = !this.show_settings_popover;
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            }),
                     ),
             );
 
@@ -2900,7 +3041,7 @@ impl Render for GraphView {
                             let row_node_color = if info.is_current || is_orphan {
                                 working_tree_node_color
                             } else {
-                                rgitui_theme::lane_color(position.color_index)
+                                cx.colors().lane(position.color_index)
                             };
                             let row_bg = if info.is_current || is_orphan {
                                 working_tree_bg
@@ -2947,6 +3088,8 @@ impl Render for GraphView {
                                 pass_through_edges,
                                 row_height,
                                 graph_col_width,
+                                hash_col_width,
+                                buttons_width,
                                 graph_clipped,
                                 working_tree_bg: row_bg,
                                 working_tree_border_color: row_border_color,
@@ -3011,7 +3154,7 @@ impl Render for GraphView {
                         let node_lane = graph_row.node_lane;
                         let (node_x, node_pinned) = node_center_x(node_lane, graph_width);
 
-                        let node_color = rgitui_theme::lane_color(graph_row.node_color);
+                        let node_color = cx.colors().lane(graph_row.node_color);
                         let has_virtual_parent_above = worktree_targets_commit_immediately_above(
                             &worktree_row_positions,
                             i,
@@ -3065,15 +3208,11 @@ impl Render for GraphView {
                         let view_clone = view.clone();
                         let view_ctx_menu = view.clone();
 
-                        // HEAD keeps its marker when selected: double-clicking a
-                        // commit both checks it out and selects it, and the
-                        // selection must not paint over where HEAD now is.
-                        // Other rows only mark the keyboard cursor; with the
-                        // lanes hidden, the bar is all that is left of the
-                        // commit's lane colour.
-                        let left_tab_color = if is_head_row {
-                            head_color
-                        } else if selected_index == Some(i) {
+                        // The bar marks the keyboard cursor; HEAD is marked by
+                        // its chip and its row tint, so the two never show as
+                        // two identical bars. With the lanes hidden, a faint
+                        // bar is all that is left of the commit's lane colour.
+                        let left_tab_color = if selected_index == Some(i) {
                             cursor_tab_color
                         } else if !show_graph_lanes {
                             gpui::Hsla {
@@ -3158,7 +3297,8 @@ impl Render for GraphView {
                                         move |bounds: Bounds<Pixels>,
                                               _: (),
                                               window: &mut Window,
-                                              _cx: &mut App| {
+                                              cx: &mut App| {
+                                            let lanes = cx.colors().lanes;
                                             window.with_content_mask(Some(graph_cell_mask(bounds)), |window| {
                                                 let origin = bounds.origin;
                                                 let h = bounds.size.height;
@@ -3186,7 +3326,7 @@ impl Render for GraphView {
                                                     let from_x = px(lane_center_x(edge.from_lane));
                                                     let to_x = px(lane_center_x(edge.to_lane));
                                                     let mut color =
-                                                        rgitui_theme::lane_color(edge.color_index);
+                                                        lanes[edge.color_index % lanes.len()];
                                                     if edge.is_merge {
                                                         color.a *= 0.85;
                                                     }
@@ -3390,7 +3530,7 @@ impl Render for GraphView {
                         );
 
                         row = row.child(
-                            div().w(px(80.)).flex_shrink_0().child(
+                            div().w(px(hash_col_width)).flex_shrink_0().code_font_family(cx).child(
                                 Label::new(hash_display)
                                     .size(LabelSize::XSmall)
                                     .color(Color::Muted)
@@ -3421,6 +3561,21 @@ impl Render for GraphView {
                             // A signature is worth knowing, not worth a badge
                             // competing with the refs: a quiet lock after the
                             // subject, explained on hover.
+                            // An agent's hand in the commit, named on hover.
+                            if let Some(agent) = text.agent.clone() {
+                                message_col = message_col.child(
+                                    div()
+                                        .id(ElementId::NamedInteger("graph-agent".into(), i as u64))
+                                        .flex_none()
+                                        .tooltip(Tooltip::text(t!("graph.agent.tooltip", agent = agent)))
+                                        .child(
+                                            Icon::new(IconName::Sparkle)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        ),
+                                );
+                            }
+
                             if commit.is_signed {
                                 message_col = message_col.child(
                                     div()
@@ -3507,11 +3662,11 @@ impl Render for GraphView {
                             );
                         }
 
-                        // Spacer matching the my-commits + settings buttons
-                        // (2 x 22px) plus the header's right padding (8px) so
-                        // the flex-1 message column is the same width in both
-                        // header and rows, keeping Author/Date aligned.
-                        row = row.child(div().w(px(52.)).flex_shrink_0());
+                        // Spacer matching the header's buttons and its right
+                        // padding, so the flex-1 message column is the same
+                        // width in both header and rows, keeping Author/Date
+                        // aligned.
+                        row = row.child(div().w(px(buttons_width)).flex_shrink_0());
 
                         row.into_any_element()
                     })
@@ -3565,39 +3720,6 @@ impl Render for GraphView {
             .overflow_hidden()
             .bg(panel_bg)
             .child(bounds_tracker)
-            .on_mouse_down(MouseButton::Left, {
-                let view_dismiss = cx.weak_entity();
-                move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                    view_dismiss
-                        .update(cx, |this: &mut GraphView, cx| {
-                            // Only dismiss if the click falls outside the menu's
-                            // actual rendered rectangle. The menu is placed at the
-                            // clamped, container-relative position; convert that
-                            // back to window coordinates to match event.position.
-                            let click_inside_menu = this
-                                .context_menu
-                                .as_ref()
-                                .map(|cm| cm.position)
-                                .map(|click| this.context_menu_geometry(click))
-                                .is_some_and(|(clamped_x, clamped_y, menu_w, menu_h)| {
-                                    let origin = this.container_bounds.origin;
-                                    let left = origin.x + clamped_x;
-                                    let top = origin.y + clamped_y;
-                                    let x = event.position.x;
-                                    let y = event.position.y;
-                                    x >= left && x < left + menu_w && y >= top && y < top + menu_h
-                                });
-                            if !click_inside_menu {
-                                this.dismiss_context_menu(cx);
-                            }
-                            if this.show_settings_popover {
-                                this.show_settings_popover = false;
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                }
-            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 // Focus the graph when clicked (for keyboard navigation)
                 this.graph_focus.focus(window, cx);
@@ -3652,15 +3774,16 @@ impl Render for GraphView {
                 .h_flex()
                 .items_center()
                 .w_full()
-                .h(px(40.))
-                .px_2()
+                .h(header_h)
+                .pl(px(8.))
+                .pr(px(4.))
                 .gap_2()
                 .bg(colors.surface_background)
                 .border_b_1()
                 .border_color(colors.border_variant)
                 .child(
                     Icon::new(IconName::Search)
-                        .size(IconSize::Small)
+                        .size(IconSize::XSmall)
                         .color(Color::Muted),
                 )
                 .child(div().flex_1().child(self.search_editor.clone()))
@@ -3670,50 +3793,30 @@ impl Render for GraphView {
                         .color(match_count_color),
                 )
                 .child(
-                    div()
-                        .id("search-prev")
-                        .cursor_pointer()
-                        .rounded_sm()
-                        .p(px(2.))
-                        .when(has_matches, |el| el.hover(move |s| s.bg(hover_bg)))
+                    IconButton::new("search-prev", IconName::ChevronUp)
+                        .size(ButtonSize::Compact)
+                        .disabled(!has_matches)
+                        .tooltip(t!("graph.search.previous"))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_prev
                                 .update(cx, |this: &mut GraphView, cx| {
                                     this.jump_to_prev_match(cx);
                                 })
                                 .ok();
-                        })
-                        .child(Icon::new(IconName::ChevronUp).size(IconSize::Small).color(
-                            if has_matches {
-                                Color::Default
-                            } else {
-                                Color::Muted
-                            },
-                        )),
+                        }),
                 )
                 .child(
-                    div()
-                        .id("search-next")
-                        .cursor_pointer()
-                        .rounded_sm()
-                        .p(px(2.))
-                        .when(has_matches, |el| el.hover(move |s| s.bg(hover_bg)))
+                    IconButton::new("search-next", IconName::ChevronDown)
+                        .size(ButtonSize::Compact)
+                        .disabled(!has_matches)
+                        .tooltip(t!("graph.search.next"))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             view_next
                                 .update(cx, |this: &mut GraphView, cx| {
                                     this.jump_to_next_match(cx);
                                 })
                                 .ok();
-                        })
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::Small)
-                                .color(if has_matches {
-                                    Color::Default
-                                } else {
-                                    Color::Muted
-                                }),
-                        ),
+                        }),
                 );
 
             container = container.child(search_bar);
@@ -3772,86 +3875,21 @@ impl Render for GraphView {
         // Context menu overlay
         if let Some(ref menu_state) = self.context_menu {
             if let Some(commit) = self.commits.get(menu_state.commit_index) {
-                let pos = menu_state.position;
                 let weak = cx.weak_entity();
-
-                let menu_hover = colors.ghost_element_hover;
-                let menu_active = colors.ghost_element_active;
-
-                let items = self.context_menu_items();
-
-                // Placement and visible height, clamped to the container. Shared
-                // with the dismiss hit-test so both agree on the menu rectangle.
-                let (clamped_x, clamped_y, menu_w, menu_h) = self.context_menu_geometry(pos);
-
-                let mut menu = div()
-                    .id("graph-context-menu")
-                    .absolute()
-                    .left(clamped_x)
-                    .top(clamped_y)
-                    .v_flex()
-                    .min_w(menu_w)
-                    .max_h(menu_h)
-                    .overflow_y_scroll()
-                    .track_scroll(&menu_state.scroll)
-                    .py(px(3.))
-                    .elevation_2(cx)
-                    // Prevent left-click on menu from dismissing via container handler
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                        },
-                    )
-                    // Prevent right-click on menu from opening another menu
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                            cx.stop_propagation();
-                        },
-                    )
-                    // Prevent hover from leaking through to graph rows
-                    .on_mouse_move(|_: &MouseMoveEvent, _: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                    });
-
-                for (idx, item) in items.iter().enumerate() {
+                let mut menu = ContextMenu::new().min_width(CONTEXT_MENU_WIDTH);
+                for item in self.context_menu_items() {
                     if item.separator_before {
-                        menu = menu.child(
-                            div()
-                                .w_full()
-                                .h(px(1.))
-                                .my(px(2.))
-                                .mx(px(8.))
-                                .bg(colors.border_variant),
-                        );
+                        menu = menu.separator();
                     }
-
                     // Built here rather than in the click handler so the row
                     // captures the commit the menu was opened on, even if the
                     // selection moves before the click lands.
                     let event = Self::menu_event(item.action, commit);
                     let weak = weak.clone();
-                    let (icon_color, label_color) = if item.destructive {
-                        (Color::Error, Color::Error)
-                    } else {
-                        (Color::Muted, Color::Default)
-                    };
-
-                    menu = menu.child(
-                        div()
-                            .id(ElementId::NamedInteger("ctx-action".into(), idx as u64))
-                            .h_flex()
-                            .w_full()
-                            .h(px(CONTEXT_MENU_ITEM_HEIGHT))
-                            .px(px(8.))
-                            .mx(px(4.))
-                            .gap(px(6.))
-                            .items_center()
-                            .cursor_pointer()
-                            .rounded(px(3.))
-                            .hover(move |s| s.bg(menu_hover))
-                            .active(move |s| s.bg(menu_active))
+                    menu = menu.item(
+                        ContextMenuItem::new(rgitui_i18n::translate(item.label))
+                            .icon(item.icon)
+                            .destructive(item.destructive)
                             .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 let event = event.clone();
                                 weak.update(cx, |this: &mut GraphView, cx| {
@@ -3860,35 +3898,28 @@ impl Render for GraphView {
                                     cx.notify();
                                 })
                                 .ok();
-                            })
-                            .child(
-                                Icon::new(item.icon)
-                                    .size(IconSize::XSmall)
-                                    .color(icon_color),
-                            )
-                            .child(
-                                Label::new(rgitui_i18n::translate(item.label))
-                                    .size(LabelSize::XSmall)
-                                    .color(label_color),
-                            ),
+                            }),
                     );
                 }
 
-                let menu = menu.child(
-                    Scrollbar::vertical("graph-context-menu-scrollbar", menu_state.scroll.clone())
-                        .overlay(),
-                );
-
-                // Keyed by the commit, so right-clicking another row while the
-                // menu is open fades the new one in rather than jumping.
-                let menu = menu.fade_in(
-                    ElementId::NamedInteger(
-                        "graph-context-menu-entrance".into(),
-                        menu_state.commit_index as u64,
-                    ),
-                    MotionDuration::Fast,
-                );
-                container = container.child(menu);
+                // Opened at the press and kept inside the window; a press
+                // anywhere outside it closes it, in this panel or another.
+                container = container.child(deferred(
+                    anchored()
+                        .position(menu_state.position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .id("graph-context-menu")
+                                .occlude()
+                                .on_mouse_down_out(cx.listener(
+                                    |this, _: &MouseDownEvent, _, cx| {
+                                        this.dismiss_context_menu(cx);
+                                    },
+                                ))
+                                .child(menu),
+                        ),
+                ));
             }
         }
 
@@ -3967,6 +3998,14 @@ impl Render for GraphView {
                         cx.stop_propagation();
                     },
                 )
+                // A press anywhere outside closes it, except on its own
+                // button, whose click toggles it.
+                .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if !this.settings_button_hovered && this.show_settings_popover {
+                        this.show_settings_popover = false;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_move(|_: &MouseMoveEvent, _: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                 })
@@ -3989,12 +4028,12 @@ impl Render for GraphView {
                         .id("toggle-sha-length")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4030,12 +4069,12 @@ impl Render for GraphView {
                         .id("toggle-subject-col")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4062,12 +4101,12 @@ impl Render for GraphView {
                         .id("toggle-author-col")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4088,13 +4127,13 @@ impl Render for GraphView {
                         .id("toggle-author-email")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .pl(px(26.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4115,12 +4154,12 @@ impl Render for GraphView {
                         .id("toggle-date-col")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4139,12 +4178,12 @@ impl Render for GraphView {
                         .id("toggle-absolute-dates")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4165,12 +4204,12 @@ impl Render for GraphView {
                         .id("toggle-avatars")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4202,13 +4241,13 @@ impl Render for GraphView {
                             })
                             .h_flex()
                             .w_full()
-                            .h(px(28.))
+                            .h(rems_from_px(28.))
                             .pl(px(26.))
                             .pr(px(10.))
                             .gap(px(8.))
                             .items_center()
                             .cursor(CursorStyle::PointingHand)
-                            .rounded(px(3.))
+                            .rounded_small()
                             .hover(move |s| s.bg(popover_hover))
                             .active(move |s| s.bg(popover_active))
                             .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4244,12 +4283,12 @@ impl Render for GraphView {
                         .id("toggle-graph-lanes")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4268,12 +4307,12 @@ impl Render for GraphView {
                         .id("toggle-ref-badges")
                         .h_flex()
                         .w_full()
-                        .h(px(28.))
+                        .h(rems_from_px(28.))
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
                         .cursor(CursorStyle::PointingHand)
-                        .rounded(px(3.))
+                        .rounded_small()
                         .hover(move |s| s.bg(popover_hover))
                         .active(move |s| s.bg(popover_active))
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -4288,13 +4327,14 @@ impl Render for GraphView {
                         .child(Label::new(t!("graph.display.badges")).size(LabelSize::XSmall)),
                 );
 
-            container = container.child(div().absolute().right(px(8.)).top(px(28.)).child(
-                popover.enter_from_with(
-                    "graph-settings-popover-entrance",
-                    EnterFrom::Above,
-                    MotionDuration::Fast,
-                ),
-            ));
+            container =
+                container.child(div().absolute().right(px(8.)).top(header_h + px(2.)).child(
+                    popover.enter_from_with(
+                        "graph-settings-popover-entrance",
+                        EnterFrom::Above,
+                        MotionDuration::Fast,
+                    ),
+                ));
         }
 
         container.into_any_element()
@@ -4317,6 +4357,9 @@ struct WorkingTreeRowParams {
     pass_through_edges: Vec<GraphEdge>,
     row_height: f32,
     graph_col_width: f32,
+    hash_col_width: f32,
+    /// Width of the spacer under the header's buttons.
+    buttons_width: f32,
     /// Whether lanes run past the graph column's right edge.
     graph_clipped: bool,
     working_tree_bg: gpui::Hsla,
@@ -4359,6 +4402,8 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
         pass_through_edges,
         row_height,
         graph_col_width,
+        hash_col_width,
+        buttons_width,
         graph_clipped,
         working_tree_bg,
         working_tree_border_color,
@@ -4473,7 +4518,8 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
                             move |bounds: Bounds<Pixels>,
                                   _: (),
                                   window: &mut Window,
-                                  _cx: &mut App| {
+                                  cx: &mut App| {
+                                let lanes = cx.colors().lanes;
                                 window.with_content_mask(Some(graph_cell_mask(bounds)), |window| {
                                     let origin = bounds.origin;
                                     let h = bounds.size.height;
@@ -4484,7 +4530,7 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
 
                                     for edge in &pass_through_edges {
                                         let lane_x = lane_center_x(edge.from_lane);
-                                        let mut color = rgitui_theme::lane_color(edge.color_index);
+                                        let mut color = lanes[edge.color_index % lanes.len()];
                                         if graph_clipped {
                                             color.a *= clipped_lane_alpha(lane_x, graph_width);
                                         }
@@ -4609,7 +4655,7 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
         })
         .child(
             div()
-                .w(px(80.))
+                .w(px(hash_col_width))
                 .flex_shrink_0()
                 .h_flex()
                 .items_center()
@@ -4725,7 +4771,7 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
                     .flex_shrink_0(),
             )
         })
-        .child(div().w(px(52.)).flex_shrink_0())
+        .child(div().w(px(buttons_width)).flex_shrink_0())
         .into_any_element()
 }
 
@@ -4967,30 +5013,48 @@ mod tests {
         }
     }
 
-    /// The bug the hard-coded `CONTEXT_MENU_ITEM_COUNT` used to cause: an item
-    /// added without touching the constant left the menu sized for the old list,
-    /// clipping the last row.
     #[test]
-    fn the_menu_height_follows_the_rows_it_actually_has() {
-        let without = context_menu_height(&menu_items(1));
-        let with = context_menu_height(&menu_items(2));
-        assert_eq!(
-            with - without,
-            CONTEXT_MENU_ITEM_HEIGHT,
-            "showing squash must add exactly one row's worth of height"
-        );
+    fn the_author_kind_filter_cycles_and_sorts_commits_by_agent() {
+        assert_eq!(AuthorKindFilter::All.next(), AuthorKindFilter::Agents);
+        assert_eq!(AuthorKindFilter::Agents.next(), AuthorKindFilter::Humans);
+        assert_eq!(AuthorKindFilter::Humans.next(), AuthorKindFilter::All);
 
-        let rows = menu_items(2).len() as f32;
-        let separators = menu_items(2)
-            .iter()
-            .filter(|item| item.separator_before)
-            .count() as f32;
-        assert_eq!(
-            with,
-            rows * CONTEXT_MENU_ITEM_HEIGHT
-                + separators * CONTEXT_MENU_SEPARATOR_HEIGHT
-                + CONTEXT_MENU_VERTICAL_PADDING
+        let mut agent = make_commit(1, &[2], Vec::new());
+        agent.co_authors = vec![Signature {
+            name: "Claude".into(),
+            email: "noreply@anthropic.com".into(),
+        }];
+        let human = make_commit(2, &[], Vec::new());
+        let commits = Arc::new(vec![agent, human]);
+
+        let (all, text) = filter_by_author_kind(&commits, AuthorKindFilter::All, &[]);
+        assert!(
+            Arc::ptr_eq(&all, &commits),
+            "nothing filtered, nothing copied"
         );
+        assert_eq!(text[0].agent.as_deref(), Some("Claude"));
+        assert_eq!(text[1].agent, None);
+
+        let (agents, text) = filter_by_author_kind(&commits, AuthorKindFilter::Agents, &[]);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].oid, make_oid(1));
+        assert_eq!(text.len(), 1);
+
+        let (humans, _) = filter_by_author_kind(&commits, AuthorKindFilter::Humans, &[]);
+        assert_eq!(humans.len(), 1);
+        assert_eq!(humans[0].oid, make_oid(2));
+    }
+
+    #[test]
+    fn the_hash_column_fits_the_chosen_length() {
+        assert_eq!(hash_column_width(0), SHORT_HASH_COLUMN_WIDTH);
+        assert_eq!(hash_column_width(8), SHORT_HASH_COLUMN_WIDTH);
+        let full = hash_column_width(40);
+        assert!(
+            full >= 40.0 * 12.0 * 0.6,
+            "a full SHA is not cut off: {full}"
+        );
+        assert!(hash_column_width(12) < full);
     }
 
     #[test]
@@ -5709,7 +5773,7 @@ mod tests {
         let mut commit = make_commit(1, &[], Vec::new());
         commit.author.name = "ada lovelace byron".to_string();
         commit.author.email = "ada@example.com".to_string();
-        let text = CommitRowText::new(&commit);
+        let text = CommitRowText::new(&commit, &[]);
         assert_eq!(text.summary, commit.summary);
         assert_eq!(text.short_id, commit.short_id);
         assert_eq!(text.author, "ada lovelace byron");

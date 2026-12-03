@@ -21,8 +21,8 @@ use gpui::{
 use rgitui_ai::catalog::{CatalogSource, ModelInfo};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
-    config_dir, AiProvider, AutoFetchInterval, Compactness, DiffViewMode, GraphNodeStyle,
-    GraphStyle, PullLocalChanges, SettingsState,
+    config_dir, AiProvider, AutoFetchInterval, Compactness, GraphNodeStyle, GraphStyle,
+    PullLocalChanges, SettingsState,
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -153,6 +153,7 @@ pub(super) fn credential_store_name() -> SharedString {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     Theme,
+    EditorDiff,
     Ai,
     Auth,
     General,
@@ -164,6 +165,7 @@ impl SettingsSection {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Theme => "appearance",
+            Self::EditorDiff => "editor",
             Self::Ai => "ai",
             Self::Auth => "auth",
             Self::General => "general",
@@ -171,9 +173,15 @@ impl SettingsSection {
     }
 
     pub(super) fn from_id(id: &str) -> Option<Self> {
-        [Self::Theme, Self::Ai, Self::Auth, Self::General]
-            .into_iter()
-            .find(|section| section.id() == id)
+        [
+            Self::Theme,
+            Self::EditorDiff,
+            Self::Ai,
+            Self::Auth,
+            Self::General,
+        ]
+        .into_iter()
+        .find(|section| section.id() == id)
     }
 }
 
@@ -426,15 +434,15 @@ pub struct SettingsView {
     /// The Accounts page's state.
     pub(super) accounts: super::accounts_section::AccountsState,
 
+    /// The Editor & Diff page's controls.
+    pub(super) diff_page: super::diff_section::DiffPageState,
+
     // General state
     /// Auto-fetch interval, chosen from a dropdown rather than a pill row.
     auto_fetch_select: Entity<rgitui_ui::Select>,
     max_recent_repos: usize,
     pub(super) compactness: Compactness,
     pub(super) font_size: u32,
-    show_line_numbers_in_diff: bool,
-    diff_view_mode: DiffViewMode,
-    diff_wrap_lines: bool,
     pub(super) graph_style: GraphStyle,
     pub(super) graph_node_style: GraphNodeStyle,
     pub(super) reduce_motion: bool,
@@ -769,12 +777,10 @@ impl SettingsView {
             ai_model_picker_provider: None,
             pending_secret_save: None,
             accounts: super::accounts_section::AccountsState::new(cx),
+            diff_page: super::diff_section::DiffPageState::new(&settings, cx),
             max_recent_repos: settings.max_recent_repos,
             compactness: settings.compactness,
             font_size: settings.font_size,
-            show_line_numbers_in_diff: settings.show_line_numbers_in_diff,
-            diff_view_mode: settings.diff_view_mode,
-            diff_wrap_lines: settings.diff_wrap_lines,
             graph_style: settings.graph_style,
             graph_node_style: settings.graph_node_style,
             reduce_motion: settings.reduce_motion,
@@ -821,9 +827,6 @@ impl SettingsView {
             self.max_recent_repos = s.max_recent_repos;
             self.compactness = s.compactness;
             self.font_size = s.font_size;
-            self.show_line_numbers_in_diff = s.show_line_numbers_in_diff;
-            self.diff_view_mode = s.diff_view_mode;
-            self.diff_wrap_lines = s.diff_wrap_lines;
             self.graph_style = s.graph_style;
             self.graph_node_style = s.graph_node_style;
             self.reduce_motion = s.reduce_motion;
@@ -862,6 +865,11 @@ impl SettingsView {
         self.auto_fetch_select.update(cx, |select, cx| {
             select.set_selected(Some(interval.into()), cx)
         });
+        // A window reopened on the AI page shows it as navigating there does,
+        // with a provider open; the accounts page does the same above.
+        if self.active_section == SettingsSection::Ai {
+            self.ai_page_opened(cx);
+        }
     }
 
     fn recompute_selected_indices(&mut self, terminal_cmd: &str, editor_cmd: &str) {
@@ -1021,9 +1029,6 @@ impl SettingsView {
             state.settings_mut().max_recent_repos = self.max_recent_repos;
             state.settings_mut().compactness = self.compactness;
             state.settings_mut().font_size = self.font_size;
-            state.settings_mut().show_line_numbers_in_diff = self.show_line_numbers_in_diff;
-            state.settings_mut().diff_view_mode = self.diff_view_mode;
-            state.settings_mut().diff_wrap_lines = self.diff_wrap_lines;
             state.settings_mut().graph_style = self.graph_style;
             state.settings_mut().graph_node_style = self.graph_node_style;
             state.settings_mut().reduce_motion = self.reduce_motion;
@@ -1133,7 +1138,7 @@ impl SettingsView {
             .overflow_hidden()
             .p(px(16.))
             .gap(px(12.))
-            .rounded(px(8.))
+            .rounded_large()
             .bg(colors.surface_background)
             .border_1()
             .border_color(colors.border_variant)
@@ -1152,16 +1157,8 @@ impl SettingsView {
         div()
             .v_flex()
             .gap(px(2.))
-            .child(
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new(description)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            )
+            .child(Label::new(title).title())
+            .child(Label::new(description).caption().color(Color::Muted))
     }
 
     // ── Helper: pill toggle group ───────────────────────────────────────
@@ -1204,7 +1201,7 @@ impl SettingsView {
             .items_start()
             .gap(px(4.))
             .p(px(3.))
-            .rounded(px(8.))
+            .rounded_medium()
             .bg(colors.element_background)
             .tab_index(0)
             .focus_visible({
@@ -1237,11 +1234,11 @@ impl SettingsView {
                         idx as u64,
                     ))
                     .h_flex()
-                    .h(px(28.))
+                    .h(rgitui_theme::rems_from_px(28.))
                     .px(px(12.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded_small()
                     .cursor_pointer()
                     .when(is_selected, |el| {
                         el.bg(colors.elevated_surface_background)
@@ -1281,11 +1278,16 @@ impl SettingsView {
         // The element id is derived from the section, not the label: a
         // localized label would give the same nav item a different id per
         // language and reset its interaction state on a language switch.
-        let sections: [(SettingsSection, IconName, SharedString); 4] = [
+        let sections: [(SettingsSection, IconName, SharedString); 5] = [
             (
                 SettingsSection::Theme,
                 IconName::Eye,
                 t!("settings.nav.appearance"),
+            ),
+            (
+                SettingsSection::EditorDiff,
+                IconName::Edit,
+                t!("settings.nav.editor"),
             ),
             (
                 SettingsSection::Ai,
@@ -1350,11 +1352,11 @@ impl SettingsView {
                     ))))
                     .h_flex()
                     .w_full()
-                    .h(px(36.))
+                    .h(rgitui_theme::rems_from_px(36.))
                     .px(px(10.))
                     .gap(px(8.))
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded_medium()
                     .cursor_pointer()
                     // The nav comes before the page body in the tab order, so
                     // Tab from the top reaches the sections first.
@@ -1497,7 +1499,7 @@ impl SettingsView {
             .py(px(8.))
             .gap(px(10.))
             .items_center()
-            .rounded(px(8.))
+            .rounded_medium()
             .cursor_pointer()
             .when(is_selected, |el| {
                 el.bg(colors.ghost_element_selected)
@@ -1563,16 +1565,7 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.max_recent.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new(t!("settings.max_recent.description"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
+                        .child(Label::new(t!("settings.max_recent.title")).title()),
                 )
                 .child(
                     div()
@@ -1593,15 +1586,15 @@ impl SettingsView {
                         )
                         .child(
                             div()
-                                .w(px(40.))
-                                .h(px(28.))
+                                .w(rgitui_theme::rems_from_px(40.))
+                                .h(rgitui_theme::rems_from_px(28.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .bg(colors.editor_background)
                                 .border_1()
                                 .border_color(colors.border)
-                                .rounded(px(6.))
+                                .rounded_small()
                                 .child(
                                     Label::new(SharedString::from(current_max.to_string()))
                                         .size(LabelSize::Small)
@@ -1625,116 +1618,6 @@ impl SettingsView {
         section = section.child(repos_card);
 
         section = section.child(Self::section_divider(cx));
-
-        // Diff settings card
-        let mut diff_card = Self::setting_card(cx);
-        let show_line_numbers = self.show_line_numbers_in_diff;
-        let wrap_lines = self.diff_wrap_lines;
-        diff_card = diff_card
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.show_line_numbers.title"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.show_line_numbers.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "show-line-numbers-toggle",
-                            if show_line_numbers {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.show_line_numbers_in_diff = !this.show_line_numbers_in_diff;
-                                this.save_settings(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.wrap_lines.title"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.wrap_lines.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "diff-wrap-lines-toggle",
-                            if wrap_lines {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.diff_wrap_lines = !this.diff_wrap_lines;
-                                this.save_settings(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(8.))
-                    .child(Self::setting_label(
-                        t!("settings.diff_mode.title"),
-                        t!("settings.diff_mode.description"),
-                    ))
-                    .child(self.pill_group(
-                        "diff-view-mode",
-                        &[
-                            (DiffViewMode::Unified, t!("settings.diff_mode.unified")),
-                            (
-                                DiffViewMode::SideBySide,
-                                t!("settings.diff_mode.side_by_side"),
-                            ),
-                        ],
-                        self.diff_view_mode,
-                        |this, value, cx| {
-                            this.diff_view_mode = value;
-                            this.save_settings(cx);
-                        },
-                        cx,
-                    )),
-            );
-        section = section.child(diff_card);
 
         // Auto-fetch interval card
         let mut fetch_card = Self::setting_card(cx);
@@ -1803,14 +1686,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.confirm_destructive.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.confirm_destructive.title")).title())
                         .child(
                             Label::new(t!("settings.confirm_destructive.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -1848,14 +1727,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.check_updates.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.check_updates.title")).title())
                         .child(
                             Label::new(t!("settings.check_updates.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -1892,14 +1767,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.watch_worktrees.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.watch_worktrees.title")).title())
                         .child(
                             Label::new(t!("settings.watch_worktrees.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -1959,7 +1830,7 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .rounded(px(6.))
+                .rounded_medium()
                 .bg(colors.element_background);
 
             for (i, app) in self.detected_terminals.iter().enumerate() {
@@ -1980,7 +1851,7 @@ impl SettingsView {
                     .px(px(8.))
                     .py(px(4.))
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .cursor_pointer();
 
                 if is_selected {
@@ -1989,7 +1860,7 @@ impl SettingsView {
                     row = row.hover(move |s| s.bg(hover_bg));
                 }
 
-                let dot = div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_shrink_0();
+                let dot = div().w(px(8.)).h(px(8.)).rounded_full().flex_shrink_0();
                 let dot = if is_selected {
                     dot.bg(accent)
                 } else {
@@ -2056,7 +1927,7 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .rounded(px(6.))
+                .rounded_medium()
                 .bg(colors.element_background);
 
             for (i, app) in self.detected_editors.iter().enumerate() {
@@ -2074,7 +1945,7 @@ impl SettingsView {
                     .px(px(8.))
                     .py(px(4.))
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .cursor_pointer();
 
                 if is_selected {
@@ -2083,7 +1954,7 @@ impl SettingsView {
                     row = row.hover(move |s| s.bg(hover_bg));
                 }
 
-                let dot = div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_shrink_0();
+                let dot = div().w(px(8.)).h(px(8.)).rounded_full().flex_shrink_0();
                 let dot = if is_selected {
                     dot.bg(accent)
                 } else {
@@ -2260,9 +2131,9 @@ impl SettingsView {
             .child(
                 div()
                     .h_flex()
-                    .h(px(22.))
+                    .h(rgitui_theme::rems_from_px(22.))
                     .px(px(8.))
-                    .rounded(px(4.))
+                    .rounded_small()
                     .bg(colors.hint_background)
                     .items_center()
                     .child(
@@ -2347,6 +2218,7 @@ impl SettingsView {
 
         let content = match self.active_section {
             SettingsSection::Theme => self.render_appearance_section(cx).into_any_element(),
+            SettingsSection::EditorDiff => self.render_diff_section(cx).into_any_element(),
             SettingsSection::Ai => self.render_ai_section(cx).into_any_element(),
             SettingsSection::Auth => self.render_accounts_section(cx).into_any_element(),
             SettingsSection::General => self.render_general_section(cx).into_any_element(),
@@ -2362,6 +2234,10 @@ impl SettingsView {
             SettingsSection::Theme => (
                 t!("settings.nav.appearance"),
                 t!("settings.theme_page.description"),
+            ),
+            SettingsSection::EditorDiff => (
+                t!("settings.nav.editor"),
+                t!("settings.editor_page.description"),
             ),
             SettingsSection::Ai => (t!("settings.nav.ai"), t!("settings.ai_page.description")),
             SettingsSection::Auth => (
@@ -2386,13 +2262,9 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(
-                        Label::new(page_title)
-                            .size(LabelSize::Large)
-                            .weight(FontWeight::BOLD),
-                    )
-                    // Wraps rather than truncates: in the monospace UI font a
-                    // one-line description no longer fits beside the save
+                    .child(Label::new(page_title).heading())
+                    // Wraps rather than truncates, so a long description in a
+                    // narrow window never loses its end beside the save
                     // feedback slot.
                     .child(
                         Label::new(page_subtitle)
@@ -2502,6 +2374,7 @@ mod tests {
     fn every_page_round_trips_through_its_stored_name() {
         for section in [
             SettingsSection::Theme,
+            SettingsSection::EditorDiff,
             SettingsSection::Ai,
             SettingsSection::Auth,
             SettingsSection::General,

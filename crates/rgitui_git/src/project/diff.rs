@@ -2,11 +2,44 @@ use super::messages::error_message;
 use anyhow::Result;
 use git2::{DiffOptions, IndexEntry, MergeFileOptions, Repository};
 use rgitui_i18n::{msg, msgp};
+use rgitui_settings::{DiffAlgorithm, DiffContentOptions, IgnoreWhitespace};
 use std::path::{Path, PathBuf};
 
 use crate::types::*;
 
 use super::RefreshData;
+
+/// The context length that stands for the whole file. libgit2's xdiff adds
+/// twice the context length to line numbers held in a C `long`, which is 32
+/// bits on Windows, so it has to stay far below `u32::MAX`; no file a diff is
+/// read for comes near this many lines.
+const WHOLE_FILE_CONTEXT: u32 = 1 << 24;
+
+/// Set `options` up to compute a diff the way `content` asks.
+pub(crate) fn apply_content_options(options: &mut DiffOptions, content: DiffContentOptions) {
+    options.context_lines(content.context_lines.lines().unwrap_or(WHOLE_FILE_CONTEXT));
+    match content.ignore_whitespace {
+        IgnoreWhitespace::None => {}
+        IgnoreWhitespace::AtEndOfLine => {
+            options.ignore_whitespace_eol(true);
+        }
+        IgnoreWhitespace::Amount => {
+            options.ignore_whitespace_change(true);
+        }
+        IgnoreWhitespace::All => {
+            options.ignore_whitespace(true);
+        }
+    }
+    match content.algorithm {
+        DiffAlgorithm::Default => {}
+        DiffAlgorithm::Patience => {
+            options.patience(true);
+        }
+        DiffAlgorithm::Minimal => {
+            options.minimal(true);
+        }
+    }
+}
 
 /// Compute line-level diff stats (additions/deletions) for a single file.
 /// For staged files, diffs HEAD vs index. For unstaged files, diffs index vs workdir.
@@ -428,8 +461,12 @@ fn first_parent_tree<'repo>(
 
 /// The diff of `commit` against its first parent, renames and copies found.
 /// A merge's files say they were diffed against the first parent only.
-fn commit_against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<CommitDiff> {
-    let (mut result, merge) = against_first_parent(repo, commit)?;
+fn commit_against_first_parent(
+    repo: &Repository,
+    commit: &git2::Commit,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
+    let (mut result, merge) = against_first_parent(repo, commit, options)?;
     if merge {
         for file in &mut result.files {
             std::sync::Arc::make_mut(file).against_first_parent = true;
@@ -438,16 +475,17 @@ fn commit_against_first_parent(repo: &Repository, commit: &git2::Commit) -> Resu
     Ok(result)
 }
 
-/// The diff of a stash entry. Its commit is a merge of `HEAD` and the index,
-/// so the first parent is exactly what the stash holds and carries no note.
-fn stash_against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<CommitDiff> {
-    Ok(against_first_parent(repo, commit)?.0)
-}
-
-fn against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<(CommitDiff, bool)> {
+fn against_first_parent(
+    repo: &Repository,
+    commit: &git2::Commit,
+    options: DiffContentOptions,
+) -> Result<(CommitDiff, bool)> {
     let tree = commit.tree()?;
     let (parent_tree, merge) = first_parent_tree(commit)?;
-    let mut diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let mut diff_opts = DiffOptions::new();
+    apply_content_options(&mut diff_opts, options);
+    let mut diff =
+        repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut diff_opts))?;
     detect_renames(&mut diff)?;
     Ok((parse_multi_file_diff(&diff)?, merge))
 }
@@ -629,9 +667,17 @@ pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff
     Ok(file_diff)
 }
 
-pub fn compute_file_diff(repo_path: &Path, file_path: &Path, staged: bool) -> Result<FileDiff> {
+/// The working-tree (`staged == false`) or index diff of one file, computed
+/// under `options`.
+pub fn compute_file_diff(
+    repo_path: &Path,
+    file_path: &Path,
+    staged: bool,
+    options: DiffContentOptions,
+) -> Result<FileDiff> {
     let repo = Repository::open(repo_path)?;
     let mut diff_opts = DiffOptions::new();
+    apply_content_options(&mut diff_opts, options);
     diff_opts.pathspec(file_path);
     // Without this libgit2 fnmatches the pathspec, so a file literally named
     // `data[1].json` would not match itself and could match a different file.
@@ -648,7 +694,13 @@ pub fn compute_file_diff(repo_path: &Path, file_path: &Path, staged: bool) -> Re
     parse_file_diff(file_path, &diff)
 }
 
-pub fn compute_commit_diff(repo_path: &Path, oid: git2::Oid) -> Result<CommitDiff> {
+/// The diff of commit `oid` against its first parent, computed under
+/// `options`.
+pub fn compute_commit_diff(
+    repo_path: &Path,
+    oid: git2::Oid,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
     let diff_timer = std::time::Instant::now();
     log::debug!(
         "compute_commit_diff: oid={} repo={}",
@@ -657,7 +709,7 @@ pub fn compute_commit_diff(repo_path: &Path, oid: git2::Oid) -> Result<CommitDif
     );
     let repo = Repository::open(repo_path)?;
     let commit = repo.find_commit(oid)?;
-    let result = commit_against_first_parent(&repo, &commit);
+    let result = commit_against_first_parent(&repo, &commit, options);
     if let Ok(ref d) = result {
         log::debug!(
             "compute_commit_diff complete in {:?}: {} files",
@@ -668,7 +720,14 @@ pub fn compute_commit_diff(repo_path: &Path, oid: git2::Oid) -> Result<CommitDif
     result
 }
 
-pub fn compute_stash_diff(repo_path: &Path, index: usize) -> Result<CommitDiff> {
+/// The diff of stash entry `index`, computed under `options`. A stash commit
+/// is a merge of `HEAD` and the index, so its first parent is exactly what the
+/// stash holds and its files carry no first-parent note.
+pub fn compute_stash_diff(
+    repo_path: &Path,
+    index: usize,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
     let mut repo = Repository::open(repo_path)?;
     let mut stash_oid: Option<git2::Oid> = None;
     repo.stash_foreach(|idx, _msg, oid| {
@@ -682,26 +741,7 @@ pub fn compute_stash_diff(repo_path: &Path, index: usize) -> Result<CommitDiff> 
     let stash_oid =
         stash_oid.ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
     let commit = repo.find_commit(stash_oid)?;
-    stash_against_first_parent(&repo, &commit)
-}
-
-pub fn compute_staged_diff_text(repo_path: &Path) -> Result<String> {
-    let repo = Repository::open(repo_path)?;
-    let head_tree = repo.head()?.peel_to_tree().ok();
-    let diff = repo.diff_tree_to_index(head_tree.as_ref(), None, None)?;
-    let mut text = String::new();
-    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
-        // Lossy rather than skip-on-error: a Latin-1 or Shift-JIS source file
-        // used to have its lines vanish from the diff with no marker, leaving
-        // the AI to reason about an incomplete change set and write a
-        // confidently wrong message. A mangled line is far better than a
-        // missing one. (Binary content is unaffected — libgit2 defaults to
-        // `show_binary = false` and renders "Binary files ... differ".)
-        text.push(line.origin());
-        text.push_str(&String::from_utf8_lossy(line.content()));
-        true
-    })?;
-    Ok(text)
+    Ok(against_first_parent(&repo, &commit, options)?.0)
 }
 
 use gpui::{AsyncApp, Context, Task, WeakEntity};
@@ -710,53 +750,6 @@ use super::GitProject;
 use super::GitProjectEvent;
 
 impl GitProject {
-    /// Get diff for a specific file (staged or unstaged).
-    pub fn diff_file(&self, path: &Path, staged: bool) -> Result<FileDiff> {
-        let repo = self.open_repo()?;
-        let mut diff_opts = DiffOptions::new();
-        diff_opts.pathspec(path);
-        // Without this libgit2 fnmatches the pathspec, so a file literally named
-        // `data[1].json` would not match itself and could match a different file.
-        diff_opts.disable_pathspec_match(true);
-        diff_opts.include_untracked(true);
-        diff_opts.show_untracked_content(true);
-        diff_opts.recurse_untracked_dirs(true);
-
-        let diff = if staged {
-            let head_tree = repo.head()?.peel_to_tree().ok();
-            repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))?
-        } else {
-            repo.diff_index_to_workdir(None, Some(&mut diff_opts))?
-        };
-
-        parse_file_diff(path, &diff)
-    }
-
-    /// Get diff for a specific commit.
-    pub fn diff_commit(&self, oid: git2::Oid) -> Result<CommitDiff> {
-        let repo = self.open_repo()?;
-        let commit = repo.find_commit(oid)?;
-        commit_against_first_parent(&repo, &commit)
-    }
-
-    /// Get the diff for a stash entry at the given index.
-    pub fn diff_stash(&self, index: usize) -> Result<CommitDiff> {
-        let mut repo = self.open_repo()?;
-
-        let mut stash_oids: Vec<git2::Oid> = Vec::new();
-        repo.stash_foreach(|_idx, _msg, oid| {
-            stash_oids.push(*oid);
-            true
-        })?;
-
-        let oid = *stash_oids
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
-
-        let commit = repo.find_commit(oid)?;
-        stash_against_first_parent(&repo, &commit)
-    }
-
     /// Stage a specific hunk in the given worktree.
     pub fn stage_hunk_at(
         &mut self,
@@ -1085,32 +1078,6 @@ impl GitProject {
         })?;
 
         Ok(output)
-    }
-
-    /// Summary of staged changes for AI context.
-    pub fn staged_summary(&self) -> String {
-        Self::format_staged_summary(&self.status.staged)
-    }
-
-    /// Staged-file summary for a specific worktree, so an AI commit message
-    /// describes the changes the commit will actually contain rather than
-    /// whatever the main checkout happens to have staged.
-    pub fn staged_summary_at(&self, worktree_path: &Path) -> String {
-        match self
-            .worktree_at(worktree_path)
-            .and_then(|worktree| worktree.status.as_ref())
-        {
-            Some(status) => Self::format_staged_summary(&status.staged),
-            None => self.staged_summary(),
-        }
-    }
-
-    fn format_staged_summary(staged: &[FileStatus]) -> String {
-        staged
-            .iter()
-            .map(|file| format!("{} {}", file.kind.short_code(), file.path.display()))
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 }
 
@@ -1962,6 +1929,7 @@ mod conflict_diff_tests {
 #[cfg(test)]
 mod diff_integration_tests {
     use super::*;
+    use rgitui_settings::ContextLines;
     use rgitui_test_support::TempRepo;
     use std::path::Path;
 
@@ -1992,7 +1960,12 @@ mod diff_integration_tests {
     #[test]
     fn commit_diff_returns_changed_file() {
         let fixture = make_two_commit_repo();
-        let diff = compute_commit_diff(fixture.path(), fixture.head_oid()).unwrap();
+        let diff = compute_commit_diff(
+            fixture.path(),
+            fixture.head_oid(),
+            DiffContentOptions::default(),
+        )
+        .unwrap();
         assert_eq!(diff.files.len(), 1, "should have exactly one changed file");
         assert_eq!(diff.files[0].path, Path::new("hello.txt"));
     }
@@ -2000,7 +1973,12 @@ mod diff_integration_tests {
     #[test]
     fn commit_diff_counts_additions_and_deletions() {
         let fixture = make_two_commit_repo();
-        let diff = compute_commit_diff(fixture.path(), fixture.head_oid()).unwrap();
+        let diff = compute_commit_diff(
+            fixture.path(),
+            fixture.head_oid(),
+            DiffContentOptions::default(),
+        )
+        .unwrap();
         // "line2" → "LINE2_CHANGED": one deletion + one addition
         assert_eq!(diff.total_additions, 1);
         assert_eq!(diff.total_deletions, 1);
@@ -2009,7 +1987,12 @@ mod diff_integration_tests {
     #[test]
     fn commit_diff_hunk_has_lines() {
         let fixture = make_two_commit_repo();
-        let diff = compute_commit_diff(fixture.path(), fixture.head_oid()).unwrap();
+        let diff = compute_commit_diff(
+            fixture.path(),
+            fixture.head_oid(),
+            DiffContentOptions::default(),
+        )
+        .unwrap();
         let file = &diff.files[0];
         assert!(!file.hunks.is_empty(), "should have at least one hunk");
         let hunk = &file.hunks[0];
@@ -2030,7 +2013,9 @@ mod diff_integration_tests {
     fn commit_diff_invalid_oid_returns_err() {
         let fixture = make_two_commit_repo();
         let fake_oid = git2::Oid::from_str("0000000000000000000000000000000000000000").unwrap();
-        assert!(compute_commit_diff(fixture.path(), fake_oid).is_err());
+        assert!(
+            compute_commit_diff(fixture.path(), fake_oid, DiffContentOptions::default()).is_err()
+        );
     }
 
     #[test]
@@ -2038,7 +2023,7 @@ mod diff_integration_tests {
         // The first commit has no parent; compute_commit_diff should handle it
         let fixture = TempRepo::init();
         let oid = fixture.commit_file("f.txt", "hello\n", "root");
-        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let diff = compute_commit_diff(fixture.path(), oid, DiffContentOptions::default()).unwrap();
         // Root commit: diff against empty tree → f.txt is added
         assert_eq!(diff.files.len(), 1);
         assert!(matches!(diff.files[0].kind, FileChangeKind::Added));
@@ -2057,7 +2042,7 @@ mod diff_integration_tests {
         index.write().unwrap();
         let oid = fixture.commit("rename");
 
-        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let diff = compute_commit_diff(fixture.path(), oid, DiffContentOptions::default()).unwrap();
         assert_eq!(diff.files.len(), 1, "a rename is one file, not two");
         let file = &diff.files[0];
         assert_eq!(file.kind, FileChangeKind::Renamed);
@@ -2076,10 +2061,12 @@ mod diff_integration_tests {
         let merged_tree = fixture.repo().find_commit(side).unwrap().tree_id();
         let merge = fixture.commit_tree(None, "merge", merged_tree, &[main, side]);
 
-        let diff = compute_commit_diff(fixture.path(), merge).unwrap();
+        let diff =
+            compute_commit_diff(fixture.path(), merge, DiffContentOptions::default()).unwrap();
         assert!(!diff.files.is_empty());
         assert!(diff.files.iter().all(|file| file.against_first_parent));
-        let ordinary = compute_commit_diff(fixture.path(), side).unwrap();
+        let ordinary =
+            compute_commit_diff(fixture.path(), side, DiffContentOptions::default()).unwrap();
         assert!(ordinary.files.iter().all(|file| !file.against_first_parent));
     }
 
@@ -2089,7 +2076,7 @@ mod diff_integration_tests {
         fixture.commit_file("f.txt", "a\nb\n", "with newline");
         let oid = fixture.commit_file("f.txt", "a\nb", "without newline");
 
-        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let diff = compute_commit_diff(fixture.path(), oid, DiffContentOptions::default()).unwrap();
         let lines = &diff.files[0].hunks[0].lines;
         let marker = lines
             .iter()
@@ -2105,7 +2092,7 @@ mod diff_integration_tests {
         fixture.commit_file("f.txt", "keep  \nflip\r\n", "before");
         let oid = fixture.commit_file("f.txt", "keep\nflip\n", "after");
 
-        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let diff = compute_commit_diff(fixture.path(), oid, DiffContentOptions::default()).unwrap();
         let lines = &diff.files[0].hunks[0].lines;
         let deleted: Vec<&DiffLine> = lines
             .iter()
@@ -2128,35 +2115,14 @@ mod diff_integration_tests {
         let fixture = TempRepo::init();
         fixture.commit_file("clean.txt", "no changes\n", "init");
         // No modifications — should return empty hunk list
-        let diff = compute_file_diff(fixture.path(), Path::new("clean.txt"), false).unwrap();
+        let diff = compute_file_diff(
+            fixture.path(),
+            Path::new("clean.txt"),
+            false,
+            DiffContentOptions::default(),
+        )
+        .unwrap();
         assert!(diff.hunks.is_empty(), "no unstaged changes expected");
-    }
-
-    // ── compute_staged_diff_text ──────────────────────────────────
-
-    #[test]
-    fn staged_diff_text_contains_change() {
-        let fixture = make_staged_change_repo();
-        let text = compute_staged_diff_text(fixture.path()).unwrap();
-        assert!(
-            text.contains("beta_modified") || text.contains("+beta_modified"),
-            "staged diff should include modified content"
-        );
-        assert!(
-            text.contains("-beta") || text.contains("beta"),
-            "staged diff should include original content"
-        );
-    }
-
-    #[test]
-    fn staged_diff_text_has_diff_markers() {
-        let fixture = make_staged_change_repo();
-        let text = compute_staged_diff_text(fixture.path()).unwrap();
-        // compute_staged_diff_text prefixes each line with origin char
-        assert!(
-            text.contains('+') || text.contains('-'),
-            "should have diff markers"
-        );
     }
 
     // ── batch_diff_stats ─────────────────────────────────────────
@@ -2415,5 +2381,116 @@ mod diff_integration_tests {
                 if by_line { "line" } else { "hunk" }
             );
         }
+    }
+
+    // ── content options ───────────────────────────────────────────
+
+    /// A commit of `before` followed by `after` in the working tree, and the
+    /// hunks of that unstaged change under `options`, as the header and the
+    /// changed lines of each.
+    fn worktree_hunks(
+        before: &str,
+        after: &str,
+        options: DiffContentOptions,
+    ) -> Vec<(String, Vec<DiffLine>)> {
+        let fixture = TempRepo::init();
+        fixture.commit_file("file.txt", before, "before");
+        fixture.write_file("file.txt", after);
+        let diff =
+            compute_file_diff(fixture.path(), Path::new("file.txt"), false, options).expect("diff");
+        diff.hunks
+            .into_iter()
+            .map(|hunk| {
+                let changes = hunk
+                    .lines
+                    .into_iter()
+                    .filter(|line| matches!(line, DiffLine::Addition(_) | DiffLine::Deletion(_)))
+                    .collect();
+                // The range alone: git appends the line above the hunk.
+                let range = match hunk.header.match_indices("@@").nth(1) {
+                    Some((end, _)) => hunk.header[..end + 2].to_string(),
+                    None => hunk.header.trim().to_string(),
+                };
+                (range, changes)
+            })
+            .collect()
+    }
+
+    fn ignoring(ignore_whitespace: IgnoreWhitespace) -> DiffContentOptions {
+        DiffContentOptions {
+            ignore_whitespace,
+            ..DiffContentOptions::default()
+        }
+    }
+
+    #[test]
+    fn each_ignore_whitespace_mode_leaves_out_its_own_changes() {
+        // Line 2 gains trailing spaces, line 4 has its inner spacing doubled,
+        // line 6 loses its only space. Each mode leaves out one more of them.
+        let before = "one\ntwo\nthree\nfour five\nsix\nseven eight\n";
+        let after = "one\ntwo   \nthree\nfour  five\nsix\nseveneight\n";
+        let changed = |mode| -> Vec<String> {
+            worktree_hunks(before, after, ignoring(mode))
+                .into_iter()
+                .flat_map(|(_, lines)| lines)
+                .filter_map(|line| match line {
+                    DiffLine::Addition(text) => Some(text.trim_end().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            changed(IgnoreWhitespace::None),
+            ["two", "four  five", "seveneight"]
+        );
+        assert_eq!(
+            changed(IgnoreWhitespace::AtEndOfLine),
+            ["four  five", "seveneight"]
+        );
+        assert_eq!(changed(IgnoreWhitespace::Amount), ["seveneight"]);
+        assert!(changed(IgnoreWhitespace::All).is_empty());
+    }
+
+    #[test]
+    fn context_lines_decide_how_changes_group_into_hunks() {
+        let before: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let after = before
+            .replace("line 5\n", "line five\n")
+            .replace("line 20\n", "line twenty\n");
+        let with_context = |context_lines| DiffContentOptions {
+            context_lines,
+            ..DiffContentOptions::default()
+        };
+        let headers = |context_lines| -> Vec<String> {
+            worktree_hunks(&before, &after, with_context(context_lines))
+                .into_iter()
+                .map(|(header, _)| header)
+                .collect()
+        };
+        assert_eq!(
+            headers(ContextLines::Zero),
+            ["@@ -5 +5 @@", "@@ -20 +20 @@"]
+        );
+        assert_eq!(
+            headers(ContextLines::Three),
+            ["@@ -2,7 +2,7 @@", "@@ -17,7 +17,7 @@"]
+        );
+        // Ten lines either side close the gap between the two changes.
+        assert_eq!(headers(ContextLines::Ten), ["@@ -1,30 +1,30 @@"]);
+        assert_eq!(headers(ContextLines::TwentyFive), ["@@ -1,40 +1,40 @@"]);
+        assert_eq!(headers(ContextLines::WholeFile), ["@@ -1,40 +1,40 @@"]);
+    }
+
+    #[test]
+    fn a_commit_diff_is_computed_under_the_options_too() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("a.txt", "a b\n", "first");
+        let oid = fixture.commit_file("a.txt", "a  b\n", "spacing");
+        let default =
+            compute_commit_diff(fixture.path(), oid, DiffContentOptions::default()).expect("diff");
+        assert_eq!(default.files[0].hunks.len(), 1);
+        let ignored = compute_commit_diff(fixture.path(), oid, ignoring(IgnoreWhitespace::Amount))
+            .expect("diff");
+        assert!(ignored.files.iter().all(|file| file.hunks.is_empty()));
     }
 }

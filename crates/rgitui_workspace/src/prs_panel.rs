@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -51,12 +52,61 @@ pub struct PullRequest {
     pub created: Option<i64>,
     pub labels: Vec<GithubLabel>,
     pub head_branch: String,
+    /// The repository the head branch lives in, as `owner/name`. `None` when
+    /// GitHub no longer knows it (a deleted fork) or for a list stored before
+    /// it was recorded.
+    #[serde(default)]
+    pub head_repo: Option<String>,
     pub base_branch: String,
     pub draft: bool,
-    pub comments_count: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The open pull request a branch of this repository has, as the branch list
+/// and the toolbar show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub state: PrState,
+    pub draft: bool,
+}
+
+/// Each branch of `owner/repo` that has an open pull request, keyed by branch
+/// name. Pure.
+///
+/// A pull request from a fork has a head branch of the same name as one of
+/// ours only by chance — every fork has a `main` — so only pull requests whose
+/// head is in this repository count. One whose head repository is unknown is
+/// trusted on its name. The list comes most recently updated first, and that
+/// one wins when a branch has more than one.
+pub(crate) fn branch_pull_requests(
+    prs: &[PullRequest],
+    owner: &str,
+    repo: &str,
+) -> HashMap<String, BranchPullRequest> {
+    let this_repo = format!("{owner}/{repo}");
+    let mut branches = HashMap::new();
+    for pr in prs {
+        let ours = pr
+            .head_repo
+            .as_deref()
+            .is_none_or(|head_repo| head_repo.eq_ignore_ascii_case(&this_repo));
+        if pr.state != PrState::Open || !ours || pr.head_branch.is_empty() {
+            continue;
+        }
+        branches
+            .entry(pr.head_branch.clone())
+            .or_insert_with(|| BranchPullRequest {
+                number: pr.number,
+                title: pr.title.clone(),
+                state: pr.state.clone(),
+                draft: pr.draft,
+            });
+    }
+    branches
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrState {
     Open,
     Closed,
@@ -106,8 +156,13 @@ pub struct PrComment {
 
 #[derive(Debug, Clone)]
 pub enum PrsPanelEvent {
-    PrSelected(PullRequest, Vec<PrComment>),
-    ReviewSubmitted { number: u64, action: String },
+    PrSelected(Box<PullRequest>, Vec<PrComment>),
+    ReviewSubmitted {
+        number: u64,
+        action: String,
+    },
+    /// What [`PrsPanel::branch_pull_requests`] answers has changed.
+    BranchPullRequestsChanged,
 }
 
 /// The type of review action to submit.
@@ -231,11 +286,20 @@ pub struct PrsPanel {
     prefetch: DetailPrefetcher,
     review_submitting: bool,
     review_comment_input: Entity<TextInput>,
-    review_result: Option<String>,
+    /// How the last review submission ended: what was sent, or the error.
+    review_result: Option<Result<(ReviewAction, u64), String>>,
     /// Selection across the open pull request's title, body and comments.
     selection: MarkdownSelection,
     /// When the description was last copied, for the button's check mark.
     body_copied_at: Option<std::time::Instant>,
+    /// Each branch's open pull request, from the stored or fetched open list.
+    branch_prs: Arc<HashMap<String, BranchPullRequest>>,
+    /// When GitHub sent the list `branch_prs` was read from.
+    branch_prs_fetched_at: Option<u64>,
+    branch_prs_task: Option<Task<()>>,
+    /// A pull request asked for by number before the list holding it was on
+    /// screen; opened once it is.
+    pending_open: Option<u64>,
 }
 
 impl PrsPanel {
@@ -287,6 +351,100 @@ impl PrsPanel {
             review_result: None,
             selection: MarkdownSelection::new(cx),
             body_copied_at: None,
+            branch_prs: Arc::default(),
+            branch_prs_fetched_at: None,
+            branch_prs_task: None,
+            pending_open: None,
+        }
+    }
+
+    /// Each branch's open pull request, keyed by branch name.
+    ///
+    /// Answered from the open pull requests already loaded or stored, never by
+    /// asking GitHub, so it is safe to call for a hidden panel or a background
+    /// tab; it is empty until a list has been loaded once. A change is
+    /// announced with [`PrsPanelEvent::BranchPullRequestsChanged`].
+    pub fn branch_pull_requests(&self) -> Arc<HashMap<String, BranchPullRequest>> {
+        self.branch_prs.clone()
+    }
+
+    /// The open pull request of local branch `branch`, if it has one. See
+    /// [`Self::branch_pull_requests`].
+    pub fn pull_request_for_branch(&self, branch: &str) -> Option<&BranchPullRequest> {
+        self.branch_prs.get(branch)
+    }
+
+    /// Replaces the branch lookup with one read from `prs`, the open list as
+    /// GitHub sent it at `fetched_at`, unless what it holds is newer.
+    fn set_branch_prs(&mut self, prs: &[PullRequest], fetched_at: u64, cx: &mut Context<Self>) {
+        if self
+            .branch_prs_fetched_at
+            .is_some_and(|current| current > fetched_at)
+        {
+            return;
+        }
+        self.branch_prs_fetched_at = Some(fetched_at);
+        let branch_prs = branch_pull_requests(prs, &self.github_owner, &self.github_repo);
+        if *self.branch_prs != branch_prs {
+            self.branch_prs = Arc::new(branch_prs);
+            cx.emit(PrsPanelEvent::BranchPullRequestsChanged);
+        }
+    }
+
+    fn clear_branch_prs(&mut self, cx: &mut Context<Self>) {
+        self.branch_prs_task = None;
+        self.branch_prs_fetched_at = None;
+        if !self.branch_prs.is_empty() {
+            self.branch_prs = Arc::default();
+            cx.emit(PrsPanelEvent::BranchPullRequestsChanged);
+        }
+    }
+
+    /// Reads the open list stored from an earlier session into the branch
+    /// lookup. Reads memory and disk only: nothing is asked of GitHub.
+    fn read_stored_branch_prs(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.list_request_for(&PrFilter::Open, 1) else {
+            return;
+        };
+        let identity = self.request_identity();
+        let stored = self
+            .github_data
+            .update(cx, |service, cx| service.stored(&request, cx));
+        self.branch_prs_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let Some(snapshot) = stored.await else {
+                return;
+            };
+            this.update(cx, |panel, cx| {
+                if panel.request_identity() == identity {
+                    panel.set_branch_prs(&snapshot.items, snapshot.fetched_at, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Shows pull request `number`, switching to the open list when the
+    /// closed one is showing. A list not yet loaded opens it when it arrives.
+    pub fn open_pull_request(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.pending_open = Some(number);
+        if self.filter == PrFilter::Closed {
+            self.set_filter(PrFilter::Open, cx);
+        }
+        self.open_pending(cx);
+        cx.notify();
+    }
+
+    /// Opens the pull request [`Self::open_pull_request`] asked for, once
+    /// the panel is on screen and the list holds it.
+    fn open_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.pending_open.filter(|_| self.visible) else {
+            return;
+        };
+        if let Some(index) = self.prs.iter().position(|pr| pr.number == number) {
+            self.pending_open = None;
+            if self.selected_number() != Some(number) || self.view_mode != PrsPanelView::Detail {
+                self.select_pr(index, cx);
+            }
         }
     }
 
@@ -345,6 +503,8 @@ impl PrsPanel {
         self.review_result = None;
         self.review_comment_input
             .update(cx, |input, cx| input.clear(cx));
+        self.pending_open = None;
+        self.clear_branch_prs(cx);
     }
 
     pub fn clear_configuration(&mut self, cx: &mut Context<Self>) {
@@ -385,6 +545,7 @@ impl PrsPanel {
         if now_configured {
             self.error = None;
             self.auth_required = false;
+            self.read_stored_branch_prs(cx);
             self.load_list(false, cx);
         }
         cx.notify();
@@ -401,6 +562,7 @@ impl PrsPanel {
         if visible {
             let force = std::mem::take(&mut self.revalidate_on_show);
             self.revalidate(force, cx);
+            self.open_pending(cx);
         } else {
             self.prefetch.reset();
         }
@@ -477,18 +639,23 @@ impl PrsPanel {
     /// fetch whole; closed ones grow without end, so they come a page at a
     /// time.
     fn list_request(&self, page: usize) -> Option<GithubRequest<PullRequest>> {
+        self.list_request_for(&self.filter, page)
+    }
+
+    /// Page `page` of the list `filter` shows.
+    fn list_request_for(
+        &self,
+        filter: &PrFilter,
+        page: usize,
+    ) -> Option<GithubRequest<PullRequest>> {
         self.request_identity()?;
-        let first = github_prs_url(
-            &self.github_owner,
-            &self.github_repo,
-            self.filter.api_value(),
-        );
+        let first = github_prs_url(&self.github_owner, &self.github_repo, filter.api_value());
         Some(GithubRequest {
             owner: self.github_owner.clone(),
             repo: self.github_repo.clone(),
             url: page_url(&first, page),
             token: self.request_token(),
-            pagination: if self.filter == PrFilter::Open && page == 1 {
+            pagination: if *filter == PrFilter::Open && page == 1 {
                 Pagination::All
             } else {
                 Pagination::FirstPage
@@ -573,6 +740,13 @@ impl PrsPanel {
         if self.current_list_key().as_ref() != Some(key) {
             return;
         }
+        if let GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) = &update {
+            // Only the open list holds every open pull request: the others
+            // are fetched a page at a time.
+            if key.filter == PrFilter::Open {
+                self.set_branch_prs(&snapshot.items, snapshot.fetched_at, cx);
+            }
+        }
         match update {
             GithubUpdate::Cached(snapshot) => {
                 let already_newer = self.loaded_list_key.as_ref() == Some(key)
@@ -602,6 +776,7 @@ impl PrsPanel {
                 self.error = Some(LoadError::from_collection(&error));
             }
         }
+        self.open_pending(cx);
         cx.notify();
     }
 
@@ -703,6 +878,7 @@ impl PrsPanel {
             GithubUpdate::Paused { until } => self.paused_until = Some(until),
             GithubUpdate::Failed(error) => self.error = Some(LoadError::from_collection(&error)),
         }
+        self.open_pending(cx);
         cx.notify();
     }
 
@@ -754,7 +930,7 @@ impl PrsPanel {
                 self.comments_error = None;
                 if let Some(pr) = self.selected_pr.clone() {
                     cx.emit(PrsPanelEvent::PrSelected(
-                        pr,
+                        Box::new(pr),
                         self.selected_comments.clone(),
                     ));
                 }
@@ -879,13 +1055,7 @@ impl PrsPanel {
                     panel.review_submitting = false;
                     match result {
                         Ok(()) => {
-                            let action_label = match action {
-                                ReviewAction::Approve => "approved",
-                                ReviewAction::RequestChanges => "requested changes on",
-                                ReviewAction::Comment => "reviewed",
-                            };
-                            panel.review_result =
-                                Some(format!("✓ Review submitted: {action_label} #{}", pr_number));
+                            panel.review_result = Some(Ok((action, pr_number)));
                             panel.review_comment_input.update(cx, |ti, cx| ti.clear(cx));
                             cx.emit(PrsPanelEvent::ReviewSubmitted {
                                 number: pr_number,
@@ -894,7 +1064,7 @@ impl PrsPanel {
                             panel.force_fetch_prs(cx);
                         }
                         Err(e) => {
-                            panel.review_result = Some(format!("✗ {e}"));
+                            panel.review_result = Some(Err(e.to_string()));
                         }
                     }
                     cx.notify();
@@ -972,28 +1142,37 @@ impl PrsPanel {
         el = el.child(div().v_flex().w_full().gap_2().child(buttons));
 
         // Result message
-        if let Some(msg) = &self.review_result {
-            let is_success = msg.starts_with('✓');
-            el =
-                el.child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.))
-                        .bg(if is_success {
-                            cx.status().success_background
-                        } else {
-                            cx.status().error_background
-                        })
-                        .child(Label::new(msg.clone()).size(LabelSize::Small).color(
-                            if is_success {
-                                Color::Success
-                            } else {
-                                Color::Error
-                            },
-                        )),
-                );
+        if let Some(result) = &self.review_result {
+            let is_success = result.is_ok();
+            let msg = match result {
+                Ok((ReviewAction::Approve, number)) => {
+                    t!("prs.review.done.approve", number = number)
+                }
+                Ok((ReviewAction::RequestChanges, number)) => {
+                    t!("prs.review.done.request_changes", number = number)
+                }
+                Ok((ReviewAction::Comment, number)) => {
+                    t!("prs.review.done.comment", number = number)
+                }
+                Err(error) => t!("prs.review.failed", error = error),
+            };
+            el = el.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_medium()
+                    .bg(if is_success {
+                        cx.status().success_background
+                    } else {
+                        cx.status().error_background
+                    })
+                    .child(Label::new(msg).size(LabelSize::Small).color(if is_success {
+                        Color::Success
+                    } else {
+                        Color::Error
+                    })),
+            );
         }
 
         div()
@@ -1072,7 +1251,7 @@ impl PrsPanel {
         div()
             .h_flex()
             .w_full()
-            .h(px(32.))
+            .h(rgitui_theme::rems_from_px(32.))
             .px(px(12.))
             .gap(px(6.))
             .items_center()
@@ -1094,8 +1273,8 @@ impl PrsPanel {
                 div()
                     .h_flex()
                     .flex_none()
-                    .h(px(22.))
-                    .rounded(px(6.))
+                    .h(rgitui_theme::rems_from_px(22.))
+                    .rounded_medium()
                     .border_1()
                     .border_color(cx.colors().border_variant)
                     .overflow_hidden()
@@ -1220,7 +1399,7 @@ impl PrsPanel {
         div()
             .h_flex()
             .w_full()
-            .h(px(32.))
+            .h(rgitui_theme::rems_from_px(32.))
             .px_1p5()
             .gap_1()
             .bg(colors.surface_background)
@@ -1520,7 +1699,9 @@ impl Render for PrsPanel {
                                 author: &pr.author,
                                 created: pr.created,
                                 labels: &pr.labels,
-                                comments: pr.comments_count,
+                                // The pull request list carries no comment
+                                // count, so the row shows none.
+                                comments: None,
                                 selected: selected_index == Some(ix),
                                 list_focused,
                             }
@@ -1609,9 +1790,9 @@ fn parse_pr_item(item: &serde_json::Value) -> PullRequest {
         created: text(item.get("created_at")).and_then(parse_github_timestamp),
         labels,
         head_branch: text(item.pointer("/head/ref")).unwrap_or("").to_string(),
+        head_repo: text(item.pointer("/head/repo/full_name")).map(String::from),
         base_branch: text(item.pointer("/base/ref")).unwrap_or("").to_string(),
         draft: item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
-        comments_count: item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
     }
 }
 
@@ -1875,9 +2056,9 @@ mod tests {
                 color: "00ff00".into(),
             }],
             head_branch: "feature-x".into(),
+            head_repo: None,
             base_branch: "main".into(),
             draft: false,
-            comments_count: 3,
         };
         assert_eq!(pr.number, 42);
         assert_eq!(pr.title, "Add feature");
@@ -1885,7 +2066,79 @@ mod tests {
         assert_eq!(pr.state, PrState::Open);
         assert_eq!(pr.labels.len(), 1);
         assert!(!pr.draft);
-        assert_eq!(pr.comments_count, 3);
+    }
+
+    fn listed(number: u64, branch: &str, state: PrState, head_repo: Option<&str>) -> PullRequest {
+        PullRequest {
+            number,
+            title: format!("PR {number}"),
+            body: None,
+            state,
+            author: "ada".into(),
+            author_avatar: None,
+            created: None,
+            labels: Vec::new(),
+            head_branch: branch.into(),
+            head_repo: head_repo.map(String::from),
+            base_branch: "main".into(),
+            draft: false,
+        }
+    }
+
+    #[test]
+    fn a_branch_finds_its_open_pull_request() {
+        let prs = [
+            listed(7, "feature", PrState::Open, Some("acme/widgets")),
+            listed(5, "old", PrState::Merged, Some("acme/widgets")),
+            listed(4, "stored-before-repos", PrState::Open, None),
+        ];
+        let branches = branch_pull_requests(&prs, "acme", "widgets");
+        assert_eq!(branches.get("feature").map(|pr| pr.number), Some(7));
+        assert_eq!(
+            branches.get("feature").map(|pr| pr.title.as_str()),
+            Some("PR 7")
+        );
+        assert!(
+            !branches.contains_key("old"),
+            "a merged pull request is not open"
+        );
+        assert_eq!(
+            branches.get("stored-before-repos").map(|pr| pr.number),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn a_forks_branch_of_the_same_name_is_not_ours() {
+        let prs = [
+            listed(9, "main", PrState::Open, Some("stranger/widgets")),
+            listed(8, "fix", PrState::Open, Some("ACME/Widgets")),
+        ];
+        let branches = branch_pull_requests(&prs, "acme", "widgets");
+        assert!(!branches.contains_key("main"));
+        assert_eq!(branches.get("fix").map(|pr| pr.number), Some(8));
+    }
+
+    #[test]
+    fn the_most_recently_updated_pull_request_wins_a_branch() {
+        let prs = [
+            listed(12, "feature", PrState::Open, None),
+            listed(3, "feature", PrState::Open, None),
+        ];
+        let branches = branch_pull_requests(&prs, "acme", "widgets");
+        assert_eq!(branches.get("feature").map(|pr| pr.number), Some(12));
+        assert!(branch_pull_requests(&[], "acme", "widgets").is_empty());
+    }
+
+    #[test]
+    fn the_head_repository_is_read_from_the_list() {
+        let prs = parse_github_prs(
+            r#"[{"number": 1, "state": "open", "head": {"ref": "fix", "repo": {"full_name": "acme/widgets"}}},
+                {"number": 2, "state": "open", "head": {"ref": "gone", "repo": null}}]"#,
+        )
+        .unwrap();
+        assert_eq!(prs[0].head_repo.as_deref(), Some("acme/widgets"));
+        assert_eq!(prs[1].head_repo, None);
     }
 
     // PrComment
@@ -1928,9 +2181,9 @@ mod view_tests {
                 color: "fbca04".into(),
             }],
             head_branch: "feat/i18n-git-messages".into(),
+            head_repo: Some("noahbclarkson/rgitui".into()),
             base_branch: "main".into(),
             draft: false,
-            comments_count: 1,
         }
     }
 

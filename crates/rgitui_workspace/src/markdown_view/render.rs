@@ -24,9 +24,6 @@ use rgitui_ui::{
 use super::parse::{Block, ColumnAlign, Document, ImageRef, Inline, LinkSpan, List, QuoteKind};
 use super::SelectionScope;
 
-/// Code is set in the bundled monospace face whatever the UI font is.
-pub(crate) const MONO_FONT: &str = "Lilex";
-
 /// How large the text is set: `Compact` for side panels, `Document` for a
 /// reading pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -235,11 +232,11 @@ fn legible(color: Hsla, toward: Hsla, grounds: &[Hsla], floor: f32) -> Hsla {
 }
 
 /// The styled runs of one piece of text: highlights covering every byte with
-/// an explicit colour, the ranges set in the monospace face, and the links.
+/// an explicit colour, the ranges set in the code font, and the links.
 #[derive(Debug, Default)]
 pub(crate) struct Runs {
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
-    pub monospace: Vec<(Range<usize>, SharedString)>,
+    pub monospace: Vec<Range<usize>>,
     pub links: Vec<LinkSpan>,
 }
 
@@ -317,8 +314,7 @@ pub(crate) fn runs(
             }
             if span.style.code {
                 style.background_color = Some(palette.code_background);
-                out.monospace
-                    .push((piece.clone(), SharedString::new_static(MONO_FONT)));
+                out.monospace.push(piece.clone());
             }
             out.highlights.push((piece, style));
         }
@@ -463,6 +459,8 @@ pub(crate) struct Renderer<'a> {
     options: &'a MarkdownOptions,
     palette: Palette,
     metrics: Metrics,
+    /// The user's code font, for inline code and code blocks.
+    code_font: gpui::Font,
     next_text: u32,
 }
 
@@ -470,6 +468,7 @@ impl<'a> Renderer<'a> {
     pub(crate) fn new(options: &'a MarkdownOptions, cx: &'a App) -> Self {
         Self {
             appearance: cx.theme().appearance,
+            code_font: cx.typography().code_font().clone(),
             options,
             palette: Palette::new(cx.colors(), cx.status(), options.text_color),
             metrics: options.scale.metrics(),
@@ -603,7 +602,10 @@ impl<'a> Renderer<'a> {
         } = runs;
         let mut styled = StyledText::new(text.clone()).with_highlights(highlights);
         if !monospace.is_empty() {
-            styled = styled.with_font_family_overrides(monospace);
+            let family = self.code_font.family.clone();
+            styled = styled.with_font_family_overrides(
+                monospace.into_iter().map(|range| (range, family.clone())),
+            );
         }
         let layout = styled.layout().clone();
 
@@ -670,7 +672,7 @@ impl<'a> Renderer<'a> {
             .group(group.clone())
             .relative()
             .w_full()
-            .rounded_md()
+            .rounded_medium()
             .border_1()
             .border_color(palette.border)
             .bg(palette.code_block_background)
@@ -687,7 +689,7 @@ impl<'a> Renderer<'a> {
                             .flex_1()
                             .px_3()
                             .py_2()
-                            .font_family(MONO_FONT)
+                            .font(self.code_font.clone())
                             .text_size(metrics.code)
                             .line_height(relative(1.5))
                             .whitespace_nowrap()
@@ -866,7 +868,7 @@ impl<'a> Renderer<'a> {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded_small()
                     .border_1()
                     .border_color(if done { palette.link } else { palette.muted })
                     .when(done, |el| el.bg(palette.link.opacity(0.15)))
@@ -941,7 +943,7 @@ impl<'a> Renderer<'a> {
                     .flex_1()
                     .grid()
                     .grid_cols_min_content(columns as u16)
-                    .rounded_md()
+                    .rounded_medium()
                     .border_1()
                     .border_color(palette.border)
                     .overflow_hidden()
@@ -997,7 +999,7 @@ impl<'a> Renderer<'a> {
                                     .max_w_full()
                                     .max_h(rems(28.))
                                     .object_fit(ObjectFit::ScaleDown)
-                                    .rounded_sm()
+                                    .rounded_small()
                                     .with_loading(move || {
                                         div()
                                             .text_color(muted)

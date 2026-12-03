@@ -25,8 +25,8 @@ use rgitui_settings::{SettingsState, StoredWorkspace};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize,
-    KeyBinding, Label, LabelSize, MotionDuration, MotionExt, SectionHeader, Spinner, SpinnerSize,
-    TextInput, TextInputEvent, Tooltip,
+    KeyBinding, Label, LabelSize, MotionDuration, MotionExt, Spinner, SpinnerSize, TextInput,
+    TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -475,8 +475,8 @@ impl Render for WorkspaceHome {
             .w_full()
             .gap_2()
             .px_3()
-            .h(px(36.))
-            .rounded_md()
+            .h(rgitui_theme::rems_from_px(36.))
+            .rounded_small()
             .border_1()
             .border_color(colors.border_variant)
             .bg(colors.editor_background)
@@ -515,7 +515,12 @@ impl Render for WorkspaceHome {
                 .flex_basis(px(HOME_COLUMN_MIN_WIDTH))
                 .min_w(px(HOME_COLUMN_MIN_WIDTH))
                 .gap_1()
-                .child(SectionHeader::new(t!("common.recent_repositories")))
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .child(Label::new(t!("common.recent_repositories")).heading()),
+                )
                 .children(
                     repo_rows
                         .iter()
@@ -531,7 +536,12 @@ impl Render for WorkspaceHome {
                 .flex_basis(px(HOME_COLUMN_MIN_WIDTH * 0.8))
                 .min_w(px(HOME_COLUMN_MIN_WIDTH * 0.8))
                 .gap_2()
-                .child(SectionHeader::new(t!("workspace.home.workspaces")))
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .child(Label::new(t!("workspace.home.workspaces")).heading()),
+                )
                 .children(
                     workspace_rows
                         .iter()
@@ -660,7 +670,7 @@ impl WorkspaceHome {
             .gap_3()
             .px_2()
             .py(px(7.))
-            .rounded_md()
+            .rounded_medium()
             .border_1()
             .border_color(colors.border_transparent)
             .cursor_pointer()
@@ -1070,7 +1080,7 @@ impl WorkspaceHome {
                 .w_full()
                 .h_7()
                 .px_2()
-                .rounded_sm()
+                .rounded_medium()
                 .cursor_pointer()
                 .tab_index(0)
                 .hover(move |style| style.bg(hover))
@@ -1150,7 +1160,7 @@ impl WorkspaceHome {
             .child(
                 Button::new("home-open-folder", t!("workspace.home.action.open_folder"))
                     .icon(IconName::Folder)
-                    .style(ButtonStyle::Filled)
+                    .style(ButtonStyle::Primary)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.pick_folder_to_open(cx);
                     })),
@@ -1193,15 +1203,11 @@ impl WorkspaceHome {
             .gap_3()
             .w_full()
             .py_10()
-            .rounded_lg()
+            .rounded_large()
             .border_1()
             .border_dashed()
             .border_color(colors.border_variant)
-            .child(
-                Label::new(t!("workspace.home.empty.title"))
-                    .size(LabelSize::Default)
-                    .weight(gpui::FontWeight::MEDIUM),
-            )
+            .child(Label::new(t!("workspace.home.empty.title")).heading())
             .child(
                 Label::new(t!("workspace.home.empty.description"))
                     .size(LabelSize::Small)
@@ -1215,7 +1221,7 @@ impl WorkspaceHome {
                     .child(
                         Button::new("home-empty-open", t!("workspace.home.action.open_folder"))
                             .icon(IconName::Folder)
-                            .style(ButtonStyle::Filled)
+                            .style(ButtonStyle::Primary)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.pick_folder_to_open(cx);
                             })),

@@ -83,6 +83,204 @@ impl FromStr for DiffViewMode {
     }
 }
 
+/// Which whitespace the diff marks: `·` for a space, `→` for a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WhitespaceDisplay {
+    #[default]
+    Off,
+    /// Only the whitespace at the end of a line.
+    Trailing,
+    All,
+}
+
+impl WhitespaceDisplay {
+    pub const ALL: [WhitespaceDisplay; 3] = [Self::Off, Self::Trailing, Self::All];
+}
+
+/// Which differences in whitespace the diff leaves out. Any but `None` makes
+/// the diff disagree with the one staging is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreWhitespace {
+    #[default]
+    None,
+    /// Whitespace at the end of a line (`git diff --ignore-space-at-eol`).
+    AtEndOfLine,
+    /// Changes in the amount of whitespace (`git diff -b`).
+    Amount,
+    /// All whitespace (`git diff -w`).
+    All,
+}
+
+impl IgnoreWhitespace {
+    pub const ALL: [IgnoreWhitespace; 4] = [Self::None, Self::AtEndOfLine, Self::Amount, Self::All];
+}
+
+/// How many unchanged lines the diff shows around each change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextLines {
+    Zero,
+    /// git's own default.
+    #[default]
+    Three,
+    Ten,
+    TwentyFive,
+    /// Every line of the file, as one hunk.
+    WholeFile,
+}
+
+impl ContextLines {
+    pub const ALL: [ContextLines; 5] = [
+        Self::Zero,
+        Self::Three,
+        Self::Ten,
+        Self::TwentyFive,
+        Self::WholeFile,
+    ];
+
+    /// The number of lines, or `None` for the whole file.
+    pub fn lines(self) -> Option<u32> {
+        match self {
+            Self::Zero => Some(0),
+            Self::Three => Some(3),
+            Self::Ten => Some(10),
+            Self::TwentyFive => Some(25),
+            Self::WholeFile => None,
+        }
+    }
+}
+
+/// How finely the changes inside a changed line are marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WordDiff {
+    Off,
+    #[default]
+    Words,
+    Characters,
+}
+
+impl WordDiff {
+    pub const ALL: [WordDiff; 3] = [Self::Off, Self::Words, Self::Characters];
+}
+
+/// How many columns apart the diff's tab stops are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabWidth {
+    Two,
+    #[default]
+    Four,
+    Eight,
+}
+
+impl TabWidth {
+    pub const ALL: [TabWidth; 3] = [Self::Two, Self::Four, Self::Eight];
+
+    pub fn columns(self) -> usize {
+        match self {
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+}
+
+/// The algorithm libgit2 pairs the two versions' lines with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffAlgorithm {
+    /// Myers, git's default.
+    #[default]
+    Default,
+    Patience,
+    /// Myers, spending extra time to find the smallest diff.
+    Minimal,
+}
+
+impl DiffAlgorithm {
+    pub const ALL: [DiffAlgorithm; 3] = [Self::Default, Self::Patience, Self::Minimal];
+}
+
+/// The `syntax_theme` value that derives the code colours from the UI theme.
+pub const AUTO_SYNTAX_THEME: &str = "auto";
+
+fn default_syntax_theme() -> String {
+    AUTO_SYNTAX_THEME.into()
+}
+
+/// How diffs are shown and computed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiffSettings {
+    pub view_mode: DiffViewMode,
+    pub wrap_lines: bool,
+    pub show_line_numbers: bool,
+    pub show_whitespace: WhitespaceDisplay,
+    pub ignore_whitespace: IgnoreWhitespace,
+    pub context_lines: ContextLines,
+    pub word_diff: WordDiff,
+    pub tab_width: TabWidth,
+    pub algorithm: DiffAlgorithm,
+    /// [`AUTO_SYNTAX_THEME`], or the name of a bundled syntax theme.
+    pub syntax_theme: String,
+}
+
+impl Default for DiffSettings {
+    fn default() -> Self {
+        Self {
+            view_mode: DiffViewMode::default(),
+            wrap_lines: false,
+            show_line_numbers: true,
+            show_whitespace: WhitespaceDisplay::default(),
+            ignore_whitespace: IgnoreWhitespace::default(),
+            context_lines: ContextLines::default(),
+            word_diff: WordDiff::default(),
+            tab_width: TabWidth::default(),
+            algorithm: DiffAlgorithm::default(),
+            syntax_theme: default_syntax_theme(),
+        }
+    }
+}
+
+impl DiffSettings {
+    /// The options that change the diff itself rather than how it is drawn.
+    pub fn content_options(&self) -> DiffContentOptions {
+        DiffContentOptions {
+            ignore_whitespace: self.ignore_whitespace,
+            context_lines: self.context_lines,
+            algorithm: self.algorithm,
+        }
+    }
+}
+
+/// The options a diff is computed under: a diff computed under other ones has
+/// other hunks, so they are part of every key a diff is cached under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DiffContentOptions {
+    pub ignore_whitespace: IgnoreWhitespace,
+    pub context_lines: ContextLines,
+    pub algorithm: DiffAlgorithm,
+}
+
+impl DiffContentOptions {
+    /// Whether whitespace changes are left out, so the hunks shown are not
+    /// the ones a patch for staging is built from.
+    pub fn ignores_whitespace(&self) -> bool {
+        self.ignore_whitespace != IgnoreWhitespace::None
+    }
+
+    /// Whether hunks are cut as git cuts them by default, so a hunk's index
+    /// names the same hunk in the patch staging builds.
+    pub fn has_default_hunks(&self) -> bool {
+        self.context_lines == ContextLines::default()
+            && self.algorithm == DiffAlgorithm::default()
+            && !self.ignores_whitespace()
+    }
+}
+
 /// The visual style used for the commit graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -113,6 +311,20 @@ impl FromStr for GraphStyle {
             _ => Err(format!("Unknown graph style: {}", s)),
         }
     }
+}
+
+/// One way of recognising an AI agent in a commit's author, committer or
+/// co-author trailers: a case-insensitive substring of the name and/or of the
+/// email. A pattern with both set needs both to match; one with neither
+/// matches nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentPattern {
+    /// The agent's name as the graph shows it, e.g. "Claude".
+    pub label: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
 }
 
 /// Where the commit graph shows who wrote each commit.
@@ -295,12 +507,18 @@ pub struct AppSettings {
     pub editor_command: String,
     #[serde(default = "default_font_size")]
     pub font_size: u32,
-    #[serde(default = "default_show_line_numbers_in_diff")]
-    pub show_line_numbers_in_diff: bool,
+    /// How diffs are shown and computed.
     #[serde(default)]
-    pub diff_view_mode: DiffViewMode,
-    #[serde(default)]
-    pub diff_wrap_lines: bool,
+    pub diff: DiffSettings,
+    /// Where older versions kept three of the diff settings. Read from such a
+    /// file, never written, and moved into `diff` by
+    /// [`AppSettings::adopt_legacy_diff_settings`].
+    #[serde(default, rename = "show_line_numbers_in_diff", skip_serializing)]
+    legacy_show_line_numbers_in_diff: Option<bool>,
+    #[serde(default, rename = "diff_view_mode", skip_serializing)]
+    legacy_diff_view_mode: Option<DiffViewMode>,
+    #[serde(default, rename = "diff_wrap_lines", skip_serializing)]
+    legacy_diff_wrap_lines: Option<bool>,
     #[serde(default)]
     pub graph_style: GraphStyle,
     #[serde(default)]
@@ -332,6 +550,11 @@ pub struct AppSettings {
     pub commit_limit: usize,
     #[serde(default)]
     pub watch_all_worktrees: bool,
+    /// Patterns that mark a commit as written by an AI agent, tried before the
+    /// built-in ones (`rgitui_git::agents`), so a user can add an agent or
+    /// relabel one.
+    #[serde(default)]
+    pub agent_patterns: Vec<AgentPattern>,
     /// Show each staged and unstaged file's added and removed line counts in
     /// the sidebar. Off by default: counting them diffs every changed file on
     /// each status refresh.
@@ -408,10 +631,6 @@ fn default_font_size() -> u32 {
 
 fn default_code_font_size() -> u32 {
     12
-}
-
-fn default_show_line_numbers_in_diff() -> bool {
-    true
 }
 
 fn default_show_subject_column() -> bool {
@@ -1220,9 +1439,10 @@ impl Default for AppSettings {
             terminal_command: String::new(),
             editor_command: String::new(),
             font_size: default_font_size(),
-            show_line_numbers_in_diff: default_show_line_numbers_in_diff(),
-            diff_view_mode: DiffViewMode::default(),
-            diff_wrap_lines: false,
+            diff: DiffSettings::default(),
+            legacy_show_line_numbers_in_diff: None,
+            legacy_diff_view_mode: None,
+            legacy_diff_wrap_lines: None,
             graph_style: GraphStyle::default(),
             graph_node_style: GraphNodeStyle::default(),
             show_subject_column: default_show_subject_column(),
@@ -1236,12 +1456,34 @@ impl Default for AppSettings {
             last_update_check_at: None,
             commit_limit: default_commit_limit(),
             watch_all_worktrees: false,
+            agent_patterns: Vec::new(),
             show_change_line_stats: false,
             reduce_motion: false,
             settings_window_bounds: None,
             main_window: None,
             settings_window_page: None,
         }
+    }
+}
+
+impl AppSettings {
+    /// Move the diff settings a file from an older version kept at the top
+    /// level into [`AppSettings::diff`]. Returns whether there were any.
+    pub fn adopt_legacy_diff_settings(&mut self) -> bool {
+        let mut adopted = false;
+        if let Some(show) = self.legacy_show_line_numbers_in_diff.take() {
+            self.diff.show_line_numbers = show;
+            adopted = true;
+        }
+        if let Some(mode) = self.legacy_diff_view_mode.take() {
+            self.diff.view_mode = mode;
+            adopted = true;
+        }
+        if let Some(wrap) = self.legacy_diff_wrap_lines.take() {
+            self.diff.wrap_lines = wrap;
+            adopted = true;
+        }
+        adopted
     }
 }
 
@@ -1688,6 +1930,7 @@ impl SettingsState {
     /// Run version-based migrations. Returns true if any migration was applied.
     pub fn migrate_settings(&mut self) -> bool {
         let mut migrated = self.settings.ai.adopt_legacy_base_url();
+        migrated |= self.settings.adopt_legacy_diff_settings();
         let original_version = self.settings.version;
 
         // Migration 0 -> 1: Settings without version field (serde default)
@@ -3494,6 +3737,82 @@ mod tests {
 
         assert!(migrated);
         assert_eq!(state.settings.version, CURRENT_SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn diff_settings_kept_at_the_top_level_move_into_the_diff_section() {
+        let json = r#"{
+            "version": 3,
+            "show_line_numbers_in_diff": false,
+            "diff_view_mode": "side_by_side",
+            "diff_wrap_lines": true
+        }"#;
+        let mut state = test_settings_state();
+        state.settings = serde_json::from_str(json).expect("old settings parse");
+        assert!(state.migrate_settings());
+        let diff = &state.settings.diff;
+        assert!(!diff.show_line_numbers);
+        assert_eq!(diff.view_mode, DiffViewMode::SideBySide);
+        assert!(diff.wrap_lines);
+        // What was not in the old file takes its default.
+        assert_eq!(diff.context_lines, ContextLines::Three);
+        assert_eq!(diff.syntax_theme, AUTO_SYNTAX_THEME);
+
+        // The old keys are not written back, and the new section reads back
+        // as it was.
+        let written = serde_json::to_value(&state.settings).expect("serialize");
+        for key in [
+            "show_line_numbers_in_diff",
+            "diff_view_mode",
+            "diff_wrap_lines",
+        ] {
+            assert!(written.get(key).is_none(), "{key} written back");
+        }
+        let reread: AppSettings = serde_json::from_value(written).expect("reparse");
+        assert_eq!(&reread.diff, diff);
+        assert!(
+            !state.settings.clone().adopt_legacy_diff_settings(),
+            "runs once"
+        );
+    }
+
+    #[test]
+    fn a_file_without_diff_settings_gets_the_defaults() {
+        let settings: AppSettings = serde_json::from_str(r#"{"version": 3}"#).expect("parse");
+        assert_eq!(settings.diff, DiffSettings::default());
+        assert!(settings.diff.show_line_numbers);
+        let partial: AppSettings =
+            serde_json::from_str(r#"{"diff": {"tab_width": "eight"}}"#).expect("parse");
+        assert_eq!(partial.diff.tab_width, TabWidth::Eight);
+        assert_eq!(partial.diff.word_diff, WordDiff::Words);
+    }
+
+    #[test]
+    fn only_untouched_options_keep_git_s_own_hunks() {
+        assert!(DiffSettings::default()
+            .content_options()
+            .has_default_hunks());
+        let more_context = DiffSettings {
+            context_lines: ContextLines::Ten,
+            ..DiffSettings::default()
+        };
+        assert!(!more_context.content_options().has_default_hunks());
+        assert!(!more_context.content_options().ignores_whitespace());
+        let ignoring = DiffSettings {
+            ignore_whitespace: IgnoreWhitespace::Amount,
+            ..DiffSettings::default()
+        };
+        assert!(ignoring.content_options().ignores_whitespace());
+        // Presentation alone does not change the diff.
+        let shown = DiffSettings {
+            wrap_lines: true,
+            tab_width: TabWidth::Two,
+            ..DiffSettings::default()
+        };
+        assert_eq!(
+            shown.content_options(),
+            DiffSettings::default().content_options()
+        );
     }
 
     #[test]

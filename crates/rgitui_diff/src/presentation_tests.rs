@@ -811,7 +811,7 @@ fn the_layout_follows_the_diff_view_mode_setting() {
     let set_mode = |probe: &mut ViewTest<Probe>, mode| {
         probe.update(|_, _, cx| {
             cx.update_global::<rgitui_settings::SettingsState, _>(|state, _| {
-                state.settings_mut().diff_view_mode = mode;
+                state.settings_mut().diff.view_mode = mode;
             });
         });
     };
@@ -834,5 +834,33 @@ fn the_layout_follows_the_diff_view_mode_setting() {
     set_mode(&mut probe, rgitui_settings::DiffViewMode::SideBySide);
     probe.read(|probe, cx| {
         assert_eq!(probe.viewer.read(cx).display_mode, DiffDisplayMode::Unified);
+    });
+}
+
+#[test]
+fn a_diff_row_is_shaped_in_the_code_font_not_the_interface_font() {
+    let mut probe = ViewTest::open(Probe::new);
+    show(&mut probe, small_diff(), PATH, DiffSource::Worktree);
+    probe.update(|probe, window, cx| {
+        probe.viewer.update(cx, |viewer, cx| {
+            let painter = viewer.row_painter(window, cx);
+            let interface = window.text_style().font_family;
+            assert_ne!(
+                interface, painter.code_font.family,
+                "the window's own font is not the code font"
+            );
+            let mut shaped = 0;
+            for row in viewer.display_rows.iter() {
+                let crate::DisplayRow::Line { styled, .. } = row else {
+                    continue;
+                };
+                for run in painter.code_runs(styled, &viewer.palette, gpui::black(), window) {
+                    assert_eq!(run.font.family, painter.code_font.family);
+                    assert_eq!(run.font.features, painter.code_font.features);
+                    shaped += 1;
+                }
+            }
+            assert!(shaped > 0, "the rows have runs to check");
+        });
     });
 }

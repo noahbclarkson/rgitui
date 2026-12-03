@@ -61,8 +61,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | _unbound_ | — | `rgitui::CreateTag` | Create a tag. |
 | _unbound_ | — | `rgitui::CreateWorktree` | Create a linked worktree. |
 | _unbound_ | — | `rgitui::CreatePr` | Open a pull request for the current branch. |
-| _unbound_ | — | `rgitui::CherryPick` | Cherry-pick a commit onto the current branch. |
-| _unbound_ | — | `rgitui::RevertCommit` | Revert a commit. |
+| _unbound_ | — | `rgitui::CherryPick` | Cherry-pick the commit selected in the graph onto the current branch. |
+| _unbound_ | — | `rgitui::RevertCommit` | Revert the commit selected in the graph with a new commit. |
 | _unbound_ | — | `rgitui::InteractiveRebase` | Start an interactive rebase. |
 | _unbound_ | — | `rgitui::DiscardAll` | Discard every uncommitted change. |
 | _unbound_ | — | `rgitui::CleanUntracked` | Delete untracked files. |
@@ -89,13 +89,16 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `secondary-alt-d` | `Workspace && !modal && !TextInput` | `rgitui::ToggleRightPanel` | Show or hide the right column: details, issues and the commit panel. |
 | `secondary-alt-f` | `Workspace && !modal && !TextInput` | `rgitui::ToggleFocusMode` | Hide everything but the diff, or bring back what was hidden. |
 | `?` | `Workspace && !TextInput` | `rgitui::Shortcuts` | Show the keyboard shortcut reference. |
-| `secondary-shift-b` | `Workspace && !modal` | `rgitui::SwitchBranch` | Focus the sidebar to switch branches. |
+| `secondary-shift-b` | `Workspace && !modal` | `rgitui::SwitchBranch` | Pick a branch or tag to check out. |
 | _unbound_ | — | `rgitui::SwitchToPreviousBranch` | Check out the branch HEAD was on before, like `git switch -`. |
 | _unbound_ | — | `rgitui::Blame` | Blame the selected file. |
 | _unbound_ | — | `rgitui::Undo` | Undo the last git operation. |
 | _unbound_ | — | `rgitui::FileHistory` | Show the commit history of the selected file. |
 | _unbound_ | — | `rgitui::Reflog` | Show the reflog. |
 | _unbound_ | — | `rgitui::Submodules` | Show the submodule list. |
+| _unbound_ | — | `rgitui::WorktreesOverview` | Show every worktree: branch, drift from the trunk, changes, last edit. |
+| _unbound_ | — | `rgitui::ReviewChanges` | Review what the checkout in view changed since it forked from the trunk. |
+| _unbound_ | — | `rgitui::PruneWorktrees` | Forget the worktrees whose folders are gone. |
 | _unbound_ | — | `rgitui::Bisect` | Show the bisect log. |
 | _unbound_ | — | `rgitui::BisectStart` | Start a bisect session. |
 | _unbound_ | — | `rgitui::BisectGood` | Mark the current bisect commit as good. |
@@ -190,6 +193,9 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | _unbound_ | — | `diff::CopyDiffNewLines` | Copy only the new side of the selected diff lines. |
 | _unbound_ | — | `diff::CopyDiffOldLines` | Copy only the old side of the selected diff lines. |
 | _unbound_ | — | `diff::CopyDiffWithLineNumbers` | Copy the selected diff lines with their line numbers. |
+| _unbound_ | — | `diff::DiffViewOptions` | Open the diff's View options: wrapping, whitespace, context lines and more. |
+| _unbound_ | — | `diff::DiffToggleWrap` | Wrap long lines in the diff, or stop wrapping them. |
+| _unbound_ | — | `diff::DiffToggleWhitespace` | Mark whitespace in the diff, or stop marking it. |
 | `1` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseCurrent` | Put Current into the selected conflict's Result. |
 | `3` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseIncoming` | Put Incoming into the selected conflict's Result. |
 | `b` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseBoth` | Put Current followed by Incoming into the selected conflict's Result. |

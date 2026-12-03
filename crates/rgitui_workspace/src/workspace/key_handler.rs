@@ -51,6 +51,7 @@ impl Workspace {
             || self.dialogs.stash_branch_dialog.read(cx).is_visible()
             || self.overlays.shortcuts_help.read(cx).is_visible()
             || self.overlays.workspace_switcher.read(cx).is_visible()
+            || self.overlays.ref_picker.read(cx).is_visible()
             || self.dialogs.workspace_dialog.read(cx).is_visible()
     }
 

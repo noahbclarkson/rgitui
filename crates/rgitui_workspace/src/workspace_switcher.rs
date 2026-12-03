@@ -4,12 +4,11 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
+use gpui::{div, px, Context, Entity, EventEmitter, FocusHandle, MouseButton, Render, Window};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{SettingsState, StoredWorkspace};
-use rgitui_ui::{Picker, PickerEvent, PickerRow, PickerText};
+use rgitui_ui::{overlay, OverlayPlacement, Picker, PickerEvent, PickerRow, PickerText};
 
-use crate::dialog_frame::backdrop;
 use crate::keymap;
 use crate::CommandId;
 
@@ -187,9 +186,15 @@ impl Render for WorkspaceSwitcher {
             self.picker
                 .update(cx, |picker, cx| picker.reset(window, cx));
         }
-        let background = backdrop();
-        div()
-            .id("workspace-switcher")
+        // The picker draws its own card; the overlay adds the backdrop and
+        // the entrance every other overlay has.
+        let card = div()
+            .id("workspace-switcher-card")
+            .occlude()
+            .w(px(560.))
+            .max_w(gpui::relative(0.9))
+            .child(self.picker.clone());
+        overlay("workspace-switcher", OverlayPlacement::Top, card)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(
@@ -200,24 +205,9 @@ impl Render for WorkspaceSwitcher {
                     Self::dispatch_command,
                 )
             })
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(72.))
-            .bg(background)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss(cx)))
-            .child(
-                div()
-                    .id("workspace-switcher-card")
-                    .w(px(560.))
-                    .max_w(gpui::relative(0.9))
-                    .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
-                    .child(self.picker.clone()),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.dismiss(cx)),
             )
             .into_any_element()
     }

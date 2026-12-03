@@ -6,6 +6,8 @@ mod file_view;
 mod heap_size;
 mod highlight;
 mod image_view;
+mod look;
+mod options;
 #[cfg(test)]
 mod presentation_tests;
 mod prose;
@@ -17,7 +19,9 @@ mod views;
 pub use content::{
     format_bytes, ContentRequest, FileKind, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
 };
-pub use highlight::{highlight_code_block, load_syntax_assets, BlockHighlights};
+pub use highlight::{
+    highlight_code_block, load_syntax_assets, syntax_theme_names, BlockHighlights,
+};
 pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
 pub use prose::{
     DocumentText, ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES,
@@ -46,16 +50,19 @@ use rgitui_git::{
     ThreeWayFileDiff, WorktreePatchDirection, WorktreePatchScope, WorktreePatchSource,
 };
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Appearance, Color, StyledExt, ThemeState};
+use rgitui_settings::{DiffContentOptions, SettingsState, WordDiff};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt, ThemeState};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, DiffStat, EmptyState, EstimatedListScroll, Icon, IconButton,
     IconName, IconSize, Label, LabelSize, Scrollbar, Spinner, TextSelection,
 };
 use syntect::highlighting::{
-    FontStyle as SyntectFontStyle, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
+    FontStyle as SyntectFontStyle, HighlightIterator, HighlightState, Highlighter,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
+use look::TextLook;
+use options::RowStyle;
 use styled::{Clipped, DraftLine, FullLine, LineKey, Palette, PaletteBuilder, StyledLine};
 
 /// Line numbers for a single selected line: (old_file_line, new_file_line).
@@ -103,6 +110,15 @@ pub enum DiffViewerEvent {
     /// a rendered document or an image. The workspace reads them off the UI
     /// thread and answers with [`DiffViewer::set_content`].
     ContentRequested(ContentRequest),
+    /// The options a diff is computed under changed. The workspace reads the
+    /// diff of `path` from `source` again under the options in the settings
+    /// and hands it back with [`DiffViewer::set_diff`] while the viewer's
+    /// generation is still `generation`.
+    ReloadRequested {
+        path: String,
+        source: DiffSource,
+        generation: u64,
+    },
 }
 
 /// Why a key press in the viewer did nothing.
@@ -118,6 +134,10 @@ pub enum NothingToActOn {
     NotInDiff,
     /// The rendered view was asked for on a file that has none.
     NotRenderable,
+    /// A hunk or line operation was asked for while whitespace changes are
+    /// left out of the diff, whose hunks are then not the ones a patch is
+    /// built from.
+    WhitespaceIgnored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -653,17 +673,16 @@ fn mark_line_endings(deleted: &mut PendingLine, added: &mut PendingLine) {
 
 struct SyntaxAssets {
     syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
 }
 
 static SYNTAX_ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
 
-enum SyntaxLineHighlighter {
+enum SyntaxLineHighlighter<'h> {
     Plain,
     Syntect {
         syntax_set: &'static SyntaxSet,
         syntax: &'static SyntaxReference,
-        /// Built once per theme rather than per line.
+        /// Built once per diff rather than per line.
         ///
         /// `HighlightLines::new` looks cheap and is not: it constructs a
         /// `Highlighter`, which walks every scope selector in the theme into two
@@ -671,27 +690,32 @@ enum SyntaxLineHighlighter {
         /// 100-200 element sort in front of every line of every diff. The
         /// `Highlighter` is a pure function of the theme, so it is shared; only
         /// the parse and highlight state have to be per line.
-        highlighter: &'static Highlighter<'static>,
+        highlighter: &'h Highlighter<'h>,
     },
 }
 
 /// Cache key for pre-computed display rows. The `source` distinguishes the two
 /// mutable working-tree variants from each other and from any commit or stash.
+/// `style` is the [`RowStyle::key`] the rows were prepared under, and
+/// `options` the options the diff was computed under, so rows of another
+/// theme, look or diff are never shown.
 /// Content is not part of the key: a cached entry keeps the `FileDiff` it was
 /// prepared from, and [`DisplayCache::get`] checks it against the diff asked
 /// for wherever the source alone does not settle what the content is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DisplayCacheKey {
     file_path: String,
-    is_dark: bool,
+    style: u64,
+    options: DiffContentOptions,
     source: DiffSource,
 }
 
 impl DisplayCacheKey {
-    fn new(file_path: String, is_dark: bool, source: DiffSource) -> Self {
+    fn new(file_path: String, style: u64, options: DiffContentOptions, source: DiffSource) -> Self {
         Self {
             file_path,
-            is_dark,
+            style,
+            options,
             source,
         }
     }
@@ -873,6 +897,9 @@ pub struct DiffViewer {
     base_three_way_rows: Arc<Vec<ThreeWayRow>>,
     /// The styles the diff rows' colour runs index.
     palette: Palette,
+    /// The styles the conflict rows' colour runs index: their whitespace
+    /// marks, as conflict lines have no syntax colours.
+    three_way_palette: Palette,
     /// Cut-short lines the reader asked to see whole.
     expanded_lines: Arc<HashSet<LineKey>>,
     display_longest_row_ix: usize,
@@ -898,8 +925,20 @@ pub struct DiffViewer {
     /// The horizontal scroll both sides of the side-by-side view share when
     /// lines are not wrapped.
     split_scroll: gpui::ScrollHandle,
-    /// Tracks the current theme appearance to drive syntax highlighting.
-    current_appearance: Appearance,
+    /// What rows are prepared with now: the code colours from the theme and
+    /// the `syntax_theme` setting, and how lines are drawn.
+    row_style: RowStyle,
+    /// The diff options as last seen in the settings. The diff on screen was
+    /// asked for under them, or a reload under them has been asked for.
+    content_options: DiffContentOptions,
+    /// The options changed while no diff was on screen to reload: the next
+    /// one to arrive was asked for under the old ones and is asked for again.
+    reload_pending: bool,
+    /// The diff on screen is being read again under new options. Hunk and
+    /// line operations wait for it, as they do for refreshed rows.
+    reload_in_flight: bool,
+    /// Whether the header's View popover is open.
+    view_menu_open: bool,
     /// Top item index to restore after a display mode switch.
     pending_scroll_top: Option<usize>,
     /// True while a diff is being fetched in the background. Drives the loading
@@ -939,7 +978,7 @@ pub struct DiffViewer {
     /// Unified or side by side, kept while a conflict borrows `display_mode`
     /// for the three-way view so the next ordinary diff opens as the last did.
     preferred_layout: DiffDisplayMode,
-    /// The `diff_view_mode` setting as last seen, so a change to it in the
+    /// The `diff.view_mode` setting as last seen, so a change to it in the
     /// settings window is applied and anything else in the settings is not
     /// mistaken for one.
     settings_view_mode: rgitui_settings::DiffViewMode,
@@ -973,11 +1012,11 @@ pub struct DiffViewer {
     content_epoch: u64,
     /// The whole-file view's rows.
     file: file_view::FileRows,
-    /// The content version and appearance `file` was built from.
-    file_built_from: Option<(u64, Appearance)>,
-    /// The content version and appearance rows are being built from now, so
-    /// a second request for the same rows does not restart the work.
-    file_building: Option<(u64, Appearance)>,
+    /// The content version and [`RowStyle::key`] `file` was built from.
+    file_built_from: Option<(u64, u64)>,
+    /// The content version and style rows are being built from now, so a
+    /// second request for the same rows does not restart the work.
+    file_building: Option<(u64, u64)>,
     /// Why the whole-file view has no rows, when the content is loaded and
     /// that is the reason.
     file_issue: Option<views::TextIssue>,
@@ -1056,6 +1095,10 @@ struct LineToggle {
 /// Word-level changes are marked only between lines of at most this many
 /// tokens a side: the comparison is quadratic in them.
 const WORD_DIFF_MAX_TOKENS: usize = 100;
+
+/// Character-level changes are found only between lines of at most this many
+/// characters a side, for the same reason.
+const CHAR_DIFF_MAX_CHARS: usize = 400;
 
 /// The byte ranges that changed in an old line and in the new line paired
 /// with it.
@@ -1146,12 +1189,16 @@ struct HunkActionColors {
 /// row at the smallest button size and carry their key in the tooltip.
 /// Revert takes the change back out of files on disk, so it turns the error
 /// colour under the pointer — the warning arrives before the click, not after.
+///
+/// While whitespace is ignored the buttons are disabled and say why: the
+/// hunks on screen are not the ones a patch is built from.
 fn hunk_action_group(
     view: &WeakEntity<DiffViewer>,
     operations: &'static [DiffOperation],
     hunk_index: usize,
     id_prefix: &'static str,
     colors: HunkActionColors,
+    blocked: bool,
 ) -> gpui::Div {
     let mut group = div()
         .h_flex()
@@ -1159,7 +1206,7 @@ fn hunk_action_group(
         .items_center()
         .gap_0p5()
         .p_px()
-        .rounded_sm()
+        .rounded_small()
         .border_1()
         .border_color(colors.border)
         .bg(colors.background);
@@ -1173,20 +1220,26 @@ fn hunk_action_group(
         .size(ButtonSize::None)
         .style(ButtonStyle::Subtle)
         .color(Color::Muted)
-        .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-            operation.hunk_button_label(),
-            key_hint(operation.key()),
-        ))
-        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            view.update(cx, |this, cx| {
-                this.request_hunk_operation(operation, hunk_index, cx);
-            })
-            .ok();
-        });
+        .disabled(blocked);
+        let button = if blocked {
+            button.tooltip(t!("diff.ignore_whitespace.blocked"))
+        } else {
+            button
+                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                    operation.hunk_button_label(),
+                    key_hint(operation.key()),
+                ))
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    view.update(cx, |this, cx| {
+                        this.request_hunk_operation(operation, hunk_index, cx);
+                    })
+                    .ok();
+                })
+        };
         group = group.child(
             div()
-                .rounded_sm()
-                .when(operation == DiffOperation::Revert, |wrapper| {
+                .rounded_small()
+                .when(!blocked && operation == DiffOperation::Revert, |wrapper| {
                     wrapper.hover(move |style| style.bg(destructive_hover))
                 })
                 .child(button),
@@ -1291,12 +1344,14 @@ impl DiffViewer {
         // Rendered Markdown colours code blocks while drawing, on the UI
         // thread, so the grammars it needs are loaded ahead of it.
         highlight::preload_syntax_assets(cx);
+        // The theme and accent colour code through the derived syntax colours,
+        // so a change to either prepares the rows again.
         cx.observe_global::<ThemeState>(|this: &mut Self, cx| {
-            this.rehighlight(cx);
+            this.restyle(cx);
         })
         .detach();
-        cx.observe_global::<rgitui_settings::SettingsState>(|this: &mut Self, cx| {
-            this.apply_view_mode_setting(cx);
+        cx.observe_global::<SettingsState>(|this: &mut Self, cx| {
+            this.apply_settings(cx);
         })
         .detach();
         // A conflict's placeholder rows (a deleted side, an unresolved result)
@@ -1312,11 +1367,12 @@ impl DiffViewer {
             image_view::release_renders(embedded.values().cloned().collect(), cx);
         })
         .detach();
-        let settings_view_mode = cx
-            .global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_view_mode;
+        let diff_settings = &cx.global::<SettingsState>().settings().diff;
+        let settings_view_mode = diff_settings.view_mode;
+        let content_options = diff_settings.content_options();
         let layout = layout_for_setting(settings_view_mode);
+        let row_style = RowStyle::current(cx);
+        highlight::set_active_style(Arc::clone(&row_style.syntax));
         let focus_handle = cx.focus_handle();
         // A side-by-side row holds two versions of a line; a selection takes
         // its text from one of them.
@@ -1380,6 +1436,7 @@ impl DiffViewer {
             base_sbs_rows: Arc::new(Vec::new()),
             base_three_way_rows: Arc::new(Vec::new()),
             palette: Palette::default(),
+            three_way_palette: Palette::default(),
             expanded_lines: Arc::default(),
             display_longest_row_ix: 0,
             three_way_diff: None,
@@ -1392,7 +1449,11 @@ impl DiffViewer {
             partial_mode: false,
             selection_anchor: None,
             mouse_selecting: false,
-            current_appearance: Appearance::Dark,
+            row_style,
+            content_options,
+            reload_pending: false,
+            reload_in_flight: false,
+            view_menu_open: false,
             pending_scroll_top: None,
             loading: false,
             loading_indicator_visible: false,
@@ -1407,18 +1468,62 @@ impl DiffViewer {
         }
     }
 
-    /// Follow the `diff_view_mode` setting when it changes. A layout the user
-    /// picked in the viewer stands until then.
-    fn apply_view_mode_setting(&mut self, cx: &mut Context<Self>) {
-        let mode = cx
-            .global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_view_mode;
-        if mode == self.settings_view_mode {
+    /// Follow the diff settings when they change, in this viewer and every
+    /// other: the layout when `diff.view_mode` changes (a layout the user
+    /// picked in the viewer stands until then), the rows when the colours or
+    /// how lines are drawn change, and the diff itself when the options it is
+    /// computed under change.
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let diff = &cx.global::<SettingsState>().settings().diff;
+        let mode = diff.view_mode;
+        let options = diff.content_options();
+        if mode != self.settings_view_mode {
+            self.settings_view_mode = mode;
+            self.set_layout(layout_for_setting(mode), cx);
+        }
+        if options != self.content_options {
+            self.content_options = options;
+            self.request_reload(cx);
+        }
+        self.restyle(cx);
+        // Wrapping and line numbers are read as the rows are drawn.
+        cx.notify();
+    }
+
+    /// Ask for the diff on screen again under the current options. A diff on
+    /// its way now was asked for under the old ones, so it is asked for again
+    /// once it arrives.
+    fn request_reload(&mut self, cx: &mut Context<Self>) {
+        // A conflict's regions come from git's merge, which these options do
+        // not apply to: its result is what gets written. A comparison is read
+        // again by the review that opened it.
+        if self.three_way_diff.is_some()
+            || self.display_mode == DiffDisplayMode::ThreeWay
+            || matches!(self.source, DiffSource::Compare { .. })
+        {
             return;
         }
-        self.settings_view_mode = mode;
-        self.set_layout(layout_for_setting(mode), cx);
+        let (Some(path), Some(_)) = (self.file_path.clone(), self.diff.as_ref()) else {
+            self.reload_pending = self.loading;
+            return;
+        };
+        self.reload_pending = false;
+        // An answer to a request made under the old options is dropped, and
+        // hunk operations wait for the rows of the new diff: an index into
+        // the old rows can name another hunk under the new options.
+        self.generation = self.generation.wrapping_add(1);
+        self.reload_in_flight = true;
+        cx.emit(DiffViewerEvent::ReloadRequested {
+            path,
+            source: self.source.clone(),
+            generation: self.generation,
+        });
+        cx.notify();
+    }
+
+    /// The options the diff on screen was computed under.
+    pub fn content_options(&self) -> DiffContentOptions {
+        self.content_options
     }
 
     /// Lay the diff out unified or side by side, keeping the row at the top
@@ -1445,58 +1550,47 @@ impl DiffViewer {
         cx.notify();
     }
 
-    /// Re-compute syntax-highlighted display rows when the theme appearance changes.
-    fn rehighlight(&mut self, cx: &mut Context<Self>) {
-        log::debug!("DiffViewer::rehighlight: appearance changed");
-        let appearance = cx.theme().appearance;
-        if appearance == self.current_appearance {
+    /// Prepare every row again when what rows are prepared with changes: the
+    /// UI theme or accent, the `syntax_theme` setting, the word diff or how
+    /// lines are drawn. Rows already in the cache under the old style stay
+    /// there, ready for a switch back.
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        let style = RowStyle::current(cx);
+        if style.key() == self.row_style.key() {
             return;
         }
-        // Clear the display cache since the appearance changed.
-        self.display_cache.clear();
-        self.current_appearance = appearance;
+        log::debug!("DiffViewer::restyle");
+        highlight::set_active_style(Arc::clone(&style.syntax));
+        self.row_style = style;
         // The whole-file rows carry syntax colours too.
         self.prepare_presentation(cx);
-        // Three-way rows are plain text and theme-independent. In particular,
-        // do not invalidate an in-flight three-way preparation, which would
-        // otherwise leave its loading state waiting for a discarded result.
         if self.three_way_diff.is_some() {
-            cx.notify();
+            self.rebuild_three_way_rows(cx);
             return;
         }
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
-        let colors = cx.colors();
-        let added_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_added
-            }),
-            ..Default::default()
-        };
-        let deleted_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_deleted
-            }),
-            ..Default::default()
-        };
         if let (Some(diff), Some(path)) = (self.diff.clone(), self.file_path.clone()) {
-            let cache_key = DisplayCacheKey::new(
-                path.clone(),
-                appearance == Appearance::Dark,
-                self.source.clone(),
-            );
-            self.spawn_display_preparation(
-                diff,
-                path,
-                cache_key,
-                appearance,
-                added_word_bg,
-                deleted_word_bg,
-                cx,
-            );
+            let cache_key = self.cache_key(&path);
+            match self.display_cache.get(&cache_key, &diff) {
+                Some(cached) => self.apply_prepared_rows(cached, cx),
+                None => {
+                    self.rows_stale = true;
+                    self.spawn_display_preparation(diff, path, cache_key, cx);
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// The key the rows of `path` from the source on screen are cached under
+    /// with the current style and options.
+    fn cache_key(&self, path: &str) -> DisplayCacheKey {
+        DisplayCacheKey::new(
+            path.to_string(),
+            self.row_style.key(),
+            self.content_options,
+            self.source.clone(),
+        )
     }
 
     fn spawn_display_preparation(
@@ -1504,25 +1598,17 @@ impl DiffViewer {
         diff: Arc<FileDiff>,
         path: String,
         cache_key: DisplayCacheKey,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
         cx: &mut Context<Self>,
     ) {
         let generation = self.preparation_generation;
+        let style = self.row_style.clone();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let diff_for_prepare = Arc::clone(&diff);
             let path_for_prepare = path.clone();
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    Self::prepare_display_rows(
-                        &diff_for_prepare,
-                        &path_for_prepare,
-                        appearance,
-                        added_word_bg,
-                        deleted_word_bg,
-                    )
+                    Self::prepare_display_rows(&diff_for_prepare, &path_for_prepare, &style)
                 })
                 .await;
 
@@ -1597,7 +1683,7 @@ impl DiffViewer {
     /// Whether hunk and line operations may act on the rows on screen: they
     /// are diff rows, and they describe the file as it now is.
     fn rows_are_current(&self) -> bool {
-        !self.loading && !self.rows_stale && self.row_set().is_diff()
+        !self.loading && !self.rows_stale && !self.reload_in_flight && self.row_set().is_diff()
     }
 
     /// Say why a hunk or line operation cannot run when the pane is not
@@ -1641,6 +1727,9 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.error = None;
+        self.reload_in_flight = false;
+        // Asked for before the options last changed.
+        let asked_under_old_options = std::mem::take(&mut self.reload_pending);
         // Showing a standard diff supersedes any active conflict view. Clearing
         // the three-way state here (before the cache-hit early-return) prevents the
         // render match from routing to the stale ThreeWay arm after switching from a
@@ -1653,14 +1742,10 @@ impl DiffViewer {
         if self.display_mode == DiffDisplayMode::ThreeWay {
             self.display_mode = self.preferred_layout;
         }
-        let appearance = cx.theme().appearance;
-        let is_dark = appearance == Appearance::Dark;
-        let cache_key = DisplayCacheKey::new(path.clone(), is_dark, source.clone());
-
-        self.current_appearance = appearance;
         self.diff = Some(Arc::clone(&diff));
         self.file_path = Some(path.clone());
         self.source = source;
+        let cache_key = self.cache_key(&path);
         // A refresh keeps the cursor and line mode so the next keystroke acts
         // where the user was — pressing `s` again stages the hunk that moved up
         // into the cursor's place. The selection is dropped either way: its rows
@@ -1683,6 +1768,9 @@ impl DiffViewer {
             refresh: is_refresh,
         });
         self.content_source_changed(is_refresh, cx);
+        if asked_under_old_options {
+            self.request_reload(cx);
+        }
 
         if let Some(cached) = self.display_cache.get(&cache_key, &diff) {
             log::debug!("DiffViewer: display_cache hit for path={}", path);
@@ -1691,21 +1779,6 @@ impl DiffViewer {
         }
 
         log::debug!("DiffViewer: display_cache miss for path={}", path);
-        let colors = cx.colors();
-        let added_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_added
-            }),
-            ..Default::default()
-        };
-        let deleted_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_deleted
-            }),
-            ..Default::default()
-        };
         if is_refresh {
             // Keep the previous rows on screen until the new ones are ready,
             // instead of blanking the pane between two near-identical frames.
@@ -1716,15 +1789,7 @@ impl DiffViewer {
             self.sync_wrap_list_state();
         }
         cx.notify();
-        self.spawn_display_preparation(
-            diff,
-            path,
-            cache_key,
-            appearance,
-            added_word_bg,
-            deleted_word_bg,
-            cx,
-        );
+        self.spawn_display_preparation(diff, path, cache_key, cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -1734,6 +1799,9 @@ impl DiffViewer {
         self.loading = false;
         self.rows_stale = false;
         self.error = None;
+        // Nothing is on its way to be shown any more.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
@@ -1789,8 +1857,9 @@ impl DiffViewer {
     /// Install freshly prepared conflict rows. Their lines are numbered as
     /// they are built, so a line shown whole in the old rows is not known in
     /// the new ones.
-    fn install_three_way_rows(&mut self, rows: Vec<ThreeWayRow>) {
+    fn install_three_way_rows(&mut self, (rows, palette): (Vec<ThreeWayRow>, Palette)) {
         self.base_three_way_rows = Arc::new(rows);
+        self.three_way_palette = palette;
         self.three_way_rows = Arc::clone(&self.base_three_way_rows);
         self.expanded_lines = Arc::default();
         self.text_selection.clear();
@@ -1846,8 +1915,9 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
-        let appearance = cx.theme().appearance;
-        self.current_appearance = appearance;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None; // No standard FileDiff when showing 3-way
         self.file_path = Some(diff.path.display().to_string());
         // A conflicted file lives in the working tree; the three-way renderer
@@ -1891,10 +1961,11 @@ impl DiffViewer {
     ) {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         let generation = self.preparation_generation;
+        let look = self.row_style.look;
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let rows = cx
                 .background_executor()
-                .spawn(async move { Self::compute_three_way_rows(&diff, &choices) })
+                .spawn(async move { Self::compute_three_way_rows(&diff, &choices, &look) })
                 .await;
             this.update(cx, |this, cx| {
                 if !should_apply_prepared(this.preparation_generation, generation) {
@@ -1917,6 +1988,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = Some(path.clone());
         self.source = DiffSource::Worktree;
@@ -1957,6 +2031,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = Some(path.clone());
         self.source = source;
@@ -1993,6 +2070,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
@@ -2021,6 +2101,7 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.reload_in_flight = false;
         self.error = Some(message.into());
         cx.notify();
     }
@@ -2164,9 +2245,7 @@ impl DiffViewer {
     /// the three columns of a conflict always wrap so they stay aligned, and a
     /// rendered document is prose.
     fn wrap_active(&self, cx: &App) -> bool {
-        cx.global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_wrap_lines
+        cx.global::<SettingsState>().settings().diff.wrap_lines
             || matches!(
                 self.row_set(),
                 views::RowSet::ThreeWay | views::RowSet::Markdown
@@ -2400,11 +2479,9 @@ impl DiffViewer {
             }
             return;
         }
-        if self.text_selection.has_selection() {
-            self.sync_text_source();
-            if self.text_selection.copy(cx) {
-                return;
-            }
+        if let Some(text) = self.selected_code_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return;
         }
         self.copy_selected_lines(cx);
     }
@@ -2426,7 +2503,10 @@ impl DiffViewer {
     fn request_staging(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
         // Only the working tree can be staged and only the index unstaged;
         // committed and stashed content has neither.
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
@@ -2448,9 +2528,48 @@ impl DiffViewer {
         if hunks.is_empty() {
             self.report_nothing_to_act_on(cx);
         }
-        for idx in hunks {
-            cx.emit(DiffViewerEvent::for_hunk(operation, idx));
+        for request in self.hunk_requests(operation, &hunks) {
+            cx.emit(request);
         }
+    }
+
+    /// Say that nothing can be staged, applied or reverted while whitespace
+    /// is ignored, when it is. Returns whether it is.
+    fn refuse_while_whitespace_ignored(&mut self, cx: &mut Context<Self>) -> bool {
+        let ignored = self.content_options.ignores_whitespace();
+        if ignored {
+            cx.emit(DiffViewerEvent::NothingToActOn(
+                NothingToActOn::WhitespaceIgnored,
+            ));
+        }
+        ignored
+    }
+
+    /// The requests that run `operation` on `hunks`. A hunk patch is built
+    /// from the diff git makes by default, so under other context lines or
+    /// another algorithm the hunks on screen are not the ones it would be
+    /// built from; then the hunks go as one request for their changed lines.
+    fn hunk_requests(&self, operation: DiffOperation, hunks: &[usize]) -> Vec<DiffViewerEvent> {
+        if self.content_options.has_default_hunks() {
+            return hunks
+                .iter()
+                .map(|&hunk| DiffViewerEvent::for_hunk(operation, hunk))
+                .collect();
+        }
+        let lines = self.changes_in_hunks(hunks);
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        vec![match operation {
+            DiffOperation::Stage => DiffViewerEvent::LineStageRequested(lines),
+            DiffOperation::Unstage => DiffViewerEvent::LineUnstageRequested(lines),
+            DiffOperation::Apply | DiffOperation::Revert => {
+                DiffViewerEvent::WorktreePatchRequested {
+                    operation,
+                    scope: WorktreePatchScope::Lines(lines),
+                }
+            }
+        }]
     }
 
     /// Requests staging of just the hunk under the cursor.
@@ -2464,12 +2583,19 @@ impl DiffViewer {
     }
 
     fn request_current_hunk(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
         match self.current_hunk_index() {
-            Some(idx) => cx.emit(DiffViewerEvent::for_hunk(operation, idx)),
+            Some(idx) => {
+                for request in self.hunk_requests(operation, &[idx]) {
+                    cx.emit(request);
+                }
+            }
             None => self.report_nothing_to_act_on(cx),
         }
     }
@@ -2481,8 +2607,13 @@ impl DiffViewer {
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.source.offers(operation) && self.rows_are_current() {
-            cx.emit(DiffViewerEvent::for_hunk(operation, index));
+        if self.source.offers(operation)
+            && self.rows_are_current()
+            && !self.refuse_while_whitespace_ignored(cx)
+        {
+            for request in self.hunk_requests(operation, &[index]) {
+                cx.emit(request);
+            }
         }
     }
 
@@ -2607,7 +2738,10 @@ impl DiffViewer {
     /// content does not support the operation, so the key is inert rather than
     /// wrong on a working-tree diff.
     fn request_worktree_patch(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
@@ -2636,7 +2770,9 @@ impl DiffViewer {
         let hunks = self.hunks_to_act_on();
         match hunks.as_slice() {
             [] => None,
-            [only] => Some(WorktreePatchScope::Hunk(*only)),
+            [only] if self.content_options.has_default_hunks() => {
+                Some(WorktreePatchScope::Hunk(*only))
+            }
             several => {
                 let lines = self.changes_in_hunks(several);
                 if lines.is_empty() {
@@ -3169,45 +3305,26 @@ impl DiffViewer {
                 // bat's grammars: syntect's defaults plus TypeScript, TOML,
                 // Kotlin, Swift, Dockerfile, Vue and many more.
                 syntax_set: two_face::syntax::extra_newlines(),
-                theme_set: ThemeSet::load_defaults(),
             }
         })
     }
 
-    fn syntax_theme(appearance: Appearance) -> &'static Theme {
-        let assets = Self::syntax_assets();
-        let preferred_name = match appearance {
-            Appearance::Dark => "base16-ocean.dark",
-            Appearance::Light => "base16-ocean.light",
-        };
-        assets
-            .theme_set
-            .themes
-            .get(preferred_name)
-            .or_else(|| {
-                // Graceful fallback: for light pick any non-dark theme, else any
-                if appearance == Appearance::Light {
-                    assets
-                        .theme_set
-                        .themes
-                        .iter()
-                        .find(|(k, _)| k.contains("light") || k.contains("Light"))
-                        .map(|(_, v)| v)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| assets.theme_set.themes.values().next())
-            .expect("syntect theme set should contain at least one theme")
-    }
-
     fn syntax_for_path(path: &str) -> Option<&'static SyntaxReference> {
         let assets = Self::syntax_assets();
-        assets
-            .syntax_set
-            .find_syntax_for_file(Path::new(path))
-            .ok()
-            .flatten()
+        // Extensions the grammars claim for a language a repository is less
+        // likely to hold: `.fs` is F# far more often than GLSL.
+        let preferred = match Path::new(path).extension().and_then(|ext| ext.to_str()) {
+            Some("fs") => assets.syntax_set.find_syntax_by_name("F#"),
+            _ => None,
+        };
+        preferred
+            .or_else(|| {
+                assets
+                    .syntax_set
+                    .find_syntax_for_file(Path::new(path))
+                    .ok()
+                    .flatten()
+            })
             .or_else(|| {
                 Path::new(path)
                     .file_name()
@@ -3248,7 +3365,10 @@ impl DiffViewer {
             })
     }
 
-    fn syntax_line_highlighter(path: &str, appearance: Appearance) -> SyntaxLineHighlighter {
+    fn syntax_line_highlighter<'h>(
+        path: &str,
+        highlighter: &'h Highlighter<'h>,
+    ) -> SyntaxLineHighlighter<'h> {
         let assets = Self::syntax_assets();
         let Some(syntax) = Self::syntax_for_path(path) else {
             return SyntaxLineHighlighter::Plain;
@@ -3257,23 +3377,8 @@ impl DiffViewer {
         SyntaxLineHighlighter::Syntect {
             syntax_set: &assets.syntax_set,
             syntax,
-            highlighter: Self::syntax_highlighter(appearance),
+            highlighter,
         }
-    }
-
-    /// The shared [`Highlighter`] for an appearance.
-    ///
-    /// There are only ever two, and each is derived entirely from a `'static`
-    /// theme, so they are built once and handed out by reference.
-    fn syntax_highlighter(appearance: Appearance) -> &'static Highlighter<'static> {
-        static DARK: OnceLock<Highlighter<'static>> = OnceLock::new();
-        static LIGHT: OnceLock<Highlighter<'static>> = OnceLock::new();
-
-        let cell = match appearance {
-            Appearance::Dark => &DARK,
-            Appearance::Light => &LIGHT,
-        };
-        cell.get_or_init(|| Highlighter::new(Self::syntax_theme(appearance)))
     }
 
     fn syntect_style_to_highlight(style: syntect::highlighting::Style) -> HighlightStyle {
@@ -3535,18 +3640,11 @@ impl DiffViewer {
         )
     }
 
-    fn prepare_display_rows(
-        diff: &FileDiff,
-        path: &str,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
-    ) -> PreparedDisplayRows {
+    fn prepare_display_rows(diff: &FileDiff, path: &str, style: &RowStyle) -> PreparedDisplayRows {
         // Syntax highlighting and word-level LCS are computed once for the
         // unified representation. Side-by-side rows share those lines' text
         // and colour runs instead of running a second pass or copying them.
-        let (display_rows, palette) =
-            Self::compute_display_rows(diff, path, appearance, added_word_bg, deleted_word_bg);
+        let (display_rows, palette) = Self::compute_display_rows(diff, path, style);
         let sbs_rows = Self::compute_sbs_rows(&display_rows);
         let display_longest_row_ix =
             Self::longest_row_ix(DiffDisplayMode::Unified, &display_rows, &[], &[]);
@@ -3672,23 +3770,30 @@ impl DiffViewer {
         rows
     }
 
+    /// The rows of a conflict, and the palette their whitespace marks index:
+    /// its lines have no syntax colours, but are drawn the way `look` draws.
     fn compute_three_way_rows(
         diff: &ThreeWayFileDiff,
         choices: &[Option<ConflictChoice>],
-    ) -> Vec<ThreeWayRow> {
+        look: &TextLook,
+    ) -> (Vec<ThreeWayRow>, Palette) {
         let mut rows = Vec::new();
         let mut conflict_index = 0;
         let mut left_line = 1;
         let mut mid_line = 1;
         let mut right_line = 1;
         let mut next_id = 0;
+        let mut palette = PaletteBuilder::default();
         let conflict_count = diff.conflict_count();
+        let mut styled = |text: &str, next_id: &mut u32| {
+            Self::plain_styled(text, next_id).with_look(look, &mut palette)
+        };
 
         for section in &diff.sections {
             match section {
                 MergeSection::Resolved(content) => {
                     for line in Self::display_lines(content, false) {
-                        let styled = Self::plain_styled(&line, &mut next_id);
+                        let styled = styled(&line, &mut next_id);
                         rows.push(ThreeWayRow::Triple {
                             left_num: next_line_number(&mut left_line, true),
                             left_styled: styled.clone(),
@@ -3782,7 +3887,7 @@ impl DiffViewer {
                                 &mut left_line,
                                 left_has_real_lines && line_index < ours_lines.len(),
                             ),
-                            left_styled: Self::plain_styled(
+                            left_styled: styled(
                                 ours_lines.get(line_index).map(String::as_str).unwrap_or(""),
                                 &mut next_id,
                             ),
@@ -3791,7 +3896,7 @@ impl DiffViewer {
                                 &mut mid_line,
                                 result_has_real_lines && line_index < result_lines.len(),
                             ),
-                            mid_styled: Self::plain_styled(
+                            mid_styled: styled(
                                 result_lines
                                     .get(line_index)
                                     .map(String::as_str)
@@ -3807,7 +3912,7 @@ impl DiffViewer {
                                 &mut right_line,
                                 right_has_real_lines && line_index < theirs_lines.len(),
                             ),
-                            right_styled: Self::plain_styled(
+                            right_styled: styled(
                                 theirs_lines
                                     .get(line_index)
                                     .map(String::as_str)
@@ -3821,7 +3926,7 @@ impl DiffViewer {
                 }
             }
         }
-        rows
+        (rows, palette.finish())
     }
 
     fn display_lines(content: &[u8], binary: bool) -> Vec<String> {
@@ -3855,12 +3960,12 @@ impl DiffViewer {
     fn compute_display_rows(
         diff: &FileDiff,
         path: &str,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
+        style: &RowStyle,
     ) -> (Vec<DisplayRow>, Palette) {
         let mut rows = Vec::new();
         let mut palette = PaletteBuilder::default();
+        let look = &style.look;
+        let syntax_highlighter = style.syntax.highlighter();
         for (i, hunk) in diff.hunks.iter().enumerate() {
             let header_str = hunk.header.trim().to_string();
             rows.push(DisplayRow::HunkHeader {
@@ -3870,7 +3975,7 @@ impl DiffViewer {
             });
             let mut old_line = hunk.old_start as usize;
             let mut new_line = hunk.new_start as usize;
-            let mut highlighter = Self::syntax_line_highlighter(path, appearance);
+            let mut highlighter = Self::syntax_line_highlighter(path, &syntax_highlighter);
 
             let mut pending_dels: Vec<PendingLine> = Vec::new();
             let mut pending_adds: Vec<PendingLine> = Vec::new();
@@ -3895,18 +4000,18 @@ impl DiffViewer {
                             continue;
                         }
                         let (del_spans, add_spans) =
-                            Self::compute_word_diff(&del.draft.text, &add.draft.text);
+                            Self::changed_spans(&del.draft.text, &add.draft.text, style.word_diff);
                         del.draft.apply_word_highlights(
                             del_spans,
                             Vec::new(),
-                            deleted_word_bg,
-                            added_word_bg,
+                            style.deleted_word_bg,
+                            style.added_word_bg,
                         );
                         add.draft.apply_word_highlights(
                             Vec::new(),
                             add_spans,
-                            deleted_word_bg,
-                            added_word_bg,
+                            style.deleted_word_bg,
+                            style.added_word_bg,
                         );
                     }
                 }
@@ -3924,7 +4029,7 @@ impl DiffViewer {
                     rows.push(DisplayRow::Line {
                         old_num,
                         new_num,
-                        styled: pending.draft.finish(palette),
+                        styled: pending.draft.finish(palette, look),
                         kind,
                     });
                     if pending.no_newline {
@@ -3950,7 +4055,7 @@ impl DiffViewer {
                             old_num: Some(old_line),
                             new_num: Some(new_line),
                             styled: Self::highlight_text(text, &mut highlighter, full)
-                                .finish(&mut palette),
+                                .finish(&mut palette, look),
                             kind: DisplayLineKind::Context,
                         });
                         old_line += 1;
@@ -4043,6 +4148,60 @@ impl DiffViewer {
             }
         }
         (del_spans, add_spans)
+    }
+
+    /// The changes inside a pair of changed lines, as finely as `mode` asks:
+    /// none, by word, or by character.
+    pub(crate) fn changed_spans(old_text: &str, new_text: &str, mode: WordDiff) -> WordSpans {
+        match mode {
+            WordDiff::Off => (Vec::new(), Vec::new()),
+            WordDiff::Words => Self::compute_word_diff(old_text, new_text),
+            WordDiff::Characters => Self::compute_char_diff(old_text, new_text),
+        }
+    }
+
+    /// The characters each of two lines has that the other does not, a run
+    /// of neighbouring characters as one span. Lines too long to compare by
+    /// character have the stretch between their common start and end marked
+    /// instead: the comparison is quadratic in their length.
+    pub(crate) fn compute_char_diff(old_text: &str, new_text: &str) -> WordSpans {
+        if old_text == new_text {
+            return (Vec::new(), Vec::new());
+        }
+        let old: Vec<(usize, char)> = old_text.char_indices().collect();
+        let new: Vec<(usize, char)> = new_text.char_indices().collect();
+        if old.len() > CHAR_DIFF_MAX_CHARS || new.len() > CHAR_DIFF_MAX_CHARS {
+            return differing_middle(old_text, new_text);
+        }
+        let old_chars: Vec<char> = old.iter().map(|(_, ch)| *ch).collect();
+        let new_chars: Vec<char> = new.iter().map(|(_, ch)| *ch).collect();
+        let span = |chars: &[(usize, char)], index: usize| {
+            let (start, ch) = chars[index];
+            start..start + ch.len_utf8()
+        };
+        let mut del_spans = Vec::new();
+        let mut add_spans = Vec::new();
+        for op in capture_diff_slices(Algorithm::Lcs, &old_chars, &new_chars) {
+            for change in op.iter_changes(&old_chars, &new_chars) {
+                match change.tag() {
+                    similar::ChangeTag::Delete => {
+                        if let Some(index) = change.old_index() {
+                            del_spans.push(span(&old, index));
+                        }
+                    }
+                    similar::ChangeTag::Insert => {
+                        if let Some(index) = change.new_index() {
+                            add_spans.push(span(&new, index));
+                        }
+                    }
+                    similar::ChangeTag::Equal => {}
+                }
+            }
+        }
+        (
+            Self::merge_nearby_spans(del_spans, 0),
+            Self::merge_nearby_spans(add_spans, 0),
+        )
     }
 
     /// The word-level differences of the two lines without their trailing
@@ -4204,13 +4363,58 @@ impl DiffViewer {
     }
 }
 
-/// Height of one row in the diff viewer's file-operations menu, in pixels.
+/// Height of one row in the diff viewer's file-operations menu, in pixels at
+/// the default UI font size, like the lengths below; they grow with it.
 const FILE_MENU_ITEM_HEIGHT: f32 = 28.0;
-/// Minimum width of the file-operations menu, in pixels.
+/// Minimum width of the file-operations menu.
 const FILE_MENU_WIDTH: f32 = 220.0;
-/// Where the menu's dismiss backdrop starts, in pixels from the top of the
-/// viewer. Must clear the header so the toggle button stays clickable.
-const FILE_MENU_BACKDROP_TOP: f32 = 26.0;
+/// The width of the View popover.
+const VIEW_MENU_WIDTH: f32 = 300.0;
+/// The height of the header's first line.
+const HEADER_HEIGHT: f32 = 26.0;
+/// Where the header's menus open, from the top of the viewer.
+const HEADER_MENU_TOP: f32 = 28.0;
+/// Where the menus' dismiss backdrop starts, from the top of the viewer. Must
+/// clear the header so the toggle buttons stay clickable.
+const HEADER_MENU_BACKDROP_TOP: f32 = HEADER_HEIGHT;
+
+/// One option of the View popover: its name and a row of choices, the
+/// current one selected. Choosing one writes it to the diff settings.
+fn view_option<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: SharedString,
+    choices: Vec<(T, SharedString)>,
+    current: T,
+    set: fn(&mut rgitui_settings::DiffSettings, T),
+) -> gpui::Div {
+    let mut row = div().flex().flex_row().flex_wrap().gap_0p5();
+    for (ix, (value, text)) in choices.into_iter().enumerate() {
+        let selected = value == current;
+        row = row.child(
+            Button::new(ElementId::NamedInteger(id.into(), ix as u64), text)
+                .size(ButtonSize::Compact)
+                .style(if selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .selected(selected)
+                .color(Color::Muted)
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    options::update_diff_settings(cx, |diff| set(diff, value));
+                }),
+        );
+    }
+    div()
+        .v_flex()
+        .gap_1()
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        )
+        .child(row)
+}
 
 impl DiffViewer {
     /// The header's file-operations toggle. Renders nothing when the displayed
@@ -4233,8 +4437,195 @@ impl DiffViewer {
             .tooltip(t!("diff.file.tooltip", revision = revision))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.file_menu_open = !this.file_menu_open;
+                this.view_menu_open = false;
                 cx.notify();
             }))
+            .into_any_element()
+    }
+
+    /// The header's View button, which opens the popover of diff options.
+    fn render_view_menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("diff-view-menu", t!("diff.view"))
+            .size(ButtonSize::Compact)
+            .style(if self.view_menu_open {
+                ButtonStyle::Filled
+            } else {
+                ButtonStyle::Subtle
+            })
+            .selected(self.view_menu_open)
+            .color(Color::Muted)
+            .tooltip(t!("diff.view.tooltip"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_view_menu(cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Open or close the View popover of diff options.
+    pub fn toggle_view_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_menu_open = !self.view_menu_open;
+        self.file_menu_open = false;
+        cx.notify();
+    }
+
+    /// Wrap long lines, or stop wrapping them, in every diff.
+    pub fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        options::update_diff_settings(cx, |diff| diff.wrap_lines = !diff.wrap_lines);
+    }
+
+    /// Mark all whitespace, or stop marking any, in every diff.
+    pub fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
+        use rgitui_settings::WhitespaceDisplay;
+        options::update_diff_settings(cx, |diff| {
+            diff.show_whitespace = match diff.show_whitespace {
+                WhitespaceDisplay::Off => WhitespaceDisplay::All,
+                WhitespaceDisplay::Trailing | WhitespaceDisplay::All => WhitespaceDisplay::Off,
+            };
+        });
+    }
+
+    /// The View popover: every diff option, written to the settings, so every
+    /// open diff and the Settings page follow.
+    fn render_view_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        use rgitui_settings::{
+            ContextLines, DiffAlgorithm, IgnoreWhitespace, TabWidth, WhitespaceDisplay,
+        };
+        let diff = cx.global::<SettingsState>().settings().diff.clone();
+        let check = |on: bool| {
+            if on {
+                rgitui_ui::CheckState::Checked
+            } else {
+                rgitui_ui::CheckState::Unchecked
+            }
+        };
+        let digits = |n: usize| SharedString::from(n.to_string());
+        let card = div()
+            .id("diff-view-menu-popover")
+            .v_flex()
+            .w_full()
+            .max_h_full()
+            .p_2()
+            .gap_2()
+            .elevation_2(cx)
+            .on_mouse_down(
+                MouseButton::Left,
+                |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                },
+            )
+            .child(
+                rgitui_ui::Checkbox::new("diff-view-wrap", check(diff.wrap_lines))
+                    .label(t!("diff.view.wrap"))
+                    .on_toggle(|_, cx| {
+                        options::update_diff_settings(cx, |diff| {
+                            diff.wrap_lines = !diff.wrap_lines
+                        });
+                    }),
+            )
+            .child(
+                rgitui_ui::Checkbox::new("diff-view-numbers", check(diff.show_line_numbers))
+                    .label(t!("diff.view.line_numbers"))
+                    .on_toggle(|_, cx| {
+                        options::update_diff_settings(cx, |diff| {
+                            diff.show_line_numbers = !diff.show_line_numbers
+                        });
+                    }),
+            )
+            .child(view_option(
+                "diff-view-whitespace",
+                t!("diff.view.whitespace"),
+                vec![
+                    (WhitespaceDisplay::Off, t!("diff.view.whitespace.off")),
+                    (
+                        WhitespaceDisplay::Trailing,
+                        t!("diff.view.whitespace.trailing"),
+                    ),
+                    (WhitespaceDisplay::All, t!("diff.view.whitespace.all")),
+                ],
+                diff.show_whitespace,
+                |diff, value| diff.show_whitespace = value,
+            ))
+            .child(view_option(
+                "diff-view-ignore-whitespace",
+                t!("diff.view.ignore_whitespace"),
+                vec![
+                    (
+                        IgnoreWhitespace::None,
+                        t!("diff.view.ignore_whitespace.none"),
+                    ),
+                    (
+                        IgnoreWhitespace::AtEndOfLine,
+                        t!("diff.view.ignore_whitespace.at_eol"),
+                    ),
+                    (
+                        IgnoreWhitespace::Amount,
+                        t!("diff.view.ignore_whitespace.amount"),
+                    ),
+                    (IgnoreWhitespace::All, t!("diff.view.ignore_whitespace.all")),
+                ],
+                diff.ignore_whitespace,
+                |diff, value| diff.ignore_whitespace = value,
+            ))
+            .child(view_option(
+                "diff-view-context",
+                t!("diff.view.context"),
+                ContextLines::ALL
+                    .into_iter()
+                    .map(|lines| {
+                        let label = match lines.lines() {
+                            Some(count) => digits(count as usize),
+                            None => t!("diff.view.context.whole_file"),
+                        };
+                        (lines, label)
+                    })
+                    .collect(),
+                diff.context_lines,
+                |diff, value| diff.context_lines = value,
+            ))
+            .child(view_option(
+                "diff-view-word-diff",
+                t!("diff.view.word_diff"),
+                vec![
+                    (WordDiff::Off, t!("diff.view.word_diff.off")),
+                    (WordDiff::Words, t!("diff.view.word_diff.words")),
+                    (WordDiff::Characters, t!("diff.view.word_diff.characters")),
+                ],
+                diff.word_diff,
+                |diff, value| diff.word_diff = value,
+            ))
+            .child(view_option(
+                "diff-view-tab-width",
+                t!("diff.view.tab_width"),
+                TabWidth::ALL
+                    .into_iter()
+                    .map(|width| (width, digits(width.columns())))
+                    .collect(),
+                diff.tab_width,
+                |diff, value| diff.tab_width = value,
+            ))
+            .child(view_option(
+                "diff-view-algorithm",
+                t!("diff.view.algorithm"),
+                vec![
+                    (DiffAlgorithm::Default, t!("diff.view.algorithm.default")),
+                    (DiffAlgorithm::Patience, t!("diff.view.algorithm.patience")),
+                    (DiffAlgorithm::Minimal, t!("diff.view.algorithm.minimal")),
+                ],
+                diff.algorithm,
+                |diff, value| diff.algorithm = value,
+            ));
+        // The diff panel can be shorter than the options are tall. The frame
+        // spans what is left of the panel under the header and the card
+        // scrolls inside it, so no option ends up below the window's edge.
+        div()
+            .absolute()
+            .top(rems_from_px(HEADER_MENU_TOP))
+            .right(px(8.))
+            .bottom(px(8.))
+            .w(rems_from_px(VIEW_MENU_WIDTH))
+            .flex()
+            .flex_col()
+            .child(rgitui_ui::scrollable("diff-view-menu-scroll", card))
             .into_any_element()
     }
 
@@ -4246,20 +4637,21 @@ impl DiffViewer {
         self.file_menu_open && !self.file_menu_operations().is_empty()
     }
 
-    /// A backdrop over the diff body that dismisses the open file menu.
+    /// A backdrop over the diff body that dismisses the open header menu: the
+    /// file-operations menu or the View popover.
     ///
-    /// Starts below the header so the toggle button stays uncovered: a backdrop
-    /// over the button would eat its mouse-down, and the button would reopen the
+    /// Starts below the header so the toggle buttons stay uncovered: a backdrop
+    /// over a button would eat its mouse-down, and the button would reopen the
     /// menu it had just closed.
-    fn render_file_menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.file_menu_visible() {
+    fn render_header_menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.file_menu_visible() && !self.view_menu_open {
             return None;
         }
         Some(
             div()
                 .id("diff-file-menu-backdrop")
                 .absolute()
-                .top(px(FILE_MENU_BACKDROP_TOP))
+                .top(rems_from_px(HEADER_MENU_BACKDROP_TOP))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -4267,6 +4659,7 @@ impl DiffViewer {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
                         this.file_menu_open = false;
+                        this.view_menu_open = false;
                         cx.notify();
                         cx.stop_propagation();
                     }),
@@ -4275,8 +4668,12 @@ impl DiffViewer {
         )
     }
 
-    /// The open file-operations menu, positioned under the header's toggle.
-    fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The open header menu, positioned under its toggle: the View popover or
+    /// the file-operations menu.
+    fn render_header_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.view_menu_open {
+            return Some(self.render_view_menu(cx));
+        }
         if !self.file_menu_visible() {
             return None;
         }
@@ -4287,10 +4684,10 @@ impl DiffViewer {
         let mut menu = div()
             .id("diff-file-menu-popover")
             .absolute()
-            .top(px(28.))
+            .top(rems_from_px(HEADER_MENU_TOP))
             .right(px(8.))
             .v_flex()
-            .min_w(px(FILE_MENU_WIDTH))
+            .min_w(rems_from_px(FILE_MENU_WIDTH))
             .p_1()
             .elevation_2(cx)
             // Clicking inside the menu must not reach the viewer's own click
@@ -4323,11 +4720,11 @@ impl DiffViewer {
                     )))
                     .h_flex()
                     .w_full()
-                    .h(px(FILE_MENU_ITEM_HEIGHT))
+                    .h(rems_from_px(FILE_MENU_ITEM_HEIGHT))
                     .px_1p5()
                     .gap_1()
                     .items_center()
-                    .rounded_sm()
+                    .rounded_medium()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(active_bg))
@@ -4473,7 +4870,7 @@ impl DiffViewer {
         let title = div()
             .id("diff-file-title")
             .h_flex()
-            .h(px(26.))
+            .h(rems_from_px(HEADER_HEIGHT))
             .flex_1()
             .min_w(px(160.))
             // Clip rather than spill under the controls when a narrow pane
@@ -4560,7 +4957,7 @@ impl DiffViewer {
             .flex_wrap()
             .items_center()
             .justify_end()
-            .min_h(px(26.))
+            .min_h(rems_from_px(HEADER_HEIGHT))
             .gap_1();
         if let (false, Some(diff)) = (is_conflict, &self.diff) {
             let presentation = self.presentation();
@@ -4598,13 +4995,7 @@ impl DiffViewer {
                     );
                 }
                 if let Some(position) = self.position_label() {
-                    controls = controls.child(
-                        div().pr_1().child(
-                            Label::new(position)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                    );
+                    controls = controls.child(self.render_change_stepper(position, cx));
                 }
             }
             // A change with no lines — a binary file, a mode change — has no
@@ -4655,6 +5046,9 @@ impl DiffViewer {
             }
             if let Some(toggle) = self.render_rendered_toggle(cx) {
                 controls = controls.child(toggle);
+            }
+            if presentation != views::Presentation::Image {
+                controls = controls.child(self.render_view_menu_button(cx));
             }
             if !diff.hunks.is_empty() {
                 controls = controls.child(self.render_file_menu_button(cx));
@@ -4754,7 +5148,7 @@ impl DiffViewer {
                 .flex_wrap()
                 .items_center()
                 .w_full()
-                .min_h(px(26.))
+                .min_h(rems_from_px(HEADER_HEIGHT))
                 .flex_shrink_0()
                 .pl_2()
                 .pr_1()
@@ -4766,6 +5160,46 @@ impl DiffViewer {
                 .child(controls)
                 .into_any_element(),
         )
+    }
+
+    /// Where the cursor is among the changes — `position` — between the
+    /// buttons that step to the previous and the next one, which carry the
+    /// keys that do the same.
+    fn render_change_stepper(&self, position: SharedString, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h_flex()
+            .gap_0p5()
+            .pr_1()
+            .child(
+                IconButton::new("diff-previous-change", IconName::ChevronUp)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                        t!("diff.change.previous"),
+                        "[",
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.select_prev_hunk(cx);
+                    })),
+            )
+            .child(
+                Label::new(position)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                IconButton::new("diff-next-change", IconName::ChevronDown)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                        t!("diff.change.next"),
+                        "]",
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.select_next_hunk(cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Where the cursor is among the stops of the next/previous-hunk keys:
@@ -5036,7 +5470,7 @@ impl Render for DiffViewer {
                     .min_w_0()
                     .overflow_hidden()
                     .h_flex()
-                    .h(px(24.))
+                    .h(rems_from_px(24.))
                     .px(px(8.))
                     .gap_1()
                     .items_center()
@@ -5148,10 +5582,10 @@ impl Render for DiffViewer {
         }
         container = container.child(body);
         // Backdrop first so the menu paints on top of it.
-        if let Some(backdrop) = self.render_file_menu_backdrop(cx) {
+        if let Some(backdrop) = self.render_header_menu_backdrop(cx) {
             container = container.child(backdrop);
         }
-        if let Some(menu) = self.render_file_menu(cx) {
+        if let Some(menu) = self.render_header_menu(cx) {
             container = container.child(menu);
         }
         if let Some(menu) = self.render_context_menu(cx) {
@@ -5304,7 +5738,12 @@ mod tests {
             },
             MergeSection::Resolved(b"footer\n".to_vec()),
         ]);
-        let rows = DiffViewer::compute_three_way_rows(&diff, &[Some(ConflictChoice::Ours)]);
+        let rows = DiffViewer::compute_three_way_rows(
+            &diff,
+            &[Some(ConflictChoice::Ours)],
+            &TextLook::default(),
+        )
+        .0;
         let numbers = rows
             .iter()
             .filter_map(|row| match row {
@@ -5367,7 +5806,8 @@ mod tests {
     fn test_cache_key(diff: &FileDiff, staged: bool) -> DisplayCacheKey {
         DisplayCacheKey::new(
             diff.path.display().to_string(),
-            true,
+            0,
+            DiffContentOptions::default(),
             DiffSource::working_tree(staged),
         )
     }
@@ -5762,11 +6202,22 @@ mod tests {
         // share a stale badge or button set).
         let commit_key = DisplayCacheKey::new(
             "foo.txt".to_string(),
-            true,
+            0,
+            DiffContentOptions::default(),
             DiffSource::Commit(OID.to_string()),
         );
-        let worktree_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Worktree);
-        let index_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Index);
+        let worktree_key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Worktree,
+        );
+        let index_key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Index,
+        );
         assert_ne!(commit_key, worktree_key);
         assert_ne!(commit_key, index_key);
         assert_ne!(worktree_key, index_key);
@@ -5873,7 +6324,12 @@ mod tests {
     #[test]
     fn display_cache_trusts_a_commit_to_name_its_content() {
         let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
-        let key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Commit(OID.into()));
+        let key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Commit(OID.into()),
+        );
         let mut cache = DisplayCache::default();
         cache.insert(key.clone(), test_cached_rows(&Arc::new(diff.clone())));
         // A commit's diff fetched again is another Arc with the same lines;
@@ -5909,17 +6365,7 @@ mod tests {
     #[test]
     fn a_two_megabyte_line_prepares_into_bounded_rows() {
         let diff = minified_diff();
-        let word_bg = HighlightStyle {
-            background_color: Some(gpui::red()),
-            ..HighlightStyle::default()
-        };
-        let prepared = DiffViewer::prepare_display_rows(
-            &diff,
-            "bundle.js",
-            Appearance::Dark,
-            word_bg,
-            word_bg,
-        );
+        let prepared = DiffViewer::prepare_display_rows(&diff, "bundle.js", &RowStyle::for_tests());
         let lines: Vec<&StyledLine> = prepared
             .display_rows
             .iter()
@@ -5963,13 +6409,7 @@ mod tests {
     #[test]
     fn split_rows_share_the_unified_rows_colours() {
         let diff = minified_diff();
-        let prepared = DiffViewer::prepare_display_rows(
-            &diff,
-            "bundle.js",
-            Appearance::Dark,
-            HighlightStyle::default(),
-            HighlightStyle::default(),
-        );
+        let prepared = DiffViewer::prepare_display_rows(&diff, "bundle.js", &RowStyle::for_tests());
         let unified: Vec<*const [crate::styled::Span]> = prepared
             .display_rows
             .iter()
@@ -6103,9 +6543,74 @@ mod tests {
             ("ci.yml", "YAML"),
             ("style.css", "CSS"),
             ("src/lib.rs", "Rust"),
+            // Claimed by GLSL too, but F# in the repositories that hold it.
+            ("src/Program.fs", "F#"),
         ] {
             assert_eq!(syntax_name(path), grammar, "{path}");
         }
+    }
+
+    /// Each span as its start and end, to compare with literal pairs.
+    fn bounds(spans: &[Range<usize>]) -> Vec<(usize, usize)> {
+        spans.iter().map(|span| (span.start, span.end)).collect()
+    }
+
+    #[test]
+    fn a_character_diff_marks_only_the_characters_that_changed() {
+        let (old, new) = DiffViewer::compute_char_diff("let colour = 1;", "let color = 12;");
+        assert_eq!(bounds(&old), [(8, 9)], "the u");
+        assert_eq!(bounds(&new), [(13, 14)], "the 2");
+
+        // Neighbouring changed characters are one span, measured in bytes.
+        let (old, new) = DiffViewer::compute_char_diff("café", "cafés!");
+        assert!(old.is_empty());
+        assert_eq!(bounds(&new), [(5, 7)]);
+
+        assert_eq!(
+            DiffViewer::compute_char_diff("same", "same"),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_long_line_marks_the_stretch_between_its_common_ends() {
+        let old = format!("{}a{}", "x".repeat(300), "y".repeat(300));
+        let new = format!("{}b{}", "x".repeat(300), "y".repeat(300));
+        let (old_spans, new_spans) = DiffViewer::compute_char_diff(&old, &new);
+        assert_eq!(bounds(&old_spans), [(300, 301)]);
+        assert_eq!(bounds(&new_spans), [(300, 301)]);
+    }
+
+    #[test]
+    fn word_diff_off_marks_nothing_inside_a_line() {
+        assert_eq!(
+            DiffViewer::changed_spans("let a = 1;", "let b = 2;", WordDiff::Off),
+            (Vec::new(), Vec::new())
+        );
+        assert_ne!(
+            DiffViewer::changed_spans("let a = 1;", "let b = 2;", WordDiff::Words),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn prepared_rows_are_cached_apart_for_other_diff_options_and_styles() {
+        let default = DiffContentOptions::default();
+        let ignoring = DiffContentOptions {
+            ignore_whitespace: rgitui_settings::IgnoreWhitespace::All,
+            ..default
+        };
+        let key = |style, options| {
+            DisplayCacheKey::new(
+                "src/main.rs".to_string(),
+                style,
+                options,
+                DiffSource::Worktree,
+            )
+        };
+        assert_eq!(key(1, default), key(1, default));
+        assert_ne!(key(1, default), key(1, ignoring));
+        assert_ne!(key(1, default), key(2, default));
     }
 
     #[test]
@@ -6426,14 +6931,7 @@ mod tests {
             kind: FileChangeKind::Modified,
             against_first_parent: false,
         };
-        DiffViewer::compute_display_rows(
-            &diff,
-            "notes.txt",
-            Appearance::Dark,
-            HighlightStyle::default(),
-            HighlightStyle::default(),
-        )
-        .0
+        DiffViewer::compute_display_rows(&diff, "notes.txt", &RowStyle::for_tests()).0
     }
 
     #[test]
@@ -8041,6 +8539,191 @@ mod view_tests {
             clipboard(&probe).as_deref(),
             Some("keep\nold one\nold two\nnew one\nnew two"),
             "the hunk header is not text of the file"
+        );
+    }
+
+    /// Change the diff settings as the View popover does.
+    fn set_diff_settings(
+        probe: &mut ViewTest<StagingProbe>,
+        change: impl FnOnce(&mut rgitui_settings::DiffSettings),
+    ) {
+        probe.update(|_, _, cx| {
+            cx.update_global::<rgitui_settings::SettingsState, _>(|state, _| {
+                change(&mut state.settings_mut().diff)
+            });
+        });
+    }
+
+    fn tabbed_diff() -> FileDiff {
+        FileDiff {
+            path: std::path::PathBuf::from(PATH),
+            old_path: None,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                header: "@@ -1,2 +1,2 @@".to_string(),
+                lines: vec![
+                    DiffLine::Context("\tlet é = 1; \n".to_string()),
+                    DiffLine::Deletion("a  b\n".to_string()),
+                    DiffLine::Addition("a\tb\n".to_string()),
+                ],
+            }],
+            additions: 1,
+            deletions: 1,
+            kind: FileChangeKind::Modified,
+            against_first_parent: false,
+        }
+    }
+
+    /// The text drawn for row `row` of the unified rows.
+    fn drawn(probe: &ViewTest<StagingProbe>, row: usize) -> String {
+        probe.read(|probe, cx| match &probe.viewer.read(cx).display_rows[row] {
+            super::DisplayRow::Line { styled, .. } => styled.drawn().to_string(),
+            _ => panic!("row {row} is not a line"),
+        })
+    }
+
+    fn copy(probe: &mut ViewTest<StagingProbe>) -> Option<String> {
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.copy_selection(cx));
+        });
+        clipboard(probe)
+    }
+
+    #[test]
+    fn whitespace_marks_and_expanded_tabs_copy_as_the_lines_own_characters() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        set_diff_settings(&mut probe, |diff| {
+            diff.show_whitespace = rgitui_settings::WhitespaceDisplay::All;
+        });
+        show(&mut probe, tabbed_diff(), DiffSource::Worktree);
+        let context = drawn(&probe, 1);
+        assert_eq!(
+            context, "→   let·é·=·1;·",
+            "drawn with its tab and spaces marked"
+        );
+
+        // The whole of what is drawn copies the line itself.
+        select_text(&mut probe, at(0, 1, 0), at(0, 1, context.len()));
+        assert_eq!(copy(&mut probe).as_deref(), Some("\tlet é = 1; "));
+
+        // A selection from inside the drawn text maps its ends back.
+        let start = context.find("let").expect("drawn");
+        let end = context.find('1').expect("drawn") + 1;
+        select_text(&mut probe, at(0, 1, start), at(0, 1, end));
+        assert_eq!(copy(&mut probe).as_deref(), Some("let é = 1"));
+
+        // Across lines, each copies its own text.
+        let added = drawn(&probe, 3);
+        assert_eq!(added, "a→  b");
+        select_text(&mut probe, at(0, 2, 0), at(0, 3, added.len()));
+        assert_eq!(copy(&mut probe).as_deref(), Some("a  b\na\tb"));
+    }
+
+    #[test]
+    fn a_new_tab_width_redraws_the_rows_without_asking_for_the_diff_again() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, tabbed_diff(), DiffSource::Worktree);
+        assert_eq!(drawn(&probe, 3), "a   b");
+        set_diff_settings(&mut probe, |diff| {
+            diff.tab_width = rgitui_settings::TabWidth::Eight;
+        });
+        assert_eq!(drawn(&probe, 3), "a       b");
+        let reloads = probe.read(|probe, _| {
+            probe
+                .events
+                .iter()
+                .filter(|event| matches!(event, DiffViewerEvent::ReloadRequested { .. }))
+                .count()
+        });
+        assert_eq!(reloads, 0, "drawing alone does not change the diff");
+    }
+
+    #[test]
+    fn new_diff_options_ask_for_the_diff_again_and_hold_staging_until_it_comes() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        set_diff_settings(&mut probe, |diff| {
+            diff.context_lines = rgitui_settings::ContextLines::Ten;
+        });
+        let reload = probe.read(|probe, _| {
+            probe.events.iter().find_map(|event| match event {
+                DiffViewerEvent::ReloadRequested {
+                    path,
+                    source,
+                    generation,
+                } => Some((path.clone(), source.clone(), *generation)),
+                _ => None,
+            })
+        });
+        let (path, source, generation) = reload.expect("a reload is asked for");
+        assert_eq!((path.as_str(), &source), (PATH, &DiffSource::Worktree));
+        assert_eq!(
+            probe.read(|probe, cx| probe.viewer.read(cx).generation()),
+            generation
+        );
+        // Until the diff under the new options arrives, nothing is staged
+        // from rows that may name other hunks.
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+            });
+        });
+        assert!(probe.read(|probe, _| probe.requests()).is_empty());
+
+        // The diff arrives: its hunk goes as its lines, since a hunk patch is
+        // built from git's own hunks.
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+            });
+        });
+        let requests = probe.read(|probe, _| probe.request_events());
+        assert_eq!(
+            requests,
+            vec![DiffViewerEvent::LineStageRequested(vec![
+                (Some(2), None),
+                (Some(3), None),
+                (None, Some(2)),
+                (None, Some(3)),
+            ])]
+        );
+    }
+
+    #[test]
+    fn staging_is_refused_while_whitespace_is_ignored() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        set_diff_settings(&mut probe, |diff| {
+            diff.ignore_whitespace = rgitui_settings::IgnoreWhitespace::Amount;
+        });
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+                viewer.toggle_partial_mode(cx);
+                viewer.select_all_lines(cx);
+                viewer.stage_selection(cx);
+            });
+        });
+        let requests = probe.read(|probe, _| probe.request_events());
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|event| matches!(
+                event,
+                DiffViewerEvent::NothingToActOn(NothingToActOn::WhitespaceIgnored)
+            )),
+            "{requests:?}"
         );
     }
 

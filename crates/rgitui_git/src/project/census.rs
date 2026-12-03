@@ -192,6 +192,7 @@ mod tests {
                             deletions: 0,
                         }],
                         unstaged: Vec::new(),
+                        last_modified: None,
                     }),
                 },
             );

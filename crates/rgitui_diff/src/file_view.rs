@@ -14,11 +14,12 @@ use gpui::{
     ListSizingBehavior, SharedString, Window,
 };
 use rgitui_git::{DiffLine, FileDiff};
-use rgitui_theme::{ActiveTheme, Appearance, StyledExt};
+use rgitui_theme::{ActiveTheme, StyledExt};
 use rgitui_ui::{EstimatedListScroll, Scrollbar, TextKey};
 
-use crate::highlight::DocumentHighlighter;
-use crate::row_view::UNIFIED_SCOPE;
+use crate::highlight::{DocumentHighlighter, SyntaxStyle};
+use crate::look::TextLook;
+use crate::row_view::{row_height, UNIFIED_SCOPE};
 use crate::styled::{clip, FullLine, Palette, PaletteBuilder, StyledLine};
 use crate::{row_background, DiffViewer};
 
@@ -212,6 +213,9 @@ pub(crate) struct FileRowsBuilder {
     lines: Vec<Range<usize>>,
     /// `None` when the file has no grammar or is too large to colour.
     document: Option<DocumentHighlighter>,
+    /// The colours `document` colours in.
+    syntax: Arc<SyntaxStyle>,
+    look: TextLook,
     palette: PaletteBuilder,
     rows: Vec<FileRow>,
     /// The next line to colour.
@@ -227,7 +231,8 @@ impl FileRowsBuilder {
         bytes: &[u8],
         diff: &FileDiff,
         path: &str,
-        appearance: Appearance,
+        syntax: Arc<SyntaxStyle>,
+        look: TextLook,
         old_side: bool,
     ) -> Self {
         let text = String::from_utf8_lossy(bytes).into_owned();
@@ -244,6 +249,7 @@ impl FileRowsBuilder {
             .max_by_key(|(_, line)| line.len().min(crate::styled::MAX_LINE_BYTES))
             .map(|(ix, _)| ix)
             .unwrap_or(0);
+        let mut palette = PaletteBuilder::default();
         let rows = lines
             .iter()
             .zip(&marks)
@@ -255,7 +261,8 @@ impl FileRowsBuilder {
                     styled: StyledLine::plain_clipped(line, || FullLine::Text {
                         id: ix as u32,
                         text: line.into(),
-                    }),
+                    })
+                    .with_look(&look, &mut palette),
                     mark: *mark,
                 }
             })
@@ -263,12 +270,14 @@ impl FileRowsBuilder {
         let document = if text.len() > MAX_HIGHLIGHT_BYTES {
             None
         } else {
-            DocumentHighlighter::for_path(path, appearance)
+            DocumentHighlighter::for_path(path, &syntax.highlighter())
         };
         Self {
             change_starts: Arc::new(change_starts(&marks)),
             document,
-            palette: PaletteBuilder::default(),
+            syntax,
+            look,
+            palette,
             rows,
             lines,
             next: 0,
@@ -287,15 +296,20 @@ impl FileRowsBuilder {
         let Some(document) = self.document.as_mut() else {
             return;
         };
+        // Made once a step: building one sorts the theme's selectors.
+        let highlighter = self.syntax.highlighter();
         let end = self.next.saturating_add(lines).min(self.rows.len());
         for ix in self.next..end {
             let line = &self.text[self.lines[ix].clone()];
             let (shown, hidden) = clip(line);
             if hidden > 0 {
                 // Too long to shape, so too long to parse.
-                document.skip_line();
+                document.skip_line(&highlighter);
             } else {
-                self.rows[ix].styled.spans = self.palette.spans(&document.line(shown));
+                let highlights = document.line(shown, &highlighter);
+                self.rows[ix]
+                    .styled
+                    .set_highlights(&highlights, &self.look, &mut self.palette);
             }
         }
         self.next = end;
@@ -327,10 +341,12 @@ pub(crate) fn removed_marks(line_count: usize) -> Vec<LineMark> {
 
 /// The width of a line-number column whose largest number is `largest`: four
 /// digits at least, so most files share one width, and more when needed.
-pub(crate) fn number_column_width(largest: usize) -> f32 {
+/// `code_scale` is the code font size over the default, which the digits
+/// grow by.
+pub(crate) fn number_column_width(code_scale: f32, largest: usize) -> f32 {
     let digits = largest.max(1).to_string().len().max(4);
     // Lilex at 12px advances 7.2px a digit.
-    digits as f32 * 7.2 + 15.0
+    (digits as f32 * 7.2 + 15.0) * code_scale
 }
 
 impl DiffViewer {
@@ -369,9 +385,10 @@ impl DiffViewer {
         };
 
         let settings = cx.global::<rgitui_settings::SettingsState>().settings();
-        let wrap_enabled = settings.diff_wrap_lines;
-        let row_height = settings.compactness.spacing(20.0);
-        let show_numbers = settings.show_line_numbers_in_diff;
+        let wrap_enabled = settings.diff.wrap_lines;
+        let show_numbers = settings.diff.show_line_numbers;
+        let code_scale = cx.typography().code_scale();
+        let row_height = row_height(code_scale, settings.compactness);
 
         let rows = Arc::clone(&self.file.rows);
         let palette = Arc::clone(&self.file.palette);
@@ -380,9 +397,9 @@ impl DiffViewer {
         // Without numbers the gutter keeps room for the change bar and for a
         // press that selects the row.
         let number_width = if show_numbers {
-            number_column_width(row_count)
+            number_column_width(code_scale, row_count)
         } else {
-            16.
+            16. * code_scale
         };
         let highlighted_row = self.highlighted_row;
         let selected_lines = self.selected_lines.clone();
@@ -423,7 +440,7 @@ impl DiffViewer {
                         .bg(gutter_bg)
                         .border_r_1()
                         .border_color(border_variant)
-                        .text_xs()
+                        .text_size(painter.code_font_size)
                         .font(painter.code_font.clone())
                         .text_color(if is_cursor {
                             text_color
@@ -495,7 +512,7 @@ impl DiffViewer {
                         .flex_1()
                         .min_w_0()
                         .pl(px(10.))
-                        .text_xs()
+                        .text_size(painter.code_font_size)
                         .font(painter.code_font.clone())
                         .text_color(text_color);
                     let content = if wrap_enabled {
@@ -645,7 +662,8 @@ mod tests {
             text.as_bytes(),
             &diff(Vec::new()),
             path,
-            Appearance::Dark,
+            crate::options::RowStyle::for_tests().syntax,
+            TextLook::default(),
             false,
         );
         builder.advance(usize::MAX);
@@ -808,9 +826,9 @@ mod tests {
 
     #[test]
     fn the_number_column_grows_with_the_largest_line_number() {
-        assert_eq!(number_column_width(1), number_column_width(9_999));
-        assert!(number_column_width(10_000) > number_column_width(9_999));
-        assert!(number_column_width(1_000_000) > number_column_width(10_000));
+        assert_eq!(number_column_width(1.0, 1), number_column_width(1.0, 9_999));
+        assert!(number_column_width(1.0, 10_000) > number_column_width(1.0, 9_999));
+        assert!(number_column_width(1.0, 1_000_000) > number_column_width(1.0, 10_000));
     }
 
     #[test]
@@ -913,7 +931,8 @@ mod tests {
             text.as_bytes(),
             &diff(Vec::new()),
             "a.rs",
-            Appearance::Dark,
+            crate::options::RowStyle::for_tests().syntax,
+            TextLook::default(),
             false,
         );
         let coloured = |builder: &FileRowsBuilder| {
@@ -945,7 +964,8 @@ mod tests {
             b"a\nb\n",
             &diff(Vec::new()),
             "a.txt",
-            Appearance::Dark,
+            crate::options::RowStyle::for_tests().syntax,
+            TextLook::default(),
             true,
         );
         let rows = builder.snapshot();

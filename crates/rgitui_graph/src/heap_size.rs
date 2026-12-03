@@ -26,6 +26,7 @@ impl HeapSize for CommitRowText {
             + self.author_with_email.heap_size(census)
             + self.initials.heap_size(census)
             + self.short_id.heap_size(census)
+            + self.agent.heap_size(census)
     }
 }
 

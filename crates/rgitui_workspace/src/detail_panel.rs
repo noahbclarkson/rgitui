@@ -850,6 +850,43 @@ impl DetailPanel {
         self.set_history_arc(stash, Arc::new(diff), source, cx);
     }
 
+    /// Show a review's file list: what a worktree or branch changed since it
+    /// forked from its base. `title` carries the sentence saying what is
+    /// compared, as its summary; selected files report `source`.
+    pub(crate) fn set_review(
+        &mut self,
+        title: CommitInfo,
+        diff: CommitDiff,
+        source: DiffSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_history_arc(title, Arc::new(diff), source, cx);
+    }
+
+    /// Swap in `diff` — the same change read again under other diff options —
+    /// for the file list of `oid`, keeping the selection and the scroll. Does
+    /// nothing when the panel shows another commit.
+    pub(crate) fn replace_diff(
+        &mut self,
+        oid: git2::Oid,
+        diff: Arc<CommitDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit.as_ref().map(|commit| commit.oid) != Some(oid) {
+            return;
+        }
+        if self
+            .selected_file_index
+            .is_some_and(|index| index >= diff.files.len())
+        {
+            self.selected_file_index = None;
+        }
+        self.cached_file_tree = Some(build_cached_file_tree(&diff.files));
+        self.commit_diff = Some(diff);
+        self.rebuild_visible_tree_rows();
+        cx.notify();
+    }
+
     pub(crate) fn set_commit_arc(
         &mut self,
         commit: CommitInfo,
@@ -1258,14 +1295,14 @@ impl DetailPanel {
                         .child(
                             div()
                                 .size(px(10.))
-                                .rounded_sm()
+                                .rounded_small()
                                 .bg(colors.element_background),
                         )
                         .child(
                             div()
                                 .h(px(8.))
                                 .w(gpui::relative(width))
-                                .rounded_sm()
+                                .rounded_small()
                                 .bg(colors.element_background),
                         )
                 }))
@@ -1391,7 +1428,7 @@ impl DetailPanel {
                                     .h_flex()
                                     .w(px(16.))
                                     .h(px(16.))
-                                    .rounded(px(3.))
+                                    .rounded_small()
                                     .items_center()
                                     .justify_center()
                                     .child(
@@ -1575,7 +1612,7 @@ impl DetailPanel {
                                             .h_flex()
                                             .w(px(16.))
                                             .h(px(16.))
-                                            .rounded(px(3.))
+                                            .rounded_small()
                                             .items_center()
                                             .justify_center()
                                             .child(
@@ -1736,7 +1773,7 @@ impl Render for DetailPanel {
             .gap_1()
             .h_6()
             .px_1p5()
-            .rounded_sm()
+            .rounded_medium()
             .cursor_pointer()
             .hover(|s| s.bg(colors.ghost_element_hover))
             .active(|s| s.bg(colors.ghost_element_active))
@@ -1750,7 +1787,7 @@ impl Render for DetailPanel {
             }))
             .child(
                 div()
-                    .font_family("Lilex")
+                    .code_font_family(cx)
                     .text_xs()
                     .text_color(colors.text_muted)
                     .child(short_sha),
@@ -1926,8 +1963,8 @@ impl Render for DetailPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_size(rgitui_ui::LabelRole::Title.size())
+                            .font_weight(rgitui_ui::LabelRole::Title.weight())
                             .child(render_plain_text(&summary, &subject_options, cx)),
                     )
                     .child(

@@ -27,7 +27,7 @@ use rgitui_settings::{
     AiEndpoint, AiMessageOptions, AiProvider, AiSettings, CommitBody, CommitEmoji, CommitScope,
     SettingsState,
 };
-use rgitui_theme::{ActiveTheme, Color};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Disclosure, Icon,
     IconButton, IconName, IconSize, Label, LabelSize, PickerChip, PickerRow, StatusPill, TextInput,
@@ -765,9 +765,9 @@ impl SettingsView {
         // picker never opens with nothing checked.
         if !pinned.trim().is_empty() && !rows.iter().any(|row| *row.id == *pinned) {
             let note = if models.iter().any(|model| model.id == pinned) {
-                "Current model · filtered out of this list"
+                t!("settings.ai.picker.current_filtered")
             } else {
-                "Current model · not in this list"
+                t!("settings.ai.picker.current_missing")
             };
             rows.insert(
                 0,
@@ -796,10 +796,10 @@ impl SettingsView {
             picker.set_rows(rows, cx);
             picker.set_chips(
                 vec![
-                    PickerChip::new("", "All"),
-                    PickerChip::new("cheap", "Cheap"),
-                    PickerChip::new("tools", "Tools"),
-                    PickerChip::new("free", "Free"),
+                    PickerChip::new("", t!("settings.ai.picker.chip.all")),
+                    PickerChip::new("cheap", t!("settings.ai.picker.chip.cheap")),
+                    PickerChip::new("tools", t!("settings.ai.picker.chip.tools")),
+                    PickerChip::new("free", t!("settings.ai.picker.chip.free")),
                 ],
                 cx,
             );
@@ -885,7 +885,7 @@ impl SettingsView {
             .gap(px(12.))
             .w_full()
             .p(px(10.))
-            .rounded(px(8.))
+            .rounded_large()
             .bg(colors.element_background)
             .child(
                 div().flex_1().min_w_0().child(
@@ -1081,7 +1081,7 @@ impl SettingsView {
                 .min_w_0()
                 .px(px(6.))
                 .py(px(4.))
-                .rounded(px(6.))
+                .rounded_medium()
                 .when(is_expanded, |el| el.bg(colors.element_background))
                 .child(header);
 
@@ -1391,9 +1391,9 @@ impl SettingsView {
                     .items_center()
                     .gap(px(6.))
                     .w_full()
-                    .min_h(px(32.))
+                    .min_h(rgitui_theme::rems_from_px(32.))
                     .px(px(10.))
-                    .rounded(px(6.))
+                    .rounded_medium()
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.editor_background)
@@ -1554,9 +1554,8 @@ impl SettingsView {
                         ElementId::Name(format!("ai-connect-{}", provider.id()).into()),
                         t!("settings.ai.connect"),
                     )
-                    .style(ButtonStyle::Filled)
+                    .style(ButtonStyle::Primary)
                     .size(ButtonSize::Compact)
-                    .color(Color::Accent)
                     .tab_index(tab_base + 6)
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
@@ -1577,9 +1576,8 @@ impl SettingsView {
                     ElementId::Name(format!("ai-use-{}", provider.id()).into()),
                     t!("settings.ai.use_provider"),
                 )
-                .style(ButtonStyle::Filled)
+                .style(ButtonStyle::Primary)
                 .size(ButtonSize::Compact)
-                .color(Color::Accent)
                 .tab_index(tab_base + 6)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -1907,10 +1905,7 @@ impl SettingsView {
         };
 
         Self::setting_card(cx)
-            .child(Self::setting_label(
-                t!("settings.ai.commit_style.title"),
-                t!("settings.ai.commit_style.description"),
-            ))
+            .child(Label::new(t!("settings.ai.commit_style.title")).title())
             .child(self.pill_group(
                 "commit-style",
                 &styles,
@@ -2337,7 +2332,7 @@ fn model_row(model: &ModelInfo) -> PickerRow {
         row = row.facet("tools");
     }
     if model.is_free() {
-        row = row.badge("Free").facet("free");
+        row = row.badge(t!("settings.ai.model.free")).facet("free");
     }
     // "Cheap" means under a dollar per million prompt tokens. A provider that
     // reports no pricing is not claimed to be cheap, and a negative BYOK

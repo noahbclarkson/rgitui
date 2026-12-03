@@ -812,10 +812,10 @@ impl DiffViewer {
             None => self.render_prose_rows(cx),
         };
         container = container.child(body);
-        if let Some(backdrop) = self.render_file_menu_backdrop(cx) {
+        if let Some(backdrop) = self.render_header_menu_backdrop(cx) {
             container = container.child(backdrop);
         }
-        if let Some(menu) = self.render_file_menu(cx) {
+        if let Some(menu) = self.render_header_menu(cx) {
             container = container.child(menu);
         }
         container.into_any_element()

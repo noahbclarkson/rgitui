@@ -146,11 +146,11 @@
         },
         {
           "const": "rgitui::CherryPick",
-          "description": "Cherry-pick a commit onto the current branch. Command id: `cherry_pick`."
+          "description": "Cherry-pick the commit selected in the graph onto the current branch. Command id: `cherry_pick`."
         },
         {
           "const": "rgitui::RevertCommit",
-          "description": "Revert a commit. Command id: `revert_commit`."
+          "description": "Revert the commit selected in the graph with a new commit. Command id: `revert_commit`."
         },
         {
           "const": "rgitui::InteractiveRebase",
@@ -258,7 +258,7 @@
         },
         {
           "const": "rgitui::SwitchBranch",
-          "description": "Focus the sidebar to switch branches. Command id: `switch_branch`."
+          "description": "Pick a branch or tag to check out. Command id: `switch_branch`."
         },
         {
           "const": "rgitui::SwitchToPreviousBranch",
@@ -283,6 +283,18 @@
         {
           "const": "rgitui::Submodules",
           "description": "Show the submodule list. Command id: `submodules`."
+        },
+        {
+          "const": "rgitui::WorktreesOverview",
+          "description": "Show every worktree: branch, drift from the trunk, changes, last edit. Command id: `worktrees_overview`."
+        },
+        {
+          "const": "rgitui::ReviewChanges",
+          "description": "Review what the checkout in view changed since it forked from the trunk. Command id: `review_changes`."
+        },
+        {
+          "const": "rgitui::PruneWorktrees",
+          "description": "Forget the worktrees whose folders are gone. Command id: `prune_worktrees`."
         },
         {
           "const": "rgitui::Bisect",
@@ -599,6 +611,18 @@
         {
           "const": "diff::CopyDiffWithLineNumbers",
           "description": "Copy the selected diff lines with their line numbers. Command id: `copy_diff_with_line_numbers`."
+        },
+        {
+          "const": "diff::DiffViewOptions",
+          "description": "Open the diff's View options: wrapping, whitespace, context lines and more. Command id: `diff_view_options`."
+        },
+        {
+          "const": "diff::DiffToggleWrap",
+          "description": "Wrap long lines in the diff, or stop wrapping them. Command id: `diff_toggle_wrap`."
+        },
+        {
+          "const": "diff::DiffToggleWhitespace",
+          "description": "Mark whitespace in the diff, or stop marking it. Command id: `diff_toggle_whitespace`."
         },
         {
           "const": "diff::ConflictUseCurrent",

@@ -22,6 +22,7 @@ mod accounts_section;
 mod ai_section;
 mod appearance;
 mod channel;
+mod diff_section;
 mod events;
 mod view;
 mod window;

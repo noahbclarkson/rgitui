@@ -19,6 +19,7 @@ mod prompt_diff;
 mod rebase;
 mod reflog;
 mod refresh;
+mod review;
 mod search;
 mod signing;
 mod submodule;
@@ -144,8 +145,7 @@ pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, Bise
 pub use blame::{compute_blame, BlameEntry, BlameLine};
 pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
 pub use diff::{
-    compute_commit_diff, compute_file_diff, compute_staged_diff_text, compute_stash_diff,
-    compute_three_way_conflict_diff,
+    compute_commit_diff, compute_file_diff, compute_stash_diff, compute_three_way_conflict_diff,
 };
 pub use failure::{AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
 pub use file_history::{compute_file_history, compute_file_history_at};
@@ -162,6 +162,7 @@ pub use prompt_diff::{
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub use refresh::gather_refresh_data;
 pub use refresh::{enrich_commit_info, extract_co_authors};
+pub use review::{compute_review_diff, trunk_branch, ReviewDiff, ReviewSummary};
 pub use search::git_grep;
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
@@ -404,8 +405,14 @@ pub struct GitProject {
     /// Where each recent operation ran, so a retry can go back to the same
     /// checkout rather than to whatever is on screen when the failure lands.
     operation_worktrees: std::collections::HashMap<u64, PathBuf>,
+    /// The running operations that can be stopped, by id: a commit, whose
+    /// hooks may run for minutes.
+    cancellable_operations: std::collections::HashMap<u64, hooks::HookCancel>,
     /// Remote default branch (e.g. "main"), from `refs/remotes/origin/HEAD`.
     default_branch: Option<String>,
+    /// Each worktree's commits ahead of and behind the trunk, by path, with
+    /// the HEAD they were counted at. Filled in by the deferred graph pass.
+    worktree_divergence: std::collections::HashMap<PathBuf, (git2::Oid, usize, usize)>,
     /// Current Git user email, read from repo config then global config.
     /// Used for "My Branches" / "My Commits" filtering.
     current_user_email: Option<String>,
@@ -443,6 +450,9 @@ pub struct GitProject {
     watch: Arc<watcher::WatchState>,
     /// The `watch_all_worktrees` setting, as last observed.
     watch_all_worktrees: bool,
+    /// Something on screen shows every worktree (the worktrees overview), so
+    /// every worktree is watched whatever the setting says.
+    watch_all_requested: bool,
     settings_observer: Option<gpui::Subscription>,
 }
 
@@ -482,7 +492,9 @@ impl GitProject {
             commit_offset: 0,
             next_operation_id: 1,
             operation_worktrees: std::collections::HashMap::new(),
+            cancellable_operations: std::collections::HashMap::new(),
             default_branch: None,
+            worktree_divergence: std::collections::HashMap::new(),
             current_user_email: None,
             commit_author_filter: None,
             commit_limit: 1000,
@@ -494,6 +506,7 @@ impl GitProject {
             background_work: Arc::new(AtomicUsize::new(0)),
             watch: Arc::new(watcher::WatchState::new(watcher::WatchConfig::default())),
             watch_all_worktrees: false,
+            watch_all_requested: false,
             settings_observer: None,
         }
     }
@@ -571,8 +584,17 @@ impl GitProject {
                 .map(|worktree| worktree.path.clone())
                 .collect(),
             inspected: self.inspected_worktree.clone(),
-            watch_all: self.watch_all_worktrees,
+            watch_all: self.watch_all_worktrees || self.watch_all_requested,
         });
+    }
+
+    /// Watch every worktree while `requested`, whatever the
+    /// `watch_all_worktrees` setting says: for a view that shows them all.
+    pub fn set_watch_all_worktrees_requested(&mut self, requested: bool) {
+        if self.watch_all_requested != requested {
+            self.watch_all_requested = requested;
+            self.sync_watch_state();
+        }
     }
 
     /// Tell the project whether its tab is the one in front.
@@ -715,6 +737,45 @@ impl GitProject {
             pull: None,
             failure: failure::failure_of(error),
         }));
+    }
+
+    /// Report that operation `id` stopped because the user cancelled it: an
+    /// outcome of its own, so it is not shown as a failure.
+    pub(crate) fn cancelled_op(
+        &self,
+        id: u64,
+        kind: GitOperationKind,
+        summary: Message,
+        branch_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(GitProjectEvent::OperationUpdated(GitOperationUpdate {
+            id,
+            kind,
+            state: GitOperationState::Cancelled,
+            summary,
+            details: None,
+            remote_name: None,
+            branch_name,
+            worktree_path: self.operation_worktree(id),
+            retryable: false,
+            pull: None,
+            failure: None,
+        }));
+    }
+
+    /// Whether operation `id` is running and can be stopped.
+    pub fn can_cancel_operation(&self, id: u64) -> bool {
+        self.cancellable_operations.contains_key(&id)
+    }
+
+    /// Stop operation `id`: a commit's running hook is killed, and the commit
+    /// reports as cancelled unless it was already written. Does nothing for an
+    /// operation that cannot be stopped or has finished.
+    pub fn cancel_operation(&self, id: u64) {
+        if let Some(cancel) = self.cancellable_operations.get(&id) {
+            cancel.cancel();
+        }
     }
 
     /// Report an operation that failed before its task could start. The
@@ -917,6 +978,22 @@ impl GitProject {
 
     pub fn worktrees(&self) -> &[WorktreeInfo] {
         &self.worktrees
+    }
+
+    /// Commits `worktree` has that the trunk lacks, and the other way round,
+    /// as `(ahead, behind)`; `None` until counted at its current HEAD, or with
+    /// no trunk to count against.
+    pub fn worktree_divergence(&self, worktree: &WorktreeInfo) -> Option<(usize, usize)> {
+        self.worktree_divergence
+            .get(&worktree.path)
+            .filter(|(head, _, _)| Some(*head) == worktree.head_oid)
+            .map(|&(_, ahead, behind)| (ahead, behind))
+    }
+
+    /// The branch work is reviewed against and merged into: see
+    /// [`review::trunk_branch`].
+    pub fn trunk_branch(&self) -> Option<&BranchInfo> {
+        review::trunk_branch(&self.branches)
     }
 
     pub fn status(&self) -> &WorkingTreeStatus {
@@ -1201,22 +1278,39 @@ impl GitProject {
         let refresh_generation = self.refresh_generation;
         let caches = self.refresh_caches.clone();
         let branch_tips: Vec<BranchTip> = self.branches.iter().map(BranchTip::of).collect();
+        let trunk = trunk_tip(&self.branches);
+        let worktree_heads: Vec<(PathBuf, git2::Oid)> = self
+            .worktrees
+            .iter()
+            .filter(|worktree| !worktree.is_missing)
+            .filter_map(|worktree| Some((worktree.path.clone(), worktree.head_oid?)))
+            .collect();
 
         let work = self.track_background_work();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let _work = work;
-            let (computed, merged) = cx
+            let (computed, merged, divergence) = cx
                 .background_executor()
                 .spawn(async move {
                     let repo = match git2::Repository::open(&repo_path) {
                         Ok(r) => r,
-                        Err(_) => return (Vec::new(), Vec::new()),
+                        Err(_) => return (Vec::new(), Vec::new(), Vec::new()),
                     };
 
                     let ahead_behind =
                         ahead_behind_cached(&repo_path, &repo, &branch_tips, &caches);
                     let merged = merged_flags(&repo_path, &repo, &branch_tips, &caches);
-                    (ahead_behind, merged)
+                    let divergence = trunk
+                        .map(|trunk| {
+                            review::divergence_from_trunk(
+                                &repo_path,
+                                &worktree_heads,
+                                trunk,
+                                &caches,
+                            )
+                        })
+                        .unwrap_or_default();
+                    (ahead_behind, merged, divergence)
                 })
                 .await;
 
@@ -1250,6 +1344,10 @@ impl GitProject {
                             branch.is_merged_into_head = into_head;
                         }
                     }
+                    this.worktree_divergence = divergence
+                        .into_iter()
+                        .map(|(path, head, ahead, behind)| (path, (head, ahead, behind)))
+                        .collect();
                     // Update ahead/behind values in place
                     for (name, local_oid, _upstream_oid, ahead, behind) in computed {
                         if let Some(branch) = this
@@ -1550,16 +1648,7 @@ fn carry_forward_branch_graph_state(
 /// Same priority as [`merged_flags`] uses, so the carry-forward invalidates on
 /// exactly the commit the flag was derived from.
 fn trunk_tip(branches: &[BranchInfo]) -> Option<git2::Oid> {
-    let named = |wanted: &str, remote: bool| {
-        branches
-            .iter()
-            .find(|branch| branch.is_remote == remote && branch.name == wanted)
-            .and_then(|branch| branch.tip_oid)
-    };
-    named("main", false)
-        .or_else(|| named("master", false))
-        .or_else(|| named("origin/main", true))
-        .or_else(|| named("origin/master", true))
+    review::trunk_branch(branches).and_then(|branch| branch.tip_oid)
 }
 
 /// Tip of the checked-out branch, or `None` when HEAD is detached and no branch

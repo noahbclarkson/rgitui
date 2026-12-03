@@ -678,7 +678,7 @@ impl Render for InteractiveRebase {
                     .bg(action_bg)
                     .border_1()
                     .border_color(action_border)
-                    .rounded(px(4.))
+                    .rounded_small()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.cycle_action(idx_for_action, cx);
@@ -692,7 +692,7 @@ impl Render for InteractiveRebase {
 
             // OID
             row = row.child(
-                div().w(px(56.)).flex_shrink_0().child(
+                div().w(px(56.)).flex_shrink_0().code_font_family(cx).child(
                     Label::new(oid_short)
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
@@ -843,7 +843,7 @@ impl Render for InteractiveRebase {
                     .bg(colors.element_background)
                     .border_1()
                     .border_color(colors.text_accent)
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .flex()
                     .items_center()
                     .px_3()

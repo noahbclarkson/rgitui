@@ -161,6 +161,7 @@ mod tests {
         let (shown, hidden_bytes) = clip(line);
         StyledLine {
             text: shown.to_string().into(),
+            shown: None,
             spans: Default::default(),
             clip: Some(Arc::new(Clipped {
                 hidden_bytes,

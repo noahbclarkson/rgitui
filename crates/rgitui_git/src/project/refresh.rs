@@ -435,7 +435,14 @@ fn refs_state_key(repo: &Repository, ref_fingerprint: u64) -> u64 {
     for dir in &linked {
         dir.file_name().hash(&mut hasher);
         hash_checkout_state(&mut hasher, dir);
-        std::fs::read(dir.join("gitdir")).ok().hash(&mut hasher);
+        let gitdir = std::fs::read_to_string(dir.join("gitdir")).ok();
+        // Deleting a worktree's directory moves no ref, but it turns the row
+        // into a missing one.
+        gitdir
+            .as_deref()
+            .map(|gitdir| Path::new(gitdir.trim()).exists())
+            .hash(&mut hasher);
+        gitdir.hash(&mut hasher);
         dir.join("locked").exists().hash(&mut hasher);
     }
     hasher.finish()
@@ -514,6 +521,10 @@ impl RefreshCaches {
         {
             let cache = lock(&self.worktree_status);
             for (index, worktree) in worktrees.iter().enumerate() {
+                // A missing checkout has nothing to walk; its status is unknown.
+                if worktree.is_missing {
+                    continue;
+                }
                 let cached = cache
                     .get(&worktree.path)
                     .filter(|cached| cached.line_stats == line_stats);
@@ -615,26 +626,39 @@ pub(super) fn clean_co_author_lines(message: &str) -> String {
     cleaned.trim_end().to_string()
 }
 
-/// Extract Co-Authored-By signatures from a commit message.
+/// Extract Co-Authored-By signatures from a commit message, each once.
+///
+/// Runs for every commit the log loads, so a message without trailers costs a
+/// scan of its lines and nothing is allocated until a trailer is found.
 pub fn extract_co_authors(message: &str) -> Vec<Signature> {
-    let prefix = "co-authored-by:";
-    let mut co_authors = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    const PREFIX: &str = "co-authored-by:";
+    let mut co_authors: Vec<Signature> = Vec::new();
     for line in message.lines() {
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with(prefix) {
-            let rest = &trimmed[prefix.len()..].trim();
-            if let Some(email_start) = rest.find('<') {
-                if let Some(email_end) = rest.find('>') {
-                    let name = rest[..email_start].trim().to_string();
-                    let email = rest[email_start + 1..email_end].trim().to_string();
-                    let identity = (name.to_lowercase(), email.to_lowercase());
-                    if !name.is_empty() && !email.is_empty() && seen.insert(identity) {
-                        co_authors.push(Signature { name, email });
-                    }
-                }
-            }
+        let is_trailer = trimmed
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
+        if !is_trailer {
+            continue;
+        }
+        let rest = trimmed[PREFIX.len()..].trim();
+        let (Some(email_start), Some(email_end)) = (rest.find('<'), rest.find('>')) else {
+            continue;
+        };
+        if email_end < email_start {
+            continue;
+        }
+        let name = rest[..email_start].trim();
+        let email = rest[email_start + 1..email_end].trim();
+        let duplicate = co_authors.iter().any(|known| {
+            known.name.to_lowercase() == name.to_lowercase()
+                && known.email.eq_ignore_ascii_case(email)
+        });
+        if !name.is_empty() && !email.is_empty() && !duplicate {
+            co_authors.push(Signature {
+                name: name.to_string(),
+                email: email.to_string(),
+            });
         }
     }
     co_authors
@@ -706,10 +730,13 @@ pub(super) fn parse_git_log_records(
             .collect();
         let summary = fields[8].to_string();
         let body = fields[9].trim();
-        let message = if body.is_empty() {
-            summary.clone()
+        let (message, co_authors) = if body.is_empty() {
+            (summary.clone(), Vec::new())
         } else {
-            format!("{}\n\n{}", summary, clean_co_author_lines(body))
+            (
+                format!("{}\n\n{}", summary, clean_co_author_lines(body)),
+                extract_co_authors(body),
+            )
         };
 
         let time = Utc.timestamp_opt(timestamp, 0).single();
@@ -728,7 +755,7 @@ pub(super) fn parse_git_log_records(
                 name: committer_name,
                 email: committer_email,
             },
-            co_authors: Vec::new(),
+            co_authors,
             time: time.unwrap_or_else(Utc::now),
             parent_oids,
             refs,
@@ -810,6 +837,7 @@ fn worktree_info_at(
     is_locked: bool,
     is_current: bool,
 ) -> WorktreeInfo {
+    let is_missing = !path.is_dir();
     let opened = Repository::open(&path);
     let (branch, head_detached, head_oid) = opened
         .as_ref()
@@ -829,6 +857,8 @@ fn worktree_info_at(
         head_oid,
         status: None,
         state,
+        last_modified: None,
+        is_missing,
     }
 }
 
@@ -864,6 +894,8 @@ fn gather_worktrees(repo: &Repository) -> Vec<WorktreeInfo> {
         head_oid,
         status: None,
         state: RepoState::from_git2(repo.state()),
+        last_modified: None,
+        is_missing: false,
     });
 
     // The main checkout, when this handle was opened on a linked worktree. A
@@ -1005,6 +1037,16 @@ fn status_fingerprint(repo_path: &Path, statuses: &git2::Statuses<'_>) -> u64 {
     hasher.finish()
 }
 
+/// The newest modification time, in Unix seconds, of the first
+/// [`LAST_MODIFIED_SAMPLE`] of `paths` under `root` that exist. Only `stat`s.
+fn newest_modification(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Option<i64> {
+    paths
+        .take(LAST_MODIFIED_SAMPLE)
+        .filter_map(|path| std::fs::metadata(root.join(path)).ok()?.modified().ok())
+        .max()
+        .map(|newest| chrono::DateTime::<Utc>::from(newest).timestamp())
+}
+
 /// Walk the checkout at `repo_path` for its status, recording the result in
 /// `cache` when one is given.
 ///
@@ -1066,6 +1108,14 @@ fn compute_working_tree_status(
     } else {
         Default::default()
     };
+
+    wt_status.last_modified = newest_modification(
+        repo_path,
+        statuses
+            .iter()
+            .filter(|entry| !entry.status().intersects(git2::Status::WT_DELETED))
+            .filter_map(|entry| entry.path().ok().map(PathBuf::from)),
+    );
 
     for entry in statuses.iter() {
         let path = PathBuf::from(entry.path().unwrap_or(""));
@@ -1239,6 +1289,7 @@ impl RefreshRequest {
             line_stats,
         );
         for (worktree, status) in worktrees.iter_mut().zip(statuses) {
+            worktree.last_modified = status.as_ref().and_then(|status| status.last_modified);
             worktree.status = status;
         }
         // The current checkout always has a status to show; a failed walk
@@ -2046,6 +2097,39 @@ mod tests {
         assert!(cleaned.contains("Body line 1"));
         assert!(cleaned.contains("Body line 2"));
     }
+
+    #[test]
+    fn a_mismatched_angle_bracket_is_skipped_not_a_panic() {
+        assert!(extract_co_authors("Co-authored-by: A >a@b.com<").is_empty());
+    }
+
+    #[test]
+    fn the_log_parser_carries_each_commits_co_authors() {
+        let oid = "1111111111111111111111111111111111111111";
+        let record = |body: &str| {
+            format!(
+                "{rs}{oid}{gs}1111111{gs}Ada{gs}ada@example.com{gs}Ada{gs}ada@example.com{gs}0{gs}{gs}Subject{gs}{body}{gs}",
+                rs = LOG_RECORD_SEP,
+                gs = LOG_FIELD_SEP,
+            )
+        };
+        let stdout = format!(
+            "{}{}",
+            record("Body\n\nCo-authored-by: Claude <noreply@anthropic.com>"),
+            record("")
+        );
+        let commits = parse_git_log_records(&stdout, &HashMap::new());
+        assert_eq!(commits.len(), 2);
+        assert_eq!(
+            commits[0].co_authors,
+            vec![Signature {
+                name: "Claude".into(),
+                email: "noreply@anthropic.com".into(),
+            }]
+        );
+        assert_eq!(commits[0].message, "Subject\n\nBody");
+        assert!(commits[1].co_authors.is_empty());
+    }
 }
 
 // ── load_commit_page ─────────────────────────────────────────────
@@ -2669,6 +2753,37 @@ mod worktree_tests {
             1,
             "exactly one worktree is current"
         );
+    }
+
+    #[test]
+    fn a_worktree_whose_directory_was_deleted_is_missing() {
+        let fixture = TempRepo::with_commits(1);
+        let path = add_worktree(&fixture, "gone");
+        add_worktree(&fixture, "kept");
+        std::fs::remove_dir_all(&path).unwrap();
+
+        let worktrees = gather_worktrees(fixture.repo());
+
+        assert!(find(&worktrees, "gone").is_missing);
+        assert!(!find(&worktrees, "kept").is_missing);
+        assert!(!worktrees[0].is_missing);
+    }
+
+    #[test]
+    fn a_refresh_dates_each_worktree_by_its_newest_edit() {
+        let fixture = TempRepo::with_commits(1);
+        let path = add_worktree(&fixture, "agent");
+        std::fs::write(path.join("new.txt"), "edited").unwrap();
+        let missing = add_worktree(&fixture, "missing");
+        std::fs::remove_dir_all(&missing).unwrap();
+
+        let data = gather_refresh_data(fixture.path(), 10).unwrap();
+
+        let agent = find(&data.worktrees, "agent");
+        let edited = agent.last_modified.expect("an edited checkout has a date");
+        assert!((chrono::Utc::now().timestamp() - edited).abs() < 120);
+        let gone = find(&data.worktrees, "missing");
+        assert!(gone.is_missing && gone.status.is_none() && gone.last_modified.is_none());
     }
 
     /// Opening rgitui on a linked worktree used to list that worktree twice —

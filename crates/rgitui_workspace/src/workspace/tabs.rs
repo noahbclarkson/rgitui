@@ -198,6 +198,7 @@ impl Workspace {
         let prs_workspace = workspace_weak.clone();
         let prs_panel =
             cx.new(move |cx| crate::PrsPanel::new(cx, prs_workspace, github_data.clone()));
+        Self::subscribe_prs_panel(&prs_panel, cx);
         let project_weak = project.downgrade();
         let branch_health_panel =
             cx.new(|cx| crate::BranchHealthPanel::new(cx, project_weak.clone()));
@@ -206,6 +207,15 @@ impl Workspace {
 
         // Configure issues and PRs panels with GitHub remote info and token.
         self.configure_github_panels(&project, &issues_panel, &prs_panel, cx);
+
+        let worktrees_panel = cx.new(crate::worktrees_panel::WorktreesPanel::new);
+        cx.subscribe(
+            &worktrees_panel,
+            |this, _, event: &crate::worktrees_panel::WorktreesPanelEvent, cx| {
+                this.handle_worktrees_panel_event(event, cx);
+            },
+        )
+        .detach();
 
         let name = project.read(cx).repo_name().to_string();
         self.tabs.push(ProjectTab {
@@ -231,6 +241,9 @@ impl Workspace {
             bottom_panel_mode: BottomPanelMode::Diff,
             caches,
             inspecting_worktree: None,
+            seen_worktrees: crate::worktree_seen::SeenWorktrees::default(),
+            unseen_worktrees: std::collections::HashSet::new(),
+            worktrees_panel,
         });
         // The initial sync above already showed the new tab's state, so only
         // which project is in front changes.

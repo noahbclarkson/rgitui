@@ -688,10 +688,7 @@ impl SettingsView {
         let reduce_motion = self.reduce_motion;
         let show_subject = self.show_subject_column;
         Self::setting_card(cx)
-            .child(Self::setting_label(
-                t!("settings.ui_density.title"),
-                t!("settings.ui_density.description"),
-            ))
+            .child(Label::new(t!("settings.ui_density.title")).title())
             .child(self.pill_group(
                 "ui-density",
                 &[

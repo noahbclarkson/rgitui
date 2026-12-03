@@ -563,8 +563,9 @@ impl DiffViewer {
             return;
         };
         let versions = Arc::clone(versions);
-        let appearance = self.current_appearance;
-        let built_from = (self.content_version, appearance);
+        let syntax = Arc::clone(&self.row_style.syntax);
+        let look = self.row_style.look;
+        let built_from = (self.content_version, self.row_style.key());
         if self.file_built_from == Some(built_from) || self.file_building == Some(built_from) {
             return;
         }
@@ -610,7 +611,8 @@ impl DiffViewer {
                     version.bytes().unwrap_or_default(),
                     &diff,
                     &path,
-                    appearance,
+                    syntax,
+                    look,
                     old_side,
                 );
                 builder.advance(FIRST_HIGHLIGHT_LINES);
@@ -692,10 +694,10 @@ impl DiffViewer {
             None => self.render_file_rows(window, cx),
         };
         container = container.child(body);
-        if let Some(backdrop) = self.render_file_menu_backdrop(cx) {
+        if let Some(backdrop) = self.render_header_menu_backdrop(cx) {
             container = container.child(backdrop);
         }
-        if let Some(menu) = self.render_file_menu(cx) {
+        if let Some(menu) = self.render_header_menu(cx) {
             container = container.child(menu);
         }
         if let Some(menu) = self.render_context_menu(cx) {

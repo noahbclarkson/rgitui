@@ -2,9 +2,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{canvas, div, point, px, App, Bounds, Context, PathBuilder, Pixels, Render, Window};
+use gpui::{
+    canvas, div, point, px, App, Bounds, Context, Hsla, PathBuilder, Pixels, Render, Window,
+};
 use rgitui_i18n::t;
-use rgitui_theme::{lane_color, ActiveTheme, StyledExt};
+use rgitui_theme::{ActiveTheme, StyledExt};
 
 // ─── Pre-computed trig ──────────────────────────────────────────────
 
@@ -236,7 +238,10 @@ const EDGES: &[Edge] = &[
     },
 ];
 
-fn paint_graph(bounds: &Bounds<Pixels>, window: &mut Window, progress: f32) {
+/// Draws the splash graph revealed up to `progress`, its lanes in the
+/// theme's lane colours `lanes`.
+fn paint_graph(bounds: &Bounds<Pixels>, window: &mut Window, progress: f32, lanes: &[Hsla]) {
+    let lane_color = |index: usize| lanes[index % lanes.len()];
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let center_x = CANVAS_W / 2.0;
@@ -432,6 +437,7 @@ impl Render for SplashScreen {
         let accent = colors.text_accent;
         let surface = colors.elevated_surface_background;
         let border = colors.border;
+        let lanes = colors.lanes;
 
         // Very dim version of muted for not-yet-typed characters
         let hidden = gpui::Hsla { a: 0.08, ..muted };
@@ -461,7 +467,7 @@ impl Render for SplashScreen {
             .child(canvas(
                 |_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {},
                 move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _cx: &mut App| {
-                    paint_graph(&bounds, window, graph_progress);
+                    paint_graph(&bounds, window, graph_progress, &lanes);
                 },
             ))
             .into_any_element();

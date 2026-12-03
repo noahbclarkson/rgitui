@@ -42,12 +42,12 @@ pub enum ToolSupport {
 }
 
 impl ToolSupport {
-    /// The badge text for the picker, or `None` when nothing honest can be
-    /// said.
-    pub fn badge(self) -> Option<&'static str> {
+    /// The badge text for the picker, in the active language, or `None` when
+    /// nothing honest can be said.
+    pub fn badge(self) -> Option<gpui::SharedString> {
         match self {
-            ToolSupport::Supported => Some("Tools"),
-            ToolSupport::Unsupported => Some("No tools"),
+            ToolSupport::Supported => Some(rgitui_i18n::t!("settings.ai.model.tools")),
+            ToolSupport::Unsupported => Some(rgitui_i18n::t!("settings.ai.model.no_tools")),
             ToolSupport::Unknown => None,
         }
     }

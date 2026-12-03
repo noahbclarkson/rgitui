@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, ClickEvent, Context, CursorStyle, Div, ElementId, FontWeight,
+    div, px, AnyElement, App, ClickEvent, Context, CursorStyle, Div, ElementId, Font, FontWeight,
     HighlightStyle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle,
-    SharedString, StyledText, WeakEntity, Window,
+    SharedString, StyledText, TextRun, TextStyle, WeakEntity, Window,
 };
 use rgitui_git::LineEnding;
 use rgitui_i18n::t;
@@ -45,8 +45,64 @@ pub(crate) const RESULT_SCOPE: u64 = 2;
 pub(crate) const INCOMING_SCOPE: u64 = 3;
 
 /// The width of the gutter of a side-by-side or conflict column when line
-/// numbers are hidden: enough to press on to select the row.
+/// numbers are hidden: enough to press on to select the row. At the default
+/// code font size, like every width and height here; they grow with it.
 const BARE_GUTTER_WIDTH: f32 = 12.;
+/// The width of the `+`/`-` cell of the unified gutter.
+const SIGN_WIDTH: f32 = 18.;
+/// The width of a conflict column's number cell.
+const CONFLICT_NUMBER_WIDTH: f32 = 36.;
+/// The height of a row at the default code font size and density.
+pub(crate) const ROW_HEIGHT: f32 = 20.;
+
+/// The height of a row of code: [`ROW_HEIGHT`] grown with the code font
+/// (`code_scale`, its size over the default) and the density setting.
+pub(crate) fn row_height(code_scale: f32, compactness: rgitui_settings::Compactness) -> f32 {
+    compactness.spacing(ROW_HEIGHT) * code_scale
+}
+
+/// The style code text is shaped with: `base` — the window's text style,
+/// which carries the interface font — in the code font at the code size,
+/// coloured `color`, with rows `line_height` apart.
+pub(crate) fn code_text_style(
+    mut base: TextStyle,
+    font: &Font,
+    size: Pixels,
+    color: Hsla,
+    line_height: Pixels,
+) -> TextStyle {
+    base.font_family = font.family.clone();
+    base.font_features = font.features.clone();
+    base.font_fallbacks = font.fallbacks.clone();
+    base.font_weight = font.weight;
+    base.font_style = font.style;
+    base.font_size = size.into();
+    base.color = color;
+    base.line_height = line_height.into();
+    base
+}
+
+/// The runs a text of `len` bytes is shaped in: `style`, with `highlights`
+/// (in order, not overlapping) laid over it.
+pub(crate) fn text_runs(
+    len: usize,
+    style: &TextStyle,
+    highlights: impl IntoIterator<Item = (std::ops::Range<usize>, HighlightStyle)>,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut ix = 0;
+    for (range, highlight) in highlights {
+        if ix < range.start {
+            runs.push(style.to_run(range.start - ix));
+        }
+        runs.push(style.clone().highlight(highlight).to_run(range.len()));
+        ix = range.end;
+    }
+    if ix < len {
+        runs.push(style.to_run(len - ix));
+    }
+    runs
+}
 
 /// The colours rows are drawn in, read from the theme once per frame.
 #[derive(Clone, Copy)]
@@ -142,12 +198,16 @@ impl DiffViewer {
             },
         };
         let settings = cx.global::<rgitui_settings::SettingsState>().settings();
-        let row_height = settings.compactness.spacing(20.0);
-        let show_numbers = settings.show_line_numbers_in_diff;
+        let typography = cx.typography();
+        let code_scale = typography.code_scale();
+        let code_font_size = typography.code_font_size();
+        let row_height = row_height(code_scale, settings.compactness);
+        let show_numbers = settings.diff.show_line_numbers;
         let wrap = self.wrap_active(cx);
         // Wide enough for the largest line number either side shows; a fixed
         // width clipped the numbers of a hunk past line 9,999.
         let number_width = file_view::number_column_width(
+            code_scale,
             self.diff
                 .as_ref()
                 .and_then(|diff| {
@@ -163,18 +223,22 @@ impl DiffViewer {
         let code_font = cx.typography().code_font().clone();
         let shared_scroll = (self.row_set() == RowSet::Split && !wrap).then(|| SharedScroll {
             handle: self.split_scroll.clone(),
-            content_width: self.split_content_width(&code_font, window),
+            content_width: self.split_content_width(&code_font, code_font_size, window),
         });
         RowPainter {
             code_font,
+            code_font_size,
+            code_scale,
             view: cx.weak_entity(),
             selection: self.text_selection.clone(),
             selection_colors,
             palette: Arc::clone(&self.palette),
+            three_way_palette: Arc::clone(&self.three_way_palette),
             expanded_lines: Arc::clone(&self.expanded_lines),
             highlighted_row: self.highlighted_row,
             selected_lines: self.selected_lines.clone(),
             hunk_operations: self.source.operations(),
+            hunk_operations_blocked: self.content_options.ignores_whitespace(),
             hunk_action_colors,
             colors: row_colors,
             row_height,
@@ -187,7 +251,7 @@ impl DiffViewer {
 
     /// How wide the longest line of either side of the side-by-side rows is
     /// drawn, with room for the padding and a cut-short line's note.
-    fn split_content_width(&self, code_font: &gpui::Font, window: &Window) -> Pixels {
+    fn split_content_width(&self, code_font: &Font, font_size: Pixels, window: &Window) -> Pixels {
         /// The space a cut-short line's note takes before its text.
         const NOTE_WIDTH: f32 = 280.;
         let mut longest: Option<&SharedString> = None;
@@ -200,7 +264,7 @@ impl DiffViewer {
                     ..
                 } => {
                     clipped |= left_styled.clip.is_some() || right_styled.clip.is_some();
-                    [Some(&left_styled.text), Some(&right_styled.text)]
+                    [Some(left_styled.drawn()), Some(right_styled.drawn())]
                 }
                 SideBySideRow::Continuation { left, right, .. } => [Some(left), Some(right)],
                 SideBySideRow::HunkHeader { .. } | SideBySideRow::NoNewline { .. } => [None, None],
@@ -214,8 +278,7 @@ impl DiffViewer {
         let Some(longest) = longest.filter(|text| !text.is_empty()) else {
             return px(0.);
         };
-        let font_size = gpui::rems(0.75).to_pixels(window.rem_size());
-        let run = gpui::TextRun {
+        let run = TextRun {
             len: longest.len(),
             font: code_font.clone(),
             color: Hsla::default(),
@@ -227,7 +290,7 @@ impl DiffViewer {
             .text_system()
             .shape_line(longest.clone(), font_size, &[run], None)
             .width;
-        width + px(18. + if clipped { NOTE_WIDTH } else { 0. })
+        width + px(18.) + px(if clipped { NOTE_WIDTH } else { 0. })
     }
 
     /// The rows of the diff in a virtualised list: `gpui::list`, which
@@ -299,14 +362,22 @@ struct SplitSide<'a> {
 pub(crate) struct RowPainter {
     pub view: WeakEntity<DiffViewer>,
     /// The code font with its fallbacks and ligature setting.
-    pub code_font: gpui::Font,
+    pub code_font: Font,
+    pub code_font_size: Pixels,
+    /// The code font size over the default, which row heights and gutter
+    /// widths grow by.
+    pub code_scale: f32,
     pub selection: TextSelection,
     pub selection_colors: SelectionColors,
     pub palette: Arc<[HighlightStyle]>,
+    pub three_way_palette: Arc<[HighlightStyle]>,
     pub expanded_lines: Arc<HashSet<LineKey>>,
     pub highlighted_row: Option<usize>,
     pub selected_lines: Option<std::ops::Range<usize>>,
     pub hunk_operations: &'static [DiffOperation],
+    /// Whitespace is ignored, so the hunks on screen are not the ones a patch
+    /// would be built from: their buttons are shown disabled.
+    pub hunk_operations_blocked: bool,
     pub hunk_action_colors: HunkActionColors,
     pub colors: RowColors,
     pub row_height: f32,
@@ -351,7 +422,7 @@ impl RowPainter {
         if self.show_numbers {
             self.number_width
         } else {
-            BARE_GUTTER_WIDTH
+            BARE_GUTTER_WIDTH * self.code_scale
         }
     }
 
@@ -404,7 +475,7 @@ impl RowPainter {
             .w(px(self.gutter_width()))
             .flex_shrink_0()
             .bg(background)
-            .text_xs()
+            .text_size(self.code_font_size)
             .font(self.code_font.clone())
             .text_color(self.number_color(row))
             .child(
@@ -418,7 +489,35 @@ impl RowPainter {
             )
     }
 
-    /// The text of a line, selectable as the run `key`.
+    /// The runs a line's drawn text is shaped in: the code font — not the
+    /// window's interface font, which `window.text_style()` carries — at the
+    /// code size, in `color`, with the line's colour runs from `palette` over
+    /// it.
+    pub(crate) fn code_runs(
+        &self,
+        line: &StyledLine,
+        palette: &[HighlightStyle],
+        color: Hsla,
+        window: &Window,
+    ) -> Vec<TextRun> {
+        let style = code_text_style(
+            window.text_style(),
+            &self.code_font,
+            self.code_font_size,
+            color,
+            px(self.row_height),
+        );
+        let text = line.drawn();
+        // An empty text with runs makes gpui panic, which a word diff of a
+        // whitespace-only line could otherwise produce.
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text_runs(text.len(), &style, line.spans.runs(palette))
+    }
+
+    /// The text of a line, selectable as the run `key`. The selection is
+    /// made on what is drawn; a copy maps it back to the line's own text.
     pub(crate) fn code(
         &self,
         key: TextKey,
@@ -427,24 +526,17 @@ impl RowPainter {
         color: Hsla,
         window: &Window,
     ) -> AnyElement {
-        // Runs (colours, font) are built from this style. The layout reads
-        // `window.text_style()` — not this local — for white space and line
-        // height, so those are also set on the wrapper below.
-        let mut run_style = window.text_style();
-        run_style.color = color;
-        run_style.line_height = px(self.row_height).into();
-        let styled = StyledText::new(line.text.clone());
-        // An empty text with runs makes gpui panic, which a word diff of a
-        // whitespace-only line could otherwise produce.
-        let styled = if line.text.is_empty() {
-            styled.with_default_highlights(&run_style, std::iter::empty())
-        } else {
-            styled.with_default_highlights(&run_style, line.spans.runs(palette))
-        };
+        let drawn = line.drawn().clone();
+        // The layout reads `window.text_style()` — the element's own style,
+        // not the runs — for the font size, white space and line height, so
+        // the column around this sets the code size and the wrapper below
+        // the rest.
+        let styled =
+            StyledText::new(drawn.clone()).with_runs(self.code_runs(line, palette, color, window));
         let text = SelectableText::styled(
             key,
             self.selection.clone(),
-            line.text.clone(),
+            drawn,
             styled,
             Separator::Line,
             self.selection_colors,
@@ -499,7 +591,7 @@ impl RowPainter {
             .flex_1()
             .min_w_0()
             .pl(px(6.))
-            .text_xs()
+            .text_size(self.code_font_size)
             .font(self.code_font.clone())
             .text_color(color);
         if self.wrap {
@@ -549,7 +641,7 @@ impl RowPainter {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(self.code_font_size)
                     .font(self.code_font.clone())
                     .text_color(colors.text_muted)
                     .child(line_range),
@@ -571,6 +663,7 @@ impl RowPainter {
                 hunk_index,
                 id_prefix,
                 self.hunk_action_colors,
+                self.hunk_operations_blocked,
             ));
         // The whole header selects its hunk's row: it is all gutter.
         self.with_context_menu(self.gutter(header_row, row), row)
@@ -714,13 +807,13 @@ impl RowPainter {
         background: Hsla,
     ) -> Div {
         let sign_cell = div()
-            .w(px(18.))
+            .w(px(SIGN_WIDTH * self.code_scale))
             .flex_shrink_0()
             .h(px(self.row_height))
             .flex()
             .items_center()
             .justify_center()
-            .text_xs()
+            .text_size(self.code_font_size)
             .font(self.code_font.clone())
             .font_weight(FontWeight::BOLD)
             .text_color(sign_color)
@@ -1094,13 +1187,14 @@ impl RowPainter {
             };
             let gutter = self.gutter(
                 div()
-                    .w(px(if self.show_numbers {
-                        36.
-                    } else {
-                        BARE_GUTTER_WIDTH
-                    }))
+                    .w(px(self.code_scale
+                        * if self.show_numbers {
+                            CONFLICT_NUMBER_WIDTH
+                        } else {
+                            BARE_GUTTER_WIDTH
+                        }))
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(self.code_font_size)
                     .font(self.code_font.clone())
                     .text_color(self.number_color(row))
                     .child(
@@ -1119,7 +1213,7 @@ impl RowPainter {
             let code = self.code(
                 TextKey::new(scope, row as u32),
                 line,
-                &[],
+                &self.three_way_palette,
                 text_color,
                 window,
             );
@@ -1136,7 +1230,7 @@ impl RowPainter {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(self.code_font_size)
                         .font(self.code_font.clone())
                         .text_color(text_color)
                         .child(code)

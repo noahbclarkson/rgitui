@@ -13,7 +13,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, Context, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Window,
+    div, px, AnyElement, App, Context, Div, FocusHandle, KeyDownEvent, SharedString, Window,
 };
 use rgitui_theme::{Color, StyledExt};
 use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Modal};
@@ -224,13 +224,6 @@ pub(crate) fn step_focus_within(
     }
 }
 
-/// The dimming behind an overlay that is not a [`Dialog`]: the same as
-/// [`Modal`]'s, black at a fixed strength, so a light theme is dimmed rather
-/// than washed out.
-pub(crate) fn backdrop() -> Hsla {
-    rgitui_theme::modal_backdrop()
-}
-
 /// A labelled field: the label above, the control below.
 pub(crate) fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
@@ -316,15 +309,5 @@ mod tests {
         assert_eq!(next_field(Some(0), 3, true), None, "before the first field");
         assert_eq!(next_field(None, 3, false), None, "from a button");
         assert_eq!(next_field(None, 0, true), None);
-    }
-
-    #[test]
-    fn the_backdrop_dims_with_black_in_every_appearance() {
-        let dimmed = backdrop();
-        assert_eq!(dimmed.l, 0.0, "black, never the theme's own background");
-        assert!(
-            dimmed.a > 0.2 && dimmed.a < 0.5,
-            "dims without blacking out"
-        );
     }
 }

@@ -579,6 +579,16 @@ impl<E: Styled> StyledExt for E {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_backdrop_dims_with_black_in_every_appearance() {
+        let dimmed = modal_backdrop();
+        assert_eq!(dimmed.l, 0.0, "black, never the theme's own background");
+        assert!(
+            dimmed.a > 0.2 && dimmed.a < 0.5,
+            "dims without blacking out"
+        );
+    }
+
     fn named(name: &str, appearance: Appearance) -> Arc<Theme> {
         let palette = crate::builtin::catppuccin_mocha();
         Arc::new(Theme::from_palette(name, appearance, &palette))

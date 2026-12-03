@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    div, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
     HighlightStyle, ListSizingBehavior, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
 use rgitui_git::{SearchResult, SearchResults};
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     EmptyState, Icon, IconName, IconSize, Label, LabelSize, Scrollbar, Spinner, TextInput,
     TextInputEvent, Tooltip,
@@ -599,7 +599,12 @@ impl GlobalSearchView {
         let list = uniform_list(
             "global-search-results",
             rows.len(),
-            move |range: Range<usize>, window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, window: &mut Window, cx: &mut App| {
+                let row_height = crate::row_height::code_row_height(
+                    SEARCH_ROW_HEIGHT,
+                    window.rem_size(),
+                    cx.typography().code_scale(),
+                );
                 range
                     .map(|row_ix| match &rows[row_ix] {
                         SearchRow::File {
@@ -610,7 +615,7 @@ impl GlobalSearchView {
                             .id(ElementId::NamedInteger("search-file".into(), row_ix as u64))
                             .h_flex()
                             .w_full()
-                            .h(px(SEARCH_ROW_HEIGHT))
+                            .h(row_height)
                             .px_2()
                             .gap_1p5()
                             .tooltip(Tooltip::text(if directory.is_empty() {
@@ -659,7 +664,10 @@ impl GlobalSearchView {
                             });
                             let mut text_style = window.text_style();
                             text_style.color = text_color;
-                            text_style.font_family = "Lilex".into();
+                            let code_font = cx.typography().code_font();
+                            text_style.font_family = code_font.family.clone();
+                            text_style.font_features = code_font.features.clone();
+                            text_style.font_fallbacks = code_font.fallbacks.clone();
                             let content = StyledText::new(excerpt)
                                 .with_default_highlights(&text_style, highlights);
                             let line_number = format!(
@@ -675,9 +683,9 @@ impl GlobalSearchView {
                                 ))
                                 .h_flex()
                                 .w_full()
-                                .h(px(SEARCH_ROW_HEIGHT))
+                                .h(row_height)
                                 // Indented under the file's name, past its icon.
-                                .pl(px(26.))
+                                .pl(rems_from_px(26.))
                                 .pr_2()
                                 .gap_2()
                                 .cursor_pointer()
@@ -690,8 +698,7 @@ impl GlobalSearchView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_xs()
-                                        .font_family("Lilex")
+                                        .code_text(cx)
                                         .text_color(line_number_color)
                                         .child(SharedString::from(line_number)),
                                 )
@@ -702,8 +709,7 @@ impl GlobalSearchView {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_xs()
-                                        .font_family("Lilex")
+                                        .code_text(cx)
                                         .child(content),
                                 )
                                 .into_any_element()

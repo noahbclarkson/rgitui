@@ -12,6 +12,7 @@ mod tabs;
 mod undo;
 mod update_checker;
 mod workspaces;
+mod worktrees;
 
 pub(crate) use layout::open_editor;
 pub(crate) use state::*;
@@ -71,6 +72,8 @@ pub(super) enum BottomPanelMode {
     Submodules,
     GlobalSearch,
     Bisect,
+    /// Every worktree of the repository, one row each.
+    Worktrees,
 }
 
 /// Which view is active in the right panel column above the commit panel.
@@ -160,9 +163,8 @@ pub(super) struct ViewCaches {
             crate::cache::LruCache<ViewCacheKey, ViewCacheEntry<Vec<rgitui_git::CommitInfo>>>,
         >,
     >,
-    pub diff: std::sync::Arc<
-        std::sync::Mutex<crate::cache::LruCache<git2::Oid, std::sync::Arc<rgitui_git::CommitDiff>>>,
-    >,
+    /// Commit diffs by commit and the options they were computed under.
+    pub diff: std::sync::Arc<std::sync::Mutex<events::CommitDiffCache>>,
 }
 
 /// The most the commit-diff cache of one tab may hold, in bytes.
@@ -263,6 +265,11 @@ pub(super) struct ProjectTab {
     pub bottom_panel_mode: BottomPanelMode,
     pub caches: ViewCaches,
     pub inspecting_worktree: Option<InspectingWorktree>,
+    /// What each worktree looked like when the user last inspected or
+    /// reviewed it, and which have changed since.
+    pub seen_worktrees: crate::worktree_seen::SeenWorktrees,
+    pub unseen_worktrees: std::collections::HashSet<PathBuf>,
+    pub worktrees_panel: Entity<crate::worktrees_panel::WorktreesPanel>,
 }
 
 impl ProjectTab {
@@ -276,13 +283,58 @@ impl ProjectTab {
     /// Whether one of the views that take turns filling the bottom panel holds
     /// focus.
     pub(super) fn bottom_panel_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.diff_viewer.read(cx).is_focused(window)
-            || self.blame_view.read(cx).is_focused(window)
-            || self.file_history_view.read(cx).is_focused(window)
-            || self.reflog_view.read(cx).is_focused(window)
-            || self.submodule_view.read(cx).is_focused(window)
-            || self.global_search_view.read(cx).is_focused(window)
-            || self.bisect_view.read(cx).is_focused(window)
+        self.bottom_view_with_focus(window, cx).is_some()
+    }
+
+    /// Which of the bottom panel's views holds focus, whether or not it is
+    /// the one being drawn.
+    fn bottom_view_with_focus(&self, window: &Window, cx: &gpui::App) -> Option<BottomPanelMode> {
+        let views = [
+            (
+                BottomPanelMode::Diff,
+                self.diff_viewer.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::Blame,
+                self.blame_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::FileHistory,
+                self.file_history_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::Reflog,
+                self.reflog_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::Submodules,
+                self.submodule_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::GlobalSearch,
+                self.global_search_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::Bisect,
+                self.bisect_view.read(cx).is_focused(window),
+            ),
+            (
+                BottomPanelMode::Worktrees,
+                self.worktrees_panel.read(cx).is_focused(window),
+            ),
+        ];
+        views
+            .into_iter()
+            .find_map(|(mode, focused)| focused.then_some(mode))
+    }
+
+    /// Whether focus sits in a bottom-panel view other than the one being
+    /// drawn. Only the view showing is in the element tree, so focus left in
+    /// another is outside every dispatch path and no command reaches the
+    /// workspace until something is clicked.
+    pub(super) fn bottom_focus_stranded(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.bottom_view_with_focus(window, cx)
+            .is_some_and(|focused| focused != self.bottom_panel_mode)
     }
 
     pub(super) fn current_view_cache_key(&self, cx: &gpui::App) -> Option<ViewCacheKey> {
@@ -517,6 +569,8 @@ impl Workspace {
         let repo_opener = cx.new(crate::RepoOpener::new);
         let shortcuts_help = cx.new(crate::ShortcutsHelp::new);
         let workspace_switcher = cx.new(crate::WorkspaceSwitcher::new);
+        let ref_picker = cx.new(crate::ref_picker::RefPicker::new);
+        Self::subscribe_ref_picker(&ref_picker, cx);
         let workspace_dialog = cx.new(crate::WorkspaceDialog::new);
         let home = cx.new(crate::WorkspaceHome::new);
         // Until a repository opens, home is what the window shows.
@@ -588,6 +642,7 @@ impl Workspace {
                 shortcuts_help,
                 theme_editor,
                 workspace_switcher,
+                ref_picker,
             },
             operations: OperationState {
                 active_git_operation: None,
@@ -966,11 +1021,12 @@ impl Workspace {
             Ok(path) => path,
             Err(error) => {
                 self.show_toast(
-                    format!(
-                        "Could not create {}: {error}. Create it by hand to customise \
-                         keybindings.",
-                        crate::keymap::keymap_path().display()
-                    ),
+                    rgitui_i18n::t!(
+                        "workspace.keymap.create_failed",
+                        path = crate::keymap::keymap_path().display().to_string(),
+                        error = error.to_string()
+                    )
+                    .to_string(),
                     ToastKind::Error,
                     cx,
                 );
@@ -983,7 +1039,15 @@ impl Workspace {
             .map(|settings| settings.settings().editor_command.clone())
             .unwrap_or_default();
         layout::open_editor(&path, &editor_command);
-        self.show_toast(format!("Opening {}", path.display()), ToastKind::Info, cx);
+        self.show_toast(
+            rgitui_i18n::t!(
+                "workspace.keymap.opening",
+                path = path.display().to_string()
+            )
+            .to_string(),
+            ToastKind::Info,
+            cx,
+        );
     }
 
     /// Show a temporary toast notification.
@@ -1146,6 +1210,9 @@ impl Workspace {
                     }
                     BottomPanelMode::Bisect => {
                         tab.bisect_view.update(cx, |v, cx| v.focus(window, cx));
+                    }
+                    BottomPanelMode::Worktrees => {
+                        tab.worktrees_panel.update(cx, |v, cx| v.focus(window, cx));
                     }
                 },
             }

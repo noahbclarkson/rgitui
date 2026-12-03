@@ -16,6 +16,7 @@ use rgitui_git::FileDiff;
 use rgitui_i18n::t;
 use rgitui_ui::selectable_text::{
     next_char_boundary, next_word_boundary, previous_char_boundary, previous_word_boundary,
+    text_between,
 };
 use rgitui_ui::{
     ContextMenu, ContextMenuItem, Separator, SourceText, TextKey, TextPoint, TextSource,
@@ -131,7 +132,7 @@ impl SourceRows {
     /// The text row `row` draws in `scope`, as it is drawn.
     pub(crate) fn display_text(&self, scope: u64, row: usize) -> Option<SharedString> {
         self.drawn(scope, row)
-            .map(|line| line.text.clone())
+            .map(|line| line.drawn().clone())
             .or_else(|| self.piece(scope, row).map(|(text, _)| text))
     }
 }
@@ -141,6 +142,23 @@ impl SourceRows {
 pub(crate) struct DiffText {
     pub rows: SourceRows,
     pub diff: Option<Arc<FileDiff>>,
+}
+
+impl DiffText {
+    /// `point`, a place in what is drawn, as the place in the text a copy
+    /// reads: a line drawn with its tabs expanded or its whitespace marked
+    /// copies its own characters.
+    pub(crate) fn text_point(&self, point: TextPoint) -> TextPoint {
+        match self.rows.drawn(point.key.scope, point.key.index as usize) {
+            Some(line) => TextPoint::new(point.key, line.text_offset(point.offset)),
+            None => point,
+        }
+    }
+
+    /// The text from `start` to `end`, places in what is drawn.
+    pub(crate) fn between(&self, start: TextPoint, end: TextPoint) -> Option<String> {
+        text_between(self, self.text_point(start), self.text_point(end))
+    }
 }
 
 impl TextSource for DiffText {
@@ -285,13 +303,33 @@ impl DiffViewer {
 
     /// Point the selection's copy at the rows on screen.
     pub(crate) fn sync_text_source(&self) {
-        let source = self.source_rows().map(|rows| {
-            Rc::new(DiffText {
-                rows,
-                diff: self.diff.clone(),
-            }) as Rc<dyn TextSource>
-        });
+        let source = self
+            .diff_text()
+            .map(|text| Rc::new(text) as Rc<dyn TextSource>);
         self.text_selection.set_source(source);
+    }
+
+    /// The text of the rows on screen as a copy reads it.
+    fn diff_text(&self) -> Option<DiffText> {
+        self.source_rows().map(|rows| DiffText {
+            rows,
+            diff: self.diff.clone(),
+        })
+    }
+
+    /// The selected code as the lines hold it, or `None` with nothing
+    /// selected. The selection is made on what is drawn; a line drawn with
+    /// its tabs expanded or its whitespace marked gives its own characters.
+    pub(crate) fn selected_code_text(&self) -> Option<String> {
+        if !self.text_selection.has_selection() {
+            return None;
+        }
+        self.sync_text_source();
+        let (start, end) = self.text_selection.range()?;
+        if start == end {
+            return None;
+        }
+        self.diff_text()?.between(start, end)
     }
 
     /// Hook the selection up to this viewer for the frame being drawn: where
@@ -471,11 +509,7 @@ impl DiffViewer {
     /// The text `kind` copies, or `None` when there is nothing for it.
     pub(crate) fn text_to_copy(&self, kind: CopyKind) -> Option<String> {
         if kind == CopyKind::Selection {
-            if self.text_selection.has_selection() {
-                self.sync_text_source();
-                return self.text_selection.selected_text();
-            }
-            return None;
+            return self.selected_code_text();
         }
         let (rows, side) = self.copy_rows()?;
         if self.row_set() == RowSet::File {

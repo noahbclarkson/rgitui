@@ -56,12 +56,27 @@ fn clip_bytes(line: &StyledLine, census: &mut Census) -> usize {
     })
 }
 
-/// A styled line is a shared text handle, a shared run list and, for a line
-/// cut short, a shared record of what was cut; each is charged to the first
-/// row that reaches it.
+/// Bytes the drawn form of a line with expanded tabs or marked whitespace
+/// holds, charged to the first row that reaches it.
+fn shown_bytes(line: &StyledLine, census: &mut Census) -> usize {
+    line.shown.as_ref().map_or(0, |shown| {
+        let id = Arc::as_ptr(shown) as *const () as usize;
+        census
+            .visit_shared(id, &())
+            .map_or(0, |_| 2 * size_of::<usize>() + shown.heap_bytes())
+    })
+}
+
+/// A styled line is a shared text handle, a shared run list, the shared drawn
+/// form of a line drawn otherwise than its text and, for a line cut short, a
+/// shared record of what was cut; each is charged to the first row that
+/// reaches it.
 impl HeapSize for StyledLine {
     fn heap_size(&self, census: &mut Census) -> usize {
-        self.text.heap_size(census) + highlight_bytes(self, census) + clip_bytes(self, census)
+        self.text.heap_size(census)
+            + shown_bytes(self, census)
+            + highlight_bytes(self, census)
+            + clip_bytes(self, census)
     }
 }
 
@@ -241,7 +256,11 @@ impl<R: StyledRow> HeapSize for RowPart<'_, R> {
             for row in rows.iter() {
                 for line in row.styled_lines().into_iter().flatten() {
                     bytes += match self.1 {
-                        LinePart::Text => line.text.heap_size(census) + clip_bytes(line, census),
+                        LinePart::Text => {
+                            line.text.heap_size(census)
+                                + shown_bytes(line, census)
+                                + clip_bytes(line, census)
+                        }
                         LinePart::Highlights => highlight_bytes(line, census),
                     };
                 }
@@ -559,6 +578,7 @@ mod tests {
     fn styled(text: &SharedString) -> StyledLine {
         StyledLine {
             text: text.clone(),
+            shown: None,
             spans: PaletteBuilder::default().spans(&[(0..2, HighlightStyle::default())]),
             clip: None,
             eol: None,
@@ -607,7 +627,12 @@ mod tests {
     }
 
     fn cache_key(diff: &FileDiff) -> DisplayCacheKey {
-        DisplayCacheKey::new(diff.path.display().to_string(), true, DiffSource::Worktree)
+        DisplayCacheKey::new(
+            diff.path.display().to_string(),
+            0,
+            rgitui_settings::DiffContentOptions::default(),
+            DiffSource::Worktree,
+        )
     }
 
     /// A cache holding one entry whose rows are the same allocations the

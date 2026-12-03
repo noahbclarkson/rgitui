@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use futures::StreamExt;
-use gpui::Context;
+use gpui::{Context, Task};
 use http_client::HttpClient;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -677,6 +677,50 @@ impl GithubDataService {
             updates,
             requesting: true,
         }
+    }
+
+    /// What is stored for `request`, from memory or else from disk, without
+    /// asking GitHub. For answers that must never cause a request, such as
+    /// which pull request a branch has; `None` when nothing is stored.
+    pub fn stored<T: GithubRecord>(
+        &mut self,
+        request: &GithubRequest<T>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<GithubSnapshot<T>>> {
+        let key = request.key();
+        if let Some(stored) = self
+            .cache
+            .lookup(&key)
+            .and_then(|entry| downcast::<T>(entry.value))
+        {
+            return Task::ready(Some(stored.snapshot()));
+        }
+        let Some(path) = self.disk_dir.as_ref().map(|dir| dir.join(key.file_name())) else {
+            return Task::ready(None);
+        };
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let disk_key = key.clone();
+            let (stored, bytes) = cx
+                .background_executor()
+                .spawn(async move { read_disk_entry::<T>(&path, &disk_key, now_secs()) })
+                .await?;
+            let stored = Arc::new(stored);
+            let snapshot = stored.snapshot();
+            this.update(cx, |service, _| {
+                // A load that finished meanwhile stored something newer.
+                if service.cache.lookup(&key).is_none() {
+                    service.cache.insert(
+                        key,
+                        CacheEntry {
+                            value: stored,
+                            bytes,
+                        },
+                    );
+                }
+            })
+            .ok();
+            Some(snapshot)
+        })
     }
 
     fn prune_disk_once(&mut self, cx: &mut Context<Self>) {

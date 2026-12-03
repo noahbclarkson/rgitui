@@ -10,7 +10,7 @@ use gpui::{
 use rgitui_git::BlameLine;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{EmptyState, Label, LabelSize, Scrollbar, Tooltip};
 
 use crate::keymap;
@@ -207,7 +207,7 @@ pub(crate) fn file_view_header(path: Option<&str>, count: SharedString, cx: &App
     div()
         .h_flex()
         .w_full()
-        .h(px(26.))
+        .h(rems_from_px(26.))
         .flex_shrink_0()
         .px_2()
         .gap_1p5()
@@ -237,7 +237,7 @@ pub(crate) fn file_view_header(path: Option<&str>, count: SharedString, cx: &App
 }
 
 impl Render for BlameView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.lines.is_empty() {
             return self.render_empty_state(cx);
         }
@@ -265,17 +265,23 @@ impl Render for BlameView {
         let highlight_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
-        let row_height = compactness.spacing(20.0);
+        let code_scale = cx.typography().code_scale();
+        let row_height = crate::row_height::code_row_height(
+            compactness.spacing(20.0),
+            window.rem_size(),
+            code_scale,
+        );
+        let annotation_width = scaled_px(240., window.rem_size());
         let highlighted_row = self.highlighted_row;
         let selected_line = self.selected_line;
         // Wide enough for the file's largest line number, so the column does
         // not waste space on short files or clip long ones.
-        let line_number_width = px(line_count.to_string().len() as f32 * 8.0 + 16.0);
+        let line_number_width = px(line_count.to_string().len() as f32 * 8.0 * code_scale + 16.0);
 
         let list = uniform_list(
             "blame-lines",
             line_count,
-            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let line = &lines[i];
@@ -292,7 +298,7 @@ impl Render for BlameView {
                         };
 
                         let annotation = div()
-                            .w(px(240.))
+                            .w(annotation_width)
                             .flex_shrink_0()
                             .h_full()
                             .h_flex()
@@ -308,7 +314,7 @@ impl Render for BlameView {
                                     div()
                                         .id(ElementId::NamedInteger("blame-sha".into(), i as u64))
                                         .flex_shrink_0()
-                                        .font_family("Lilex")
+                                        .code_font_family(cx)
                                         .text_color(text_muted)
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(text_color).underline())
@@ -345,7 +351,7 @@ impl Render for BlameView {
                         div()
                             .id(ElementId::NamedInteger("blame-line".into(), i as u64))
                             .h_flex()
-                            .h(px(row_height))
+                            .h(row_height)
                             .w_full()
                             .bg(effective_bg)
                             .when(starts_block && i > 0, |el| {
@@ -389,8 +395,7 @@ impl Render for BlameView {
                                     .items_center()
                                     .justify_end()
                                     .pr_2()
-                                    .text_xs()
-                                    .font_family("Lilex")
+                                    .code_text(cx)
                                     .text_color(text_placeholder)
                                     .child(SharedString::from(line.line_no.to_string())),
                             )
@@ -402,8 +407,7 @@ impl Render for BlameView {
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
-                                    .text_xs()
-                                    .font_family("Lilex")
+                                    .code_text(cx)
                                     .text_color(text_color)
                                     .whitespace_nowrap()
                                     .child(SharedString::from(line.content.clone())),

@@ -38,3 +38,6 @@ default = []
 # Enables the `HeapSize` impls the perf harness walks. Off by default, so a
 # normal build does not carry the dependency at all.
 perf = ["dep:rgitui_perf"]
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_Security"] }

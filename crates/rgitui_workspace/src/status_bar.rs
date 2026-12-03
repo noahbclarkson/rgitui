@@ -3,8 +3,11 @@ use std::path::{Path, MAIN_SEPARATOR};
 use gpui::prelude::*;
 use gpui::{div, px, App, ClickEvent, SharedString, Window};
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Spinner, SpinnerSize, Tooltip};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
+use rgitui_ui::{
+    ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize, Spinner, SpinnerSize,
+    Tooltip,
+};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -49,6 +52,8 @@ pub struct StatusBar {
     last_fetched: Option<i64>,
     repo_path: Option<SharedString>,
     on_path_click: Option<ClickHandler>,
+    /// Stops the running operation; set only while it can be stopped.
+    on_cancel: Option<ClickHandler>,
 }
 
 impl Default for StatusBar {
@@ -71,7 +76,18 @@ impl StatusBar {
             last_fetched: None,
             repo_path: None,
             on_path_click: None,
+            on_cancel: None,
         }
+    }
+
+    /// Offers a cancel control beside the running operation; `handler`
+    /// stops it.
+    pub fn on_cancel(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_cancel = Some(Box::new(handler));
+        self
     }
 
     pub fn ahead_behind(mut self, ahead: usize, behind: usize) -> Self {
@@ -144,7 +160,7 @@ impl StatusBar {
             .child(Label::new(text).size(LabelSize::XSmall).color(color))
     }
 
-    fn render_left_section(&self, colors: &rgitui_theme::ThemeColors) -> gpui::Div {
+    fn render_left_section(&mut self, colors: &rgitui_theme::ThemeColors) -> gpui::Div {
         let mut left = div().h_flex().flex_1().min_w_0().gap(px(10.));
 
         // The branch is in the title bar; its distance from upstream is
@@ -238,6 +254,17 @@ impl StatusBar {
                 (Color::Muted, None)
             };
 
+            let cancel = self
+                .on_cancel
+                .take()
+                .filter(|_| self.is_loading)
+                .map(|handler| {
+                    IconButton::new("status-cancel-operation", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("status_bar.cancel.tooltip"))
+                        .on_click(handler)
+                });
             left = left.child(Self::separator(colors)).child(
                 div()
                     .h_flex()
@@ -249,7 +276,8 @@ impl StatusBar {
                             .size(LabelSize::XSmall)
                             .color(msg_color)
                             .truncate(),
-                    ),
+                    )
+                    .children(cancel),
             );
         }
 
@@ -287,10 +315,10 @@ impl StatusBar {
                 .h_flex()
                 .min_w_0()
                 .max_w(px(420.))
-                .h(px(20.))
+                .h(rems_from_px(20.))
                 .px(px(4.))
                 .gap(px(4.))
-                .rounded(px(3.))
+                .rounded_medium()
                 .tooltip(Tooltip::with_meta(path, t!("status_bar.path.copy_hint")))
                 .child(
                     Icon::new(IconName::Folder)
@@ -331,7 +359,7 @@ impl RenderOnce for StatusBar {
             .h_flex()
             .flex_shrink_0()
             .w_full()
-            .h(px(STATUS_BAR_HEIGHT))
+            .h(rems_from_px(STATUS_BAR_HEIGHT))
             .bg(colors.status_bar_background)
             .border_t_1()
             .border_color(colors.border_variant)

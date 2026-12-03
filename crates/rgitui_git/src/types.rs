@@ -25,7 +25,7 @@ pub struct SearchResults {
 }
 
 /// Information about a Git signature (author or committer).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub name: String,
     pub email: String,
@@ -256,6 +256,12 @@ pub struct WorktreeInfo {
     /// lives under `.git/worktrees/<name>/`, so asking the main repository
     /// about it always answers `Clean`.
     pub state: RepoState,
+    /// When a file in this checkout was last edited, in Unix seconds: its
+    /// status's [`WorkingTreeStatus::last_modified`].
+    pub last_modified: Option<i64>,
+    /// The registry lists this worktree but its directory is gone, as after
+    /// deleting it by hand. `git worktree prune` forgets it.
+    pub is_missing: bool,
 }
 
 /// Information about a stash entry.
@@ -311,7 +317,61 @@ pub struct FileStatus {
 pub struct WorkingTreeStatus {
     pub staged: Vec<FileStatus>,
     pub unstaged: Vec<FileStatus>,
+    /// Newest modification time, in Unix seconds, among the changed files
+    /// that exist on disk, from at most [`LAST_MODIFIED_SAMPLE`] of them.
+    /// `None` for a clean checkout or one whose changed files are all gone.
+    pub last_modified: Option<i64>,
 }
+
+/// What a checkout's uncommitted changes add up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeSummary {
+    /// Distinct paths with a staged or unstaged change.
+    pub files: usize,
+    /// Lines added and removed, staged and unstaged together. Zero unless
+    /// line counts are being computed (the `show_change_line_stats` setting).
+    pub additions: usize,
+    pub deletions: usize,
+    /// Files with unresolved conflicts.
+    pub conflicted: usize,
+}
+
+impl WorkingTreeStatus {
+    /// The changes summed over the staged and unstaged lists, a file changed
+    /// in both counted once.
+    pub fn summary(&self) -> ChangeSummary {
+        let mut paths: Vec<&std::path::Path> = self
+            .staged
+            .iter()
+            .chain(&self.unstaged)
+            .map(|file| file.path.as_path())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let lines = |files: &[FileStatus]| {
+            files.iter().fold((0, 0), |(added, removed), file| {
+                (added + file.additions, removed + file.deletions)
+            })
+        };
+        let (staged_added, staged_removed) = lines(&self.staged);
+        let (unstaged_added, unstaged_removed) = lines(&self.unstaged);
+        ChangeSummary {
+            files: paths.len(),
+            additions: staged_added + unstaged_added,
+            deletions: staged_removed + unstaged_removed,
+            conflicted: self
+                .unstaged
+                .iter()
+                .filter(|file| file.kind == FileChangeKind::Conflicted)
+                .count(),
+        }
+    }
+}
+
+/// How many changed files the status pass stats for
+/// [`WorkingTreeStatus::last_modified`]. A checkout with thousands of new
+/// files would otherwise pay a `stat` per file on every walk.
+pub const LAST_MODIFIED_SAMPLE: usize = 200;
 
 /// A hunk in a diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,6 +829,8 @@ pub enum GitOperationState {
     Running,
     Succeeded,
     Failed,
+    /// Stopped by the user before it finished.
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -811,6 +873,40 @@ pub struct PullAttempt {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_change_summary_counts_each_file_once_and_adds_its_lines() {
+        use super::{ChangeSummary, FileChangeKind, FileStatus, WorkingTreeStatus};
+        let file = |path: &str, kind, additions, deletions| FileStatus {
+            path: path.into(),
+            kind,
+            old_path: None,
+            additions,
+            deletions,
+        };
+        let status = WorkingTreeStatus {
+            staged: vec![file("a.rs", FileChangeKind::Modified, 3, 1)],
+            unstaged: vec![
+                file("a.rs", FileChangeKind::Modified, 2, 0),
+                file("b.rs", FileChangeKind::Untracked, 0, 0),
+                file("c.rs", FileChangeKind::Conflicted, 0, 0),
+            ],
+            last_modified: None,
+        };
+        assert_eq!(
+            status.summary(),
+            ChangeSummary {
+                files: 3,
+                additions: 5,
+                deletions: 1,
+                conflicted: 1,
+            }
+        );
+        assert_eq!(
+            WorkingTreeStatus::default().summary(),
+            ChangeSummary::default()
+        );
+    }
+
     #[test]
     fn every_in_progress_state_but_bisect_has_a_continue_subcommand() {
         for state in [
