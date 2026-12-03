@@ -1229,13 +1229,20 @@ impl RefreshRequest {
         caches.baseline_new_checkouts(repo.commondir());
 
         let mut worktrees = refs.worktrees.clone();
+        // A checkout is named here by whoever saw it change — the watcher, an
+        // operation — and there by git's worktree list, and the two can spell
+        // one directory differently (a symlinked temp directory, a short
+        // Windows path name). Compared as written, a mark would miss its
+        // checkout and that checkout's status would never be read again.
+        let marked: HashSet<PathBuf> = covered
+            .roots
+            .iter()
+            .chain(self.roots.iter())
+            .map(|root| worktree_identity(root))
+            .collect();
         let statuses = caches.statuses_for(
             &worktrees,
-            |root| {
-                self.rescan_all
-                    || covered.roots.contains(root)
-                    || self.roots.iter().any(|named| named == root)
-            },
+            |root| self.rescan_all || marked.contains(&worktree_identity(root)),
             line_stats,
         );
         for (worktree, status) in worktrees.iter_mut().zip(statuses) {
@@ -3072,6 +3079,26 @@ mod commit_log_reuse_tests {
         assert!(Arc::ptr_eq(&first.recent_commits, &second.recent_commits));
         assert_eq!(second.has_more_commits, first.has_more_commits);
         assert_eq!(second.status.unstaged.len(), 1, "status is still fresh");
+    }
+
+    /// The watcher and git's worktree list do not always spell a checkout the
+    /// same way. A mark written one way must still reach the checkout listed
+    /// the other way, or its status is never read again.
+    #[test]
+    fn a_mark_spelled_differently_still_reaches_its_checkout() {
+        let repo = TempRepo::with_commits(1);
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+
+        repo.write_file(
+            "edited.txt",
+            "changed
+",
+        );
+        caches.mark_root_dirty(&repo.path().join("."));
+        let second = gather(&repo, &caches, 10);
+
+        assert_eq!(second.status.unstaged.len(), 1);
     }
 
     #[test]
