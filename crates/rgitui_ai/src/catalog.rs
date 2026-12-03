@@ -174,6 +174,14 @@ pub fn freshness(fetched_at: i64, now: i64) -> CatalogFreshness {
     }
 }
 
+/// Whether to ask the provider for its list, given when the cached one was
+/// fetched (`None` for no cache). The cached list is shown either way; this
+/// only decides whether it is revalidated. Pure.
+pub fn needs_refresh(cached_at: Option<i64>, now: i64, force: bool) -> bool {
+    force
+        || cached_at.is_none_or(|fetched_at| freshness(fetched_at, now) != CatalogFreshness::Fresh)
+}
+
 /// Where a rendered catalogue came from. The picker labels it so the user can
 /// tell "three weeks old" from "shipped with the app".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1111,6 +1119,16 @@ mod tests {
     #[test]
     fn a_future_timestamp_reads_as_fresh_rather_than_refetching_forever() {
         assert_eq!(freshness(2_000_000, 1_000_000), CatalogFreshness::Fresh);
+    }
+
+    #[test]
+    fn only_a_missing_or_day_old_cache_is_revalidated_unless_forced() {
+        let now = 1_000_000;
+        assert!(!needs_refresh(Some(now - 60), now, false));
+        assert!(needs_refresh(Some(now - 60), now, true));
+        assert!(needs_refresh(Some(now - CATALOG_TTL_SECS), now, false));
+        assert!(needs_refresh(Some(now - CATALOG_STALE_SECS), now, false));
+        assert!(needs_refresh(None, now, false));
     }
 
     fn cache_json(schema: u32, models: Vec<ModelInfo>) -> String {

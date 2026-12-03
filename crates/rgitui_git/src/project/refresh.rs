@@ -4,76 +4,364 @@ use git2::{Repository, StatusOptions};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::types::*;
 
 use super::diff::batch_diff_stats;
 use super::git_command;
+use super::history_cache::{self, HistoryToSave};
+use super::watcher::{
+    checkout_fingerprint, checkout_git_dir, scan_git_state, GitStateFingerprints,
+};
 use super::GitProject;
 use super::GitProjectEvent;
 use super::RefreshData;
 
 pub(super) const MAX_COMMIT_LIMIT: usize = 100_000;
 
+/// The most working-tree status walks one refresh runs at once. Each is a full
+/// directory walk, and a repository with a dozen busy worktrees would otherwise
+/// start a dozen of them together and saturate the disk.
+const MAX_STATUS_THREADS: usize = 4;
+
+/// Bound on the remembered merged and ahead/behind answers. Each entry is a
+/// pair of commits, so this is generous; past it the cache starts over rather
+/// than growing for the life of the session.
+const MAX_GRAPH_ANSWERS: usize = 50_000;
+
 pub(super) fn normalize_commit_limit(limit: usize) -> usize {
     limit.clamp(1, MAX_COMMIT_LIMIT)
 }
 
-/// Per-worktree status cache: maps the worktree path to a (fingerprint, status) pair.
-/// The fingerprint is derived from `repo.statuses()` output so it reflects both index
-/// and working-tree changes, not just `.git` sentinel file mtimes.
-pub(super) type WorktreeStatusCache = HashMap<PathBuf, (u64, WorkingTreeStatus)>;
+/// Lock `mutex`, taking the data anyway if a panicking refresh poisoned it.
+/// Everything behind these locks is a cache, and a stale entry is corrected by
+/// the next refresh; refusing to refresh again would not be.
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-/// What a project's refreshes carry from one to the next.
+/// A checkout's last computed status, and what it was computed with.
+pub(super) struct CachedStatus {
+    /// [`status_fingerprint`] of the entries the status was built from. Taken
+    /// only while line counts are on: a match then saves diffing every changed
+    /// file, whereas without them the walk is the whole cost and a fingerprint
+    /// would only add the reads it needs.
+    pub fingerprint: Option<u64>,
+    pub line_stats: bool,
+    pub status: Arc<WorkingTreeStatus>,
+}
+
+/// Each checkout's last status, by its working directory.
+pub(super) type WorktreeStatusCache = HashMap<PathBuf, CachedStatus>;
+
+/// What has changed since a refresh last looked, and so what the next one has
+/// to read again.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Dirty {
+    /// Checkouts whose working tree or index changed.
+    pub roots: HashSet<PathBuf>,
+    /// Something outside the working trees changed: a ref, a HEAD, a
+    /// checkout's merge or rebase state.
+    pub repository: bool,
+}
+
+impl Dirty {
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty() && !self.repository
+    }
+
+    pub fn merge(&mut self, other: Dirty) {
+        self.roots.extend(other.roots);
+        self.repository |= other.repository;
+    }
+}
+
+/// What a project's refreshes carry from one to the next. Shared by the
+/// watcher, `GitProject::refresh` and every operation, so whichever of them
+/// reads something first saves the others reading it again.
 #[derive(Default)]
 pub(super) struct RefreshCaches {
     pub worktree_status: Mutex<WorktreeStatusCache>,
     commit_log: Mutex<Option<CommitLogEntry>>,
+    refs: Mutex<Option<Arc<RefsSnapshot>>>,
+    /// Every checkout's working directory and git directory, as of the last
+    /// time the worktree list was read.
+    checkouts: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// The git directories as the last refresh or watcher scan found them.
+    git_state: Mutex<Option<GitStateFingerprints>>,
+    dirty: Mutex<Dirty>,
+    /// Where the commit list is saved for the next run. `None` saves nothing.
+    history_dir: Option<PathBuf>,
+    history: Mutex<HistoryRecord>,
+    graph: Mutex<GraphAnswers>,
 }
 
-/// The commit list the last refresh loaded, and the key it was loaded under.
-///
-/// Weak, so it never keeps a list alive or holds a second copy of it: the entry
-/// is good for exactly as long as the project still shows that list. When the
-/// project appends a page in place (`Arc::make_mut`, which detaches weak
-/// handles rather than cloning) or replaces the list, the entry stops
-/// resolving and the next refresh runs `git log` again.
+/// Whether the saved history has been read, and what was last written.
+#[derive(Default)]
+struct HistoryRecord {
+    restored: bool,
+    /// `(history_key, commits, has_more)` of the last list saved, so a refresh
+    /// that loads the same list does not write the same file again.
+    saved: Option<(u64, usize, bool)>,
+}
+
+/// Merged and ahead/behind answers by the commits they were measured between.
+/// Commits never change, so an answer for a pair holds forever.
+#[derive(Default)]
+pub(super) struct GraphAnswers {
+    /// `(branch tip, target tip)` → whether the branch tip is an ancestor.
+    pub merged: HashMap<(git2::Oid, git2::Oid), bool>,
+    /// `(local tip, upstream tip)` → `(ahead, behind)`.
+    pub ahead_behind: HashMap<(git2::Oid, git2::Oid), (usize, usize)>,
+}
+
+impl GraphAnswers {
+    pub fn bound(&mut self) {
+        if self.merged.len() > MAX_GRAPH_ANSWERS {
+            self.merged.clear();
+        }
+        if self.ahead_behind.len() > MAX_GRAPH_ANSWERS {
+            self.ahead_behind.clear();
+        }
+    }
+}
+
+/// The commit list a refresh loaded, and what it was loaded under.
 struct CommitLogEntry {
-    key: u64,
-    commits: Weak<Vec<CommitInfo>>,
+    history_key: u64,
+    limit: usize,
+    commits: Arc<Vec<CommitInfo>>,
     has_more: bool,
 }
 
+/// Whether a list loaded with `entry_limit` under `entry_key` is exactly what
+/// `git log` would print for `limit` commits under `history_key`.
+///
+/// The same limit always is. A list that reached the end of history is also
+/// what any larger limit would print, which is what lets a restored window of
+/// 400 commits serve a repository with a limit of 1,000 and only 400 commits.
+fn commit_log_serves(
+    entry_key: u64,
+    entry_limit: usize,
+    entry_len: usize,
+    entry_has_more: bool,
+    history_key: u64,
+    limit: usize,
+) -> bool {
+    entry_key == history_key && (entry_limit == limit || (!entry_has_more && entry_len <= limit))
+}
+
 impl RefreshCaches {
-    /// The commits the last refresh loaded, if they were loaded under `key`
-    /// and are still the list the project shows.
-    fn reusable_commit_log(&self, key: u64) -> Option<(Arc<Vec<CommitInfo>>, bool)> {
-        let entry = self.commit_log.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = entry.as_ref().filter(|entry| entry.key == key)?;
-        Some((entry.commits.upgrade()?, entry.has_more))
+    /// Caches that restore the commit list from, and save it to, `dir`.
+    pub(super) fn saving_history_in(dir: PathBuf) -> Self {
+        Self {
+            history_dir: Some(dir),
+            ..Self::default()
+        }
     }
 
-    fn keep_commit_log(&self, key: u64, commits: &Arc<Vec<CommitInfo>>, has_more: bool) {
-        *self.commit_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(CommitLogEntry {
-            key,
-            commits: Arc::downgrade(commits),
+    /// The commits a refresh loaded, if they are what `git log` would print
+    /// for `limit` commits under `history_key`.
+    fn reusable_commit_log(
+        &self,
+        history_key: u64,
+        limit: usize,
+    ) -> Option<(Arc<Vec<CommitInfo>>, bool)> {
+        let entry = lock(&self.commit_log);
+        let entry = entry.as_ref().filter(|entry| {
+            commit_log_serves(
+                entry.history_key,
+                entry.limit,
+                entry.commits.len(),
+                entry.has_more,
+                history_key,
+                limit,
+            )
+        })?;
+        Some((entry.commits.clone(), entry.has_more))
+    }
+
+    fn keep_commit_log(
+        &self,
+        history_key: u64,
+        limit: usize,
+        commits: &Arc<Vec<CommitInfo>>,
+        has_more: bool,
+    ) {
+        *lock(&self.commit_log) = Some(CommitLogEntry {
+            history_key,
+            limit,
+            commits: commits.clone(),
             has_more,
         });
     }
+
+    /// The limit the list kept under `history_key` was loaded with, if one is.
+    fn kept_window(&self, history_key: u64) -> Option<usize> {
+        lock(&self.commit_log)
+            .as_ref()
+            .filter(|entry| entry.history_key == history_key)
+            .map(|entry| entry.limit)
+    }
+
+    /// Whether `commits` is the list kept under `history_key`.
+    fn holds_commit_log(&self, history_key: u64, commits: &Arc<Vec<CommitInfo>>) -> bool {
+        lock(&self.commit_log).as_ref().is_some_and(|entry| {
+            entry.history_key == history_key && Arc::ptr_eq(&entry.commits, commits)
+        })
+    }
+
+    pub(super) fn mark_dirty(&self, dirty: Dirty) {
+        lock(&self.dirty).merge(dirty);
+    }
+
+    pub(super) fn mark_root_dirty(&self, root: &Path) {
+        let mut dirty = lock(&self.dirty);
+        if !dirty.roots.contains(root) {
+            dirty.roots.insert(root.to_path_buf());
+        }
+    }
+
+    pub(super) fn has_dirty(&self) -> bool {
+        !lock(&self.dirty).is_empty()
+    }
+
+    pub(super) fn take_dirty(&self) -> Dirty {
+        std::mem::take(&mut *lock(&self.dirty))
+    }
+
+    /// Every checkout's working directory and git directory. Before a refresh
+    /// has read the worktree list, just the project's own: `workdir` and
+    /// `git_dir`.
+    pub(super) fn checkouts_or(&self, workdir: &Path, git_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let checkouts = lock(&self.checkouts);
+        if checkouts.is_empty() {
+            vec![(workdir.to_path_buf(), git_dir.to_path_buf())]
+        } else {
+            checkouts.clone()
+        }
+    }
+
+    /// Records `current` as the state of the git directories, returning what
+    /// moved since the last look. The first look has nothing to compare with
+    /// and reports nothing: whoever asked for the first refresh reads
+    /// everything anyway.
+    pub(super) fn observe_git_state(&self, current: GitStateFingerprints) -> Dirty {
+        let mut stored = lock(&self.git_state);
+        let moved = stored
+            .as_ref()
+            .map(|previous| previous.changes_to(&current))
+            .unwrap_or_default();
+        *stored = Some(current);
+        moved
+    }
+
+    /// Give every checkout in the worktree list that the recorded git-dir
+    /// state has not seen a baseline, so that its next change is noticed. The
+    /// refresh that first lists a checkout walks it anyway.
+    fn baseline_new_checkouts(&self, common_dir: &Path) {
+        let checkouts = lock(&self.checkouts).clone();
+        let mut stored = lock(&self.git_state);
+        let Some(state) = stored.as_mut() else {
+            return;
+        };
+        for (root, git_dir) in checkouts {
+            state
+                .checkouts
+                .entry(root)
+                .or_insert_with(|| checkout_fingerprint(&git_dir, common_dir));
+        }
+    }
+
+    pub(super) fn graph_answers(&self) -> MutexGuard<'_, GraphAnswers> {
+        lock(&self.graph)
+    }
+
+    /// The default branch the last refresh found, for saving with a history
+    /// that was extended without one.
+    fn default_branch(&self) -> Option<String> {
+        lock(&self.refs)
+            .as_ref()
+            .and_then(|refs| refs.default_branch.clone())
+    }
+
+    /// Read the history saved by an earlier run and keep it as the commit list
+    /// a refresh may reuse. Only the first call does anything; it holds the
+    /// lock throughout, so a refresh that starts while the file is being read
+    /// waits for it rather than running `git log` beside it.
+    ///
+    /// Returns the restored list for the caller to show.
+    pub(super) fn restore_saved_history(&self, repo_path: &Path) -> Option<RestoredHistory> {
+        let dir = self.history_dir.as_deref()?;
+        let mut record = lock(&self.history);
+        if record.restored {
+            return None;
+        }
+        record.restored = true;
+        let repo = Repository::open(repo_path).ok()?;
+        let key = history_key(&repo, history_cache::ref_state_fingerprint(&repo), None);
+        let saved = history_cache::load(dir, &repo, key)?;
+        let commits = Arc::new(saved.commits);
+        self.keep_commit_log(key, saved.limit, &commits, saved.has_more_commits);
+        record.saved = Some((key, commits.len(), saved.has_more_commits));
+        log::debug!(
+            "restored {} commits from the saved history of {}",
+            commits.len(),
+            repo_path.display()
+        );
+        Some(RestoredHistory {
+            commits,
+            has_more_commits: saved.has_more_commits,
+            default_branch: saved.default_branch,
+        })
+    }
+
+    /// Save `history` for the next run, unless it is the list saved last.
+    fn save_history(&self, repo: &Repository, history: &HistoryToSave<'_>) {
+        let Some(dir) = self.history_dir.as_deref() else {
+            return;
+        };
+        if history.commits.is_empty() {
+            return;
+        }
+        let entry = (
+            history.history_key,
+            history.commits.len(),
+            history.has_more_commits,
+        );
+        let mut record = lock(&self.history);
+        if record.saved == Some(entry) {
+            return;
+        }
+        match history_cache::store(dir, repo, history) {
+            Ok(()) => record.saved = Some(entry),
+            Err(error) => log::debug!("history cache write skipped: {}", error),
+        }
+    }
 }
 
-/// Everything the refresh's `git log` output depends on, hashed.
+/// A commit list read back from the saved history.
+pub(super) struct RestoredHistory {
+    pub commits: Arc<Vec<CommitInfo>>,
+    pub has_more_commits: bool,
+    pub default_branch: Option<String>,
+}
+
+/// Everything the refresh's `git log` output depends on apart from the limit,
+/// hashed.
 ///
 /// Commits are immutable, so the list is fixed by where it starts and how it is
 /// cut: every branch, remote-tracking branch and tag (`--branches --remotes
-/// --tags`), HEAD (walked too when detached, and labelled on its commit), the
-/// limit and the author filter. Replace refs and the shallow and graft files
-/// change which parents git reports without moving any of those refs, so they
-/// are part of the key as well.
-fn commit_log_key(repo: &Repository, limit: usize, author_filter: Option<&str>) -> u64 {
+/// --tags`), HEAD (walked too when detached, and labelled on its commit) and
+/// the author filter. Replace refs and the shallow and graft files change which
+/// parents git reports without moving any of those refs, so they are part of
+/// the key as well. `ref_fingerprint` is
+/// [`history_cache::ref_state_fingerprint`] of `repo`.
+fn history_key(repo: &Repository, ref_fingerprint: u64, author_filter: Option<&str>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    super::history_cache::ref_state_fingerprint(repo).hash(&mut hasher);
+    ref_fingerprint.hash(&mut hasher);
     if let Ok(replacements) = repo.references_glob("refs/replace/*") {
         let mut replacements: Vec<_> = replacements
             .flatten()
@@ -87,9 +375,214 @@ fn commit_log_key(repo: &Repository, limit: usize, author_filter: Option<&str>) 
             .ok()
             .hash(&mut hasher);
     }
-    limit.hash(&mut hasher);
     author_filter.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Files whose presence in a git directory is a checkout's merge, rebase,
+/// cherry-pick, revert or bisect state.
+const STATE_FILES: [&str; 8] = [
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "sequencer",
+];
+
+fn hash_file_meta(hasher: &mut DefaultHasher, path: &Path) {
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()))
+        .hash(hasher);
+}
+
+/// A checkout's HEAD and in-progress state, from its git directory.
+fn hash_checkout_state(hasher: &mut DefaultHasher, git_dir: &Path) {
+    std::fs::read(git_dir.join("HEAD")).ok().hash(hasher);
+    for name in STATE_FILES {
+        git_dir.join(name).exists().hash(hasher);
+    }
+}
+
+/// Everything the branch, tag, remote, stash and worktree lists are read
+/// from, hashed. A refresh that finds it unchanged — a file saved, a hunk
+/// staged — reuses those lists instead of reading them again.
+///
+/// `ref_fingerprint` covers every ref and this checkout's HEAD by content. The
+/// rest is cheaper to stand in for: the stash reflog (`git stash drop` rewrites
+/// it without moving `refs/stash`), the config (remotes, upstreams, the user's
+/// email), this checkout's HEAD reflog (the previous branch), the main
+/// checkout's HEAD and state, and each linked worktree's HEAD, state, location
+/// and lock.
+fn refs_state_key(repo: &Repository, ref_fingerprint: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    ref_fingerprint.hash(&mut hasher);
+    let git_dir = repo.path();
+    let common = repo.commondir();
+    hash_checkout_state(&mut hasher, git_dir);
+    hash_checkout_state(&mut hasher, common);
+    hash_file_meta(&mut hasher, &common.join("logs/refs/stash"));
+    hash_file_meta(&mut hasher, &common.join("config"));
+    hash_file_meta(&mut hasher, &git_dir.join("logs/HEAD"));
+
+    let mut linked: Vec<PathBuf> = std::fs::read_dir(common.join("worktrees"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    linked.sort();
+    for dir in &linked {
+        dir.file_name().hash(&mut hasher);
+        hash_checkout_state(&mut hasher, dir);
+        std::fs::read(dir.join("gitdir")).ok().hash(&mut hasher);
+        dir.join("locked").exists().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The repository's refs and checkouts as one refresh read them: everything in
+/// a snapshot except the working-tree status and the commit list.
+struct RefsSnapshot {
+    key: u64,
+    head_branch: Option<String>,
+    head_detached: bool,
+    previous_branch: Option<String>,
+    repo_state: RepoState,
+    branches: Vec<BranchInfo>,
+    tags: Vec<TagInfo>,
+    /// Tag object → the commit it peels to, so the next read peels only tags
+    /// it has not seen.
+    peeled_tags: HashMap<git2::Oid, git2::Oid>,
+    remotes: Vec<RemoteInfo>,
+    stashes: Vec<StashEntry>,
+    /// Without status; each refresh attaches the statuses it has.
+    worktrees: Vec<WorktreeInfo>,
+    default_branch: Option<String>,
+    current_user_email: Option<String>,
+}
+
+impl RefreshCaches {
+    /// The refs as they are now: the last snapshot when nothing it was read
+    /// from has changed, otherwise a fresh read. `reread` reads them fresh
+    /// regardless, for a refresh the user asked for — the global config, for
+    /// one, is outside what the key covers.
+    fn refs_snapshot(
+        &self,
+        repo: &Repository,
+        repo_path: &Path,
+        ref_fingerprint: u64,
+        reread: bool,
+    ) -> Result<Arc<RefsSnapshot>> {
+        let key = refs_state_key(repo, ref_fingerprint);
+        let previous = lock(&self.refs).clone();
+        if let Some(previous) = previous.as_ref().filter(|refs| !reread && refs.key == key) {
+            return Ok(previous.clone());
+        }
+        let snapshot = Arc::new(read_refs(repo, repo_path, key, previous.as_deref())?);
+        *lock(&self.checkouts) = snapshot
+            .worktrees
+            .iter()
+            .map(|worktree| {
+                let git_dir = if worktree.is_current {
+                    repo.path().to_path_buf()
+                } else {
+                    checkout_git_dir(&worktree.path)
+                };
+                (worktree.path.clone(), git_dir)
+            })
+            .collect();
+        *lock(&self.refs) = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// The status of each of `worktrees`, in order. A checkout is walked again
+    /// when `rescan` says so, when it has no cached status, or when its cached
+    /// one was computed with line counts set differently; every other checkout
+    /// reuses its last status. Statuses of checkouts no longer in the list are
+    /// dropped.
+    ///
+    /// `None` where a walk failed: "not known", which is not the same as clean.
+    fn statuses_for(
+        &self,
+        worktrees: &[WorktreeInfo],
+        rescan: impl Fn(&Path) -> bool,
+        line_stats: bool,
+    ) -> Vec<Option<Arc<WorkingTreeStatus>>> {
+        let mut statuses: Vec<Option<Arc<WorkingTreeStatus>>> = vec![None; worktrees.len()];
+        let mut to_walk = Vec::new();
+        {
+            let cache = lock(&self.worktree_status);
+            for (index, worktree) in worktrees.iter().enumerate() {
+                let cached = cache
+                    .get(&worktree.path)
+                    .filter(|cached| cached.line_stats == line_stats);
+                match cached {
+                    Some(cached) if !rescan(&worktree.path) => {
+                        statuses[index] = Some(cached.status.clone());
+                    }
+                    _ => to_walk.push(index),
+                }
+            }
+        }
+
+        let roots: Vec<&Path> = to_walk
+            .iter()
+            .map(|&index| worktrees[index].path.as_path())
+            .collect();
+        let walked = run_bounded(&roots, MAX_STATUS_THREADS, |root| {
+            compute_working_tree_status(root, Some(&self.worktree_status), line_stats)
+        });
+        for (index, result) in to_walk.into_iter().zip(walked) {
+            statuses[index] = match result {
+                Ok(status) => Some(status),
+                Err(e) => {
+                    log::warn!(
+                        "Failed to compute status for worktree {}: {}",
+                        worktrees[index].path.display(),
+                        e
+                    );
+                    None
+                }
+            };
+        }
+
+        lock(&self.worktree_status)
+            .retain(|path, _| worktrees.iter().any(|worktree| &worktree.path == path));
+        statuses
+    }
+}
+
+/// Run `work` over `items` on at most `max_threads` threads, returning the
+/// results in the order of `items`. A single item runs on the calling thread.
+fn run_bounded<T: Sync, R: Send>(
+    items: &[T],
+    max_threads: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..max_threads.clamp(1, items.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                let result = work(item);
+                lock(&results)[index] = Some(result);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|result| result.expect("every item was worked on"))
+        .collect()
 }
 
 /// Remove valid Co-Authored-By trailer lines from a commit message.
@@ -165,7 +658,7 @@ const LOG_FIELD_SEP: &str = "\x1d";
 /// stays in lockstep. Fields, in order: oid, short_id, author_name,
 /// author_email, committer_name, committer_email, timestamp, parent_oids,
 /// summary, body.
-fn commit_log_format() -> String {
+pub(super) fn commit_log_format() -> String {
     format!(
         "{rs}%H{gs}%h{gs}%an{gs}%ae{gs}%cn{gs}%ce{gs}%ct{gs}%P{gs}%s{gs}%b{gs}",
         rs = LOG_RECORD_SEP,
@@ -180,9 +673,9 @@ fn commit_log_format() -> String {
 /// record that signals "there are more", and the stable-cursor windowing used
 /// by the incremental loader) is owned by the callers, so a single parser
 /// serves both the full-refresh and load-more paths.
-fn parse_git_log_records(
+pub(super) fn parse_git_log_records(
     stdout: &str,
-    ref_map: &mut HashMap<git2::Oid, Vec<RefLabel>>,
+    ref_map: &HashMap<git2::Oid, Vec<RefLabel>>,
 ) -> Vec<CommitInfo> {
     let mut commits = Vec::new();
 
@@ -220,7 +713,7 @@ fn parse_git_log_records(
         };
 
         let time = Utc.timestamp_opt(timestamp, 0).single();
-        let refs = ref_map.remove(&oid).unwrap_or_default();
+        let refs = ref_map.get(&oid).cloned().unwrap_or_default();
 
         commits.push(CommitInfo {
             oid,
@@ -470,29 +963,21 @@ fn mix_file_contents(hasher: &mut DefaultHasher, path: &Path, len: u64) {
     }
 }
 
-/// Build a cheap fingerprint from `repo.statuses()` output.
+/// Build a fingerprint of the line counts a set of `repo.statuses()` entries
+/// would produce, so that a match can skip diffing every changed file.
 ///
 /// Captures: file paths, status flags, the blob OIDs each change is measured
 /// between (HEAD and index for a staged one, index for an unstaged one), and
-/// mtime+size plus bounded content sampling for workdir-modified tracked files
-/// (content changes that don't move through the index). This is fast — libgit2
-/// uses its own stat cache for `statuses()`, and the additional `metadata()`
-/// calls are only for files already flagged as workdir-modified.
-///
-/// With `line_stats`, untracked files are sampled the same way: one stays
-/// untracked however it is edited, so its contents are all that separate one
-/// line count from the next. Without it they are skipped, since nothing
-/// reported for an untracked file depends on what is inside it.
-fn status_fingerprint(repo_path: &Path, statuses: &git2::Statuses<'_>, line_stats: bool) -> u64 {
+/// mtime+size plus bounded content sampling for files changed on disk
+/// (content changes that don't move through the index). Untracked files are
+/// sampled too: one stays untracked however it is edited, so its contents are
+/// all that separate one line count from the next.
+fn status_fingerprint(repo_path: &Path, statuses: &git2::Statuses<'_>) -> u64 {
     let mut hasher = DefaultHasher::new();
-    // A status cached without line counts must not be served once they are
-    // wanted, and the reverse.
-    line_stats.hash(&mut hasher);
-    let mut read_from_disk =
-        git2::Status::WT_MODIFIED | git2::Status::WT_RENAMED | git2::Status::WT_TYPECHANGE;
-    if line_stats {
-        read_from_disk |= git2::Status::WT_NEW;
-    }
+    let read_from_disk = git2::Status::WT_MODIFIED
+        | git2::Status::WT_RENAMED
+        | git2::Status::WT_TYPECHANGE
+        | git2::Status::WT_NEW;
     for entry in statuses.iter() {
         let path = entry.path().unwrap_or("");
         path.hash(&mut hasher);
@@ -520,8 +1005,8 @@ fn status_fingerprint(repo_path: &Path, statuses: &git2::Statuses<'_>, line_stat
     hasher.finish()
 }
 
-/// Gather all refresh data from a repository at the given path.
-/// This is a standalone function (no `&self`) so it can run on a background thread.
+/// Walk the checkout at `repo_path` for its status, recording the result in
+/// `cache` when one is given.
 ///
 /// `line_stats` controls whether each file's added and removed line counts are
 /// computed. That diffs every changed file, so it is skipped unless the counts
@@ -530,7 +1015,7 @@ fn compute_working_tree_status(
     repo_path: &Path,
     cache: Option<&Mutex<WorktreeStatusCache>>,
     line_stats: bool,
-) -> Result<WorkingTreeStatus> {
+) -> Result<Arc<WorkingTreeStatus>> {
     let repo = Repository::open(repo_path)?;
     let mut wt_status = WorkingTreeStatus::default();
 
@@ -541,15 +1026,16 @@ fn compute_working_tree_status(
 
     let statuses = repo.statuses(Some(&mut opts))?;
 
-    // Compute fingerprint once; used for both the cache read and the cache write.
-    let fingerprint = cache.map(|_| status_fingerprint(repo_path, &statuses, line_stats));
-
-    if let (Some(fp), Some(c)) = (fingerprint, cache) {
-        let guard = c.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_fp, cached_status)) = guard.get(repo_path) {
-            if *cached_fp == fp {
+    // With line counts on, an unchanged fingerprint means the counts would come
+    // out the same, and reusing them skips diffing every changed file. Without
+    // them the walk above was the whole cost, so there is nothing to save.
+    let fingerprint =
+        (line_stats && cache.is_some()).then(|| status_fingerprint(repo_path, &statuses));
+    if let (Some(fp), Some(cache)) = (fingerprint, cache) {
+        if let Some(cached) = lock(cache).get(repo_path) {
+            if cached.line_stats && cached.fingerprint == Some(fp) {
                 log::debug!("worktree status cache hit: {}", repo_path.display());
-                return Ok(cached_status.clone());
+                return Ok(cached.status.clone());
             }
         }
     }
@@ -652,102 +1138,214 @@ fn compute_working_tree_status(
         }
     }
 
-    if let (Some(fp), Some(c)) = (fingerprint, cache) {
-        c.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(repo_path.to_path_buf(), (fp, wt_status.clone()));
+    let status = Arc::new(wt_status);
+    if let Some(cache) = cache {
+        lock(cache).insert(
+            repo_path.to_path_buf(),
+            CachedStatus {
+                fingerprint,
+                line_stats,
+                status: status.clone(),
+            },
+        );
     }
 
-    Ok(wt_status)
+    Ok(status)
 }
 
+/// Read a complete snapshot of the repository at `repo_path` with nothing
+/// cached, loading up to `commit_limit` commits. Ahead/behind counts and merged
+/// flags are left unknown, as in every snapshot: `refresh_ahead_behind` fills
+/// them in.
 pub fn gather_refresh_data(repo_path: &Path, commit_limit: usize) -> Result<RefreshData> {
-    log::debug!("gather_refresh_data: repo={}", repo_path.display());
-    gather_refresh_data_internal(repo_path, true, commit_limit, None, None)
+    RefreshRequest::everything(repo_path.to_path_buf(), commit_limit, Arc::default()).gather()
 }
 
-/// Gather refresh data without computing ahead/behind for every branch.
+/// One refresh: what to read, and the caches it may reuse.
 ///
-/// Use this for filesystem watcher events where only file status needs updating.
-/// Ahead/behind values will be (0, 0) — they'll be recomputed on the next
-/// full refresh from a git operation (fetch/push/pull) or explicit user refresh.
-pub fn gather_refresh_data_lightweight(
-    repo_path: &Path,
-    commit_limit: usize,
-) -> Result<RefreshData> {
-    log::debug!(
-        "gather_refresh_data_lightweight: repo={}",
-        repo_path.display()
-    );
-    gather_refresh_data_internal(repo_path, false, commit_limit, None, None)
+/// Built on the UI thread from the project's state, then gathered on a
+/// background thread.
+pub(super) struct RefreshRequest {
+    pub repo_path: PathBuf,
+    /// How many commits to load: at least the window the project shows, so a
+    /// refresh never drops history the user paged in.
+    pub limit: usize,
+    /// A shorter window for when `git log` has to run at all, so a cold open
+    /// paints before the whole history is read. The caller pages in the rest.
+    pub first_batch: Option<usize>,
+    /// "My Commits": only this author's commits.
+    pub author_filter: Option<String>,
+    pub caches: Arc<RefreshCaches>,
+    /// Walk every checkout's status, not only those known to have changed.
+    pub rescan_all: bool,
+    /// Checkouts to walk in addition to whatever is dirty — the one an
+    /// operation just changed.
+    pub roots: Vec<PathBuf>,
 }
 
-/// Like `gather_refresh_data_lightweight` but reuses what the project's previous
-/// refreshes found: the per-worktree status cache skips `batch_diff_stats` for
-/// worktrees whose content has not changed, and the commit list is reused when
-/// no ref has moved.
-///
-/// `author_filter`, when `Some`, restricts the loaded commit list to commits by
-/// that author so a watcher-driven refresh keeps the "My Commits" view intact
-/// instead of replacing it with the full unfiltered log.
-pub(super) fn gather_refresh_data_lightweight_cached(
-    repo_path: &Path,
-    commit_limit: usize,
-    caches: &RefreshCaches,
-    author_filter: Option<&str>,
-) -> Result<RefreshData> {
-    log::debug!(
-        "gather_refresh_data_lightweight_cached: repo={}",
-        repo_path.display()
-    );
-    gather_refresh_data_internal(repo_path, false, commit_limit, Some(caches), author_filter)
-}
-
-/// Every commit reachable from `tip`, including `tip` itself.
-///
-/// A branch is merged into `tip` exactly when its own tip appears in this set,
-/// which is the same answer `merge_base(branch_tip, tip) == branch_tip` gives
-/// and costs one walk for all branches instead of one walk each.
-///
-/// A walk that fails partway returns what it had rather than nothing: the
-/// flags this feeds are a visual hint on a sidebar row, and under-reporting one
-/// branch as unmerged is a far better failure than refusing to open the
-/// repository.
-pub(super) fn reachable_set(repo: &Repository, tip: git2::Oid) -> HashSet<git2::Oid> {
-    let mut reachable = HashSet::new();
-    let Ok(mut walk) = repo.revwalk() else {
-        return reachable;
-    };
-    if walk.push(tip).is_err() {
-        return reachable;
-    }
-    for oid in walk {
-        match oid {
-            Ok(oid) => {
-                reachable.insert(oid);
-            }
-            Err(_) => break,
+impl RefreshRequest {
+    /// A refresh that walks every checkout and loads `limit` commits.
+    pub fn everything(repo_path: PathBuf, limit: usize, caches: Arc<RefreshCaches>) -> Self {
+        Self {
+            repo_path,
+            limit,
+            first_batch: None,
+            author_filter: None,
+            caches,
+            rescan_all: true,
+            roots: Vec::new(),
         }
     }
-    reachable
+
+    /// Gather the snapshot.
+    ///
+    /// Reads only what may have changed. The git directories are fingerprinted
+    /// first, and any checkout whose index or HEAD moved is walked along with
+    /// those the watcher marked dirty and those the request names. The branch,
+    /// tag, remote, stash and worktree lists are read again only when a ref or
+    /// the git directory state they come from changed. `git log` runs only
+    /// when the refs, HEAD, limit or author filter differ from the list it
+    /// last printed.
+    pub fn gather(&self) -> Result<RefreshData> {
+        let started = std::time::Instant::now();
+        let caches = &*self.caches;
+        let limit = normalize_commit_limit(self.limit);
+        let author_filter = self.author_filter.as_deref();
+        let repo = Repository::open(&self.repo_path).with_context(|| {
+            format!("Failed to open repository at {}", self.repo_path.display())
+        })?;
+        let line_stats = rgitui_settings::change_line_stats_enabled();
+
+        // Look at the git directories before reading anything, so whatever
+        // moves while this runs is still a change to the next look.
+        let checkouts = caches.checkouts_or(&self.repo_path, repo.path());
+        let moved = caches.observe_git_state(scan_git_state(repo.commondir(), &checkouts));
+        let mut covered = caches.take_dirty();
+        covered.merge(moved);
+
+        let ref_fingerprint = history_cache::ref_state_fingerprint(&repo);
+        let refs =
+            caches.refs_snapshot(&repo, &self.repo_path, ref_fingerprint, self.rescan_all)?;
+        caches.baseline_new_checkouts(repo.commondir());
+
+        let mut worktrees = refs.worktrees.clone();
+        let statuses = caches.statuses_for(
+            &worktrees,
+            |root| {
+                self.rescan_all
+                    || covered.roots.contains(root)
+                    || self.roots.iter().any(|named| named == root)
+            },
+            line_stats,
+        );
+        for (worktree, status) in worktrees.iter_mut().zip(statuses) {
+            worktree.status = status;
+        }
+        // The current checkout always has a status to show; a failed walk
+        // shows it clean rather than blank.
+        let status = worktrees
+            .iter()
+            .find(|worktree| worktree.is_current)
+            .and_then(|worktree| worktree.status.clone())
+            .unwrap_or_default();
+
+        let key = history_key(&repo, ref_fingerprint, author_filter);
+        // A refresh that starts the list over keeps a longer window it already
+        // holds for these refs — typically the one restored from the last
+        // run — rather than cutting it back to the configured limit.
+        let limit = match self.first_batch {
+            Some(_) => normalize_commit_limit(limit.max(caches.kept_window(key).unwrap_or(0))),
+            None => limit,
+        };
+        let (recent_commits, has_more_commits) = match caches.reusable_commit_log(key, limit) {
+            Some(reused) => {
+                log::debug!(
+                    "git log skipped: refs unchanged, reusing {} commits",
+                    reused.0.len()
+                );
+                reused
+            }
+            None => {
+                let run_limit = self
+                    .first_batch
+                    .map_or(limit, |batch| batch.clamp(1, limit));
+                let (commits, has_more) = run_commit_log(
+                    &repo,
+                    &self.repo_path,
+                    &refs.branches,
+                    &refs.tags,
+                    refs.head_detached,
+                    run_limit,
+                    author_filter,
+                )?;
+                let commits = Arc::new(commits);
+                // Keyed on the refs as they were before the log ran. If they
+                // moved while it ran, the output may belong to either state,
+                // so it is not kept for either.
+                let unchanged = history_key(
+                    &repo,
+                    history_cache::ref_state_fingerprint(&repo),
+                    author_filter,
+                ) == key;
+                if unchanged {
+                    caches.keep_commit_log(key, run_limit, &commits, has_more);
+                    if author_filter.is_none() && run_limit == limit {
+                        caches.save_history(
+                            &repo,
+                            &HistoryToSave {
+                                history_key: key,
+                                limit,
+                                commits: &commits,
+                                has_more_commits: has_more,
+                                default_branch: refs.default_branch.as_deref(),
+                            },
+                        );
+                    }
+                }
+                (commits, has_more)
+            }
+        };
+
+        log::info!(
+            "refresh gathered in {:?}: {} commits, {} branches, {} checkouts, staged={} unstaged={}",
+            started.elapsed(),
+            recent_commits.len(),
+            refs.branches.len(),
+            worktrees.len(),
+            status.staged.len(),
+            status.unstaged.len()
+        );
+        Ok(RefreshData {
+            head_branch: refs.head_branch.clone(),
+            head_detached: refs.head_detached,
+            previous_branch: refs.previous_branch.clone(),
+            repo_state: refs.repo_state,
+            branches: refs.branches.clone(),
+            tags: refs.tags.clone(),
+            remotes: refs.remotes.clone(),
+            stashes: refs.stashes.clone(),
+            worktrees,
+            status,
+            recent_commits,
+            has_more_commits,
+            default_branch: refs.default_branch.clone(),
+            current_user_email: refs.current_user_email.clone(),
+            covered,
+        })
+    }
 }
 
-fn gather_refresh_data_internal(
+/// Read the refs, stashes and worktree list of `repo`. Tip commit details and
+/// peeled tags are carried over from `previous` for every tip it already had,
+/// so a commit costs one commit lookup rather than one per branch.
+fn read_refs(
+    repo: &Repository,
     repo_path: &Path,
-    compute_ahead_behind: bool,
-    commit_limit: usize,
-    refresh_caches: Option<&RefreshCaches>,
-    author_filter: Option<&str>,
-) -> Result<RefreshData> {
-    let worktree_cache = refresh_caches.map(|caches| &caches.worktree_status);
-    let commit_limit = normalize_commit_limit(commit_limit);
-    let refresh_timer = std::time::Instant::now();
-    let repo = Repository::open(repo_path)
-        .with_context(|| format!("Failed to open repository at {}", repo_path.display()))?;
-
-    // Head
-    let (head_branch, head_detached, _) = head_summary(&repo);
-    let previous_branch = previous_branch(&repo, head_branch.as_deref());
+    key: u64,
+    previous: Option<&RefsSnapshot>,
+) -> Result<RefsSnapshot> {
+    let (head_branch, head_detached, _) = head_summary(repo);
+    let previous_branch = previous_branch(repo, head_branch.as_deref());
     let repo_state = RepoState::from_git2(repo.state());
 
     // Current user email (for "My Branches" / "My Commits" filtering)
@@ -756,100 +1354,92 @@ fn gather_refresh_data_internal(
         .ok()
         .and_then(|cfg| cfg.get_string("user.email").ok());
 
-    // Branches
-    // Branches — two-pass approach:
-    // Pass 1: collect basic info + last_commit_time
-    // Then find main branch tip OID
-    // Pass 2: compute is_merged_into_main using git ancestry check
+    let known_tips: HashMap<git2::Oid, (Option<i64>, Option<String>)> = previous
+        .map(|previous| {
+            previous
+                .branches
+                .iter()
+                .filter_map(|branch| {
+                    branch
+                        .tip_oid
+                        .map(|tip| (tip, (branch.last_commit_time, branch.author_email.clone())))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut branches: Vec<BranchInfo> = Vec::new();
-    {
-        let branch_iter = repo.branches(None)?;
-        for branch_result in branch_iter {
-            let (branch, branch_type) = branch_result?;
-            let name = branch.name()?.unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
-            }
-
-            let is_head = branch.is_head();
-            let is_remote = branch_type == git2::BranchType::Remote;
-            let tip_oid = branch.get().target();
-
-            let upstream = branch
-                .upstream()
-                .ok()
-                .and_then(|u| u.name().ok().flatten().map(String::from));
-
-            // `None` rather than `(0, 0)` when the walk did not run: the
-            // deferred pass fills these in, and a snapshot that reported "level
-            // with upstream" here would be indistinguishable from one that had
-            // simply not looked yet.
-            let (ahead, behind) = if compute_ahead_behind {
-                match (tip_oid, branch.upstream()) {
-                    (Some(local_oid), Ok(upstream_ref)) => upstream_ref
-                        .get()
-                        .target()
-                        .and_then(|remote_oid| repo.graph_ahead_behind(local_oid, remote_oid).ok())
-                        .map_or((None, None), |(ahead, behind)| (Some(ahead), Some(behind))),
-                    _ => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            let last_commit_time =
-                tip_oid.and_then(|oid| repo.find_commit(oid).ok().map(|c| c.time().seconds()));
-
-            let author_email = tip_oid.and_then(|oid| {
-                repo.find_commit(oid)
-                    .ok()
-                    .and_then(|c| c.author().email().ok().map(String::from))
-            });
-
-            branches.push(BranchInfo {
-                name,
-                is_head,
-                is_remote,
-                upstream,
-                ahead,
-                behind,
-                tip_oid,
-                author_email,
-                last_commit_time,
-                is_merged_into_main: None,
-                is_merged_into_head: None,
-            });
+    for branch_result in repo.branches(None)? {
+        let (branch, branch_type) = branch_result?;
+        let name = branch.name()?.unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
         }
 
-        branches.sort_by(|a, b| {
-            b.is_head
-                .cmp(&a.is_head)
-                .then(a.is_remote.cmp(&b.is_remote))
-                .then(a.name.cmp(&b.name))
+        let is_head = branch.is_head();
+        let is_remote = branch_type == git2::BranchType::Remote;
+        let tip_oid = branch.get().target();
+
+        let upstream = branch
+            .upstream()
+            .ok()
+            .and_then(|u| u.name().ok().flatten().map(String::from));
+
+        let (last_commit_time, author_email) = match tip_oid {
+            Some(tip) => known_tips.get(&tip).cloned().unwrap_or_else(|| {
+                repo.find_commit(tip)
+                    .map(|commit| {
+                        (
+                            Some(commit.time().seconds()),
+                            commit.author().email().ok().map(String::from),
+                        )
+                    })
+                    .unwrap_or((None, None))
+            }),
+            None => (None, None),
+        };
+
+        // Ahead/behind and the merged flags are left unknown: each needs a
+        // walk over history and decides no more than how a sidebar row looks,
+        // so `refresh_ahead_behind` fills them in once the snapshot is on
+        // screen. `None` means "not computed", which `apply_refresh_data`
+        // reads as "keep what was already known".
+        branches.push(BranchInfo {
+            name,
+            is_head,
+            is_remote,
+            upstream,
+            ahead: None,
+            behind: None,
+            tip_oid,
+            author_email,
+            last_commit_time,
+            is_merged_into_main: None,
+            is_merged_into_head: None,
         });
-
-        // `is_merged_into_main` and `is_merged_into_head` are deliberately left
-        // unset. Both need a walk over the repository's history and decide
-        // nothing more than whether a sidebar row is dimmed, so they are filled
-        // in afterwards by `refresh_branch_graph_state`, once the commits the
-        // user is actually waiting for are on screen. Computing them here cost
-        // 139ms of the ~290ms it took to produce the whole snapshot.
-        //
-        // `None` means "not computed", which `apply_refresh_data` reads as
-        // "keep what was already known" — so a refresh never blanks a flag it
-        // simply did not recalculate.
     }
+    branches.sort_by(|a, b| {
+        b.is_head
+            .cmp(&a.is_head)
+            .then(a.is_remote.cmp(&b.is_remote))
+            .then(a.name.cmp(&b.name))
+    });
 
-    // Tags
+    let known_tags = previous.map(|previous| &previous.peeled_tags);
     let mut tags = Vec::new();
+    let mut peeled_tags = HashMap::new();
     if let Err(e) = repo.tag_foreach(|oid, name_bytes| {
         if let Ok(name) = std::str::from_utf8(name_bytes) {
             let name = name.strip_prefix("refs/tags/").unwrap_or(name).to_string();
-            let peeled_oid = repo
-                .find_object(oid, None)
-                .and_then(|object| object.peel_to_commit())
-                .map(|commit| commit.id())
-                .unwrap_or(oid);
+            let peeled_oid = known_tags
+                .and_then(|known| known.get(&oid).copied())
+                .unwrap_or_else(|| {
+                    repo.find_object(oid, None)
+                        .and_then(|object| object.peel_to_commit())
+                        .map(|commit| commit.id())
+                        .unwrap_or(oid)
+                });
+            peeled_tags.insert(oid, peeled_oid);
             tags.push(TagInfo {
                 name,
                 oid: peeled_oid,
@@ -862,168 +1452,65 @@ fn gather_refresh_data_internal(
     }
     tags.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Remotes
     let mut remotes = Vec::new();
+    for name in repo
+        .remotes()?
+        .iter()
+        .filter_map(|name| name.ok().flatten())
     {
-        let remote_names = repo.remotes()?;
-        for name in remote_names.iter().filter_map(|name| name.ok().flatten()) {
-            if let Ok(remote) = repo.find_remote(name) {
-                remotes.push(RemoteInfo {
-                    name: name.to_string(),
-                    url: remote.url().ok().map(String::from),
-                    push_url: remote.pushurl().ok().flatten().map(String::from),
-                });
-            }
+        if let Ok(remote) = repo.find_remote(name) {
+            remotes.push(RemoteInfo {
+                name: name.to_string(),
+                url: remote.url().ok().map(String::from),
+                push_url: remote.pushurl().ok().flatten().map(String::from),
+            });
         }
     }
 
-    // Run status, stashes, worktrees in parallel; scoped threads for the same
-    // reason as in `compute_working_tree_status`. Status and stashes open their
-    // own repos, while worktrees and the revwalk share `&repo`.
-    let line_stats = rgitui_settings::change_line_stats_enabled();
-    let (status, stashes, worktrees) = std::thread::scope(|s| {
-        let status_handle =
-            s.spawn(|| compute_working_tree_status(repo_path, worktree_cache, line_stats));
+    // `stash_foreach` needs a mutable handle.
+    let mut stashes = Vec::new();
+    if let Ok(mut stash_repo) = Repository::open(repo_path) {
+        let _ = stash_repo.stash_foreach(|stash_index, message, oid| {
+            stashes.push(StashEntry {
+                index: stash_index,
+                message: message.to_string(),
+                oid: *oid,
+            });
+            true
+        });
+    }
 
-        let stash_handle = s.spawn(|| {
-            let mut stashes = Vec::new();
-            if let Ok(mut repo_mut) = Repository::open(repo_path) {
-                let _ = repo_mut.stash_foreach(|stash_index, message, oid| {
-                    stashes.push(StashEntry {
-                        index: stash_index,
-                        message: message.to_string(),
-                        oid: *oid,
-                    });
-                    true
-                });
-            }
-            stashes
+    let worktrees = gather_worktrees(repo);
+
+    let default_branch = repo
+        .find_reference("refs/remotes/origin/HEAD")
+        .ok()
+        .and_then(|reference| {
+            reference
+                .symbolic_target()
+                .ok()
+                .flatten()
+                .map(str::to_owned)
+        })
+        .and_then(|target| {
+            target
+                .strip_prefix("refs/remotes/origin/")
+                .map(str::to_owned)
         });
 
-        let mut worktrees = gather_worktrees(&repo);
-        let mut worktree_status_handles = Vec::new();
-        for (idx, worktree) in worktrees.iter().enumerate() {
-            if worktree.is_current {
-                continue;
-            }
-            let worktree_path = worktree.path.clone();
-            worktree_status_handles.push((
-                idx,
-                s.spawn(move || {
-                    compute_working_tree_status(&worktree_path, worktree_cache, line_stats)
-                }),
-            ));
-        }
-
-        let status = status_handle.join().unwrap().unwrap_or_default();
-        if let Some(current_worktree) = worktrees.iter_mut().find(|wt| wt.is_current) {
-            current_worktree.status = Some(status.clone());
-        }
-
-        // A failed or panicked status thread leaves `None` — "not known yet" —
-        // rather than an empty status. An empty status is indistinguishable from
-        // a clean worktree, and callers act on that: it would silently drop the
-        // user out of worktree inspection because the checkout looked clean.
-        for (idx, handle) in worktree_status_handles {
-            worktrees[idx].status = match handle.join() {
-                Ok(Ok(status)) => Some(status),
-                Ok(Err(e)) => {
-                    log::warn!(
-                        "Failed to compute status for worktree {}: {}",
-                        worktrees[idx].path.display(),
-                        e
-                    );
-                    None
-                }
-                Err(_) => {
-                    log::warn!(
-                        "Status thread panicked for worktree {}",
-                        worktrees[idx].path.display()
-                    );
-                    None
-                }
-            };
-        }
-
-        let stashes = stash_handle.join().unwrap_or_default();
-        (status, stashes, worktrees)
-    });
-
-    // Recent commits. Their output depends only on the refs, HEAD, the limit
-    // and the author filter, so a refresh that finds those unchanged — a file
-    // saved in an editor, a hunk staged — reuses the previous run's commits
-    // rather than starting another `git log` over the whole loaded history.
-    let log_key = refresh_caches.map(|_| commit_log_key(&repo, commit_limit, author_filter));
-    let reused = refresh_caches
-        .zip(log_key)
-        .and_then(|(caches, key)| caches.reusable_commit_log(key));
-    let (recent_commits, has_more_commits) = match reused {
-        Some(reused) => {
-            log::debug!(
-                "git log skipped: refs unchanged, reusing {} commits",
-                reused.0.len()
-            );
-            reused
-        }
-        None => {
-            let (commits, has_more) = run_commit_log(
-                &repo,
-                repo_path,
-                &branches,
-                &tags,
-                head_detached,
-                commit_limit,
-                author_filter,
-            )?;
-            let commits = Arc::new(commits);
-            if let (Some(caches), Some(key)) = (refresh_caches, log_key) {
-                // Keyed on the refs as they were before the log ran. If they
-                // moved while it ran, the output may belong to either state,
-                // so it is not kept for either.
-                if commit_log_key(&repo, commit_limit, author_filter) == key {
-                    caches.keep_commit_log(key, &commits, has_more);
-                }
-            }
-            (commits, has_more)
-        }
-    };
-
-    log::info!(
-        "gather_refresh_data_internal complete in {:?}: {} commits, {} branches, staged={} unstaged={}",
-        refresh_timer.elapsed(),
-        recent_commits.len(),
-        branches.len(),
-        status.staged.len(),
-        status.unstaged.len()
-    );
-    Ok(RefreshData {
+    Ok(RefsSnapshot {
+        key,
         head_branch,
         head_detached,
         previous_branch,
         repo_state,
         branches,
         tags,
+        peeled_tags,
         remotes,
         stashes,
-        status,
-        recent_commits,
-        has_more_commits,
         worktrees,
-        default_branch: repo
-            .find_reference("refs/remotes/origin/HEAD")
-            .ok()
-            .and_then(|reference| {
-                reference
-                    .symbolic_target()
-                    .ok()
-                    .flatten()
-                    .map(str::to_owned)
-            })
-            .and_then(|target| {
-                target
-                    .strip_prefix("refs/remotes/origin/")
-                    .map(str::to_owned)
-            }),
+        default_branch,
         current_user_email,
     })
 }
@@ -1044,7 +1531,7 @@ fn run_commit_log(
     author_filter: Option<&str>,
 ) -> Result<(Vec<CommitInfo>, bool)> {
     let t_log = std::time::Instant::now();
-    let mut ref_map = std::collections::HashMap::<git2::Oid, Vec<RefLabel>>::new();
+    let mut ref_map = HashMap::<git2::Oid, Vec<RefLabel>>::new();
     if let Ok(head) = repo.head() {
         if let Some(oid) = head.target() {
             ref_map.entry(oid).or_default().push(RefLabel::Head);
@@ -1102,7 +1589,7 @@ fn run_commit_log(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut commits = parse_git_log_records(&stdout, &mut ref_map);
+    let mut commits = parse_git_log_records(&stdout, &ref_map);
     // The subprocess requested one extra commit (`-{limit + 1}`); its
     // presence signals more history is available beyond the loaded window.
     let has_more = commits.len() > limit;
@@ -1130,23 +1617,62 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 
 const FIRST_BATCH_SIZE: usize = 100;
 
+/// The labels a page of history is drawn with: every branch tip as
+/// `(tip, is_remote, name)` and every tag as `(commit, name)`.
+#[derive(Clone, Default)]
+pub(super) struct CommitLabels {
+    pub branch_tips: Vec<(git2::Oid, bool, String)>,
+    pub tag_tips: Vec<(git2::Oid, String)>,
+}
+
+impl CommitLabels {
+    pub fn new(branches: &[BranchInfo], tags: &[TagInfo]) -> Self {
+        Self {
+            branch_tips: branches
+                .iter()
+                .filter_map(|b| b.tip_oid.map(|oid| (oid, b.is_remote, b.name.clone())))
+                .collect(),
+            tag_tips: tags.iter().map(|t| (t.oid, t.name.clone())).collect(),
+        }
+    }
+}
+
 impl GitProject {
+    /// How many commits a refresh loads: the configured limit, or the window
+    /// the user has paged in when that is longer, so a refresh never takes
+    /// back history the user asked for.
+    pub(super) fn window_limit(&self) -> usize {
+        normalize_commit_limit(self.recent_commits.len().max(self.commit_limit))
+    }
+
     /// Refresh all state asynchronously on a background thread.
-    /// Uses two-phase loading: the first batch of commits loads quickly so the
-    /// UI appears populated during the splash animation, then the remainder
-    /// loads in the background.
+    ///
+    /// When nothing has changed since the commit list on screen was loaded —
+    /// typically a history restored from the previous run — the list is reused
+    /// whole. Otherwise loading is two-phase: a first batch, never shorter than
+    /// the list already shown, so the window is populated quickly without
+    /// shrinking, then the rest of the window in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         self.commit_query_generation = self.commit_query_generation.wrapping_add(1);
         self.load_more_in_flight = false;
         let query_generation = self.commit_query_generation;
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
-        let first_batch = FIRST_BATCH_SIZE.min(commit_limit);
+        let limit = self.window_limit();
+        let restore_history = self.commit_author_filter.is_none();
+        let request = RefreshRequest {
+            repo_path: self.repo_path.clone(),
+            limit,
+            first_batch: Some(FIRST_BATCH_SIZE.max(self.recent_commits.len())),
+            // Honour an active "My Commits" filter so the load matches the
+            // toggle instead of showing every author.
+            author_filter: self.commit_author_filter.clone(),
+            caches: self.refresh_caches.clone(),
+            rescan_all: true,
+            roots: Vec::new(),
+        };
+        let caches = request.caches.clone();
+        let repo_path = request.repo_path.clone();
+        let author_filter = request.author_filter.clone();
         let t = std::time::Instant::now();
-        let cache = self.refresh_caches.clone();
-        // Honour an active "My Commits" filter so the initial load matches the
-        // toggle instead of showing every author.
-        let author_filter = self.commit_author_filter.clone();
 
         let work = self.track_background_work();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1154,52 +1680,25 @@ impl GitProject {
             // settle waits for the remaining history too, not just the first
             // batch that made the window look populated.
             let _work = work;
-            // Phase 1: lightweight refresh (skip ahead/behind) with a small commit batch
-            let repo_path_p1 = repo_path.clone();
-            let cache_path_p1 = repo_path.clone();
-            let author_filter_p1 = author_filter.clone();
             let data = cx
                 .background_executor()
                 .spawn(async move {
-                    let cache_fingerprint = if author_filter_p1.is_none() {
-                        super::history_cache::ref_fingerprint(&cache_path_p1).ok()
-                    } else {
-                        None
-                    };
-                    let data = gather_refresh_data_lightweight_cached(
-                        &repo_path_p1,
-                        first_batch,
-                        &cache,
-                        author_filter_p1.as_deref(),
-                    )?;
-                    if let Some(cache_fingerprint) = cache_fingerprint {
-                        if let Err(error) = super::history_cache::store(
-                            &cache_path_p1,
-                            cache_fingerprint,
-                            &data.recent_commits,
-                            data.has_more_commits,
-                            data.default_branch.as_deref(),
-                        ) {
-                            log::debug!("history cache write skipped: {}", error);
-                        }
+                    if restore_history {
+                        request.caches.restore_saved_history(&request.repo_path);
                     }
-                    Ok::<_, anyhow::Error>(data)
+                    request.gather()
                 })
                 .await?;
 
-            let needs_more = data.has_more_commits && first_batch < commit_limit;
-            let branch_tips: Vec<(git2::Oid, bool, String)> = data
-                .branches
-                .iter()
-                .filter_map(|b| b.tip_oid.map(|oid| (oid, b.is_remote, b.name.clone())))
-                .collect();
-            let tag_tips: Vec<(git2::Oid, String)> =
-                data.tags.iter().map(|t| (t.oid, t.name.clone())).collect();
+            let needs_more = data.has_more_commits && data.recent_commits.len() < limit;
+            let labels = CommitLabels::new(&data.branches, &data.tags);
+            let base = data.recent_commits.clone();
 
-            cx.update(|cx| {
+            let applied = cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     if this.commit_query_generation != query_generation {
-                        return Ok::<(), anyhow::Error>(());
+                        this.refresh_caches.mark_dirty(data.covered);
+                        return false;
                     }
                     let reached_ui = t.elapsed();
                     this.apply_refresh_data(data);
@@ -1210,101 +1709,151 @@ impl GitProject {
                         this.recent_commits.len()
                     );
                     cx.emit(GitProjectEvent::StatusChanged);
-                    // Fire ahead/behind computation in the background (deferred from lightweight refresh)
                     this.refresh_ahead_behind(cx);
                     cx.notify();
-                    Ok::<(), anyhow::Error>(())
+                    true
                 })
-            })??;
-
-            // Phase 2: load remaining commits
-            if needs_more {
-                let remaining = commit_limit - first_batch;
-                let repo_path_p2 = repo_path.clone();
-                let author_filter_p2 = author_filter.clone();
-                // Page from the stable cursor (the oldest commit loaded in phase 1)
-                // rather than a numeric skip, so a ref change between the two
-                // subprocesses can't shift the boundary and skip a commit.
-                let (already_loaded, cursor) = cx.update(|cx| {
-                    this.update(cx, |this, _| {
-                        (
-                            this.recent_commits.len(),
-                            this.recent_commits.last().map(|c| c.oid),
-                        )
-                    })
-                })?;
-                let (more_commits, has_more) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        load_more_commits_from_repo(
-                            &repo_path_p2,
-                            already_loaded,
-                            cursor,
-                            remaining,
-                            &branch_tips,
-                            &tag_tips,
-                            author_filter_p2.as_deref(),
-                        )
-                    })
-                    .await?;
-
-                cx.update(|cx| {
-                    this.update(cx, |this, cx| {
-                        if this.commit_query_generation != query_generation {
-                            return Ok(());
-                        }
-                        let existing_oids: std::collections::HashSet<git2::Oid> =
-                            this.recent_commits.iter().map(|c| c.oid).collect();
-                        // The background task handed us a fresh Arc, so it is
-                        // uniquely held here; `make_mut` appends in place rather
-                        // than deep-cloning the entire loaded list each page.
-                        let combined = Arc::make_mut(&mut this.recent_commits);
-                        for commit in more_commits {
-                            if !existing_oids.contains(&commit.oid) {
-                                combined.push(commit);
-                            }
-                        }
-                        this.commit_offset = this.recent_commits.len();
-                        this.has_more_commits = has_more;
-                        log::info!(
-                            "refresh phase 2 applied in {:?}: {} commits total",
-                            t.elapsed(),
-                            this.recent_commits.len()
-                        );
-                        cx.emit(GitProjectEvent::StatusChanged);
-                        cx.notify();
-                        Ok(())
-                    })
-                })?
-            } else {
-                Ok(())
+            })?;
+            if !applied || !needs_more {
+                return Ok(());
             }
+
+            // Phase 2: the rest of the window.
+            let page = limit - base.len();
+            let page_base = base.clone();
+            let (combined, has_more) = cx
+                .background_executor()
+                .spawn(async move {
+                    extend_commit_window(
+                        &caches,
+                        &repo_path,
+                        &page_base,
+                        page,
+                        &labels,
+                        author_filter.as_deref(),
+                    )
+                })
+                .await?;
+
+            cx.update(|cx| {
+                this.update(cx, |this, cx| {
+                    // A refresh that replaced the list meanwhile loaded the
+                    // whole window itself.
+                    if this.commit_query_generation != query_generation
+                        || !Arc::ptr_eq(&this.recent_commits, &base)
+                    {
+                        return;
+                    }
+                    this.set_commit_window(combined, has_more);
+                    log::info!(
+                        "refresh phase 2 applied in {:?}: {} commits total",
+                        t.elapsed(),
+                        this.recent_commits.len()
+                    );
+                    cx.emit(GitProjectEvent::StatusChanged);
+                    cx.notify();
+                })
+            })
         })
     }
 }
 
-/// Load the next batch of commits after the already-loaded window, without
-/// re-fetching branches/status/etc. Returns `(new_commits, has_more)`.
+/// Load `page` more commits after `base` and return the combined window.
+/// Runs on a background thread: the list is copied here, not on the UI thread.
 ///
-/// Pagination is driven by a stable cursor (`after_oid`, the OID of the last
-/// commit already shown) rather than a numeric `--skip`. A single
-/// `git log --all --topo-order` window of `already_loaded + limit + 1` commits
-/// is fetched, then everything up to and including the cursor is dropped and the
-/// next `limit` commits are returned. Anchoring on the cursor OID means a
-/// concurrent ref change between the initial load and this call cannot shift the
-/// page boundary and skip (or duplicate) a commit the way `--skip` would; the
-/// `-n` bound keeps `.output()` from buffering an unbounded log.
-pub(super) fn load_more_commits_from_repo(
+/// When `base` was the list kept under the current refs, the page continued it
+/// exactly and nothing moved meanwhile, the combined window is what `git log`
+/// would print for its length — so it becomes the list the next refresh
+/// reuses, and is saved for the next run.
+pub(super) fn extend_commit_window(
+    caches: &RefreshCaches,
+    repo_path: &Path,
+    base: &Arc<Vec<CommitInfo>>,
+    page: usize,
+    labels: &CommitLabels,
+    author_filter: Option<&str>,
+) -> Result<(Arc<Vec<CommitInfo>>, bool)> {
+    let repo = Repository::open(repo_path)?;
+    let key = history_key(
+        &repo,
+        history_cache::ref_state_fingerprint(&repo),
+        author_filter,
+    );
+    let base_is_current = caches.holds_commit_log(key, base);
+
+    let loaded = load_commit_page(
+        repo_path,
+        base.len(),
+        base.last().map(|commit| commit.oid),
+        page,
+        labels,
+        author_filter,
+    )?;
+
+    let mut seen: HashSet<git2::Oid> = base.iter().map(|commit| commit.oid).collect();
+    let mut combined = Vec::with_capacity(base.len() + loaded.commits.len());
+    combined.extend(base.iter().cloned());
+    combined.extend(
+        loaded
+            .commits
+            .into_iter()
+            .filter(|commit| seen.insert(commit.oid)),
+    );
+    let combined = Arc::new(combined);
+    let has_more = loaded.has_more;
+
+    let unchanged = history_key(
+        &repo,
+        history_cache::ref_state_fingerprint(&repo),
+        author_filter,
+    ) == key;
+    if base_is_current && loaded.anchored && unchanged {
+        caches.keep_commit_log(key, combined.len(), &combined, has_more);
+        if author_filter.is_none() {
+            caches.save_history(
+                &repo,
+                &HistoryToSave {
+                    history_key: key,
+                    limit: combined.len(),
+                    commits: &combined,
+                    has_more_commits: has_more,
+                    default_branch: caches.default_branch().as_deref(),
+                },
+            );
+        }
+    }
+    Ok((combined, has_more))
+}
+
+/// One page of history after the loaded window.
+pub(super) struct CommitPage {
+    pub commits: Vec<CommitInfo>,
+    pub has_more: bool,
+    /// Whether the page was found to start right after the cursor. When it
+    /// was not — the cursor's commit is gone from history — the page starts at
+    /// the same count instead, which keeps paging moving but may skip or
+    /// repeat commits.
+    pub anchored: bool,
+}
+
+/// Load the `limit` commits after the loaded window, without re-reading
+/// branches, status or anything else.
+///
+/// `--skip` jumps to the last loaded commit (`after_oid`) so git prints only
+/// the page, and the first record is checked to be that commit: a ref that
+/// moved since the window was loaded shifts the order, and a page read at the
+/// old offset would then skip or repeat commits. On a mismatch the window is
+/// read again from the top and re-anchored on the cursor.
+pub(super) fn load_commit_page(
     repo_path: &Path,
     already_loaded: usize,
     after_oid: Option<git2::Oid>,
     limit: usize,
-    branch_tips: &[(git2::Oid, bool, String)],
-    tag_tips: &[(git2::Oid, String)],
+    labels: &CommitLabels,
     author_filter: Option<&str>,
-) -> Result<(Vec<CommitInfo>, bool)> {
+) -> Result<CommitPage> {
     // Build ref-label map from the caller-supplied tips.
-    let mut ref_map = std::collections::HashMap::<git2::Oid, Vec<RefLabel>>::new();
+    let mut ref_map = HashMap::<git2::Oid, Vec<RefLabel>>::new();
     let mut detached_head = None;
     if let Ok(repo) = Repository::open(repo_path) {
         if let Ok(head) = repo.head() {
@@ -1316,7 +1865,7 @@ pub(super) fn load_more_commits_from_repo(
             }
         }
     }
-    for (oid, is_remote, name) in branch_tips {
+    for (oid, is_remote, name) in &labels.branch_tips {
         let label = if *is_remote {
             RefLabel::RemoteBranch(name.clone())
         } else {
@@ -1324,66 +1873,86 @@ pub(super) fn load_more_commits_from_repo(
         };
         ref_map.entry(*oid).or_default().push(label);
     }
-    for (oid, name) in tag_tips {
+    for (oid, name) in &labels.tag_tips {
         ref_map
             .entry(*oid)
             .or_default()
             .push(RefLabel::Tag(name.clone()));
     }
 
-    let format = commit_log_format();
-    // Fetch the already-loaded prefix plus this page plus one probe commit. The
-    // window is re-anchored on `after_oid` below, so the prefix only needs to be
-    // large enough to reach the cursor — it does not have to land exactly on it.
-    let window = already_loaded.saturating_add(limit).saturating_add(1);
-
-    let mut cmd = git_command();
-    cmd.current_dir(repo_path).args([
-        "log",
-        "--branches",
-        "--remotes",
-        "--tags",
-        "--topo-order",
-        &format!("--format={}", format),
-    ]);
-    if let Some(author) = author_filter {
-        cmd.arg("--fixed-strings");
-        cmd.arg(format!("--author={}", author));
-    }
-    if let Some(head_oid) = detached_head {
-        cmd.arg(head_oid.to_string());
-    }
-    cmd.arg(format!("-{}", window));
-    let output = cmd.output().with_context(|| "Failed to run git log")?;
-
-    if !output.status.success() {
-        anyhow::bail!(
-            "git log failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed = parse_git_log_records(&stdout, &mut ref_map);
-
-    // Re-anchor on the stable cursor: drop everything up to and including the
-    // last already-loaded commit. If the cursor is no longer present (its ref
-    // was rewritten or deleted since the prior load), fall back to the numeric
-    // count so paging still makes forward progress.
-    let start = match after_oid {
-        Some(cursor) => match parsed.iter().position(|c| c.oid == cursor) {
-            Some(idx) => idx + 1,
-            None => already_loaded.min(parsed.len()),
-        },
-        None => 0,
+    let run_log = |skip: usize, count: usize| -> Result<Vec<CommitInfo>> {
+        let mut cmd = git_command();
+        cmd.current_dir(repo_path).args([
+            "log",
+            "--branches",
+            "--remotes",
+            "--tags",
+            "--topo-order",
+            &format!("--format={}", commit_log_format()),
+        ]);
+        if let Some(author) = author_filter {
+            cmd.arg("--fixed-strings");
+            cmd.arg(format!("--author={}", author));
+        }
+        if let Some(head_oid) = detached_head {
+            cmd.arg(head_oid.to_string());
+        }
+        if skip > 0 {
+            cmd.arg(format!("--skip={skip}"));
+        }
+        cmd.arg(format!("-{count}"));
+        let output = cmd.output().with_context(|| "Failed to run git log")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git log failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(parse_git_log_records(
+            &String::from_utf8_lossy(&output.stdout),
+            &ref_map,
+        ))
     };
 
+    if let (Some(cursor), Some(skip)) = (after_oid, already_loaded.checked_sub(1)) {
+        // The cursor, the page, and one more to tell whether history goes on.
+        let mut parsed = run_log(skip, limit.saturating_add(2))?;
+        if parsed.first().map(|commit| commit.oid) == Some(cursor) {
+            parsed.remove(0);
+            let has_more = parsed.len() > limit;
+            parsed.truncate(limit);
+            return Ok(CommitPage {
+                commits: parsed,
+                has_more,
+                anchored: true,
+            });
+        }
+        log::debug!("history moved under the loaded window; finding the cursor again");
+    }
+
+    // The loaded prefix plus this page plus one probe commit, re-anchored on
+    // the cursor below. The prefix only needs to be long enough to reach the
+    // cursor; it does not have to land exactly on it.
+    let parsed = run_log(0, already_loaded.saturating_add(limit).saturating_add(1))?;
+    let (start, anchored) = match after_oid {
+        Some(cursor) => match parsed.iter().position(|c| c.oid == cursor) {
+            Some(index) => (index + 1, true),
+            // The cursor's commit is gone (its ref was rewritten or deleted):
+            // fall back to the count so paging still makes forward progress.
+            None => (already_loaded.min(parsed.len()), false),
+        },
+        None => (0, true),
+    };
     let mut remaining = parsed;
     remaining.drain(..start);
     let has_more = remaining.len() > limit;
     remaining.truncate(limit);
 
-    Ok((remaining, has_more))
+    Ok(CommitPage {
+        commits: remaining,
+        has_more,
+        anchored,
+    })
 }
 
 #[cfg(test)]
@@ -1479,187 +2048,135 @@ mod tests {
     }
 }
 
-// ── load_more_commits_from_repo ──────────────────────────────────
-
-#[cfg(test)]
-mod reachable_tests {
-    use super::*;
-    use rgitui_test_support::TempRepo;
-
-    /// The predicate `reachable_set` replaced, kept as the oracle it has to
-    /// agree with. A branch counted as merged when `merge_base(tip, target)`
-    /// was the tip itself.
-    fn merged_by_merge_base(repo: &Repository, tip: git2::Oid, target: git2::Oid) -> bool {
-        repo.merge_base(tip, target)
-            .map(|base| base == tip)
-            .unwrap_or(false)
-    }
-
-    #[test]
-    fn a_tip_is_reachable_from_itself() {
-        // The old predicate answered true here — merge_base(x, x) == x — and a
-        // walk that excluded its own starting commit would report the checked
-        // out branch as unmerged from itself.
-        let repo = TempRepo::with_commits(3);
-        let head = repo.head_oid();
-        assert!(reachable_set(repo.repo(), head).contains(&head));
-    }
-
-    #[test]
-    fn an_ancestor_is_reachable_and_a_descendant_is_not() {
-        let repo = TempRepo::with_commits(1);
-        let first = repo.head_oid();
-        repo.commit_file("second.txt", "second", "second");
-        let second = repo.head_oid();
-
-        let from_second = reachable_set(repo.repo(), second);
-        assert!(from_second.contains(&first), "ancestor must be reachable");
-
-        let from_first = reachable_set(repo.repo(), first);
-        assert!(
-            !from_first.contains(&second),
-            "a later commit is not reachable from an earlier one"
-        );
-    }
-
-    #[test]
-    fn set_membership_agrees_with_merge_base_across_a_divergent_history() {
-        // Two branches off a shared base, one of them merged back. This is the
-        // shape the flags exist to describe, and the case where a wrong answer
-        // would mislabel a sidebar row.
-        let repo = TempRepo::with_commits(2);
-        let base = repo.head_oid();
-        repo.branch("merged-branch");
-        repo.commit_file("on-main.txt", "main", "main work");
-        let main_tip = repo.head_oid();
-
-        let merged_tip = repo
-            .repo()
-            .find_branch("merged-branch", git2::BranchType::Local)
-            .expect("branch should exist")
-            .get()
-            .target()
-            .expect("branch should have a tip");
-
-        let reachable = reachable_set(repo.repo(), main_tip);
-        for tip in [base, main_tip, merged_tip] {
-            assert_eq!(
-                reachable.contains(&tip),
-                merged_by_merge_base(repo.repo(), tip, main_tip),
-                "set membership disagreed with merge_base for {tip}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_walk_from_every_commit_agrees_with_merge_base() {
-        // Exhaustive over a small history: whatever the old predicate said for
-        // each (tip, target) pair, the set has to say the same.
-        let repo = TempRepo::with_commits(6);
-        let mut walk = repo.repo().revwalk().unwrap();
-        walk.push_head().unwrap();
-        let commits: Vec<git2::Oid> = walk.filter_map(Result::ok).collect();
-
-        for &target in &commits {
-            let reachable = reachable_set(repo.repo(), target);
-            for &tip in &commits {
-                assert_eq!(
-                    reachable.contains(&tip),
-                    merged_by_merge_base(repo.repo(), tip, target),
-                    "disagreement for tip {tip} against target {target}"
-                );
-            }
-        }
-    }
-}
+// ── load_commit_page ─────────────────────────────────────────────
 
 #[cfg(test)]
 mod load_more_tests {
     use super::*;
     use rgitui_test_support::TempRepo;
 
+    fn labels(tip: git2::Oid) -> CommitLabels {
+        CommitLabels {
+            branch_tips: vec![(tip, false, "main".to_string())],
+            tag_tips: Vec::new(),
+        }
+    }
+
+    fn page(repo: &TempRepo, loaded: usize, cursor: Option<git2::Oid>, limit: usize) -> CommitPage {
+        load_commit_page(
+            repo.path(),
+            loaded,
+            cursor,
+            limit,
+            &labels(repo.head_oid()),
+            None,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn load_more_returns_next_page() {
         let repo = TempRepo::with_commits(5);
-        let path = repo.path();
-        let branch_tips = vec![(repo.head_oid(), false, "main".to_string())];
         // Page 1: first 3 commits.
-        let (page1, more1) =
-            load_more_commits_from_repo(path, 0, None, 3, &branch_tips, &[], None).unwrap();
-        assert_eq!(page1.len(), 3);
-        assert!(more1);
-        // Page 2: anchored on the oldest loaded commit, take up to 2.
-        let cursor = page1.last().map(|c| c.oid);
-        let (page2, more2) =
-            load_more_commits_from_repo(path, 3, cursor, 2, &branch_tips, &[], None).unwrap();
+        let page1 = page(&repo, 0, None, 3);
+        assert_eq!(page1.commits.len(), 3);
+        assert!(page1.has_more);
+        // Page 2: skipped to the oldest loaded commit, take up to 2.
+        let cursor = page1.commits.last().map(|c| c.oid);
+        let page2 = page(&repo, 3, cursor, 2);
         // 5 commits total, 3 already loaded → 2 remaining, no more after that.
-        assert_eq!(page2.len(), 2);
-        assert!(!more2);
+        assert_eq!(page2.commits.len(), 2);
+        assert!(!page2.has_more);
+        assert!(page2.anchored);
         // The page boundary is contiguous with no overlap or gap.
-        let oids: Vec<_> = page1.iter().chain(page2.iter()).map(|c| c.oid).collect();
+        let oids: Vec<_> = page1
+            .commits
+            .iter()
+            .chain(page2.commits.iter())
+            .map(|c| c.oid)
+            .collect();
         let unique: std::collections::HashSet<_> = oids.iter().collect();
         assert_eq!(oids.len(), unique.len(), "no commit appears twice");
         assert_eq!(oids.len(), 5, "every commit is loaded exactly once");
     }
 
     #[test]
+    fn a_skipped_page_matches_the_same_window_read_whole() {
+        let repo = TempRepo::with_commits(8);
+        let whole = page(&repo, 0, None, 8).commits;
+        let first = page(&repo, 0, None, 3).commits;
+        let rest = page(&repo, 3, first.last().map(|c| c.oid), 5).commits;
+        let paged: Vec<_> = first.iter().chain(rest.iter()).map(|c| c.oid).collect();
+        let read: Vec<_> = whole.iter().map(|c| c.oid).collect();
+        assert_eq!(paged, read);
+    }
+
+    #[test]
     fn load_more_detects_has_more() {
         let repo = TempRepo::with_commits(5);
-        let path = repo.path();
-        let branch_tips = vec![(repo.head_oid(), false, "main".to_string())];
         // First page, limit 3 → should have more.
-        let (commits, has_more) =
-            load_more_commits_from_repo(path, 0, None, 3, &branch_tips, &[], None).unwrap();
-        assert_eq!(commits.len(), 3);
-        assert!(has_more);
+        let first = page(&repo, 0, None, 3);
+        assert_eq!(first.commits.len(), 3);
+        assert!(first.has_more);
     }
 
     #[test]
     fn load_more_empty_past_end() {
         let repo = TempRepo::with_commits(3);
-        let path = repo.path();
-        let branch_tips = vec![(repo.head_oid(), false, "main".to_string())];
         // Cursor at the oldest commit: nothing remains beyond it.
-        let (all, _) =
-            load_more_commits_from_repo(path, 0, None, 3, &branch_tips, &[], None).unwrap();
-        let cursor = all.last().map(|c| c.oid);
-        let (commits, has_more) =
-            load_more_commits_from_repo(path, 3, cursor, 5, &branch_tips, &[], None).unwrap();
-        assert!(commits.is_empty());
-        assert!(!has_more);
+        let all = page(&repo, 0, None, 3);
+        let cursor = all.commits.last().map(|c| c.oid);
+        let rest = page(&repo, 3, cursor, 5);
+        assert!(rest.commits.is_empty());
+        assert!(!rest.has_more);
     }
 
     #[test]
     fn load_more_survives_ref_added_between_pages() {
         // Regression for BUG-40: a commit created between page loads must not
-        // shift the boundary and skip a commit. The stable cursor re-anchors on
-        // the OID, so even though `already_loaded` is now stale the page is
-        // still contiguous.
+        // shift the boundary and skip a commit. The skip lands one commit
+        // early, the first record is not the cursor, and the window is read
+        // again and re-anchored on it.
         let repo = TempRepo::with_commits(5);
-        let path = repo.path();
         let tip = repo.head_oid();
-        let mut branch_tips = vec![(tip, false, "main".to_string())];
 
-        let (page1, _) =
-            load_more_commits_from_repo(path, 0, None, 3, &branch_tips, &[], None).unwrap();
-        let cursor = page1.last().map(|c| c.oid);
+        let page1 = page(&repo, 0, None, 3);
+        let cursor = page1.commits.last().map(|c| c.oid);
 
         // A new commit lands on main between the two page loads.
-        branch_tips[0] = (repo.commit("commit 5"), false, "main".to_string());
+        repo.commit("commit 5");
 
-        let (page2, _) =
-            load_more_commits_from_repo(path, 3, cursor, 5, &branch_tips, &[], None).unwrap();
+        let page2 = page(&repo, 3, cursor, 5);
+        assert!(page2.anchored, "the cursor is still in history");
 
-        let loaded: std::collections::HashSet<_> =
-            page1.iter().chain(page2.iter()).map(|c| c.oid).collect();
-        // The original 5 commits plus the cursor's successors are all present;
-        // crucially the commit immediately after the cursor is not skipped.
+        let loaded: std::collections::HashSet<_> = page1
+            .commits
+            .iter()
+            .chain(page2.commits.iter())
+            .map(|c| c.oid)
+            .collect();
         assert!(loaded.contains(&tip), "boundary commit must not be skipped");
         assert_eq!(
-            page1.len() + page2.len(),
+            page1.commits.len() + page2.commits.len(),
             loaded.len(),
             "no commit is loaded twice"
         );
+        // History is now the new commit, then the five the first page read
+        // three of; the commit after the cursor is the fifth from the top.
+        assert_eq!(
+            page2.commits.first().map(|c| c.oid),
+            page(&repo, 0, None, 6).commits.get(4).map(|c| c.oid),
+            "the page starts right after the cursor"
+        );
+    }
+
+    #[test]
+    fn a_cursor_gone_from_history_still_makes_progress_unanchored() {
+        let repo = TempRepo::with_commits(5);
+        let stranger = git2::Oid::from_bytes(&[7; 20]).unwrap();
+        let next = page(&repo, 2, Some(stranger), 2);
+        assert!(!next.anchored);
+        assert_eq!(next.commits.len(), 2, "paging still moves forward");
     }
 
     #[test]
@@ -1681,7 +2198,7 @@ mod load_more_tests {
         .unwrap();
         drop(target);
 
-        let data = gather_refresh_data_internal(repo.path(), false, 10, None, None).unwrap();
+        let data = gather_refresh_data(repo.path(), 10).unwrap();
         assert_eq!(data.default_branch.as_deref(), Some("main"));
         assert!(data
             .tags
@@ -1707,7 +2224,7 @@ mod load_more_tests {
         git.reference("refs/stash", stash_only, true, "test")
             .unwrap();
 
-        let data = gather_refresh_data_internal(repo.path(), false, 10, None, None).unwrap();
+        let data = gather_refresh_data(repo.path(), 10).unwrap();
         assert!(!data
             .recent_commits
             .iter()
@@ -1725,14 +2242,9 @@ mod load_more_tests {
             "special",
         );
 
-        let data = gather_refresh_data_internal(
-            repo.path(),
-            false,
-            10,
-            None,
-            Some("person+tag@example.com"),
-        )
-        .unwrap();
+        let mut request = RefreshRequest::everything(repo.path().to_path_buf(), 10, Arc::default());
+        request.author_filter = Some("person+tag@example.com".to_string());
+        let data = request.gather().unwrap();
         assert_eq!(data.recent_commits.len(), 1);
         assert_eq!(data.recent_commits[0].oid, special);
     }
@@ -1760,6 +2272,78 @@ mod load_more_tests {
 mod is_merged_tests {
     use super::*;
     use rgitui_test_support::TempRepo;
+
+    /// The merged flags for local `branches`, given as `(name, tip)`.
+    fn merged_flags_of(
+        fixture: &TempRepo,
+        branches: &[(&str, git2::Oid)],
+        caches: &RefreshCaches,
+    ) -> Vec<super::super::MergedFlags> {
+        let infos: Vec<BranchInfo> = branches
+            .iter()
+            .map(|(name, tip)| BranchInfo {
+                name: name.to_string(),
+                is_head: false,
+                is_remote: false,
+                upstream: None,
+                ahead: None,
+                behind: None,
+                tip_oid: Some(*tip),
+                author_email: None,
+                last_commit_time: None,
+                is_merged_into_main: None,
+                is_merged_into_head: None,
+            })
+            .collect();
+        super::super::merged_flags_for_test(fixture.path(), fixture.repo(), &infos, caches)
+    }
+
+    #[test]
+    fn merged_refs_are_read_by_full_name() {
+        let parsed = super::super::parse_merged_refs(
+            "refs/heads/main\nrefs/heads/feature/login\nrefs/heads/release\n\n",
+        );
+        let mut names: Vec<_> = parsed.into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["feature/login", "main", "release"]);
+    }
+
+    #[test]
+    fn anything_but_a_local_branch_in_merged_output_is_dropped() {
+        let parsed = super::super::parse_merged_refs("refs/tags/v1\nrefs/remotes/origin/main\n");
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn a_second_ask_with_nothing_moved_is_answered_from_the_cache() {
+        let fixture = TempRepo::init();
+        let repo = fixture.repo();
+        let a = commit(&fixture, "refs/heads/main", "A", None);
+        let feature = commit(&fixture, "refs/heads/feature", "B", Some(a));
+        repo.set_head("refs/heads/main").unwrap();
+        let caches = Arc::new(RefreshCaches::default());
+        let branches = [("main", a), ("feature", feature)];
+
+        let first = merged_flags_of(&fixture, &branches, &caches);
+        assert!(caches.graph_answers().merged.contains_key(&(feature, a)));
+
+        // Poison the remembered answer: if git were asked again, the real
+        // answer (not merged) would overwrite it.
+        caches.graph_answers().merged.insert((feature, a), true);
+        let second = merged_flags_of(&fixture, &branches, &caches);
+        let into_main = |flags: &[super::super::MergedFlags]| {
+            flags
+                .iter()
+                .find(|(name, ..)| name == "feature")
+                .and_then(|(_, _, into_main, _)| *into_main)
+        };
+        assert_eq!(into_main(&first), Some(false));
+        assert_eq!(
+            into_main(&second),
+            Some(true),
+            "no fresh question was asked"
+        );
+    }
 
     fn empty_tree_oid(repo: &Repository) -> git2::Oid {
         repo.index().unwrap().write_tree().unwrap()
@@ -1935,11 +2519,11 @@ mod is_merged_tests {
         repo.set_head("refs/heads/feature").unwrap();
 
         let branches = vec![
-            ("main".to_string(), false, false, Some(a)),
-            ("feature".to_string(), false, true, Some(feature_tip)),
-            ("diverged".to_string(), false, false, Some(diverged_tip)),
+            ("main", a),
+            ("feature", feature_tip),
+            ("diverged", diverged_tip),
         ];
-        let flags = super::super::merged_flags(repo, &branches);
+        let flags = merged_flags_of(&fixture, &branches, &RefreshCaches::default());
         let flag = |wanted: &str| {
             flags
                 .iter()
@@ -1975,7 +2559,7 @@ mod is_merged_tests {
         let a = commit(&fixture, "refs/heads/main", "A", None);
         let _feature = commit(&fixture, "refs/heads/feature", "B", Some(a));
 
-        let data = gather_refresh_data_internal(fixture.path(), false, 100, None, None).unwrap();
+        let data = gather_refresh_data(fixture.path(), 100).unwrap();
         assert!(
             data.branches
                 .iter()
@@ -1997,11 +2581,8 @@ mod is_merged_tests {
         let feature_tip = commit(&fixture, "refs/heads/feature", "B", Some(a));
         repo.set_head("refs/heads/develop").unwrap();
 
-        let branches = vec![
-            ("develop".to_string(), false, true, Some(a)),
-            ("feature".to_string(), false, false, Some(feature_tip)),
-        ];
-        let flags = super::super::merged_flags(repo, &branches);
+        let branches = vec![("develop", a), ("feature", feature_tip)];
+        let flags = merged_flags_of(&fixture, &branches, &RefreshCaches::default());
 
         for (name, _, into_main, _) in &flags {
             assert_eq!(
@@ -2022,11 +2603,8 @@ mod is_merged_tests {
         let orphan = commit(&fixture, "refs/heads/orphan", "unrelated", None);
         repo.set_head("refs/heads/main").unwrap();
 
-        let branches = vec![
-            ("main".to_string(), false, true, Some(a)),
-            ("orphan".to_string(), false, false, Some(orphan)),
-        ];
-        let flags = super::super::merged_flags(repo, &branches);
+        let branches = vec![("main", a), ("orphan", orphan)];
+        let flags = merged_flags_of(&fixture, &branches, &RefreshCaches::default());
         let into_main = |wanted: &str| {
             flags
                 .iter()
@@ -2339,8 +2917,26 @@ mod working_tree_status_tests {
     }
 
     /// The status a cached refresh reports, line counts included.
-    fn cached_status(fixture: &TempRepo, cache: &Mutex<WorktreeStatusCache>) -> WorkingTreeStatus {
+    fn cached_status(
+        fixture: &TempRepo,
+        cache: &Mutex<WorktreeStatusCache>,
+    ) -> Arc<WorkingTreeStatus> {
         compute_working_tree_status(fixture.path(), Some(cache), true).unwrap()
+    }
+
+    /// Without line counts nothing would be saved by a fingerprint, so none
+    /// is taken: no file contents are read after the status walk.
+    #[test]
+    fn without_line_counts_no_fingerprint_is_taken() {
+        let fixture = repo_with_staged_and_unstaged_edits();
+        let cache = Mutex::new(WorktreeStatusCache::new());
+
+        compute_working_tree_status(fixture.path(), Some(&cache), false).unwrap();
+
+        let entries = cache.lock().unwrap();
+        let cached = entries.get(fixture.path()).expect("the status is cached");
+        assert_eq!(cached.fingerprint, None);
+        assert!(!cached.line_stats);
     }
 
     fn reset_to(fixture: &TempRepo, commit: git2::Oid, kind: git2::ResetType) {
@@ -2360,7 +2956,7 @@ mod working_tree_status_tests {
             let entries = cache.lock().unwrap();
             entries
                 .get(fixture.path())
-                .map(|(fingerprint, _)| *fingerprint)
+                .and_then(|cached| cached.fingerprint)
         };
 
         cached_status(&fixture, &cache);
@@ -2430,18 +3026,47 @@ mod commit_log_reuse_tests {
     use super::*;
     use rgitui_test_support::TempRepo;
 
-    fn gather(repo: &TempRepo, caches: &RefreshCaches, limit: usize) -> RefreshData {
-        gather_refresh_data_internal(repo.path(), false, limit, Some(caches), None).unwrap()
+    /// A refresh like the watcher's: only what is dirty is walked again.
+    fn request(repo: &TempRepo, caches: &Arc<RefreshCaches>, limit: usize) -> RefreshRequest {
+        RefreshRequest {
+            repo_path: repo.path().to_path_buf(),
+            limit,
+            first_batch: None,
+            author_filter: None,
+            caches: caches.clone(),
+            rescan_all: false,
+            roots: Vec::new(),
+        }
+    }
+
+    fn gather(repo: &TempRepo, caches: &Arc<RefreshCaches>, limit: usize) -> RefreshData {
+        request(repo, caches, limit).gather().unwrap()
+    }
+
+    #[test]
+    fn a_list_that_reached_the_end_serves_any_longer_limit() {
+        // Same key and limit: always.
+        assert!(commit_log_serves(1, 100, 100, true, 1, 100));
+        // The whole history, 40 commits, loaded with a limit of 100: a limit
+        // of 1,000 would print the same 40.
+        assert!(commit_log_serves(1, 100, 40, false, 1, 1_000));
+        // But not a shorter one, which would print fewer.
+        assert!(!commit_log_serves(1, 100, 40, false, 1, 20));
+        // A list cut short by its limit says nothing about a longer one.
+        assert!(!commit_log_serves(1, 100, 100, true, 1, 1_000));
+        // Nor does any list under another key.
+        assert!(!commit_log_serves(1, 100, 100, true, 2, 100));
     }
 
     #[test]
     fn a_refresh_with_no_ref_moved_reuses_the_commit_list() {
         let repo = TempRepo::with_commits(3);
-        let caches = RefreshCaches::default();
+        let caches = Arc::new(RefreshCaches::default());
         let first = gather(&repo, &caches, 10);
 
         // A working-tree edit is what wakes the watcher, and moves no ref.
         repo.write_file("edited.txt", "changed\n");
+        caches.mark_root_dirty(repo.path());
         let second = gather(&repo, &caches, 10);
 
         assert!(Arc::ptr_eq(&first.recent_commits, &second.recent_commits));
@@ -2450,9 +3075,188 @@ mod commit_log_reuse_tests {
     }
 
     #[test]
+    fn a_file_edit_reuses_the_branch_and_worktree_lists() {
+        let repo = TempRepo::with_commits(2);
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+        let refs_before = lock(&caches.refs).clone().unwrap();
+
+        repo.write_file("edited.txt", "changed\n");
+        caches.mark_root_dirty(repo.path());
+        gather(&repo, &caches, 10);
+
+        let refs_after = lock(&caches.refs).clone().unwrap();
+        assert!(
+            Arc::ptr_eq(&refs_before, &refs_after),
+            "nothing was re-read"
+        );
+    }
+
+    #[test]
+    fn the_refs_key_moves_with_branches_stashes_and_worktrees_only() {
+        let repo = TempRepo::with_commits(2);
+        let key = || {
+            let git = repo.repo();
+            refs_state_key(git, history_cache::ref_state_fingerprint(git))
+        };
+        let initial = key();
+
+        repo.write_file("edited.txt", "changed\n");
+        repo.stage("edited.txt");
+        assert_eq!(key(), initial, "an edit or a staged file moves no ref");
+
+        repo.branch("topic");
+        let with_branch = key();
+        assert_ne!(with_branch, initial);
+
+        let linked = tempfile::TempDir::new().unwrap();
+        repo.repo()
+            .worktree("linked", &linked.path().join("linked"), None)
+            .unwrap();
+        assert_ne!(
+            key(),
+            with_branch,
+            "a new worktree is a new checkout to list"
+        );
+    }
+
+    /// A change in one worktree walks that worktree. Every other checkout's
+    /// status is the one already held.
+    #[test]
+    fn a_change_in_one_worktree_does_not_rescan_another() {
+        let repo = TempRepo::with_commits(1);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let linked_path = elsewhere.path().join("linked");
+        repo.repo().worktree("linked", &linked_path, None).unwrap();
+        let caches = Arc::new(RefreshCaches::default());
+        let first = gather(&repo, &caches, 10);
+        let status_of = |data: &RefreshData, linked: bool| {
+            data.worktrees
+                .iter()
+                .find(|worktree| worktree.is_current != linked)
+                .and_then(|worktree| worktree.status.clone())
+                .expect("every checkout has a status")
+        };
+
+        repo.write_file("edited.txt", "changed\n");
+        caches.mark_root_dirty(repo.path());
+        let second = gather(&repo, &caches, 10);
+
+        assert!(
+            Arc::ptr_eq(&status_of(&first, true), &status_of(&second, true)),
+            "the linked worktree was not walked again"
+        );
+        assert!(!Arc::ptr_eq(
+            &status_of(&first, false),
+            &status_of(&second, false)
+        ));
+        assert_eq!(status_of(&second, false).unstaged.len(), 1);
+    }
+
+    /// Staging in a linked worktree that nobody watches moves its index, which
+    /// the next refresh sees in the git directory and walks it for.
+    #[test]
+    fn a_moved_index_in_an_unwatched_worktree_is_walked() {
+        let repo = TempRepo::with_commits(1);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let linked_path = elsewhere.path().join("linked");
+        repo.repo().worktree("linked", &linked_path, None).unwrap();
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+
+        std::fs::write(linked_path.join("new.txt"), "new\n").unwrap();
+        let linked = Repository::open(&linked_path).unwrap();
+        let mut index = linked.index().unwrap();
+        index.add_path(Path::new("new.txt")).unwrap();
+        index.write().unwrap();
+
+        let data = gather(&repo, &caches, 10);
+        let linked_status = data
+            .worktrees
+            .iter()
+            .find(|worktree| !worktree.is_current)
+            .and_then(|worktree| worktree.status.clone())
+            .unwrap();
+        assert_eq!(linked_status.staged.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_worktree_s_status_is_dropped_from_the_cache() {
+        let repo = TempRepo::with_commits(1);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let linked_path = elsewhere.path().join("linked");
+        repo.repo().worktree("linked", &linked_path, None).unwrap();
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+        assert_eq!(lock(&caches.worktree_status).len(), 2);
+
+        std::fs::remove_dir_all(&linked_path).unwrap();
+        repo.repo()
+            .find_worktree("linked")
+            .unwrap()
+            .prune(Some(git2::WorktreePruneOptions::new().valid(true)))
+            .unwrap();
+        gather(&repo, &caches, 10);
+
+        assert_eq!(lock(&caches.worktree_status).len(), 1);
+    }
+
+    #[test]
+    fn a_stale_result_hands_its_changes_back() {
+        let repo = TempRepo::with_commits(1);
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+
+        caches.mark_root_dirty(repo.path());
+        let data = gather(&repo, &caches, 10);
+        assert!(!caches.has_dirty(), "the gather took the change on");
+
+        caches.mark_dirty(data.covered);
+        assert!(caches.has_dirty(), "and gave it back when thrown away");
+    }
+
+    #[test]
+    fn an_extended_window_is_the_list_the_next_refresh_reuses() {
+        let repo = TempRepo::with_commits(8);
+        let caches = Arc::new(RefreshCaches::default());
+        let first = gather(&repo, &caches, 3);
+        let labels = CommitLabels::new(&first.branches, &first.tags);
+
+        let (window, has_more) = extend_commit_window(
+            &caches,
+            repo.path(),
+            &first.recent_commits,
+            5,
+            &labels,
+            Some("nobody-saves-this@example.com"),
+        )
+        .unwrap();
+        assert_eq!(window.len(), 3, "the author filter matches nothing new");
+        assert!(!has_more);
+
+        let (window, has_more) = extend_commit_window(
+            &caches,
+            repo.path(),
+            &first.recent_commits,
+            5,
+            &labels,
+            None,
+        )
+        .unwrap();
+        assert_eq!(window.len(), 8);
+        assert!(!has_more);
+
+        let next = gather(&repo, &caches, 8);
+        assert!(
+            Arc::ptr_eq(&next.recent_commits, &window),
+            "no `git log` ran for the paged-in window"
+        );
+    }
+
+    #[test]
     fn a_new_commit_is_loaded_rather_than_reused() {
         let repo = TempRepo::with_commits(3);
-        let caches = RefreshCaches::default();
+        let caches = Arc::new(RefreshCaches::default());
         let first = gather(&repo, &caches, 10);
 
         let new_tip = repo.commit("one more");
@@ -2465,7 +3269,7 @@ mod commit_log_reuse_tests {
     #[test]
     fn a_new_tag_on_a_loaded_commit_is_labelled_rather_than_reused() {
         let repo = TempRepo::with_commits(2);
-        let caches = RefreshCaches::default();
+        let caches = Arc::new(RefreshCaches::default());
         let first = gather(&repo, &caches, 10);
 
         let tip = repo.head_oid();
@@ -2483,7 +3287,7 @@ mod commit_log_reuse_tests {
     #[test]
     fn a_different_limit_or_author_filter_is_not_served_from_the_last_list() {
         let repo = TempRepo::with_commits(5);
-        let caches = RefreshCaches::default();
+        let caches = Arc::new(RefreshCaches::default());
         let wide = gather(&repo, &caches, 10);
 
         let narrow = gather(&repo, &caches, 2);
@@ -2491,21 +3295,15 @@ mod commit_log_reuse_tests {
         assert!(narrow.has_more_commits);
         assert!(!Arc::ptr_eq(&wide.recent_commits, &narrow.recent_commits));
 
-        let filtered = gather_refresh_data_internal(
-            repo.path(),
-            false,
-            2,
-            Some(&caches),
-            Some("nobody@example.com"),
-        )
-        .unwrap();
-        assert!(filtered.recent_commits.is_empty());
+        let mut filtered = request(&repo, &caches, 2);
+        filtered.author_filter = Some("nobody@example.com".to_string());
+        assert!(filtered.gather().unwrap().recent_commits.is_empty());
     }
 
     #[test]
     fn moving_head_without_moving_a_branch_reloads_the_list() {
         let repo = TempRepo::with_commits(3);
-        let caches = RefreshCaches::default();
+        let caches = Arc::new(RefreshCaches::default());
         let first = gather(&repo, &caches, 10);
 
         // Detach onto the commit the branch already points at: no branch or
@@ -2519,36 +3317,88 @@ mod commit_log_reuse_tests {
     }
 
     #[test]
-    fn the_cache_does_not_make_appending_a_page_copy_the_list() {
-        let repo = TempRepo::with_commits(3);
-        let caches = RefreshCaches::default();
-        let mut shown = gather(&repo, &caches, 10).recent_commits;
-        // A deep clone would copy every commit's strings; moving the list
-        // keeps them where they are.
-        let first_summary = shown[0].summary.as_ptr();
-
-        // What loading another page does to the list the project shows. With
-        // only a weak handle outstanding, `make_mut` moves the list rather
-        // than cloning it.
-        let extra = shown[0].clone();
-        Arc::make_mut(&mut shown).push(extra);
-        assert_eq!(
-            shown[0].summary.as_ptr(),
-            first_summary,
-            "the commits were moved, not cloned"
-        );
-
-        // And the list it was before is gone, so nothing hands it back.
-        let next = gather(&repo, &caches, 10);
-        assert_eq!(next.recent_commits.len(), 3);
-        assert!(!Arc::ptr_eq(&next.recent_commits, &shown));
-    }
-
-    #[test]
     fn a_refresh_without_caches_never_reuses() {
         let repo = TempRepo::with_commits(2);
-        let first = gather_refresh_data_internal(repo.path(), false, 10, None, None).unwrap();
-        let second = gather_refresh_data_internal(repo.path(), false, 10, None, None).unwrap();
+        let first = gather_refresh_data(repo.path(), 10).unwrap();
+        let second = gather_refresh_data(repo.path(), 10).unwrap();
         assert!(!Arc::ptr_eq(&first.recent_commits, &second.recent_commits));
+    }
+
+    /// The previous run saved the whole window; this run restores it and the
+    /// first refresh shows it without running `git log`.
+    #[test]
+    fn a_saved_history_is_reused_by_the_first_refresh() {
+        let repo = TempRepo::with_commits(6);
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_run = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        gather(&repo, &previous_run, 4);
+
+        let this_run = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        let restored = this_run
+            .restore_saved_history(repo.path())
+            .expect("the saved window is restored");
+        assert_eq!(restored.commits.len(), 4, "the whole window was saved");
+        assert!(restored.has_more_commits);
+        assert!(
+            this_run.restore_saved_history(repo.path()).is_none(),
+            "only read once"
+        );
+
+        let first = gather(&repo, &this_run, 4);
+        assert!(Arc::ptr_eq(&first.recent_commits, &restored.commits));
+    }
+
+    /// A window the user paged past the limit in the last run comes back
+    /// whole, and the first refresh neither cuts it back nor reloads it.
+    #[test]
+    fn a_restored_window_longer_than_the_limit_is_kept() {
+        let repo = TempRepo::with_commits(8);
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_run = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        gather(&repo, &previous_run, 6);
+
+        let this_run = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        let restored = this_run.restore_saved_history(repo.path()).unwrap();
+        let mut first = request(&repo, &this_run, 3);
+        first.first_batch = Some(2);
+        let data = first.gather().unwrap();
+
+        assert_eq!(data.recent_commits.len(), 6);
+        assert!(Arc::ptr_eq(&data.recent_commits, &restored.commits));
+    }
+
+    /// `git fetch --unshallow` rewrites `shallow` and moves no ref. The saved
+    /// list's parents are wrong after it, so it must not be shown.
+    #[test]
+    fn a_saved_history_is_not_restored_after_the_shallow_file_changes() {
+        let repo = TempRepo::with_commits(3);
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_run = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        gather(&repo, &previous_run, 10);
+
+        let first = repo.repo().head().unwrap().target().unwrap();
+        std::fs::write(
+            repo.repo().commondir().join("shallow"),
+            format!("{first}\n"),
+        )
+        .unwrap();
+
+        let this_run = RefreshCaches::saving_history_in(dir.path().to_path_buf());
+        assert!(this_run.restore_saved_history(repo.path()).is_none());
+    }
+
+    /// A short first batch is not what the next run should restore; only the
+    /// full window is saved.
+    #[test]
+    fn a_first_batch_is_not_saved() {
+        let repo = TempRepo::with_commits(6);
+        let dir = tempfile::TempDir::new().unwrap();
+        let caches = Arc::new(RefreshCaches::saving_history_in(dir.path().to_path_buf()));
+        let mut first = request(&repo, &caches, 6);
+        first.first_batch = Some(2);
+        assert_eq!(first.gather().unwrap().recent_commits.len(), 2);
+
+        let next_run = RefreshCaches::saving_history_in(dir.path().to_path_buf());
+        assert!(next_run.restore_saved_history(repo.path()).is_none());
     }
 }

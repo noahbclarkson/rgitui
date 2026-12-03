@@ -1,10 +1,7 @@
 use futures::AsyncReadExt;
 use http_client::http::StatusCode;
 use http_client::HttpClient;
-use std::collections::HashSet;
 use std::sync::Arc;
-
-const MAX_COLLECTION_PAGES: usize = 10;
 
 /// Error from a GitHub collection fetch. `auth_required` is set for 401/403/404
 /// responses — a missing/invalid token on a private repo reads as 404 — so
@@ -14,6 +11,8 @@ pub(crate) struct GithubCollectionError {
     pub auth_required: bool,
     pub message: String,
     pub rate_limit: GithubRateLimit,
+    /// The HTTP status GitHub answered with, or `None` when no answer arrived.
+    pub status: Option<u16>,
 }
 
 impl GithubCollectionError {
@@ -22,46 +21,123 @@ impl GithubCollectionError {
             auth_required: false,
             message,
             rate_limit: GithubRateLimit::default(),
+            status: None,
         }
+    }
+
+    /// Whether the answer says the stored copy describes something the
+    /// current credentials can no longer see: a revoked token or a repository
+    /// that is gone or hidden.
+    pub(crate) fn invalidates_cache(&self) -> bool {
+        matches!(self.status, Some(401 | 404))
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GithubRateLimit {
+    pub limit: Option<u64>,
     pub remaining: Option<u64>,
     pub reset_epoch_seconds: Option<u64>,
     pub retry_after_seconds: Option<u64>,
+    /// The bucket the request counted against: `core`, `search`, ...
+    pub resource: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct GithubCollectionResponse {
-    pub bodies: Arc<[String]>,
-    pub etag: Option<String>,
-    pub rate_limit: GithubRateLimit,
-    pub not_modified: bool,
+impl GithubRateLimit {
+    fn is_reported(&self) -> bool {
+        self.remaining.is_some()
+            || self.reset_epoch_seconds.is_some()
+            || self.retry_after_seconds.is_some()
+    }
+
+    /// Of two observations of the same bucket, the one that says less quota
+    /// is left: pages fetched concurrently arrive in any order.
+    pub(crate) fn tighter(self, other: GithubRateLimit) -> GithubRateLimit {
+        match (self.is_reported(), other.is_reported()) {
+            (false, _) => other,
+            (_, false) => self,
+            _ if other.remaining.unwrap_or(u64::MAX) < self.remaining.unwrap_or(u64::MAX) => other,
+            _ => self,
+        }
+    }
 }
 
+/// Requests left in a bucket below which the app stops asking until the
+/// bucket resets, so the user's own tools are not starved by a panel. A tenth
+/// of the bucket, at most 50: 50 of an authenticated user's 5,000 an hour,
+/// 6 of an anonymous user's 60, 3 of the 30 searches a minute.
+pub(crate) fn rate_limit_reserve(limit: Option<u64>) -> u64 {
+    limit.map_or(50, |limit| (limit / 10).clamp(1, 50))
+}
+
+/// Until when (seconds since the epoch) requests should pause after an
+/// answer carrying `rate_limit`, or `None` to carry on.
+pub(crate) fn rate_limit_pause_until(rate_limit: &GithubRateLimit, now: u64) -> Option<u64> {
+    if let Some(retry_after) = rate_limit.retry_after_seconds {
+        return Some(now + retry_after);
+    }
+    let remaining = rate_limit.remaining?;
+    let reset = rate_limit.reset_epoch_seconds?;
+    (remaining < rate_limit_reserve(rate_limit.limit) && reset > now).then_some(reset)
+}
+
+/// The rate-limit bucket a request to `url` counts against.
+pub(crate) fn api_resource_for_url(url: &str) -> &'static str {
+    if url.starts_with("https://api.github.com/search/") {
+        "search"
+    } else {
+        "core"
+    }
+}
+
+/// The token of the first github.com account in the settings that has one.
+/// An account saved without a token says nothing about who to be, so it must
+/// not stop the search: picking it made every request anonymous.
+pub(crate) fn github_token_from(
+    providers: &[rgitui_settings::GitProviderRuntime],
+) -> Option<String> {
+    providers
+        .iter()
+        .filter(|provider| provider.host.eq_ignore_ascii_case("github.com"))
+        .find_map(|provider| provider.token.clone().filter(|token| !token.is_empty()))
+}
+
+/// The GitHub token configured in settings, if any.
+pub(crate) fn configured_github_token() -> Option<String> {
+    github_token_from(&rgitui_settings::current_auth_runtime().git.providers)
+}
+
+/// One page of a GitHub REST collection.
 #[derive(Debug)]
-struct GithubCollectionPage {
-    body: String,
-    next_url: Option<String>,
-    etag: Option<String>,
-    rate_limit: GithubRateLimit,
-    not_modified: bool,
+pub(crate) struct GithubPage {
+    /// The page's JSON, or `None` when GitHub answered 304: the copy whose
+    /// ETag was sent is still current.
+    pub body: Option<String>,
+    pub etag: Option<String>,
+    pub has_next: bool,
+    /// The number of the collection's last page, from the `rel="last"` link.
+    pub last_page: Option<usize>,
+    pub rate_limit: GithubRateLimit,
 }
 
-/// GET a GitHub REST collection, attaching the bearer token only when present so
-/// public repositories can be read unauthenticated. Returns the response body on
-/// success, or a [`GithubCollectionError`] (with `auth_required` flagged for
-/// 401/403/404) otherwise.
-async fn github_get_collection_page(
+/// GET one page of a GitHub REST collection, attaching the bearer token only
+/// when present so public repositories can be read unauthenticated, and the
+/// ETag of the stored copy so an unchanged page costs nothing. Returns a
+/// [`GithubCollectionError`] (with `auth_required` flagged for 401/403/404)
+/// for anything but 200 and 304.
+pub(crate) async fn github_get_page(
     http: &Arc<dyn HttpClient>,
     url: &str,
     token: Option<&str>,
     owner: &str,
     repo: &str,
     etag: Option<&str>,
-) -> Result<GithubCollectionPage, GithubCollectionError> {
+) -> Result<GithubPage, GithubCollectionError> {
+    if !is_supported_github_api_url(url) {
+        return Err(GithubCollectionError::transport(format!(
+            "Refusing to send GitHub credentials to {url}"
+        )));
+    }
     let mut builder = http_client::http::Request::builder()
         .uri(url)
         .header("Accept", "application/vnd.github.v3+json")
@@ -86,18 +162,20 @@ async fn github_get_collection_page(
         .get("etag")
         .and_then(|value| value.to_str().ok())
         .map(String::from);
-    let next_url = response
+    let link = response
         .headers()
         .get("link")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_next_link);
+        .map(String::from);
+    let has_next = link.as_deref().and_then(parse_next_link).is_some();
+    let last_page = link.as_deref().and_then(parse_last_page);
     if status == StatusCode::NOT_MODIFIED {
-        return Ok(GithubCollectionPage {
-            body: String::new(),
-            next_url: None,
-            etag: response_etag,
+        return Ok(GithubPage {
+            body: None,
+            etag: response_etag.or_else(|| etag.map(String::from)),
+            has_next,
+            last_page,
             rate_limit,
-            not_modified: true,
         });
     }
     let mut body = String::new();
@@ -114,14 +192,15 @@ async fn github_get_collection_page(
                 &rate_limit,
             ),
             rate_limit,
+            status: Some(status.as_u16()),
         });
     }
-    Ok(GithubCollectionPage {
-        body,
-        next_url,
+    Ok(GithubPage {
+        body: Some(body),
         etag: response_etag,
+        has_next,
+        last_page,
         rate_limit,
-        not_modified: false,
     })
 }
 
@@ -133,76 +212,35 @@ fn github_auth_required(status: StatusCode, rate_limit: &GithubRateLimit) -> boo
     }
 }
 
-/// Fetch every page in a GitHub REST collection, following the `rel="next"`
-/// link while keeping a hard bound and refusing to forward credentials to a
-/// non-GitHub API URL. Network I/O remains asynchronous; callers parse the
-/// returned page bodies after the final page arrives.
-pub(crate) async fn github_get_collection(
-    http: &Arc<dyn HttpClient>,
-    url: &str,
-    token: Option<&str>,
-    owner: &str,
-    repo: &str,
-    etag: Option<&str>,
-) -> Result<GithubCollectionResponse, GithubCollectionError> {
-    let mut bodies = Vec::new();
-    let mut next_url = Some(url.to_string());
-    let mut seen = HashSet::new();
-    let mut first_etag = None;
-    let mut latest_rate_limit = GithubRateLimit::default();
-
-    while let Some(url) = next_url.take() {
-        if bodies.len() >= MAX_COLLECTION_PAGES {
-            log::warn!(
-                "GitHub collection pagination stopped after {} pages for {}/{}",
-                MAX_COLLECTION_PAGES,
-                owner,
-                repo
-            );
-            break;
-        }
-        if !is_supported_github_api_url(&url) || !seen.insert(url.clone()) {
-            log::warn!("Ignoring unsafe or cyclic GitHub pagination URL: {url}");
-            break;
-        }
-
-        let page_etag = if bodies.is_empty() { etag } else { None };
-        let page = github_get_collection_page(http, &url, token, owner, repo, page_etag).await?;
-        latest_rate_limit = page.rate_limit.clone();
-        if page.not_modified {
-            return Ok(GithubCollectionResponse {
-                bodies: Vec::new().into(),
-                etag: page.etag.or_else(|| etag.map(String::from)),
-                rate_limit: latest_rate_limit,
-                not_modified: true,
-            });
-        }
-        if bodies.is_empty() {
-            first_etag = page.etag.clone();
-        }
-        bodies.push(page.body);
-        next_url = page.next_url;
+/// `url` asking for page `page` of its collection. The URLs are built from the
+/// first page's rather than taken from `Link` headers, so credentials only ever
+/// go where the first request went.
+pub(crate) fn page_url(url: &str, page: usize) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|param| !param.is_empty() && !param.starts_with("page="))
+        .collect();
+    let page_param = format!("page={page}");
+    if page > 1 {
+        params.push(&page_param);
     }
-
-    Ok(GithubCollectionResponse {
-        bodies: bodies.into(),
-        etag: first_etag,
-        rate_limit: latest_rate_limit,
-        not_modified: false,
-    })
+    if params.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", params.join("&"))
+    }
 }
 
 fn parse_rate_limit(headers: &http_client::http::HeaderMap) -> GithubRateLimit {
-    let parse = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    };
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let parse = |name: &str| text(name).and_then(|value| value.parse::<u64>().ok());
     GithubRateLimit {
+        limit: parse("x-ratelimit-limit"),
         remaining: parse("x-ratelimit-remaining"),
         reset_epoch_seconds: parse("x-ratelimit-reset"),
         retry_after_seconds: parse("retry-after"),
+        resource: text("x-ratelimit-resource").map(String::from),
     }
 }
 
@@ -223,7 +261,9 @@ fn is_supported_github_api_url(url: &str) -> bool {
     url.starts_with("https://api.github.com/")
 }
 
-fn parse_next_link(value: &str) -> Option<String> {
+/// The URL a `Link` header gives for relation `rel`.
+fn parse_link(value: &str, rel: &str) -> Option<String> {
+    let wanted = format!(r#"rel="{rel}""#);
     value.split(',').find_map(|part| {
         let mut segments = part.trim().split(';');
         let url = segments
@@ -231,9 +271,23 @@ fn parse_next_link(value: &str) -> Option<String> {
             .trim()
             .strip_prefix('<')?
             .strip_suffix('>')?;
-        let is_next = segments.any(|segment| segment.trim() == r#"rel="next""#);
-        is_next.then(|| url.to_string())
+        let matches = segments.any(|segment| segment.trim() == wanted);
+        matches.then(|| url.to_string())
     })
+}
+
+fn parse_next_link(value: &str) -> Option<String> {
+    parse_link(value, "next")
+}
+
+/// The page number the `rel="last"` link points at.
+fn parse_last_page(value: &str) -> Option<usize> {
+    let url = parse_link(value, "last")?;
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|param| param.strip_prefix("page="))
+        .and_then(|page| page.parse().ok())
 }
 
 fn github_error_detail(body: &str) -> Option<String> {
@@ -332,42 +386,171 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_last_page_number() {
+        let header = concat!(
+            "<https://api.github.com/repositories/1/pulls?state=open&page=2>; rel=\"next\", ",
+            "<https://api.github.com/repositories/1/pulls?state=open&page=7>; rel=\"last\""
+        );
+        assert_eq!(parse_last_page(header), Some(7));
+        assert_eq!(
+            parse_last_page("<https://api.github.com/x?page=1>; rel=\"prev\""),
+            None
+        );
+    }
+
+    #[test]
+    fn page_urls_replace_or_add_the_page_parameter() {
+        let first = "https://api.github.com/repos/o/r/pulls?state=open&per_page=100&sort=updated";
+        assert_eq!(page_url(first, 1), first);
+        assert_eq!(
+            page_url(first, 3),
+            "https://api.github.com/repos/o/r/pulls?state=open&per_page=100&sort=updated&page=3"
+        );
+        assert_eq!(
+            page_url(&page_url(first, 3), 4),
+            "https://api.github.com/repos/o/r/pulls?state=open&per_page=100&sort=updated&page=4"
+        );
+        assert_eq!(
+            page_url("https://api.github.com/x", 2),
+            "https://api.github.com/x?page=2"
+        );
+    }
+
+    #[test]
     fn parses_rate_limit_and_retry_headers() {
         let mut headers = http_client::http::HeaderMap::new();
+        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         headers.insert("x-ratelimit-reset", "1750000000".parse().unwrap());
+        headers.insert("x-ratelimit-resource", "core".parse().unwrap());
         headers.insert("retry-after", "60".parse().unwrap());
 
         assert_eq!(
             parse_rate_limit(&headers),
             GithubRateLimit {
+                limit: Some(5000),
                 remaining: Some(0),
                 reset_epoch_seconds: Some(1_750_000_000),
                 retry_after_seconds: Some(60),
+                resource: Some("core".into()),
             }
         );
     }
 
     #[test]
     fn exhausted_rate_limit_error_surfaces_reset_time() {
-        let message = format_rate_limited_error(
-            "Access denied".into(),
-            &GithubRateLimit {
-                remaining: Some(0),
-                reset_epoch_seconds: Some(1_750_000_000),
-                retry_after_seconds: None,
-            },
-        );
+        let exhausted = GithubRateLimit {
+            remaining: Some(0),
+            reset_epoch_seconds: Some(1_750_000_000),
+            ..Default::default()
+        };
+        let message = format_rate_limited_error("Access denied".into(), &exhausted);
         assert!(message.contains("rate limit resets"));
         assert!(message.contains("1750000000"));
-        assert!(!github_auth_required(
-            StatusCode::FORBIDDEN,
-            &GithubRateLimit {
-                remaining: Some(0),
-                reset_epoch_seconds: Some(1_750_000_000),
-                retry_after_seconds: None,
-            }
-        ));
+        assert!(!github_auth_required(StatusCode::FORBIDDEN, &exhausted));
+    }
+
+    fn quota(limit: u64, remaining: u64, reset: u64) -> GithubRateLimit {
+        GithubRateLimit {
+            limit: Some(limit),
+            remaining: Some(remaining),
+            reset_epoch_seconds: Some(reset),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn requests_pause_below_the_reserve_until_the_reset() {
+        let now = 1_000;
+        assert_eq!(
+            rate_limit_pause_until(&quota(5000, 49, 4_600), now),
+            Some(4_600)
+        );
+        assert_eq!(rate_limit_pause_until(&quota(5000, 50, 4_600), now), None);
+        // Anonymous: a tenth of 60 is held back, not 50 of it.
+        assert_eq!(rate_limit_pause_until(&quota(60, 30, 4_600), now), None);
+        assert_eq!(
+            rate_limit_pause_until(&quota(60, 5, 4_600), now),
+            Some(4_600)
+        );
+        // Search: 30 a minute, so the reserve is 3.
+        assert_eq!(rate_limit_pause_until(&quota(30, 10, 1_060), now), None);
+        assert_eq!(
+            rate_limit_pause_until(&quota(30, 2, 1_060), now),
+            Some(1_060)
+        );
+    }
+
+    #[test]
+    fn a_reset_already_past_or_missing_headers_never_pause() {
+        assert_eq!(rate_limit_pause_until(&quota(5000, 0, 900), 1_000), None);
+        assert_eq!(
+            rate_limit_pause_until(&GithubRateLimit::default(), 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_after_pauses_for_that_long() {
+        let rate_limit = GithubRateLimit {
+            retry_after_seconds: Some(60),
+            ..Default::default()
+        };
+        assert_eq!(rate_limit_pause_until(&rate_limit, 1_000), Some(1_060));
+    }
+
+    #[test]
+    fn the_tighter_observation_wins() {
+        let loose = quota(5000, 4000, 10);
+        let tight = quota(5000, 3990, 10);
+        assert_eq!(loose.clone().tighter(tight.clone()), tight);
+        assert_eq!(tight.clone().tighter(loose), tight);
+        assert_eq!(GithubRateLimit::default().tighter(tight.clone()), tight);
+    }
+
+    #[test]
+    fn search_requests_count_against_the_search_bucket() {
+        assert_eq!(
+            api_resource_for_url("https://api.github.com/search/issues?q=x"),
+            "search"
+        );
+        assert_eq!(
+            api_resource_for_url("https://api.github.com/repos/o/r/pulls"),
+            "core"
+        );
+    }
+
+    fn provider(host: &str, token: Option<&str>) -> rgitui_settings::GitProviderRuntime {
+        rgitui_settings::GitProviderRuntime {
+            host: host.into(),
+            token: token.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_first_github_account_with_a_token_supplies_it() {
+        let providers = [
+            provider("gitlab.com", Some("gitlab-token")),
+            provider("github.com", None),
+            provider("GitHub.com", Some("")),
+            provider("github.com", Some("real-token")),
+        ];
+        assert_eq!(github_token_from(&providers).as_deref(), Some("real-token"));
+        assert_eq!(github_token_from(&providers[..3]), None);
+    }
+
+    #[test]
+    fn only_401_and_404_invalidate_the_cache() {
+        let error = |status| GithubCollectionError {
+            status: Some(status),
+            ..GithubCollectionError::transport(String::new())
+        };
+        assert!(error(401).invalidates_cache());
+        assert!(error(404).invalidates_cache());
+        assert!(!error(403).invalidates_cache());
+        assert!(!error(500).invalidates_cache());
+        assert!(!GithubCollectionError::transport(String::new()).invalidates_cache());
     }
 
     #[test]

@@ -241,6 +241,7 @@ impl Render for Workspace {
         }
 
         self.track_focus(window, cx);
+        self.track_network_activity(window, cx);
 
         // Nothing holds focus on a fresh launch. gpui dispatches an action
         // along the path from the focused node up to the root, so with no focus
@@ -499,13 +500,7 @@ impl Render for Workspace {
                 .tooltip(tab.effective_repo_path(cx).display().to_string())
                 .closeable(true)
                 .on_click(move |_event, _window, cx| {
-                    ws.update(cx, |ws, cx| {
-                        if i < ws.tabs.len() {
-                            ws.active_tab = i;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
+                    ws.update(cx, |ws, cx| ws.set_active_tab(i, cx)).ok();
                 })
                 .on_close(move |_event, _window, cx| {
                     ws_close
@@ -1935,7 +1930,7 @@ impl Workspace {
                             if let Err(error) = this.open_repo(path.clone(), cx) {
                                 this.show_toast(error.to_string(), ToastKind::Error, cx);
                             } else {
-                                this.refresh_all_tabs_prioritized(cx);
+                                this.refresh_active_tab(cx);
                             }
                         }))
                         .child(home_row_icon(IconName::Folder))

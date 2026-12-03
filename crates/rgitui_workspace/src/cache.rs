@@ -8,11 +8,20 @@ use std::hash::Hash;
 /// Evicts the least-recently-used entry when capacity is exceeded on insert.
 /// The "most recently used" end is the back of the internal queue; the
 /// "least recently used" end is the front.
+///
+/// A cache made with [`LruCache::with_budget`] is bounded by the weight of its
+/// values as well, for values whose size varies too much for a count to bound.
 #[derive(Debug)]
 pub struct LruCache<K, V> {
-    map: HashMap<K, V>,
+    /// Each value with its weight.
+    map: HashMap<K, (V, usize)>,
     order: VecDeque<K>,
     cap: usize,
+    /// The most the values may weigh together.
+    budget: usize,
+    /// What the values weigh together now.
+    total: usize,
+    weigh: fn(&V) -> usize,
 }
 
 impl<K, V> LruCache<K, V>
@@ -23,11 +32,23 @@ where
     ///
     /// Capacity must be > 0.  Panics otherwise.
     pub fn new(cap: usize) -> Self {
+        Self::with_budget(cap, usize::MAX, |_| 0)
+    }
+
+    /// A cache of at most `cap` entries whose values, weighed by `weigh`,
+    /// come to at most `budget`. A single value heavier than the budget is
+    /// not kept.
+    ///
+    /// Capacity must be > 0.  Panics otherwise.
+    pub fn with_budget(cap: usize, budget: usize, weigh: fn(&V) -> usize) -> Self {
         assert!(cap > 0, "LruCache capacity must be > 0");
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             cap,
+            budget,
+            total: 0,
+            weigh,
         }
     }
 
@@ -44,7 +65,7 @@ where
                 self.order.remove(pos);
                 self.order.push_back(key.clone());
             }
-            self.map.get(key).cloned()
+            self.map.get(key).map(|(value, _)| value.clone())
         } else {
             log::debug!("LruCache::get miss: len={}/{}", self.map.len(), self.cap);
             None
@@ -68,42 +89,49 @@ where
 
     /// Inspect a cached value without changing its recency.
     pub fn peek(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
+        self.map.get(key).map(|(value, _)| value)
     }
 
     /// Insert a key-value pair.
     ///
     /// If the key was already present, its value is updated and the entry
     /// is re-marked as most-recently-used (moved to back of LRU order).
-    /// If the key is new and the cache is at capacity, the least-recently-used
-    /// entry (oldest) is evicted first.
+    /// If the key is new and the cache is at capacity, or the value would take
+    /// the cache past its budget, the least-recently-used entries are evicted
+    /// first.
     pub fn insert(&mut self, key: K, value: V) {
-        // If key already exists: update value, move to back of LRU order, done.
-        // No eviction needed for an in-place update.
-        if self.map.contains_key(&key) {
-            // Remove key from its current position in the order queue.
+        let weight = (self.weigh)(&value);
+        // An existing key gives up its old value and its place in the order.
+        if let Some((_, old_weight)) = self.map.remove(&key) {
+            self.total -= old_weight;
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
             }
-            self.order.push_back(key.clone());
-            self.map.insert(key, value);
+        }
+        if weight > self.budget {
+            log::debug!("LruCache::insert: value of {weight} is over the whole budget");
             return;
         }
 
-        // New key: evict LRU if at capacity.
-        if self.map.len() >= self.cap {
+        while self.map.len() >= self.cap || self.total.saturating_add(weight) > self.budget {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
             log::debug!(
-                "LruCache::insert eviction: len={}/{}",
+                "LruCache::insert eviction: len={}/{} weight={}/{}",
                 self.map.len(),
-                self.cap
+                self.cap,
+                self.total,
+                self.budget
             );
-            if let Some(evicted) = self.order.pop_front() {
-                self.map.remove(&evicted);
+            if let Some((_, evicted_weight)) = self.map.remove(&evicted) {
+                self.total -= evicted_weight;
             }
         }
 
+        self.total += weight;
         self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        self.map.insert(key, (value, weight));
     }
 }
 
@@ -308,6 +336,26 @@ mod tests {
         assert!(!c.contains(&1), "peek must not make an entry most-recent");
         assert!(c.contains(&2));
         assert!(c.contains(&3));
+    }
+
+    #[test]
+    fn a_budgeted_cache_evicts_by_weight() {
+        let mut c: LruCache<i32, String> = LruCache::with_budget(100, 10, |value| value.len());
+        c.insert(1, "aaaa".into());
+        c.insert(2, "bbbb".into());
+        // 8 of 10 used; 4 more needs the oldest out.
+        c.insert(3, "cccc".into());
+        assert!(!c.contains(&1));
+        assert!(c.contains(&2) && c.contains(&3));
+
+        // Replacing a value gives back its old weight first.
+        c.insert(3, "cccccc".into());
+        assert!(c.contains(&2) && c.contains(&3));
+
+        // A value over the whole budget is not kept, and evicts nothing.
+        c.insert(4, "x".repeat(11));
+        assert!(!c.contains(&4));
+        assert!(c.contains(&2) && c.contains(&3));
     }
 
     #[test]

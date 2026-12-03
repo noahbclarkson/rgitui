@@ -14,7 +14,20 @@ use std::sync::Arc;
 use rgitui_git::{CommitInfo, GraphRow};
 use rgitui_perf::{Census, HeapSize};
 
-use crate::{GraphView, WorktreeGraphInfo, WorktreeRowPosition};
+use crate::{CommitRowText, GraphView, WorktreeGraphInfo, WorktreeRowPosition};
+
+/// A row's display strings, one set per loaded commit: copies of the commit's
+/// own strings, plus the combined author line and the initials.
+impl HeapSize for CommitRowText {
+    fn heap_size(&self, census: &mut Census) -> usize {
+        self.summary.heap_size(census)
+            + self.author.heap_size(census)
+            + self.author_email.heap_size(census)
+            + self.author_with_email.heap_size(census)
+            + self.initials.heap_size(census)
+            + self.short_id.heap_size(census)
+    }
+}
 
 /// A worktree's pseudo-node carries a name, a path and a per-change-kind
 /// tally. There is one per worktree rather than one per commit, so this is a
@@ -47,6 +60,7 @@ impl HeapSize for WorktreeRowPosition {
 struct GraphViewCensus<'a> {
     commits: &'a Arc<Vec<CommitInfo>>,
     graph_rows: &'a Arc<Vec<GraphRow>>,
+    row_text: &'a Arc<Vec<CommitRowText>>,
     selected_rows: &'a Arc<HashSet<usize>>,
     filter_matches: &'a Vec<usize>,
     filter_match_set: &'a Arc<HashSet<usize>>,
@@ -61,6 +75,7 @@ impl<'a> From<&'a GraphView> for GraphViewCensus<'a> {
         Self {
             commits: &view.commits,
             graph_rows: &view.graph_rows,
+            row_text: &view.row_text,
             selected_rows: &view.selected_rows,
             filter_matches: &view.filter_matches,
             filter_match_set: &view.filter_match_set_arc,
@@ -76,6 +91,7 @@ impl HeapSize for GraphViewCensus<'_> {
     fn heap_size(&self, census: &mut Census) -> usize {
         census.enter("commits", self.commits)
             + census.enter("rows", self.graph_rows)
+            + census.enter("row_text", self.row_text)
             + census.enter("selected_rows", self.selected_rows)
             + census.enter("filter_matches", self.filter_matches)
             + census.enter("filter_match_set", self.filter_match_set)
@@ -147,6 +163,7 @@ mod tests {
     struct Fields {
         commits: Arc<Vec<CommitInfo>>,
         graph_rows: Arc<Vec<GraphRow>>,
+        row_text: Arc<Vec<CommitRowText>>,
         selected_rows: Arc<HashSet<usize>>,
         filter_matches: Vec<usize>,
         filter_match_set: Arc<HashSet<usize>>,
@@ -161,6 +178,7 @@ mod tests {
             GraphViewCensus {
                 commits: &self.commits,
                 graph_rows: &self.graph_rows,
+                row_text: &self.row_text,
                 selected_rows: &self.selected_rows,
                 filter_matches: &self.filter_matches,
                 filter_match_set: &self.filter_match_set,
@@ -215,6 +233,7 @@ mod tests {
                 "graph/commits",
                 "graph/filter_match_set",
                 "graph/filter_matches",
+                "graph/row_text",
                 "graph/rows",
                 "graph/selected_rows",
                 "graph/virtual_rows_prefix",

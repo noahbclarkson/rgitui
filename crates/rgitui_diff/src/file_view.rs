@@ -19,11 +19,8 @@ use rgitui_theme::{ActiveTheme, Appearance, StyledExt};
 use rgitui_ui::{EstimatedListScroll, Scrollbar};
 
 use crate::highlight::DocumentHighlighter;
-use crate::{row_background, DiffViewer, StyledLine};
-
-/// A line longer than this is shown cut short. One minified line can be
-/// megabytes, and shaping it would stall the frame it first appears in.
-const MAX_LINE_BYTES: usize = 4000;
+use crate::styled::{clip, FullLine, Palette, PaletteBuilder, StyledLine};
+use crate::{row_background, DiffViewer};
 
 /// Text past this size is shown without syntax colours: highlighting is
 /// sequential from the first line, so its cost has no bound but the file's.
@@ -71,6 +68,8 @@ pub(crate) struct FileRow {
 #[derive(Clone, Default)]
 pub(crate) struct FileRows {
     pub rows: Arc<Vec<FileRow>>,
+    /// The styles the rows' colour runs index.
+    pub palette: Palette,
     /// The first row of each run of marked lines, ascending: what the
     /// next/previous-change keys step through.
     pub change_starts: Arc<Vec<usize>>,
@@ -173,29 +172,30 @@ pub(crate) fn change_starts(marks: &[LineMark]) -> Vec<usize> {
     starts
 }
 
-/// `text` as display lines: split on `\n`, with a trailing `\r` dropped.
-pub(crate) fn display_lines(text: &str) -> Vec<&str> {
-    let mut lines: Vec<&str> = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect();
+/// Where each display line of `text` lies in it: split on `\n`, with a
+/// trailing `\r` left out.
+pub(crate) fn display_line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (newline, _) in text.match_indices('\n') {
+        let end = if text[start..newline].ends_with('\r') {
+            newline - 1
+        } else {
+            newline
+        };
+        ranges.push(start..end);
+        start = newline + 1;
+    }
     // The piece after a final newline is not a line.
-    if text.ends_with('\n') || text.is_empty() {
-        lines.pop();
+    if start < text.len() {
+        let end = if text.ends_with('\r') {
+            text.len() - 1
+        } else {
+            text.len()
+        };
+        ranges.push(start..end);
     }
-    lines
-}
-
-/// `line` cut to [`MAX_LINE_BYTES`], with an ellipsis when something was cut.
-fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
-    if line.len() <= MAX_LINE_BYTES {
-        return line.into();
-    }
-    let mut end = MAX_LINE_BYTES;
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\u{2026}", &line[..end]).into()
+    ranges
 }
 
 /// Builds a file's rows in steps, so a long file is on screen at once and its
@@ -207,8 +207,11 @@ fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
 /// for a background thread; [`Self::snapshot`] is what goes to the view.
 pub(crate) struct FileRowsBuilder {
     text: String,
+    /// Where each line lies in `text`, found once rather than on every step.
+    lines: Vec<Range<usize>>,
     /// `None` when the file has no grammar or is too large to colour.
     document: Option<DocumentHighlighter>,
+    palette: PaletteBuilder,
     rows: Vec<FileRow>,
     /// The next line to colour.
     next: usize,
@@ -227,26 +230,33 @@ impl FileRowsBuilder {
         old_side: bool,
     ) -> Self {
         let text = String::from_utf8_lossy(bytes).into_owned();
-        let lines = display_lines(&text);
+        let lines = display_line_ranges(&text);
         let marks = if old_side {
             removed_marks(lines.len())
         } else {
             line_marks(diff, lines.len())
         };
+        // Measured as drawn, so a cut-short line counts only its drawn part.
         let longest_row_ix = lines
             .iter()
             .enumerate()
-            .max_by_key(|(_, line)| line.len())
+            .max_by_key(|(_, line)| line.len().min(crate::styled::MAX_LINE_BYTES))
             .map(|(ix, _)| ix)
             .unwrap_or(0);
         let rows = lines
             .iter()
             .zip(&marks)
             .enumerate()
-            .map(|(ix, (line, mark))| FileRow {
-                number: (ix + 1).to_string().into(),
-                styled: StyledLine::plain(clip_line(line).into_owned()),
-                mark: *mark,
+            .map(|(ix, (range, mark))| {
+                let line = &text[range.clone()];
+                FileRow {
+                    number: (ix + 1).to_string().into(),
+                    styled: StyledLine::plain_clipped(line, || FullLine::Text {
+                        id: ix as u32,
+                        text: line.into(),
+                    }),
+                    mark: *mark,
+                }
             })
             .collect();
         let document = if text.len() > MAX_HIGHLIGHT_BYTES {
@@ -257,7 +267,9 @@ impl FileRowsBuilder {
         Self {
             change_starts: Arc::new(change_starts(&marks)),
             document,
+            palette: PaletteBuilder::default(),
             rows,
+            lines,
             next: 0,
             longest_row_ix,
             text,
@@ -274,27 +286,26 @@ impl FileRowsBuilder {
         let Some(document) = self.document.as_mut() else {
             return;
         };
-        let end = (self.next + lines).min(self.rows.len());
-        for (ix, line) in display_lines(&self.text)
-            .into_iter()
-            .enumerate()
-            .take(end)
-            .skip(self.next)
-        {
-            if line.len() > MAX_LINE_BYTES {
+        let end = self.next.saturating_add(lines).min(self.rows.len());
+        for ix in self.next..end {
+            let line = &self.text[self.lines[ix].clone()];
+            let (shown, hidden) = clip(line);
+            if hidden > 0 {
                 // Too long to shape, so too long to parse.
                 document.skip_line();
             } else {
-                self.rows[ix].styled.highlights = document.line(line);
+                self.rows[ix].styled.spans = self.palette.spans(&document.line(shown));
             }
         }
         self.next = end;
     }
 
-    /// The rows as they stand.
+    /// The rows as they stand. Rows share their text and colours with the
+    /// builder, so a snapshot copies handles rather than lines.
     pub fn snapshot(&self) -> FileRows {
         FileRows {
             rows: Arc::new(self.rows.clone()),
+            palette: self.palette.finish(),
             change_starts: Arc::clone(&self.change_starts),
             longest_row_ix: self.longest_row_ix,
             missing_final_newline: !self.text.is_empty() && !self.text.ends_with('\n'),
@@ -357,6 +368,7 @@ impl DiffViewer {
         let row_height = settings.compactness.spacing(20.0);
 
         let rows = Arc::clone(&self.file.rows);
+        let palette = Arc::clone(&self.file.palette);
         let row_count = rows.len();
         let longest_row_ix = self.file.longest_row_ix;
         let number_width = number_column_width(row_count);
@@ -449,6 +461,15 @@ impl DiffViewer {
                             )
                         });
 
+                    // The file's rows are its lines, one each, so a cut-short
+                    // line says how much is not drawn but is not expanded in
+                    // place; a copy of the row still takes the whole line.
+                    let note = Self::render_long_line_note(
+                        ElementId::NamedInteger("file-long-line".into(), i as u64),
+                        &row.styled,
+                        false,
+                        None,
+                    );
                     let content: AnyElement = if wrap_enabled {
                         div()
                             .flex_1()
@@ -460,23 +481,28 @@ impl DiffViewer {
                             .child(Self::render_styled_text(
                                 window,
                                 &row.styled,
+                                &palette,
                                 text_color,
                                 row_height,
                                 true,
                             ))
+                            .children(note)
                             .into_any_element()
                     } else {
                         div()
                             .h_flex()
                             .h_full()
+                            .gap(px(8.))
                             .pl(px(10.))
                             .pr(px(12.))
                             .text_xs()
                             .font_family("Lilex")
                             .text_color(text_color)
+                            .children(note)
                             .child(Self::render_styled_text(
                                 window,
                                 &row.styled,
+                                &palette,
                                 text_color,
                                 row_height,
                                 false,
@@ -588,6 +614,7 @@ impl DiffViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::styled::MAX_LINE_BYTES;
     use rgitui_git::{DiffHunk, FileChangeKind};
     use std::path::PathBuf;
 
@@ -820,9 +847,42 @@ mod tests {
     fn an_overlong_line_is_cut_at_a_character_boundary() {
         let long = "é".repeat(MAX_LINE_BYTES);
         let rows = rows_of(&long, "a.rs");
-        let shown = rows.rows[0].styled.text.as_ref();
-        assert!(shown.len() <= MAX_LINE_BYTES + '\u{2026}'.len_utf8());
-        assert!(shown.ends_with('\u{2026}'));
+        let styled = &rows.rows[0].styled;
+        assert!(styled.text.len() <= MAX_LINE_BYTES);
+        assert!(long.is_char_boundary(styled.text.len()));
+        assert_eq!(styled.text.len() + styled.hidden_bytes(), long.len());
+        assert!(
+            styled.spans.as_slice().is_empty(),
+            "a line too long to draw is not parsed"
+        );
+    }
+
+    #[test]
+    fn a_minified_file_draws_a_bounded_row_and_copies_its_whole_line() {
+        let long = "a=1;".repeat(512 * 1024);
+        let rows = rows_of(&long, "bundle.min.js");
+        assert_eq!(rows.rows.len(), 1);
+        assert!(rows.rows[0].styled.text.len() <= MAX_LINE_BYTES);
+        assert_eq!(
+            crate::copy::file_rows(&rows.rows, 0..1),
+            format!("{long}\n")
+        );
+    }
+
+    /// `text` as the display lines the rows are made of.
+    fn display_lines(text: &str) -> Vec<&str> {
+        display_line_ranges(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn line_ranges_skip_terminators_without_copying_the_text() {
+        assert_eq!(
+            display_lines("one\r\ntwo\n\nlast\r"),
+            vec!["one", "two", "", "last"]
+        );
     }
 
     #[test]
@@ -833,16 +893,18 @@ mod tests {
         let colour_at_start = |row: usize| {
             rows.rows[row]
                 .styled
-                .highlights
-                .first()
+                .spans
+                .runs(&rows.palette)
+                .next()
                 .and_then(|(_, style)| style.color)
         };
         // The second line is only a comment because the first opened one.
         assert_eq!(colour_at_start(0), colour_at_start(1));
         assert_ne!(colour_at_start(1), colour_at_start(2));
         for row in rows.rows.iter() {
-            for (range, _) in &row.styled.highlights {
-                assert!(range.end <= row.styled.text.len());
+            for span in row.styled.spans.as_slice() {
+                assert!(span.range().end <= row.styled.text.len());
+                assert!((span.style as usize) < rows.palette.len());
             }
         }
     }
@@ -851,7 +913,7 @@ mod tests {
     fn a_path_with_no_grammar_gets_plain_rows() {
         let rows = rows_of("just text\n", "notes.unknown-ext");
         assert_eq!(rows.rows.len(), 1);
-        assert!(rows.rows[0].styled.highlights.is_empty());
+        assert!(rows.rows[0].styled.spans.as_slice().is_empty());
     }
 
     #[test]
@@ -869,7 +931,7 @@ mod tests {
                 .snapshot()
                 .rows
                 .iter()
-                .filter(|row| !row.styled.highlights.is_empty())
+                .filter(|row| !row.styled.spans.as_slice().is_empty())
                 .count()
         };
         assert_eq!(

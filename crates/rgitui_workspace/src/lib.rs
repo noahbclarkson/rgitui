@@ -1,4 +1,5 @@
 pub mod app;
+mod avatar_image_cache;
 pub(crate) mod avatar_resolver;
 mod bisect_view;
 mod blame_view;
@@ -17,6 +18,7 @@ mod file_history_view;
 mod github_api;
 mod github_data_service;
 mod github_device_flow;
+mod github_feed;
 mod github_view;
 mod interactive_rebase;
 mod issues_panel;
@@ -50,6 +52,7 @@ mod ui_font;
 mod workspace;
 pub(crate) mod worktree_dialog;
 
+pub use avatar_resolver::init_avatars;
 pub use bisect_view::*;
 pub use blame_view::*;
 pub use branch_dialog::*;

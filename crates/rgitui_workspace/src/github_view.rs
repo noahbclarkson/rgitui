@@ -68,7 +68,7 @@ impl ItemState {
 }
 
 /// A GitHub label as it arrives: its name and its `rrggbb` colour.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GithubLabel {
     pub name: String,
     pub color: String,

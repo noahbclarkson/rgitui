@@ -1,4 +1,3 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -6,14 +5,20 @@ use futures::AsyncReadExt;
 use gpui::prelude::*;
 use gpui::{
     div, http_client::AsyncBody, px, uniform_list, App, ClickEvent, Context, ElementId, Entity,
-    EventEmitter, FocusHandle, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
+    EventEmitter, FocusHandle, Render, ScrollStrategy, SharedString, Task, UniformListScrollHandle,
     WeakEntity, Window,
 };
 use http_client::HttpClient;
+use serde::{Deserialize, Serialize};
 
-use crate::github_api::{format_github_detail_error, GithubCollectionError};
+use crate::github_api::{format_github_detail_error, page_url};
 use crate::github_data_service::{
-    GithubCollectionPayload, GithubDataKey, GithubDataService, GithubFetchPolicy,
+    now_secs, token_fingerprint, GithubDataService, GithubLoad, GithubRequest, GithubSnapshot,
+    GithubUpdate, Pagination,
+};
+use crate::github_feed::{
+    feed_notice, load_more_footer, merge_pages, prefetch_candidates, retained_selection,
+    DetailPrefetcher, POLL_INTERVAL,
 };
 use crate::github_view::{
     comment_thread, error_state, github_item_url, loading_rows, open_on_github_tooltip,
@@ -28,13 +33,13 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
-    Label, LabelSize, Scrollbar, TextInput, TintColor,
+    Label, LabelSize, Scrollbar, Spinner, SpinnerSize, TextInput, TintColor,
 };
 
 use crate::keymap;
 use crate::CommandId;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -51,7 +56,7 @@ pub struct PullRequest {
     pub comments_count: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PrState {
     Open,
     Closed,
@@ -91,7 +96,7 @@ impl PullRequest {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrComment {
     pub author: String,
     pub author_avatar: Option<String>,
@@ -172,30 +177,18 @@ struct PrListRequestKey {
     filter: PrFilter,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct PrCommentsRequestKey {
-    identity: GithubRequestIdentity,
-    pr_number: u64,
-}
-
-fn pr_list_key_is_loaded(
-    loaded: Option<&PrListRequestKey>,
-    current: Option<&PrListRequestKey>,
-) -> bool {
-    loaded.is_some() && loaded == current
-}
-
-fn request_is_current<K: PartialEq>(active: Option<&(u64, K)>, generation: u64, key: &K) -> bool {
-    active.is_some_and(|(active_generation, active_key)| {
-        *active_generation == generation && active_key == key
-    })
-}
-
 pub struct PrsPanel {
     github_data: Entity<GithubDataService>,
+    /// The rows shown: the first page (every page, for open pull requests)
+    /// followed by the pages fetched with Load more.
     prs: Arc<[PullRequest]>,
+    first_pages: Arc<[PullRequest]>,
+    /// One entry per page fetched with Load more, in order from page 2.
+    more_pages: Vec<Arc<[PullRequest]>>,
     selected_index: Option<usize>,
-    is_loading: bool,
+    /// GitHub is being asked whether the list changed. The rows stay on
+    /// screen meanwhile; only an empty list shows placeholders.
+    list_loading: bool,
     error: Option<LoadError>,
     /// Set when a fetch failed with 401/403/404 and no token is configured —
     /// drives a "sign in" empty state instead of a raw error.
@@ -215,12 +208,27 @@ pub struct PrsPanel {
     /// renders inside the detail view instead of leaking into the list view.
     comments_error: Option<String>,
     workspace: WeakEntity<Workspace>,
-    last_fetched: Option<std::time::Instant>,
+    /// The list the rows belong to.
     loaded_list_key: Option<PrListRequestKey>,
-    active_list_request: Option<(u64, PrListRequestKey)>,
-    list_request_generation: u64,
-    active_comments_request: Option<(u64, PrCommentsRequestKey)>,
-    comments_request_generation: u64,
+    /// When GitHub last confirmed the rows, in seconds since the epoch.
+    fetched_at: Option<u64>,
+    /// GitHub has another page after the last one shown.
+    has_more: bool,
+    loading_more: bool,
+    /// Requests are held back for the rate limit until then.
+    paused_until: Option<u64>,
+    /// The active tab's right panel is showing this panel. Only then does it
+    /// talk to GitHub.
+    visible: bool,
+    window_active: bool,
+    /// Something happened while the panel was hidden — a push, a new pull
+    /// request — that makes the rows worth asking about the moment it shows.
+    revalidate_on_show: bool,
+    list_task: Option<Task<()>>,
+    more_task: Option<Task<()>>,
+    comments_task: Option<Task<()>>,
+    poll_task: Option<Task<()>>,
+    prefetch: DetailPrefetcher,
     review_submitting: bool,
     review_comment_input: Entity<TextInput>,
     review_result: Option<String>,
@@ -239,8 +247,10 @@ impl PrsPanel {
         Self {
             github_data,
             prs: Vec::new().into(),
+            first_pages: Vec::new().into(),
+            more_pages: Vec::new(),
             selected_index: None,
-            is_loading: false,
+            list_loading: false,
             error: None,
             auth_required: false,
             filter: PrFilter::Open,
@@ -255,12 +265,19 @@ impl PrsPanel {
             comments_loading: false,
             comments_error: None,
             workspace,
-            last_fetched: None,
             loaded_list_key: None,
-            active_list_request: None,
-            list_request_generation: 0,
-            active_comments_request: None,
-            comments_request_generation: 0,
+            fetched_at: None,
+            has_more: false,
+            loading_more: false,
+            paused_until: None,
+            visible: false,
+            window_active: true,
+            revalidate_on_show: false,
+            list_task: None,
+            more_task: None,
+            comments_task: None,
+            poll_task: None,
+            prefetch: DetailPrefetcher::default(),
             review_submitting: false,
             review_comment_input: cx.new(|cx| {
                 let mut ti = TextInput::new(cx).multiline();
@@ -281,15 +298,6 @@ impl PrsPanel {
         ws.update(cx, |ws, cx| {
             ws.open_create_pr_dialog(cx);
         });
-    }
-
-    pub fn has_prs_loaded(&self) -> bool {
-        let current = self.current_list_key();
-        pr_list_key_is_loaded(self.loaded_list_key.as_ref(), current.as_ref())
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.active_list_request.is_some()
     }
 
     pub fn github_token(&self) -> Option<&str> {
@@ -323,16 +331,12 @@ impl PrsPanel {
     }
 
     fn invalidate_requests_and_data(&mut self, cx: &mut Context<Self>) {
-        self.list_request_generation = self.list_request_generation.wrapping_add(1);
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        self.active_list_request = None;
-        self.active_comments_request = None;
-        self.is_loading = false;
+        self.list_task = None;
+        self.comments_task = None;
+        self.list_loading = false;
         self.comments_loading = false;
-        self.prs = Vec::new().into();
-        self.loaded_list_key = None;
-        self.last_fetched = None;
-        self.selected_index = None;
+        self.clear_rows();
+        self.paused_until = None;
         self.selected_pr = None;
         self.selected_comments.clear();
         self.comments_error = None;
@@ -377,130 +381,440 @@ impl PrsPanel {
         self.github_owner = owner;
         self.github_repo = repo;
         // Clear an error from the previous remote once a valid one is known
-        // (it loads asynchronously after the tab opens). The panel fetches
-        // lazily when next viewed.
+        // (it loads asynchronously after the tab opens).
         if now_configured {
             self.error = None;
             self.auth_required = false;
+            self.load_list(false, cx);
         }
         cx.notify();
     }
 
-    /// Fetch the PR list, bypassing the freshness cache. Used after creating a PR
-    /// so the new entry shows immediately instead of after the 60s cache expires.
+    /// Shows or hides the panel. Only a panel on screen talks to GitHub: it
+    /// paints what is stored the moment it shows, and asks whether that
+    /// changed once it is older than the freshness window.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            let force = std::mem::take(&mut self.revalidate_on_show);
+            self.revalidate(force, cx);
+        } else {
+            self.prefetch.reset();
+        }
+        self.update_polling(cx);
+    }
+
+    /// The window came to the front, or went behind another.
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active && self.visible {
+            self.revalidate(false, cx);
+        }
+        self.update_polling(cx);
+    }
+
+    /// Ask GitHub about the list whatever its age: something just changed
+    /// it, such as a push or a new pull request. A hidden panel asks as soon
+    /// as it is shown instead.
     pub fn force_fetch_prs(&mut self, cx: &mut Context<Self>) {
-        self.fetch_prs_with_policy(true, cx);
+        if self.visible {
+            self.revalidate(true, cx);
+        } else {
+            self.revalidate_on_show = true;
+        }
     }
 
-    pub fn fetch_prs(&mut self, cx: &mut Context<Self>) {
-        self.fetch_prs_with_policy(false, cx);
+    /// The list, and the open pull request's comments, revalidated when
+    /// older than the freshness window or when `force` is set.
+    fn revalidate(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.load_list(force, cx);
+        if self.view_mode == PrsPanelView::Detail {
+            if let Some(number) = self.selected_number() {
+                self.load_comments(number, force, cx);
+            }
+        }
     }
 
-    fn fetch_prs_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Ask again every few minutes, while the panel is on screen and the
+    /// window is in front.
+    fn update_polling(&mut self, cx: &mut Context<Self>) {
+        if !(self.visible && self.window_active) {
+            self.poll_task = None;
+            return;
+        }
+        if self.poll_task.is_some() {
+            return;
+        }
+        self.poll_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
+            cx.background_executor().timer(POLL_INTERVAL).await;
+            if this
+                .update(cx, |panel, cx| panel.revalidate(false, cx))
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+
+    fn selected_number(&self) -> Option<u64> {
+        self.selected_pr.as_ref().map(|pr| pr.number)
+    }
+
+    /// Public repositories are readable without a token, so requests go out
+    /// unauthenticated when none is configured; auth failures are reported
+    /// through `auth_required`.
+    fn request_token(&self) -> Option<String> {
+        self.github_token.clone().filter(|token| !token.is_empty())
+    }
+
+    /// Page `page` of the current list. Open pull requests are few enough to
+    /// fetch whole; closed ones grow without end, so they come a page at a
+    /// time.
+    fn list_request(&self, page: usize) -> Option<GithubRequest<PullRequest>> {
+        self.request_identity()?;
+        let first = github_prs_url(
+            &self.github_owner,
+            &self.github_repo,
+            self.filter.api_value(),
+        );
+        Some(GithubRequest {
+            owner: self.github_owner.clone(),
+            repo: self.github_repo.clone(),
+            url: page_url(&first, page),
+            token: self.request_token(),
+            pagination: if self.filter == PrFilter::Open && page == 1 {
+                Pagination::All
+            } else {
+                Pagination::FirstPage
+            },
+            parse: parse_github_prs,
+        })
+    }
+
+    fn comments_request(&self, number: u64) -> Option<GithubRequest<PrComment>> {
+        self.request_identity()?;
+        Some(GithubRequest {
+            owner: self.github_owner.clone(),
+            repo: self.github_repo.clone(),
+            url: crate::issues_panel::github_comments_url(
+                &self.github_owner,
+                &self.github_repo,
+                number,
+            ),
+            token: self.request_token(),
+            pagination: Pagination::All,
+            parse: parse_pr_comments,
+        })
+    }
+
+    fn load_list(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.revalidate_on_show |= force;
+            return;
+        }
         // Without a GitHub remote there is nothing to ask for; the panel says
         // so as an empty state rather than as an error with a Retry that
         // cannot help.
-        if self.github_owner.is_empty() || self.github_repo.is_empty() {
+        let (Some(key), Some(request)) = (self.current_list_key(), self.list_request(1)) else {
             cx.notify();
             return;
+        };
+        if self.loaded_list_key.as_ref() != Some(&key) {
+            // Another filter's rows must not stand in for this one's.
+            self.clear_rows();
+            self.error = None;
+            self.auth_required = false;
         }
-
-        // Public repositories are readable without a token, so attempt the
-        // fetch unauthenticated when none is configured; auth failures are
-        // reported through `auth_required` below.
-        let token = self.github_token.clone().filter(|t| !t.is_empty());
-        let key = self.current_list_key().expect("configured GitHub identity");
-        if self
-            .active_list_request
-            .as_ref()
-            .is_some_and(|(_, active_key)| active_key == &key)
-        {
-            return;
-        }
-
-        // Skip refetch if data was loaded recently (within 60 seconds).
-        if !force && self.loaded_list_key.as_ref() == Some(&key) {
-            if let Some(last) = self.last_fetched {
-                if last.elapsed() < std::time::Duration::from_secs(60) {
-                    log::debug!("fetch_prs: cached, skipping");
+        log::debug!(
+            "load_prs: {}/{} filter={} force={}",
+            self.github_owner,
+            self.github_repo,
+            self.filter.api_value(),
+            force
+        );
+        let http = cx.http_client();
+        let GithubLoad {
+            updates,
+            requesting,
+        } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        self.list_loading = requesting;
+        cx.notify();
+        self.list_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| panel.apply_list_update(&key, update, cx))
+                    .is_err()
+                {
                     return;
                 }
             }
+            this.update(cx, |panel, cx| {
+                panel.list_loading = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_list_update(
+        &mut self,
+        key: &PrListRequestKey,
+        update: GithubUpdate<PullRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_list_key().as_ref() != Some(key) {
+            return;
         }
-
-        self.is_loading = true;
-        self.error = None;
-        self.auth_required = false;
-        cx.notify();
-
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let state = self.filter.api_value().to_string();
-        log::info!("fetch_prs: {}/{} filter={}", owner, repo, state);
-        let http = cx.http_client();
-        let url = github_prs_url(&owner, &repo, &state);
-        let data_key = GithubDataKey::new(&owner, &repo, &url, token.as_deref());
-        let fetch_task = self.github_data.update(cx, |service, cx| {
-            service.fetch_collection(
-                data_key,
-                url,
-                token,
-                http,
-                if force {
-                    GithubFetchPolicy::Revalidate
-                } else {
-                    GithubFetchPolicy::UseFresh
-                },
-                cx,
-            )
-        });
-        self.list_request_generation = self.list_request_generation.wrapping_add(1);
-        let request_generation = self.list_request_generation;
-        self.active_list_request = Some((request_generation, key.clone()));
-
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result = match fetch_task.await {
-                Ok(payload) => {
-                    log_payload_metadata("pull requests", &payload);
-                    let bodies = payload.bodies;
-                    cx.background_executor()
-                        .spawn(async move { parse_github_prs(&bodies) })
-                        .await
+        match update {
+            GithubUpdate::Cached(snapshot) => {
+                let already_newer = self.loaded_list_key.as_ref() == Some(key)
+                    && self
+                        .fetched_at
+                        .is_some_and(|fetched_at| fetched_at >= snapshot.fetched_at);
+                if !already_newer {
+                    self.show_first_pages(key, snapshot);
+                    self.queue_prefetch(None, cx);
                 }
-                Err(error) => Err(error),
-            };
-            cx.update(|cx| {
-                this.update(cx, |panel, cx| {
-                    let is_current = request_is_current(
-                        panel.active_list_request.as_ref(),
-                        request_generation,
-                        &key,
-                    );
-                    if !is_current {
-                        return;
-                    }
-                    panel.active_list_request = None;
-                    panel.is_loading = false;
-                    match result {
-                        Ok(prs) => {
-                            panel.prs = prs.into();
-                            panel.selected_index = None;
-                            panel.last_fetched = Some(std::time::Instant::now());
-                            panel.loaded_list_key = Some(key);
-                            log::info!("fetch_prs complete: {} PRs", panel.prs.len());
-                        }
-                        Err(e) => {
-                            let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
-                            panel.auth_required = e.auth_required && no_token;
-                            panel.error = Some(LoadError::from_collection(&e));
-                        }
-                    }
+            }
+            GithubUpdate::Fresh(snapshot) => {
+                log::debug!("load_prs complete: {} rows", snapshot.items.len());
+                self.show_first_pages(key, snapshot);
+                self.error = None;
+                self.auth_required = false;
+                self.paused_until = None;
+                self.prefetch.reset();
+                self.queue_prefetch(None, cx);
+            }
+            GithubUpdate::Paused { until } => self.paused_until = Some(until),
+            GithubUpdate::Failed(error) => {
+                self.auth_required = error.auth_required && !self.has_token();
+                if error.invalidates_cache() || self.auth_required {
+                    self.clear_rows();
+                }
+                self.error = Some(LoadError::from_collection(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_first_pages(&mut self, key: &PrListRequestKey, snapshot: GithubSnapshot<PullRequest>) {
+        self.first_pages = snapshot.items;
+        if self.more_pages.is_empty() {
+            self.has_more = snapshot.has_more;
+        }
+        self.fetched_at = Some(snapshot.fetched_at);
+        self.loaded_list_key = Some(key.clone());
+        self.rebuild_rows();
+    }
+
+    /// Rebuild the rows from the pages, keeping the selection on the pull
+    /// request it was on wherever that has moved.
+    fn rebuild_rows(&mut self) {
+        let selected = self
+            .selected_index
+            .and_then(|index| self.prs.get(index))
+            .map(|pr| pr.number);
+        let mut rows = self.first_pages.to_vec();
+        for page in &self.more_pages {
+            rows = merge_pages(&rows, page, |pr| pr.number);
+        }
+        self.prs = rows.into();
+        self.selected_index = retained_selection(selected, &self.prs, |pr| pr.number);
+    }
+
+    fn clear_rows(&mut self) {
+        self.prs = Vec::new().into();
+        self.first_pages = Vec::new().into();
+        self.more_pages.clear();
+        self.more_task = None;
+        self.loading_more = false;
+        self.selected_index = None;
+        self.loaded_list_key = None;
+        self.fetched_at = None;
+        self.has_more = false;
+        self.prefetch.reset();
+    }
+
+    /// Fetch the page after the last one shown.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading_more || !self.has_more || !self.visible {
+            return;
+        }
+        let page = self.more_pages.len() + 2;
+        let (Some(key), Some(request)) = (self.current_list_key(), self.list_request(page)) else {
+            return;
+        };
+        let http = cx.http_client();
+        let GithubLoad { updates, .. } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, false, http, cx));
+        self.loading_more = true;
+        cx.notify();
+        self.more_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.apply_more_update(&key, page, update, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                panel.loading_more = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_more_update(
+        &mut self,
+        key: &PrListRequestKey,
+        page: usize,
+        update: GithubUpdate<PullRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loaded_list_key.as_ref() != Some(key) {
+            return;
+        }
+        match update {
+            GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
+                let index = page - 2;
+                if index < self.more_pages.len() {
+                    self.more_pages[index] = snapshot.items;
+                } else if index == self.more_pages.len() {
+                    self.more_pages.push(snapshot.items);
+                }
+                if index + 1 == self.more_pages.len() {
+                    self.has_more = snapshot.has_more;
+                }
+                self.rebuild_rows();
+            }
+            GithubUpdate::Paused { until } => self.paused_until = Some(until),
+            GithubUpdate::Failed(error) => self.error = Some(LoadError::from_collection(&error)),
+        }
+        cx.notify();
+    }
+
+    fn load_comments(&mut self, number: u64, force: bool, cx: &mut Context<Self>) {
+        let Some(request) = self.comments_request(number) else {
+            return;
+        };
+        let http = cx.http_client();
+        let GithubLoad { updates, .. } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        if self.selected_comments.is_empty() {
+            self.comments_loading = true;
+        }
+        self.comments_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.apply_comments_update(number, update, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                if panel.selected_number() == Some(number) {
+                    panel.comments_loading = false;
                     cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_comments_update(
+        &mut self,
+        number: u64,
+        update: GithubUpdate<PrComment>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_number() != Some(number) {
+            return;
+        }
+        match update {
+            GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
+                self.selected_comments = snapshot.items.to_vec();
+                self.comments_loading = false;
+                self.comments_error = None;
+                if let Some(pr) = self.selected_pr.clone() {
+                    cx.emit(PrsPanelEvent::PrSelected(
+                        pr,
+                        self.selected_comments.clone(),
+                    ));
+                }
+            }
+            GithubUpdate::Paused { until } => {
+                self.paused_until = Some(until);
+                self.comments_loading = false;
+            }
+            GithubUpdate::Failed(error) => {
+                self.comments_loading = false;
+                if self.selected_comments.is_empty() {
+                    self.comments_error = Some(error.message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Fetch ahead the comments of the first rows and of the row under the
+    /// keyboard, so opening one shows them at once. Only with a token: an
+    /// authenticated request for something unchanged is free, an anonymous
+    /// one spends a sixtieth of the hour's allowance.
+    fn queue_prefetch(&mut self, focused: Option<u64>, cx: &mut Context<Self>) {
+        let paused = self
+            .github_data
+            .read(cx)
+            .paused_until(self.github_token.as_deref(), "core", now_secs())
+            .is_some();
+        if !self.visible || !self.has_token() || paused {
+            return;
+        }
+        self.prefetch.enqueue(prefetch_candidates(
+            self.prs.iter().map(|pr| pr.number),
+            focused,
+        ));
+        self.pump_prefetch(cx);
+    }
+
+    fn pump_prefetch(&mut self, cx: &mut Context<Self>) {
+        while let Some((number, generation)) = self.prefetch.start_next() {
+            let Some(request) = self.comments_request(number) else {
+                self.prefetch.finished(generation);
+                continue;
+            };
+            let http = cx.http_client();
+            let GithubLoad { updates, .. } = self
+                .github_data
+                .update(cx, |service, cx| service.load(request, false, http, cx));
+            cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+                while updates.next().await.is_some() {}
+                this.update(cx, |panel, cx| {
+                    panel.prefetch.finished(generation);
+                    if panel.visible {
+                        panel.pump_prefetch(cx);
+                    }
                 })
                 .ok();
-            });
-        })
-        .detach();
+            })
+            .detach();
+        }
     }
 
     fn select_pr(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -513,86 +827,15 @@ impl PrsPanel {
         self.body_copied_at = None;
         self.selected_comments = Vec::new();
         self.comments_error = None;
-        self.comments_loading = true;
         self.view_mode = PrsPanelView::Detail;
+        self.load_comments(pr.number, false, cx);
         cx.notify();
-
-        let token = self.github_token.clone().filter(|t| !t.is_empty());
-
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let pr_number = pr.number;
-        let Some(identity) = self.request_identity() else {
-            return;
-        };
-        let request_key = PrCommentsRequestKey {
-            identity,
-            pr_number,
-        };
-        if self
-            .active_comments_request
-            .as_ref()
-            .is_some_and(|(_, active_key)| active_key == &request_key)
-        {
-            return;
-        }
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        let request_generation = self.comments_request_generation;
-        self.active_comments_request = Some((request_generation, request_key.clone()));
-        let http = cx.http_client();
-        let url = crate::issues_panel::github_comments_url(&owner, &repo, pr_number);
-        let data_key = GithubDataKey::new(&owner, &repo, &url, token.as_deref());
-        let fetch_task = self.github_data.update(cx, |service, cx| {
-            service.fetch_collection(data_key, url, token, http, GithubFetchPolicy::UseFresh, cx)
-        });
-        let pr_for_event = pr;
-
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result = match fetch_task.await {
-                Ok(payload) => {
-                    log_payload_metadata("pull request comments", &payload);
-                    let bodies = payload.bodies;
-                    cx.background_executor()
-                        .spawn(async move { parse_pr_comments(&bodies) })
-                        .await
-                }
-                Err(error) => Err(error.message),
-            };
-            cx.update(|cx| {
-                this.update(cx, |panel, cx| {
-                    let is_current = request_is_current(
-                        panel.active_comments_request.as_ref(),
-                        request_generation,
-                        &request_key,
-                    ) && panel.selected_pr.as_ref().map(|pr| pr.number)
-                        == Some(pr_number);
-                    if !is_current {
-                        return;
-                    }
-                    panel.active_comments_request = None;
-                    panel.comments_loading = false;
-                    match result {
-                        Ok(comments) => {
-                            panel.selected_comments = comments.clone();
-                            cx.emit(PrsPanelEvent::PrSelected(pr_for_event, comments));
-                        }
-                        Err(e) => {
-                            panel.comments_error = Some(e);
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            });
-        })
-        .detach();
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.selection.clear();
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        self.active_comments_request = None;
+        self.comments_task = None;
         self.comments_loading = false;
         self.view_mode = PrsPanelView::List;
         self.selected_pr = None;
@@ -606,8 +849,7 @@ impl PrsPanel {
     fn set_filter(&mut self, filter: PrFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
-            self.last_fetched = None;
-            self.fetch_prs(cx);
+            self.load_list(false, cx);
         }
     }
 
@@ -649,6 +891,7 @@ impl PrsPanel {
                                 number: pr_number,
                                 action: action.to_string(),
                             });
+                            panel.force_fetch_prs(cx);
                         }
                         Err(e) => {
                             panel.review_result = Some(format!("✗ {e}"));
@@ -809,6 +1052,9 @@ impl PrsPanel {
         self.selected_index = Some(row);
         self.scroll_handle
             .scroll_to_item(row, ScrollStrategy::Nearest);
+        if let Some(number) = self.prs.get(row).map(|pr| pr.number) {
+            self.queue_prefetch(Some(number), cx);
+        }
         cx.notify();
     }
 
@@ -899,15 +1145,28 @@ impl PrsPanel {
                         this.open_create_pr_dialog(cx);
                     })),
             )
-            .child(
+            .child(if self.list_loading && !self.prs.is_empty() {
+                // The rows stay put while GitHub is asked whether they
+                // changed; the refresh button turning is all that says so.
+                div()
+                    .flex_none()
+                    .px_1()
+                    .child(
+                        Spinner::new()
+                            .size(SpinnerSize::Small)
+                            .delayed_from(IconName::Refresh, Color::Muted),
+                    )
+                    .into_any_element()
+            } else {
                 IconButton::new("prs-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
                     .tooltip(t!("common.refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.force_fetch_prs(cx);
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -1187,24 +1446,44 @@ impl Render for PrsPanel {
                 .into_any_element();
         }
 
-        if self.is_loading {
+        let paused_until = self.paused_until.filter(|until| *until > now_secs());
+        // Placeholders only while there is nothing at all to show: a stored
+        // list, even an empty one, is shown while GitHub is asked about it.
+        if self.loaded_list_key.is_none() && !self.list_loading {
+            if let Some(error) = &self.error {
+                return panel
+                    .child(error_state(
+                        t!("github.load_failed.prs"),
+                        error.description(self.has_token()),
+                        "retry-prs",
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.force_fetch_prs(cx)),
+                    ))
+                    .into_any_element();
+            }
+        }
+        if self.loaded_list_key.is_none() && paused_until.is_none() {
             return panel
                 .child(loading_rows("prs-loading", cx))
                 .into_any_element();
         }
 
-        if let Some(error) = &self.error {
-            return panel
-                .child(error_state(
-                    t!("github.load_failed.prs"),
-                    error.description(self.has_token()),
-                    "retry-prs",
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.force_fetch_prs(cx)),
-                ))
-                .into_any_element();
+        if let Some(notice) = feed_notice(
+            paused_until,
+            self.error.as_ref(),
+            self.has_token(),
+            "prs-notice-retry",
+            cx.listener(|this, _: &ClickEvent, _, cx| this.force_fetch_prs(cx)),
+            cx,
+        ) {
+            panel = panel.child(notice);
         }
 
         if self.prs.is_empty() {
+            // Paused before anything was ever stored: the notice says why the
+            // list is blank, and "nothing found" would not be true.
+            if self.loaded_list_key.is_none() {
+                return panel.into_any_element();
+            }
             let empty_msg = match &self.filter {
                 PrFilter::Open => t!("prs.empty.open"),
                 PrFilter::Closed => t!("prs.empty.closed"),
@@ -1267,6 +1546,14 @@ impl Render for PrsPanel {
         );
         panel =
             panel.child(Scrollbar::vertical("prs-scrollbar", self.scroll_handle.clone()).overlay());
+        if self.has_more {
+            panel = panel.child(load_more_footer(
+                "prs-load-more",
+                self.loading_more,
+                cx.listener(|this, _: &ClickEvent, _, cx| this.load_more(cx)),
+                cx,
+            ));
+        }
 
         panel.into_any_element()
     }
@@ -1279,159 +1566,72 @@ pub(crate) fn github_prs_url(owner: &str, repo: &str, state: &str) -> String {
     )
 }
 
-fn parse_github_prs(bodies: &[String]) -> Result<Vec<PullRequest>, GithubCollectionError> {
-    let mut prs = Vec::new();
-    for body in bodies {
-        let json: serde_json::Value = serde_json::from_str(body)
-            .map_err(|e| GithubCollectionError::transport(e.to_string()))?;
-        let items = json
-            .as_array()
-            .ok_or_else(|| GithubCollectionError::transport("Expected JSON array".into()))?;
+/// One page of the pull request list, read into the fields the panel shows.
+fn parse_github_prs(body: &str) -> Result<Vec<PullRequest>, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = json.as_array().ok_or("Expected JSON array")?;
+    Ok(items.iter().map(parse_pr_item).collect())
+}
 
-        for item in items {
-            let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let body_text = item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let state_str = item.get("state").and_then(|v| v.as_str()).unwrap_or("open");
-            let merged_at = item.get("merged_at").and_then(|v| v.as_str());
-            let state = if merged_at.is_some() {
-                PrState::Merged
-            } else if state_str == "closed" {
-                PrState::Closed
-            } else {
-                PrState::Open
-            };
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let author_avatar = item
-                .get("user")
-                .and_then(|u| u.get("avatar_url"))
-                .and_then(|v| v.as_str())
-                .map(small_avatar_url);
-            let created = item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .and_then(parse_github_timestamp);
-            let draft = item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
-            let comments_count = item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+fn parse_pr_item(item: &serde_json::Value) -> PullRequest {
+    fn text(value: Option<&serde_json::Value>) -> Option<&str> {
+        value.and_then(|v| v.as_str())
+    }
+    let state = if text(item.get("merged_at")).is_some() {
+        PrState::Merged
+    } else if text(item.get("state")) == Some("closed") {
+        PrState::Closed
+    } else {
+        PrState::Open
+    };
+    let labels = item
+        .get("labels")
+        .and_then(|v| v.as_array())
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|label| GithubLabel {
+                    name: text(label.get("name")).unwrap_or("").to_string(),
+                    color: text(label.get("color")).unwrap_or("cccccc").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    PullRequest {
+        number: item.get("number").and_then(|v| v.as_u64()).unwrap_or(0),
+        title: text(item.get("title")).unwrap_or("").to_string(),
+        body: text(item.get("body")).map(String::from),
+        state,
+        author: text(item.pointer("/user/login"))
+            .unwrap_or("unknown")
+            .to_string(),
+        author_avatar: text(item.pointer("/user/avatar_url")).map(small_avatar_url),
+        created: text(item.get("created_at")).and_then(parse_github_timestamp),
+        labels,
+        head_branch: text(item.pointer("/head/ref")).unwrap_or("").to_string(),
+        base_branch: text(item.pointer("/base/ref")).unwrap_or("").to_string(),
+        draft: item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+        comments_count: item.get("comments").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+    }
+}
 
-            let head_branch = item
-                .get("head")
-                .and_then(|h| h.get("ref"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let base_branch = item
-                .get("base")
-                .and_then(|b| b.get("ref"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let mut labels = Vec::new();
-            if let Some(label_array) = item.get("labels").and_then(|v| v.as_array()) {
-                for label_item in label_array {
-                    let name = label_item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let color = label_item
-                        .get("color")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("cccccc")
-                        .to_string();
-                    labels.push(GithubLabel { name, color });
-                }
+/// One page of a pull request's comments. They come from the issues
+/// endpoint: on GitHub every pull request is also an issue.
+fn parse_pr_comments(body: &str) -> Result<Vec<PrComment>, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = json.as_array().ok_or("Expected JSON array")?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let text = |pointer: &str| item.pointer(pointer).and_then(|v| v.as_str());
+            PrComment {
+                author: text("/user/login").unwrap_or("unknown").to_string(),
+                author_avatar: text("/user/avatar_url").map(small_avatar_url),
+                body: text("/body").unwrap_or("").to_string(),
+                created: text("/created_at").and_then(parse_github_timestamp),
             }
-
-            prs.push(PullRequest {
-                number,
-                title,
-                body: body_text,
-                state,
-                author,
-                author_avatar,
-                created,
-                labels,
-                head_branch,
-                base_branch,
-                draft,
-                comments_count,
-            });
-        }
-    }
-
-    Ok(prs)
-}
-
-fn parse_pr_comments(bodies: &[String]) -> Result<Vec<PrComment>, String> {
-    // Use the issues comments endpoint — works for PRs since they're also issues
-    let mut comments = Vec::new();
-    for body in bodies {
-        let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-        let items = json.as_array().ok_or("Expected JSON array")?;
-
-        for item in items {
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let author_avatar = item
-                .get("user")
-                .and_then(|u| u.get("avatar_url"))
-                .and_then(|v| v.as_str())
-                .map(small_avatar_url);
-            let body_text = item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created = item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .and_then(parse_github_timestamp);
-
-            comments.push(PrComment {
-                author,
-                author_avatar,
-                body: body_text,
-                created,
-            });
-        }
-    }
-
-    Ok(comments)
-}
-
-fn log_payload_metadata(resource: &str, payload: &GithubCollectionPayload) {
-    log::debug!(
-        "GitHub {resource} response: cache={}, remaining={:?}, reset={:?}",
-        payload.from_cache,
-        payload.rate_limit.remaining,
-        payload.rate_limit.reset_epoch_seconds
-    );
-}
-
-fn token_fingerprint(token: Option<&str>) -> Option<u64> {
-    token.filter(|token| !token.is_empty()).map(|token| {
-        let mut hasher = DefaultHasher::new();
-        token.hash(&mut hasher);
-        hasher.finish()
-    })
+        })
+        .collect())
 }
 
 impl std::fmt::Display for ReviewAction {
@@ -1559,40 +1759,49 @@ mod tests {
     }
 
     #[test]
-    fn loaded_state_depends_on_request_key_not_row_count() {
-        let key = PrListRequestKey {
-            identity: GithubRequestIdentity {
-                owner: "owner".into(),
-                repo: "empty-repo".into(),
-                auth_fingerprint: None,
-            },
-            filter: PrFilter::Open,
-        };
-
-        assert!(pr_list_key_is_loaded(Some(&key), Some(&key)));
-        assert!(!pr_list_key_is_loaded(None, Some(&key)));
+    fn a_page_of_pull_requests_reads_into_the_fields_shown() {
+        let body = r#"[
+            {"number": 12, "title": "Fix", "state": "closed", "merged_at": "2026-01-02T00:00:00Z",
+             "user": {"login": "ada", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"},
+             "created_at": "2026-10-15T09:34:31Z", "draft": false,
+             "head": {"ref": "fix", "repo": {"huge": "object"}}, "base": {"ref": "main"},
+             "labels": [{"name": "bug", "color": "d73a4a"}]},
+            {"number": 13, "state": "open", "draft": true}
+        ]"#;
+        let prs = parse_github_prs(body).expect("parses");
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].state, PrState::Merged);
+        assert_eq!(prs[0].author, "ada");
+        assert_eq!(prs[0].head_branch, "fix");
+        assert_eq!(prs[0].base_branch, "main");
+        assert_eq!(prs[0].labels[0].name, "bug");
+        assert_eq!(prs[0].created, Some(1_792_056_871));
+        assert_eq!(prs[1].author, "unknown");
+        assert!(prs[1].draft);
+        assert!(parse_github_prs(r#"{"message": "Not Found"}"#).is_err());
     }
 
     #[test]
-    fn current_request_requires_matching_generation_and_key() {
-        let key = PrListRequestKey {
-            identity: GithubRequestIdentity {
-                owner: "owner".into(),
-                repo: "repo".into(),
-                auth_fingerprint: None,
-            },
-            filter: PrFilter::Open,
-        };
-        let other_key = PrListRequestKey {
-            filter: PrFilter::Closed,
-            ..key.clone()
-        };
-        let active = (11, key.clone());
+    fn a_stored_pull_request_round_trips_through_json() {
+        let prs = parse_github_prs(
+            r#"[{"number": 1, "title": "T", "state": "open", "labels": [{"name": "x", "color": "fff"}]}]"#,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&prs).unwrap();
+        let back: Vec<PullRequest> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[0].number, 1);
+        assert_eq!(back[0].labels, prs[0].labels);
+    }
 
-        assert!(request_is_current(Some(&active), 11, &key));
-        assert!(!request_is_current(Some(&active), 10, &key));
-        assert!(!request_is_current(Some(&active), 11, &other_key));
-        assert!(!request_is_current(None, 11, &key));
+    #[test]
+    fn comments_read_author_body_and_time() {
+        let comments = parse_pr_comments(
+            r#"[{"user": {"login": "bob"}, "body": "LGTM", "created_at": "2026-10-15T09:34:31Z"}]"#,
+        )
+        .unwrap();
+        assert_eq!(comments[0].author, "bob");
+        assert_eq!(comments[0].body, "LGTM");
+        assert_eq!(comments[0].created, Some(1_792_056_871));
     }
 
     // ReviewAction::to_string

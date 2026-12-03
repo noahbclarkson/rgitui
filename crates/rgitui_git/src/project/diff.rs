@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use crate::types::*;
 
-use super::refresh::gather_refresh_data_lightweight_cached;
 use super::RefreshData;
 
 /// Compute line-level diff stats (additions/deletions) for a single file.
@@ -412,7 +411,7 @@ pub(crate) fn parse_multi_file_diff(diff: &git2::Diff) -> Result<CommitDiff> {
     let mut files = Vec::with_capacity(num_patches);
     for i in 0..num_patches {
         if let Some(mut patch) = git2::Patch::from_diff(diff, i)? {
-            files.push(parse_single_patch(&mut patch)?);
+            files.push(std::sync::Arc::new(parse_single_patch(&mut patch)?));
         }
     }
 
@@ -725,10 +724,7 @@ impl GitProject {
         let file_path = file_path.to_path_buf();
         let task_file_path = file_path.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stage,
@@ -750,12 +746,7 @@ impl GitProject {
                         generate_hunk_patch_for_repo(&repo, &task_file_path, hunk_index, false)?;
                     let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
                     repo.apply(&diff, git2::ApplyLocation::Index, None)?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -763,13 +754,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stage,
@@ -812,10 +797,7 @@ impl GitProject {
         let file_path = file_path.to_path_buf();
         let task_file_path = file_path.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Unstage,
@@ -838,12 +820,7 @@ impl GitProject {
                     let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
                     let mut opts = git2::ApplyOptions::new();
                     repo.apply(&diff, git2::ApplyLocation::Index, Some(&mut opts))?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -851,13 +828,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Unstage,
@@ -900,10 +871,7 @@ impl GitProject {
         let file_path = file_path.to_path_buf();
         let task_file_path = file_path.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let line_count = line_pairs.len();
         let line_pairs_owned = line_pairs.to_vec();
@@ -931,12 +899,7 @@ impl GitProject {
                     )?;
                     let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
                     repo.apply(&diff, git2::ApplyLocation::Index, None)?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -944,13 +907,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stage,
@@ -993,10 +950,7 @@ impl GitProject {
         let file_path = file_path.to_path_buf();
         let task_file_path = file_path.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let line_count = line_pairs.len();
         let line_pairs_owned = line_pairs.to_vec();
@@ -1026,12 +980,7 @@ impl GitProject {
                     let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
                     let mut opts = git2::ApplyOptions::new();
                     repo.apply(&diff, git2::ApplyLocation::Index, Some(&mut opts))?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -1039,13 +988,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Unstage,
@@ -2308,5 +2251,48 @@ mod diff_integration_tests {
         );
         let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
         repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
+    }
+
+    /// The viewer draws only the start of a very long line, but staging works
+    /// from the repository, so the whole line reaches the index by hunk and by
+    /// line alike.
+    #[test]
+    fn a_very_long_changed_line_is_staged_whole() {
+        let long: String = (0..2 * 1024 * 1024)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let staged_blob = |repo: &git2::Repository| {
+            let index = repo.index().unwrap();
+            let entry = index.get_path(Path::new("bundle.js"), 0).unwrap();
+            repo.find_blob(entry.id).unwrap().content().to_vec()
+        };
+
+        for by_line in [false, true] {
+            let fixture = TempRepo::init();
+            fixture.commit_file("bundle.js", "short\n", "init");
+            fixture.write_file("bundle.js", &format!("{long}\n"));
+            let repo = fixture.repo();
+
+            let patch_text = if by_line {
+                generate_line_patch_for_repo(
+                    repo,
+                    Path::new("bundle.js"),
+                    &[(Some(1usize), None), (None, Some(1usize))],
+                    false,
+                )
+            } else {
+                generate_hunk_patch_for_repo(repo, Path::new("bundle.js"), 0, false)
+            }
+            .unwrap();
+            let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
+            repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
+
+            assert_eq!(
+                staged_blob(repo),
+                format!("{long}\n").into_bytes(),
+                "staged by {}",
+                if by_line { "line" } else { "hunk" }
+            );
+        }
     }
 }

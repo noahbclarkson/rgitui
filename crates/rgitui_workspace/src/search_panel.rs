@@ -9,7 +9,7 @@ use gpui::{
     HighlightStyle, ListSizingBehavior, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
-use rgitui_git::SearchResult;
+use rgitui_git::{SearchResult, SearchResults};
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -145,6 +145,8 @@ pub struct GlobalSearchView {
     result_rows: Vec<usize>,
     /// Number of files the results span.
     file_count: usize,
+    /// Whether the search stopped at its match limit.
+    truncated: bool,
     /// The highlighted result, as an index into `results`.
     highlighted_result: Option<usize>,
     /// Whether a search is currently in-flight.
@@ -247,6 +249,7 @@ impl GlobalSearchView {
             rows: Arc::new(Vec::new()),
             result_rows: Vec::new(),
             file_count: 0,
+            truncated: false,
             highlighted_result: None,
             loading: false,
             error: None,
@@ -263,6 +266,7 @@ impl GlobalSearchView {
         self.rows = Arc::new(Vec::new());
         self.result_rows.clear();
         self.file_count = 0;
+        self.truncated = false;
         self.highlighted_result = None;
     }
 
@@ -320,15 +324,15 @@ impl GlobalSearchView {
     }
 
     /// Set the results from a completed search.
-    pub fn set_results(
-        &mut self,
-        generation: u64,
-        results: Vec<SearchResult>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_results(&mut self, generation: u64, found: SearchResults, cx: &mut Context<Self>) {
         if !request_is_current(self.search_generation, generation) {
             return;
         }
+        let SearchResults {
+            matches: results,
+            truncated,
+        } = found;
+        self.truncated = truncated;
         let (rows, result_rows) = group_results(&results);
         self.file_count = rows.len() - result_rows.len();
         self.rows = Arc::new(rows);
@@ -497,7 +501,14 @@ impl GlobalSearchView {
                     Label::new(tp!("search.files", self.file_count))
                         .size(LabelSize::XSmall)
                         .color(Color::Placeholder),
-                ),
+                )
+                .when(self.truncated, |summary| {
+                    summary.child(
+                        Label::new(tp!("search.truncated", self.results.len()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    )
+                }),
             _ => div(),
         };
 

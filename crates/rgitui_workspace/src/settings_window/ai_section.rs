@@ -315,8 +315,9 @@ impl SettingsView {
         self.refresh_ai_catalog(provider, false, cx);
     }
 
-    /// Resolve `provider`'s catalogue: cache first, network when the cache is
-    /// not fresh.
+    /// Resolve `provider`'s catalogue: the cached list goes on screen the
+    /// moment it is read, however old, and the network is asked only when it
+    /// is not fresh.
     ///
     /// A failure keeps the cached list on screen and reports itself inline.
     /// Blanking the picker because a refresh failed would be strictly worse
@@ -351,30 +352,74 @@ impl SettingsView {
             // Cache read, JSON parse, request, and cache write: all off the UI
             // thread. An unfiltered OpenRouter catalogue is around 700 KB in
             // either direction.
-            let outcome = cx
+            let cache_base_url = base_url.clone();
+            let cached = cx
                 .background_executor()
-                .spawn(
-                    async move { resolve_catalog(provider, &client, key, &base_url, force).await },
-                )
+                .spawn(async move { catalog::read_cached(provider, &cache_base_url) })
                 .await;
+            let cached_at = cached.as_ref().map(|cached| cached.fetched_at);
 
+            // Drop a superseded result, the same guard `apply_refresh_data`
+            // uses in `rgitui_git`.
+            let current =
+                |this: &SettingsView| this.ai_catalog_in_flight.get(&provider) == Some(&generation);
+            if let Some(cached) = cached {
+                let still_current = this
+                    .update(cx, |this, cx| {
+                        if !current(this) {
+                            return false;
+                        }
+                        // A list fetched this session is newer than any cache.
+                        if !matches!(
+                            this.ai_catalog_source.get(&provider),
+                            Some(CatalogSource::Live)
+                        ) {
+                            let fetched_at = cached.fetched_at;
+                            this.apply_ai_catalog(
+                                provider,
+                                cached.models,
+                                CatalogSource::Cache { fetched_at },
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
+
+            if !catalog::needs_refresh(cached_at, catalog::now_unix(), force) {
+                this.update(cx, |this, cx| {
+                    if current(this) {
+                        this.ai_catalog_in_flight.remove(&provider);
+                        this.ai_catalog_error.remove(&provider);
+                        cx.notify();
+                    }
+                })
+                .ok();
+                return;
+            }
+
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { fetch_catalog(provider, &client, key, &base_url).await })
+                .await;
             this.update(cx, |this, cx| {
-                // Drop a superseded result, the same guard `apply_refresh_data`
-                // uses in `rgitui_git`.
-                if this.ai_catalog_in_flight.get(&provider) != Some(&generation) {
+                if !current(this) {
                     return;
                 }
                 this.ai_catalog_in_flight.remove(&provider);
-                match outcome.error {
-                    Some(error) => {
+                match fetched {
+                    Ok(models) => {
+                        this.ai_catalog_error.remove(&provider);
+                        this.apply_ai_catalog(provider, models, CatalogSource::Live, cx);
+                    }
+                    Err(error) => {
                         this.ai_catalog_error.insert(provider, error);
                     }
-                    None => {
-                        this.ai_catalog_error.remove(&provider);
-                    }
-                }
-                if let Some((models, source)) = outcome.models {
-                    this.apply_ai_catalog(provider, models, source, cx);
                 }
                 cx.notify();
             })
@@ -1519,64 +1564,26 @@ struct BehaviourToggle {
     tab_index: isize,
 }
 
-/// What one catalogue resolution produced.
-///
-/// The rows and the error are independent: a failed refresh still carries the
-/// cached rows, because blanking a list because a request failed is strictly
-/// worse than showing a stale one.
-struct CatalogOutcome {
-    models: Option<(Vec<ModelInfo>, CatalogSource)>,
-    error: Option<String>,
-}
-
-/// Read the cache, and fetch only when it is not fresh. Pure I/O with no
-/// entity access, so the whole thing runs on the background executor.
-async fn resolve_catalog(
+/// Fetch `provider`'s catalogue and cache it. Pure I/O with no entity
+/// access, so the whole thing runs on the background executor.
+async fn fetch_catalog(
     provider: AiProvider,
     client: &std::sync::Arc<dyn gpui::http_client::HttpClient>,
     key: Option<String>,
     base_url: &str,
-    force: bool,
-) -> CatalogOutcome {
-    let cached = catalog::read_cached(provider, base_url);
-    let cached_rows = |cached: catalog::CachedCatalog| {
-        let fetched_at = cached.fetched_at;
-        (cached.models, CatalogSource::Cache { fetched_at })
+) -> Result<Vec<ModelInfo>, String> {
+    let models = catalog::fetch_models(provider, client, key.as_deref(), base_url)
+        .await
+        .map_err(|error| error.to_string())?;
+    let envelope = catalog::CachedCatalog {
+        schema: catalog::CATALOG_SCHEMA,
+        fetched_at: catalog::now_unix(),
+        models: models.clone(),
     };
-
-    if !force {
-        let fresh = cached.as_ref().is_some_and(|cached| {
-            catalog::freshness(cached.fetched_at, catalog::now_unix())
-                == catalog::CatalogFreshness::Fresh
-        });
-        if fresh {
-            return CatalogOutcome {
-                models: cached.map(cached_rows),
-                error: None,
-            };
-        }
+    if let Err(error) = catalog::write_cached(provider, base_url, &envelope) {
+        log::warn!("Failed to cache the {} model list: {}", provider, error);
     }
-
-    match catalog::fetch_models(provider, client, key.as_deref(), base_url).await {
-        Ok(models) => {
-            let envelope = catalog::CachedCatalog {
-                schema: catalog::CATALOG_SCHEMA,
-                fetched_at: catalog::now_unix(),
-                models: models.clone(),
-            };
-            if let Err(error) = catalog::write_cached(provider, base_url, &envelope) {
-                log::warn!("Failed to cache the {} model list: {}", provider, error);
-            }
-            CatalogOutcome {
-                models: Some((models, CatalogSource::Live)),
-                error: None,
-            }
-        }
-        Err(error) => CatalogOutcome {
-            models: cached.map(cached_rows),
-            error: Some(error.to_string()),
-        },
-    }
+    Ok(models)
 }
 
 /// A picker row for one model, with the facets its filter chips need.

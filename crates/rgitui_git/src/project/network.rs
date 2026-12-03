@@ -11,7 +11,6 @@ use super::argsafe::{validate_branch_name, validate_remote_name};
 use super::auth::run_git_network_command;
 use super::autostash::{pending_autostash, AutostashRestore};
 use super::local_ops::format_path_list;
-use super::refresh::gather_refresh_data;
 use super::{
     head_branch_name, pull_target, push_target, repo_has_worktree_changes, GitProject,
     GitProjectEvent, RefreshData,
@@ -308,8 +307,7 @@ impl GitProject {
         let remote_name = remote_name.to_string();
         let task_remote_name = remote_name.clone();
         let task_worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Fetch,
             msg!("git.fetch.running", remote = &remote_name),
@@ -327,7 +325,7 @@ impl GitProject {
                         &task_worktree_path,
                         &["fetch", "--prune", &task_remote_name],
                     )?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     anyhow::Ok((details, data))
                 })
                 .await;
@@ -336,7 +334,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((details, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Fetch,
@@ -424,8 +422,7 @@ impl GitProject {
         let task_remote_name = remote_name.clone();
         let task_branch_name = branch_name.clone();
         let task_worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Pull,
             if local_changes == PullLocalChanges::Autostash {
@@ -456,7 +453,7 @@ impl GitProject {
                         &task_branch_name,
                         local_changes,
                     )?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((report, data))
                 })
                 .await;
@@ -488,7 +485,7 @@ impl GitProject {
 
                     match result {
                         Ok((report, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             let output = report.output.map(Message::verbatim);
                             match report.outcome {
                                 PullOutcome::Conflicts {
@@ -636,8 +633,7 @@ impl GitProject {
         let task_remote_name = remote_name.clone();
         let task_remote_branch_name = remote_branch_name.clone();
         let task_worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(worktree_path);
         let kind = GitOperationKind::push(force);
         let operation_id = self.begin_operation(
             kind,
@@ -706,7 +702,7 @@ impl GitProject {
                         };
                         (msg, details)
                     };
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((msg, details, data))
                 })
                 .await;
@@ -715,7 +711,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((msg, details, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 kind,

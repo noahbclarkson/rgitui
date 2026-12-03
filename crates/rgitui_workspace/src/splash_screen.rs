@@ -320,7 +320,11 @@ impl SplashScreen {
 }
 
 pub struct SplashScreen {
-    start: Instant,
+    /// When the splash was first drawn, `None` until then.
+    ///
+    /// The animation is timed from its first frame rather than from
+    /// construction, so whatever runs between the two cannot eat into it.
+    first_drawn: Option<Instant>,
 }
 
 /// How often the splash asks to be redrawn.
@@ -338,28 +342,56 @@ impl SplashScreen {
     pub fn new(cx: &mut Context<Self>) -> Self {
         // With "Reduce motion" on, the splash is drawn once at its final
         // frame and nothing ticks.
-        if cx.reduce_motion() {
-            return Self {
-                start: Instant::now(),
-            };
+        if !cx.reduce_motion() {
+            cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
+                cx.background_executor().timer(ANIM_TICK).await;
+                let done = this
+                    .update(cx, |this: &mut SplashScreen, cx| {
+                        cx.notify();
+                        this.elapsed() >= ANIM_DURATION
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            })
+            .detach();
         }
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
-            cx.background_executor().timer(ANIM_TICK).await;
-            let done = this
-                .update(cx, |this: &mut SplashScreen, cx| {
-                    let t = this.start.elapsed().as_secs_f32() / ANIM_DURATION.as_secs_f32();
-                    cx.notify();
-                    t >= 1.0
-                })
-                .unwrap_or(true);
-            if done {
-                break;
-            }
-        })
-        .detach();
 
+        Self { first_drawn: None }
+    }
+
+    /// How long the splash has been on screen; zero until its first frame.
+    pub fn elapsed(&self) -> Duration {
+        self.first_drawn
+            .map_or(Duration::ZERO, |first_drawn| first_drawn.elapsed())
+    }
+}
+
+/// Where each part of the opening animation is at a point in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AnimationFrame {
+    /// How much of the graph is revealed, eased.
+    graph: f32,
+    /// Opacity of the splash's contents, eased. The background behind them is
+    /// always opaque.
+    contents_opacity: f32,
+    title: f32,
+    subtitle: f32,
+    loading: f32,
+}
+
+impl AnimationFrame {
+    fn at(elapsed: Duration) -> Self {
+        let secs = elapsed.as_secs_f32();
+        // A typewriter that starts `delay` seconds in and types for `length`.
+        let typed = |delay: f32, length: f32| ((secs - delay).max(0.0) / length).min(1.0);
         Self {
-            start: Instant::now(),
+            graph: ease_out_cubic((secs / ANIM_DURATION.as_secs_f32()).min(1.0)),
+            contents_opacity: ease_out_cubic((secs / FADE_DURATION.as_secs_f32()).min(1.0)),
+            title: typed(0.0, 0.6),
+            subtitle: typed(0.3, 0.5),
+            loading: typed(0.5, 0.4),
         }
     }
 }
@@ -386,21 +418,13 @@ fn typewriter_text(
 
 impl Render for SplashScreen {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let elapsed = if cx.reduce_motion() {
+        self.first_drawn.get_or_insert_with(Instant::now);
+        let frame = AnimationFrame::at(if cx.reduce_motion() {
             ANIM_DURATION
         } else {
-            self.start.elapsed()
-        };
-        let raw_t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).min(1.0);
-        let graph_progress = ease_out_cubic(raw_t);
-
-        let fade_t = (elapsed.as_secs_f32() / FADE_DURATION.as_secs_f32()).min(1.0);
-        let opacity = ease_out_cubic(fade_t);
-
-        // Title typewriter: plays over the first 600ms
-        let title_t = (elapsed.as_secs_f32() / 0.6).min(1.0);
-        // Subtitle typewriter: starts at 300ms, plays over 500ms
-        let subtitle_t = ((elapsed.as_secs_f32() - 0.3).max(0.0) / 0.5).min(1.0);
+            self.elapsed()
+        });
+        let graph_progress = frame.graph;
 
         let colors = cx.colors();
         let text_color = colors.text;
@@ -415,14 +439,14 @@ impl Render for SplashScreen {
         let title = div()
             .text_size(px(22.))
             .font_weight(gpui::FontWeight::BOLD)
-            .child(typewriter_text("rgitui", title_t, text_color, hidden))
+            .child(typewriter_text("rgitui", frame.title, text_color, hidden))
             .into_any_element();
 
         let subtitle = div()
             .text_size(px(11.))
             .child(typewriter_text(
                 &t!("splash.subtitle"),
-                subtitle_t,
+                frame.subtitle,
                 muted,
                 hidden,
             ))
@@ -442,33 +466,79 @@ impl Render for SplashScreen {
             ))
             .into_any_element();
 
-        // Loading text typewriter: starts at 500ms, plays over 400ms
-        let loading_t = ((elapsed.as_secs_f32() - 0.5).max(0.0) / 0.4).min(1.0);
-
         let loading = div()
             .text_size(px(10.))
             .child(typewriter_text(
                 &t!("splash.loading"),
-                loading_t,
+                frame.loading,
                 accent,
                 hidden,
             ))
             .into_any_element();
 
+        // The background is drawn at full opacity from the first frame and
+        // only the contents fade in. The renderer clears to white and the
+        // window has no pixels of its own before its first present, so a
+        // background that faded in would show as a white or see-through flash.
         div()
             .id("splash-screen")
             .size_full()
             .bg(surface)
             .border_1()
             .border_color(border)
-            .v_flex()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .opacity(opacity)
-            .child(title)
-            .child(subtitle)
-            .child(graph)
-            .child(loading)
+            .child(
+                div()
+                    .size_full()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .opacity(frame.contents_opacity)
+                    .child(title)
+                    .child(subtitle)
+                    .child(graph)
+                    .child(loading),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_starts_with_nothing_revealed() {
+        let frame = AnimationFrame::at(Duration::ZERO);
+        assert_eq!(frame.graph, 0.0);
+        assert_eq!(frame.contents_opacity, 0.0);
+        assert_eq!(frame.title, 0.0);
+        assert_eq!(frame.subtitle, 0.0);
+        assert_eq!(frame.loading, 0.0);
+    }
+
+    #[test]
+    fn animation_is_complete_at_its_duration() {
+        let frame = AnimationFrame::at(SplashScreen::ANIMATION);
+        assert_eq!(frame.graph, 1.0);
+        assert_eq!(frame.contents_opacity, 1.0);
+        assert_eq!(frame.title, 1.0);
+        assert_eq!(frame.subtitle, 1.0);
+        assert_eq!(frame.loading, 1.0);
+    }
+
+    #[test]
+    fn typewriters_wait_for_their_delay() {
+        let frame = AnimationFrame::at(Duration::from_millis(300));
+        assert!(frame.title > 0.0);
+        assert_eq!(frame.subtitle, 0.0);
+        assert_eq!(frame.loading, 0.0);
+    }
+
+    #[test]
+    fn animation_holds_its_last_frame_after_finishing() {
+        assert_eq!(
+            AnimationFrame::at(Duration::from_secs(10)),
+            AnimationFrame::at(SplashScreen::ANIMATION)
+        );
     }
 }

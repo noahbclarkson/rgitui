@@ -1445,8 +1445,8 @@ impl SettingsView {
             }
 
             // Write provider tokens to keychain BEFORE replacing providers,
-            // so that sync_auth_runtime inside replace_git_providers can
-            // resolve the tokens from the keychain immediately.
+            // so that the auth runtime rebuilt inside replace_git_providers
+            // resolves the tokens immediately.
             for provider in &self.git_providers {
                 if !provider.host.trim().is_empty() {
                     state.set_git_provider_token(

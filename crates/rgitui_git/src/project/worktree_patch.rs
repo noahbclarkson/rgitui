@@ -1424,7 +1424,6 @@ fn conflict_message(
 
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 
-use super::refresh::gather_refresh_data_lightweight_cached;
 use super::{GitProject, GitProjectEvent, RefreshData};
 use crate::types::GitOperationKind;
 
@@ -1456,10 +1455,7 @@ impl GitProject {
         let task_worktree_path = worktree_path.to_path_buf();
         let origin_worktree_path = task_worktree_path.clone();
         let origin_repo_path = self.repo_path.clone();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(worktree_path);
         let branch_name = self.head_branch.clone();
         let kind = match direction {
             WorktreePatchDirection::Apply => GitOperationKind::ApplyToWorktree,
@@ -1504,14 +1500,7 @@ impl GitProject {
                                 direction,
                             )
                         },
-                        || {
-                            gather_refresh_data_lightweight_cached(
-                                &refresh_repo_path,
-                                commit_limit,
-                                &worktree_cache,
-                                author_filter.as_deref(),
-                            )
-                        },
+                        || refresh.gather(),
                     )
                 })
                 .await;
@@ -1551,7 +1540,7 @@ impl GitProject {
                             }
                             let refresh_succeeded = match refresh_result {
                                 Ok(data) => {
-                                    this.apply_refresh_data(data);
+                                    this.apply_operation_refresh(data, cx);
                                     true
                                 }
                                 Err(error) => {
@@ -1611,10 +1600,7 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let task_worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(worktree_path);
         let branch_name = self.head_branch.clone();
         let file_count = snapshots.len();
         let operation_id = self.begin_operation(
@@ -1631,14 +1617,7 @@ impl GitProject {
                 .spawn(async move {
                     run_mutation_then_refresh(
                         || restore_worktree_files(&task_worktree_path, &snapshots),
-                        || {
-                            gather_refresh_data_lightweight_cached(
-                                &refresh_repo_path,
-                                commit_limit,
-                                &worktree_cache,
-                                author_filter.as_deref(),
-                            )
-                        },
+                        || refresh.gather(),
                     )
                 })
                 .await;
@@ -1649,7 +1628,7 @@ impl GitProject {
                         Ok(((), refresh_result)) => {
                             let (summary, refresh_succeeded) = match refresh_result {
                                 Ok(data) => {
-                                    this.apply_refresh_data(data);
+                                    this.apply_operation_refresh(data, cx);
                                     (msgp!("git.restore.done", file_count), true)
                                 }
                                 Err(error) => {

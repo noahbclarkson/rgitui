@@ -70,6 +70,14 @@ impl HeapSize for StatusCache<'_> {
     }
 }
 
+/// A cached status is the `Arc` the snapshot shares, so whichever path reaches
+/// it first is charged for it.
+impl HeapSize for super::refresh::CachedStatus {
+    fn heap_size(&self, census: &mut Census) -> usize {
+        self.status.heap_size(census)
+    }
+}
+
 /// The small strings the project keeps for the life of the repository: its
 /// path, the current and previous head, the default branch, the user's email
 /// and any author filter. Individually trivial, grouped so the report can show
@@ -172,7 +180,20 @@ mod tests {
         if let Ok(mut cache) = project.refresh_caches.worktree_status.lock() {
             cache.insert(
                 PathBuf::from("/repos/rgitui/worktrees/feature"),
-                (7, WorkingTreeStatus::default()),
+                super::super::refresh::CachedStatus {
+                    fingerprint: Some(7),
+                    line_stats: true,
+                    status: Arc::new(WorkingTreeStatus {
+                        staged: vec![crate::types::FileStatus {
+                            path: PathBuf::from(LONG_NAME),
+                            kind: crate::types::FileChangeKind::Modified,
+                            old_path: None,
+                            additions: 0,
+                            deletions: 0,
+                        }],
+                        unstaged: Vec::new(),
+                    }),
+                },
             );
         }
 

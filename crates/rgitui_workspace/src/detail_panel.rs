@@ -204,7 +204,7 @@ pub enum DetailPanelEvent {
     /// A file in the changed-files list was picked. Carries the provenance of
     /// the content so the diff viewer never has to infer it — the panel only
     /// ever lists files from a commit or a stash, never from the working tree.
-    FileSelected(FileDiff, String, DiffSource),
+    FileSelected(Arc<FileDiff>, String, DiffSource),
     CherryPick(String),
     NavigatePrevCommit,
     NavigateNextCommit,
@@ -309,7 +309,7 @@ fn flatten_tree(
     builder: &TreeBuilder,
     path_prefix: &str,
     depth: usize,
-    files: &[FileDiff],
+    files: &[Arc<FileDiff>],
     flat_rows: &[CachedFlatRow],
     out: &mut Vec<CachedTreeRow>,
 ) {
@@ -412,7 +412,7 @@ fn searched_tree_row_indices(rows: &[CachedTreeRow], matches: &HashSet<usize>) -
     (0..rows.len()).filter(|&i| keep[i]).collect()
 }
 
-fn build_cached_file_tree(files: &[FileDiff]) -> CachedFileDiffTree {
+fn build_cached_file_tree(files: &[Arc<FileDiff>]) -> CachedFileDiffTree {
     let flat_rows: Vec<CachedFlatRow> = files
         .iter()
         .enumerate()
@@ -2397,14 +2397,14 @@ mod tests {
 
     // --- build_cached_file_tree tests ---
 
-    fn make_file_diff(path: &str, kind: FileChangeKind) -> FileDiff {
-        FileDiff {
+    fn make_file_diff(path: &str, kind: FileChangeKind) -> Arc<FileDiff> {
+        Arc::new(FileDiff {
             path: std::path::PathBuf::from(path),
             hunks: vec![],
             additions: 10,
             deletions: 5,
             kind,
-        }
+        })
     }
 
     /// (depth, label, is_dir) for each tree row, in display order.
@@ -2510,7 +2510,7 @@ mod tests {
 
     #[test]
     fn test_build_cached_file_tree_empty() {
-        let files: &[FileDiff] = &[];
+        let files: &[Arc<FileDiff>] = &[];
         let cached = build_cached_file_tree(files);
         assert!(cached.flat_rows.is_empty());
     }

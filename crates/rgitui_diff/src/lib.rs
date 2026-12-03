@@ -1,4 +1,6 @@
 mod content;
+mod copy;
+mod expand;
 mod file_view;
 #[cfg(feature = "perf")]
 mod heap_size;
@@ -7,12 +9,13 @@ mod image_view;
 #[cfg(test)]
 mod presentation_tests;
 mod prose;
+mod styled;
 mod views;
 
 pub use content::{
     format_bytes, ContentRequest, FileKind, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
 };
-pub use highlight::highlight_code_block;
+pub use highlight::{highlight_code_block, load_syntax_assets, BlockHighlights};
 pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
 pub use prose::{
     DocumentText, ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES,
@@ -50,6 +53,8 @@ use syntect::highlighting::{
     FontStyle as SyntectFontStyle, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+
+use styled::{Clipped, DraftLine, FullLine, LineKey, Palette, PaletteBuilder, StyledLine};
 
 /// Line numbers for a single selected line: (old_file_line, new_file_line).
 /// old_file_line is None for additions (new lines), new_file_line is None for deletions.
@@ -431,6 +436,13 @@ enum DisplayRow {
         styled: StyledLine,
         kind: DisplayLineKind,
     },
+    /// Piece `chunk` of the rest of the cut-short line above, shown because
+    /// the reader asked for the whole line.
+    Continuation {
+        text: SharedString,
+        kind: DisplayLineKind,
+        chunk: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -447,6 +459,15 @@ enum SideBySideRow {
         right_num: Option<usize>,
         right_styled: StyledLine,
         right_kind: SideBySideLineKind,
+    },
+    /// Piece `chunk` of the rest of a cut-short line in the pair above. A
+    /// side with nothing more to show has empty text.
+    Continuation {
+        left: SharedString,
+        left_kind: SideBySideLineKind,
+        right: SharedString,
+        right_kind: SideBySideLineKind,
+        chunk: u32,
     },
 }
 
@@ -582,6 +603,13 @@ enum ThreeWayRow {
         right_styled: StyledLine,
         right_kind: ThreeWayLineKind,
     },
+    /// Piece `chunk` of the rest of a cut-short line in the triple above, one
+    /// text per column.
+    Continuation {
+        texts: [SharedString; 3],
+        kinds: [ThreeWayLineKind; 3],
+        chunk: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -591,126 +619,12 @@ enum DisplayLineKind {
     Deletion,
 }
 
-#[derive(Clone, Default)]
-struct StyledLine {
-    text: SharedString,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
-}
-
-impl StyledLine {
-    fn plain(text: impl Into<SharedString>) -> Self {
-        Self {
-            text: text.into(),
-            highlights: Vec::new(),
-        }
-    }
-
-    /// Merge word-level highlight spans into the existing highlights list.
-    /// `deletion_spans` are byte ranges of deleted words (highlighted red).
-    /// `addition_spans` are byte ranges of inserted words (highlighted green).
-    ///
-    /// Spans are clipped to `self.text.len()` and then merged into the
-    /// existing (sorted, non-overlapping) syntect highlights.  GPUI's
-    /// `compute_runs` requires the final list to be sorted by position and
-    /// non-overlapping; simply appending would violate that invariant when
-    /// syntect already covers the full text, causing a panic.
-    ///
-    /// For overlapping regions the syntect foreground colour is preserved
-    /// alongside the word-level background colour.
-    fn apply_word_highlights(
-        &mut self,
-        deletion_spans: Vec<Range<usize>>,
-        addition_spans: Vec<Range<usize>>,
-        deleted_word_bg: HighlightStyle,
-        added_word_bg: HighlightStyle,
-    ) {
-        let text_len = self.text.len();
-        if text_len == 0 {
-            return;
-        }
-
-        // Collect all word spans with their styles, clipped to text bounds.
-        let mut word_spans: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        for span in deletion_spans {
-            let start = span.start.min(text_len);
-            let end = span.end.min(text_len);
-            if start < end {
-                word_spans.push((start..end, deleted_word_bg));
-            }
-        }
-        for span in addition_spans {
-            let start = span.start.min(text_len);
-            let end = span.end.min(text_len);
-            if start < end {
-                word_spans.push((start..end, added_word_bg));
-            }
-        }
-
-        if word_spans.is_empty() {
-            return;
-        }
-
-        word_spans.sort_by_key(|s| s.0.start);
-
-        if self.highlights.is_empty() {
-            // No existing syntax highlights — use word spans directly.
-            self.highlights = word_spans;
-            return;
-        }
-
-        // Merge word spans into existing syntect highlights by splitting
-        // syntect spans at word-span boundaries and combining styles for
-        // overlapping regions.
-        let existing = std::mem::take(&mut self.highlights);
-        let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        let mut wi = 0;
-
-        for (syn_range, syn_style) in &existing {
-            let mut pos = syn_range.start;
-
-            while pos < syn_range.end {
-                // Advance past word spans already fully consumed.
-                while wi < word_spans.len() && word_spans[wi].0.end <= pos {
-                    wi += 1;
-                }
-
-                if wi >= word_spans.len() || word_spans[wi].0.start >= syn_range.end {
-                    // No more word spans overlap this remainder.
-                    merged.push((pos..syn_range.end, *syn_style));
-                    break;
-                }
-
-                let (ref w_range, w_style) = word_spans[wi];
-
-                if w_range.start > pos {
-                    // Syntect-only gap before the word span.
-                    let gap_end = w_range.start.min(syn_range.end);
-                    merged.push((pos..gap_end, *syn_style));
-                    pos = gap_end;
-                } else {
-                    // Overlap: combine syntect style with word background.
-                    let overlap_end = w_range.end.min(syn_range.end);
-                    let mut combined = *syn_style;
-                    if w_style.background_color.is_some() {
-                        combined.background_color = w_style.background_color;
-                    }
-                    if w_style.color.is_some() {
-                        combined.color = w_style.color;
-                    }
-                    merged.push((pos..overlap_end, combined));
-                    pos = overlap_end;
-                }
-            }
-        }
-
-        self.highlights = merged;
-    }
-}
-
 struct SyntaxAssets {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
 }
+
+static SYNTAX_ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
 
 enum SyntaxLineHighlighter {
     Plain,
@@ -730,140 +644,129 @@ enum SyntaxLineHighlighter {
 }
 
 /// Cache key for pre-computed display rows. The `source` distinguishes the two
-/// mutable working-tree variants from each other and from any commit or stash;
-/// mutable content additionally carries a fingerprint of the full `FileDiff`.
+/// mutable working-tree variants from each other and from any commit or stash.
+/// Content is not part of the key: a cached entry keeps the `FileDiff` it was
+/// prepared from, and [`DisplayCache::get`] checks it against the diff asked
+/// for wherever the source alone does not settle what the content is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DisplayCacheKey {
     file_path: String,
     is_dark: bool,
     source: DiffSource,
-    content_fingerprint: u64,
 }
 
 impl DisplayCacheKey {
-    fn new(file_path: String, is_dark: bool, source: DiffSource, diff: &FileDiff) -> Self {
+    fn new(file_path: String, is_dark: bool, source: DiffSource) -> Self {
         Self {
             file_path,
             is_dark,
             source,
-            content_fingerprint: file_diff_fingerprint(diff),
         }
     }
 }
 
-/// Hash every field that affects rendered diff rows. The cache also stores and
-/// compares the source `FileDiff`, so a theoretical hash collision is a cache
-/// miss rather than stale rendered content.
-fn file_diff_fingerprint(diff: &FileDiff) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    diff.path.hash(&mut hasher);
-    diff.kind.hash(&mut hasher);
-    diff.additions.hash(&mut hasher);
-    diff.deletions.hash(&mut hasher);
-    diff.hunks.len().hash(&mut hasher);
-    for hunk in &diff.hunks {
-        hunk.old_start.hash(&mut hasher);
-        hunk.old_lines.hash(&mut hasher);
-        hunk.new_start.hash(&mut hasher);
-        hunk.new_lines.hash(&mut hasher);
-        hunk.header.hash(&mut hasher);
-        hunk.lines.len().hash(&mut hasher);
-        for line in &hunk.lines {
-            std::mem::discriminant(line).hash(&mut hasher);
-            match line {
-                DiffLine::Context(text) | DiffLine::Addition(text) | DiffLine::Deletion(text) => {
-                    text.hash(&mut hasher);
-                }
-            }
-        }
-    }
-    hasher.finish()
+/// Whether a file's diff from `source` is fixed by the source alone. A commit
+/// or stash is named by its object id, so the same path in it always has the
+/// same diff; the working tree, the index and a comparison of branch names can
+/// change under the same name.
+fn source_fixes_content(source: &DiffSource) -> bool {
+    matches!(source, DiffSource::Commit(_) | DiffSource::Stash(_))
 }
 
 /// Pre-computed display rows cached to avoid redundant syntax highlighting.
 struct CachedDisplayRows {
-    display_rows: Arc<Vec<DisplayRow>>,
-    sbs_rows: Arc<Vec<SideBySideRow>>,
-    display_longest_row_ix: usize,
+    rows: PreparedDisplayRows,
     source_diff: Arc<FileDiff>,
 }
 
+#[derive(Clone)]
 struct PreparedDisplayRows {
     display_rows: Arc<Vec<DisplayRow>>,
     sbs_rows: Arc<Vec<SideBySideRow>>,
+    /// The styles the rows' colour runs index.
+    palette: Palette,
     display_longest_row_ix: usize,
+    /// What the rows and the diff they came from hold on the heap, worked out
+    /// with the rows rather than on the UI thread when they are cached.
+    heap_bytes: usize,
 }
 
 const DISPLAY_CACHE_MAX_ENTRIES: usize = 50;
-/// Approximate memory bound expressed in prepared rows. It complements the
-/// entry cap so a handful of unusually large diffs cannot dominate the cache.
-const DISPLAY_CACHE_MAX_ROWS: usize = 200_000;
+
+/// The most one viewer's cache of prepared rows may hold, in bytes.
+///
+/// A prepared line costs its text (cut to [`styled::MAX_LINE_BYTES`]), a dozen bytes
+/// per colour run, and its share of the row structs; a diff of a few thousand
+/// lines comes to a few megabytes with its source diff. 64 MiB keeps every
+/// file of a typical commit and the dozen or so commits around it warm, while
+/// one viewer per open tab — inactive tabs release theirs — keeps the total
+/// well short of what a laptop notices.
+const DISPLAY_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct DisplayCache {
     entries: HashMap<DisplayCacheKey, CachedDisplayRows>,
     recency: VecDeque<DisplayCacheKey>,
-    total_rows: usize,
+    total_bytes: usize,
 }
 
 impl DisplayCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.recency.clear();
-        self.total_rows = 0;
+        self.total_bytes = 0;
     }
 
-    fn get(&mut self, key: &DisplayCacheKey, diff: &FileDiff) -> Option<PreparedDisplayRows> {
-        let matches = self
-            .entries
-            .get(key)
-            .is_some_and(|cached| cached.source_diff.as_ref() == diff);
+    /// The rows prepared for `diff` under `key`. The same `Arc` is the cheap
+    /// proof; otherwise a source that fixes its content is trusted, and any
+    /// other is compared with the diff the rows came from, so changed content
+    /// is a miss rather than stale rows.
+    fn get(&mut self, key: &DisplayCacheKey, diff: &Arc<FileDiff>) -> Option<PreparedDisplayRows> {
+        let matches = self.entries.get(key).is_some_and(|cached| {
+            Arc::ptr_eq(&cached.source_diff, diff)
+                || source_fixes_content(&key.source)
+                || cached.source_diff.as_ref() == diff.as_ref()
+        });
         if !matches {
-            // Remove a theoretical fingerprint collision rather than allowing
-            // it to replace or return rows for different source content.
+            // Rows for other content under the same key are no use again.
             self.remove(key);
             return None;
         }
 
-        let cached = self.entries.get(key)?;
-        let result = PreparedDisplayRows {
-            display_rows: Arc::clone(&cached.display_rows),
-            sbs_rows: Arc::clone(&cached.sbs_rows),
-            display_longest_row_ix: cached.display_longest_row_ix,
-        };
+        let result = self.entries.get(key)?.rows.clone();
         self.touch(key);
         Some(result)
     }
 
     fn insert(&mut self, key: DisplayCacheKey, value: CachedDisplayRows) {
-        let row_cost = Self::row_cost(&value);
+        let cost = value.rows.heap_bytes;
         self.remove(&key);
 
-        // An entry larger than the entire budget is still displayed by the
-        // viewer, but retaining it would immediately evict the useful cache.
-        if row_cost > DISPLAY_CACHE_MAX_ROWS {
+        // An entry over half the budget is still displayed by the viewer, but
+        // retaining it would evict most of the useful cache for one file.
+        if cost > DISPLAY_CACHE_MAX_BYTES / 2 {
             return;
         }
 
         while self.entries.len() >= DISPLAY_CACHE_MAX_ENTRIES
-            || self.total_rows.saturating_add(row_cost) > DISPLAY_CACHE_MAX_ROWS
+            || self.total_bytes.saturating_add(cost) > DISPLAY_CACHE_MAX_BYTES
         {
             let Some(oldest) = self.recency.pop_front() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total_rows = self.total_rows.saturating_sub(Self::row_cost(&evicted));
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.rows.heap_bytes);
             }
         }
 
-        self.total_rows += row_cost;
+        self.total_bytes += cost;
         self.recency.push_back(key.clone());
         self.entries.insert(key, value);
     }
 
     fn remove(&mut self, key: &DisplayCacheKey) {
         if let Some(removed) = self.entries.remove(key) {
-            self.total_rows = self.total_rows.saturating_sub(Self::row_cost(&removed));
+            self.total_bytes = self.total_bytes.saturating_sub(removed.rows.heap_bytes);
         }
         self.recency.retain(|existing| existing != key);
     }
@@ -872,10 +775,49 @@ impl DisplayCache {
         self.recency.retain(|existing| existing != key);
         self.recency.push_back(key.clone());
     }
+}
 
-    fn row_cost(value: &CachedDisplayRows) -> usize {
-        value.display_rows.len() + value.sbs_rows.len()
-    }
+/// What a set of prepared rows and the diff behind them hold on the heap.
+///
+/// Side-by-side rows share their lines' text and runs with the unified rows,
+/// so only their own structs and header strings are added for them.
+fn prepared_heap_bytes(
+    display_rows: &[DisplayRow],
+    sbs_rows: &[SideBySideRow],
+    palette: &[HighlightStyle],
+    diff: &FileDiff,
+) -> usize {
+    let header_bytes =
+        |header: &String, context_name: &String| header.capacity() + context_name.capacity();
+    let unified: usize = display_rows
+        .iter()
+        .map(|row| match row {
+            DisplayRow::HunkHeader {
+                header,
+                context_name,
+                ..
+            } => header_bytes(header, context_name),
+            DisplayRow::Line { styled, .. } => styled.heap_bytes(),
+            DisplayRow::Continuation { text, .. } => text.len(),
+        })
+        .sum();
+    let split: usize = sbs_rows
+        .iter()
+        .map(|row| match row {
+            SideBySideRow::HunkHeader {
+                header,
+                context_name,
+                ..
+            } => header_bytes(header, context_name),
+            SideBySideRow::Pair { .. } | SideBySideRow::Continuation { .. } => 0,
+        })
+        .sum();
+    unified
+        + split
+        + std::mem::size_of_val(display_rows)
+        + std::mem::size_of_val(sbs_rows)
+        + std::mem::size_of_val(palette)
+        + diff.approx_heap_bytes()
 }
 
 /// A diff viewer panel that displays file diffs with syntax coloring.
@@ -885,9 +827,19 @@ pub struct DiffViewer {
     file_path: Option<String>,
     /// Provenance of the displayed content. Gates every staging affordance.
     source: DiffSource,
+    /// The rows on screen: the prepared rows below, with the pieces of any
+    /// line the reader asked to see whole inserted after it.
     display_rows: Arc<Vec<DisplayRow>>,
     sbs_rows: Arc<Vec<SideBySideRow>>,
     three_way_rows: Arc<Vec<ThreeWayRow>>,
+    /// The rows as prepared, one per line.
+    base_display_rows: Arc<Vec<DisplayRow>>,
+    base_sbs_rows: Arc<Vec<SideBySideRow>>,
+    base_three_way_rows: Arc<Vec<ThreeWayRow>>,
+    /// The styles the diff rows' colour runs index.
+    palette: Palette,
+    /// Cut-short lines the reader asked to see whole.
+    expanded_lines: Arc<HashSet<LineKey>>,
     display_longest_row_ix: usize,
     three_way_diff: Option<Arc<ThreeWayFileDiff>>,
     conflict_choices: Vec<Option<ConflictChoice>>,
@@ -1049,6 +1001,18 @@ fn file_diffs_render_equal(a: &FileDiff, b: &FileDiff) -> bool {
 
 /// How long a load may run before the viewer shows a spinner for it.
 const LOADING_INDICATOR_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What the control after a cut-short line acts on: the line `key`, whose row
+/// is `row` in `view`'s rows on screen.
+struct LineToggle {
+    view: WeakEntity<DiffViewer>,
+    key: LineKey,
+    row: usize,
+}
+
+/// Word-level changes are marked only between lines of at most this many
+/// tokens a side: the comparison is quadratic in them.
+const WORD_DIFF_MAX_TOKENS: usize = 100;
 
 /// `row` kept inside a list that now has `row_count` rows.
 fn clamp_row(row: Option<usize>, row_count: usize) -> Option<usize> {
@@ -1250,6 +1214,9 @@ impl EventEmitter<DiffViewerEvent> for DiffViewer {}
 
 impl DiffViewer {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // Rendered Markdown colours code blocks while drawing, on the UI
+        // thread, so the grammars it needs are loaded ahead of it.
+        highlight::preload_syntax_assets(cx);
         cx.observe_global::<ThemeState>(|this: &mut Self, cx| {
             this.rehighlight(cx);
         })
@@ -1327,6 +1294,11 @@ impl DiffViewer {
             display_rows: Arc::new(Vec::new()),
             sbs_rows: Arc::new(Vec::new()),
             three_way_rows: Arc::new(Vec::new()),
+            base_display_rows: Arc::new(Vec::new()),
+            base_sbs_rows: Arc::new(Vec::new()),
+            base_three_way_rows: Arc::new(Vec::new()),
+            palette: Palette::default(),
+            expanded_lines: Arc::default(),
             display_longest_row_ix: 0,
             three_way_diff: None,
             conflict_choices: Vec::new(),
@@ -1430,7 +1402,6 @@ impl DiffViewer {
                 path.clone(),
                 appearance == Appearance::Dark,
                 self.source.clone(),
-                &diff,
             );
             self.spawn_display_preparation(
                 diff,
@@ -1480,9 +1451,7 @@ impl DiffViewer {
                 this.display_cache.insert(
                     cache_key,
                     CachedDisplayRows {
-                        display_rows: Arc::clone(&prepared.display_rows),
-                        sbs_rows: Arc::clone(&prepared.sbs_rows),
-                        display_longest_row_ix: prepared.display_longest_row_ix,
+                        rows: prepared.clone(),
                         source_diff: Arc::clone(&diff),
                     },
                 );
@@ -1496,8 +1465,14 @@ impl DiffViewer {
     /// Install freshly prepared rows for the displayed diff, carrying the cursor
     /// over and revealing any line a caller asked for while they were prepared.
     fn apply_prepared_rows(&mut self, prepared: PreparedDisplayRows, cx: &mut Context<Self>) {
-        self.display_rows = prepared.display_rows;
-        self.sbs_rows = prepared.sbs_rows;
+        self.base_display_rows = prepared.display_rows;
+        self.base_sbs_rows = prepared.sbs_rows;
+        self.palette = prepared.palette;
+        // A line is known by its place in the diff, which new content can
+        // give to a different line.
+        self.expanded_lines = Arc::default();
+        self.display_rows = Arc::clone(&self.base_display_rows);
+        self.sbs_rows = Arc::clone(&self.base_sbs_rows);
         self.display_longest_row_ix = prepared.display_longest_row_ix;
         self.loading = false;
         self.loading_indicator_visible = false;
@@ -1558,13 +1533,16 @@ impl DiffViewer {
         self.focus_handle.is_focused(window)
     }
 
+    /// Show `diff` of the file at `path`. Passing the `Arc` a commit's diff
+    /// already holds shares it rather than copying the file's lines.
     pub fn set_diff(
         &mut self,
-        diff: FileDiff,
+        diff: impl Into<Arc<FileDiff>>,
         path: String,
         source: DiffSource,
         cx: &mut Context<Self>,
     ) {
+        let diff: Arc<FileDiff> = diff.into();
         log::debug!("DiffViewer::set_diff: path={} source={:?}", path, source);
         // New content for the file already on screen, from the same source: a
         // refresh after staging a hunk or an edit on disk rather than a new
@@ -1583,7 +1561,7 @@ impl DiffViewer {
         // conflict file to a normal one.
         if self.three_way_diff.is_some() {
             self.three_way_diff = None;
-            self.three_way_rows = Arc::new(Vec::new());
+            self.clear_three_way_rows();
             self.conflict_choices.clear();
         }
         if self.display_mode == DiffDisplayMode::ThreeWay {
@@ -1591,8 +1569,7 @@ impl DiffViewer {
         }
         let appearance = cx.theme().appearance;
         let is_dark = appearance == Appearance::Dark;
-        let diff = Arc::new(diff);
-        let cache_key = DisplayCacheKey::new(path.clone(), is_dark, source.clone(), &diff);
+        let cache_key = DisplayCacheKey::new(path.clone(), is_dark, source.clone());
 
         self.current_appearance = appearance;
         self.diff = Some(Arc::clone(&diff));
@@ -1647,9 +1624,7 @@ impl DiffViewer {
             self.rows_stale = true;
         } else {
             self.begin_loading(cx);
-            self.display_rows = Arc::new(Vec::new());
-            self.sbs_rows = Arc::new(Vec::new());
-            self.display_longest_row_ix = 0;
+            self.clear_diff_rows();
             self.sync_wrap_list_state();
         }
         cx.notify();
@@ -1675,10 +1650,8 @@ impl DiffViewer {
         self.file_path = None;
         self.source = DiffSource::Worktree;
         self.display_mode = self.preferred_layout;
-        self.display_rows = Arc::new(Vec::new());
-        self.sbs_rows = Arc::new(Vec::new());
-        self.three_way_rows = Arc::new(Vec::new());
-        self.display_longest_row_ix = 0;
+        self.clear_diff_rows();
+        self.clear_three_way_rows();
         self.three_way_diff = None;
         self.conflict_choices.clear();
         self.highlighted_row = None;
@@ -1690,6 +1663,90 @@ impl DiffViewer {
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
+    }
+
+    /// Let go of what this viewer keeps only to be quick when it is looked at
+    /// again, for a viewer whose tab is not on screen: the rows prepared for
+    /// files other than the one shown, and the content read for a whole-file,
+    /// rendered or image presentation that is not up. Everything dropped is
+    /// rebuilt on demand; the rows of the file shown stay, so the tab comes
+    /// back as it was left.
+    pub fn release_background_memory(&mut self, cx: &mut Context<Self>) {
+        self.display_cache.clear();
+        if self.presentation() == views::Presentation::Changes && !self.content_wanted() {
+            self.release_content(cx);
+        }
+    }
+
+    /// Drop the unified and side-by-side rows, prepared and shown.
+    fn clear_diff_rows(&mut self) {
+        self.display_rows = Arc::default();
+        self.sbs_rows = Arc::default();
+        self.base_display_rows = Arc::default();
+        self.base_sbs_rows = Arc::default();
+        self.palette = Palette::default();
+        self.expanded_lines = Arc::default();
+        self.display_longest_row_ix = 0;
+    }
+
+    /// Drop the conflict rows, prepared and shown.
+    fn clear_three_way_rows(&mut self) {
+        self.three_way_rows = Arc::default();
+        self.base_three_way_rows = Arc::default();
+        self.expanded_lines = Arc::default();
+    }
+
+    /// Install freshly prepared conflict rows. Their lines are numbered as
+    /// they are built, so a line shown whole in the old rows is not known in
+    /// the new ones.
+    fn install_three_way_rows(&mut self, rows: Vec<ThreeWayRow>) {
+        self.base_three_way_rows = Arc::new(rows);
+        self.three_way_rows = Arc::clone(&self.base_three_way_rows);
+        self.expanded_lines = Arc::default();
+    }
+
+    /// Show or stop showing the whole of the cut-short line `key`, whose row
+    /// is `row` in the rows on screen. The row keeps the cursor.
+    fn toggle_line_expansion(&mut self, key: LineKey, row: usize, cx: &mut Context<Self>) {
+        let expanded = Arc::make_mut(&mut self.expanded_lines);
+        if !expanded.remove(&key) {
+            expanded.insert(key);
+        }
+        self.rebuild_expanded_rows();
+        self.selected_lines = None;
+        self.selection_anchor = None;
+        self.highlighted_row = Some(row.min(self.row_count().saturating_sub(1)));
+        self.sync_wrap_list_state();
+        cx.notify();
+    }
+
+    /// Rebuild the rows on screen from the prepared rows and the lines shown
+    /// whole. With none shown whole they are the prepared rows themselves.
+    fn rebuild_expanded_rows(&mut self) {
+        if self.expanded_lines.is_empty() {
+            self.display_rows = Arc::clone(&self.base_display_rows);
+            self.sbs_rows = Arc::clone(&self.base_sbs_rows);
+            self.three_way_rows = Arc::clone(&self.base_three_way_rows);
+        } else {
+            let diff = self.diff.as_deref();
+            self.display_rows = Arc::new(expand::unified(
+                &self.base_display_rows,
+                &self.expanded_lines,
+                diff,
+            ));
+            self.sbs_rows = Arc::new(expand::split(
+                &self.base_sbs_rows,
+                &self.expanded_lines,
+                diff,
+            ));
+            self.three_way_rows = Arc::new(expand::three_way(
+                &self.base_three_way_rows,
+                &self.expanded_lines,
+                diff,
+            ));
+        }
+        self.display_longest_row_ix =
+            Self::longest_row_ix(DiffDisplayMode::Unified, &self.display_rows, &[], &[]);
     }
 
     /// Set a 3-way conflict diff to display.
@@ -1708,7 +1765,7 @@ impl DiffViewer {
         let diff = Arc::new(diff);
         self.conflict_choices = vec![None; diff.conflict_count()];
         self.three_way_diff = Some(Arc::clone(&diff));
-        self.three_way_rows = Arc::new(Vec::new());
+        self.clear_three_way_rows();
         // Switch to the three-way renderer. This must precede `sync_wrap_list_state`,
         // which sizes the wrap list off `row_count()` for the active `display_mode`.
         self.display_mode = DiffDisplayMode::ThreeWay;
@@ -1749,7 +1806,7 @@ impl DiffViewer {
                 if !should_apply_prepared(this.preparation_generation, generation) {
                     return;
                 }
-                this.three_way_rows = Arc::new(rows);
+                this.install_three_way_rows(rows);
                 this.loading = false;
                 this.sync_wrap_list_state();
                 cx.notify();
@@ -1771,7 +1828,7 @@ impl DiffViewer {
         self.source = DiffSource::Worktree;
         self.display_mode = DiffDisplayMode::ThreeWay;
         self.three_way_diff = None;
-        self.three_way_rows = Arc::new(Vec::new());
+        self.clear_three_way_rows();
         self.conflict_choices.clear();
         self.highlighted_row = None;
         self.selected_lines = None;
@@ -1809,10 +1866,9 @@ impl DiffViewer {
         self.source = source;
         self.display_mode = self.preferred_layout;
         self.three_way_diff = None;
-        self.three_way_rows = Arc::new(Vec::new());
+        self.clear_three_way_rows();
         self.conflict_choices.clear();
-        self.display_rows = Arc::new(Vec::new());
-        self.sbs_rows = Arc::new(Vec::new());
+        self.clear_diff_rows();
         self.highlighted_row = None;
         self.selected_lines = None;
         self.partial_mode = false;
@@ -1843,10 +1899,9 @@ impl DiffViewer {
         self.file_path = None;
         self.source = DiffSource::Worktree;
         self.display_mode = self.preferred_layout;
-        self.display_rows = Arc::new(Vec::new());
-        self.sbs_rows = Arc::new(Vec::new());
+        self.clear_diff_rows();
         self.three_way_diff = None;
-        self.three_way_rows = Arc::new(Vec::new());
+        self.clear_three_way_rows();
         self.conflict_choices.clear();
         self.highlighted_row = None;
         self.selected_lines = None;
@@ -1928,89 +1983,14 @@ impl DiffViewer {
             None => return,
         };
 
-        let mut text = String::new();
-        match self.row_set() {
-            views::RowSet::File => {
-                for row in self.file.rows.iter().take(range.end).skip(range.start) {
-                    text.push_str(row.styled.text.as_ref());
-                    text.push('\n');
-                }
-            }
-            views::RowSet::Markdown | views::RowSet::None => {}
-            views::RowSet::Unified => {
-                for i in range {
-                    if i < self.display_rows.len() {
-                        match &self.display_rows[i] {
-                            DisplayRow::HunkHeader { header, .. } => {
-                                text.push_str(header);
-                                text.push('\n');
-                            }
-                            DisplayRow::Line { styled, .. } => {
-                                text.push_str(styled.text.as_ref());
-                                text.push('\n');
-                            }
-                        }
-                    }
-                }
-            }
-            views::RowSet::Split => {
-                for i in range {
-                    if i < self.sbs_rows.len() {
-                        match &self.sbs_rows[i] {
-                            SideBySideRow::HunkHeader { header, .. } => {
-                                text.push_str(header);
-                                text.push('\n');
-                            }
-                            SideBySideRow::Pair {
-                                left_styled,
-                                left_kind,
-                                right_styled,
-                                right_kind,
-                                ..
-                            } => {
-                                if *left_kind != SideBySideLineKind::Empty {
-                                    text.push_str(left_styled.text.as_ref());
-                                }
-                                if *left_kind != SideBySideLineKind::Empty
-                                    && *right_kind != SideBySideLineKind::Empty
-                                    && *left_kind != SideBySideLineKind::Context
-                                {
-                                    text.push('\t');
-                                }
-                                if *right_kind != SideBySideLineKind::Empty
-                                    && *right_kind != SideBySideLineKind::Context
-                                {
-                                    text.push_str(right_styled.text.as_ref());
-                                }
-                                text.push('\n');
-                            }
-                        }
-                    }
-                }
-            }
-            views::RowSet::ThreeWay => {
-                for i in range {
-                    if i < self.three_way_rows.len() {
-                        match &self.three_way_rows[i] {
-                            ThreeWayRow::HunkHeader { .. } => {}
-                            ThreeWayRow::Triple {
-                                left_styled,
-                                mid_styled,
-                                right_styled,
-                                ..
-                            } => {
-                                text.push_str(left_styled.text.as_ref());
-                                text.push('\n');
-                                text.push_str(mid_styled.text.as_ref());
-                                text.push('\n');
-                                text.push_str(right_styled.text.as_ref());
-                                text.push('\n');
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let diff = self.diff.as_deref();
+        let text = match self.row_set() {
+            views::RowSet::File => copy::file_rows(&self.file.rows, range),
+            views::RowSet::Markdown | views::RowSet::None => String::new(),
+            views::RowSet::Unified => copy::unified(&self.display_rows, range, diff),
+            views::RowSet::Split => copy::split(&self.sbs_rows, range, diff),
+            views::RowSet::ThreeWay => copy::three_way(&self.three_way_rows, range, diff),
+        };
 
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -2752,6 +2732,8 @@ impl DiffViewer {
                         lines.push((*old_num, *new_num));
                     }
                 }
+                // The rest of a line shown whole is part of its line.
+                DisplayRow::Continuation { .. } => {}
             }
         }
         lines
@@ -2838,12 +2820,13 @@ impl DiffViewer {
         let row_index = self.highlighted_row?;
         match self.three_way_rows.get(row_index) {
             Some(ThreeWayRow::HunkHeader { conflict_index, .. }) => Some(*conflict_index),
-            Some(ThreeWayRow::Triple { .. }) => self.three_way_rows[..row_index]
+            Some(ThreeWayRow::Triple { .. } | ThreeWayRow::Continuation { .. }) => self
+                .three_way_rows[..row_index]
                 .iter()
                 .rev()
                 .find_map(|row| match row {
                     ThreeWayRow::HunkHeader { conflict_index, .. } => Some(*conflict_index),
-                    ThreeWayRow::Triple { .. } => None,
+                    ThreeWayRow::Triple { .. } | ThreeWayRow::Continuation { .. } => None,
                 }),
             None => None,
         }
@@ -3040,9 +3023,11 @@ impl DiffViewer {
         header.to_string()
     }
 
+    /// The bundled grammars and themes, loaded on first use. Loading takes
+    /// tens of milliseconds, so code that runs on the UI thread does not call
+    /// this; it uses the assets once a background load has finished.
     fn syntax_assets() -> &'static SyntaxAssets {
-        static ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
-        ASSETS.get_or_init(|| {
+        SYNTAX_ASSETS.get_or_init(|| {
             log::info!("DiffViewer: initializing SyntaxAssets (one-time cost)");
             SyntaxAssets {
                 syntax_set: SyntaxSet::load_defaults_newlines(),
@@ -3202,14 +3187,31 @@ impl DiffViewer {
         highlight
     }
 
-    fn highlight_text(text: &str, highlighter: &mut SyntaxLineHighlighter) -> StyledLine {
-        let trimmed = text.trim_end();
+    /// `text` trimmed of trailing whitespace, cut short if too long to draw,
+    /// and coloured as far as it is drawn. `full` says where the whole line is
+    /// kept, and is asked only when the line was cut.
+    fn highlight_text(
+        text: &str,
+        highlighter: &mut SyntaxLineHighlighter,
+        full: impl FnOnce() -> FullLine,
+    ) -> DraftLine {
+        let (trimmed, hidden_bytes) = styled::clip(text.trim_end());
+        let draft = |highlights| DraftLine {
+            text: SharedString::from(trimmed),
+            highlights,
+            clip: (hidden_bytes > 0).then(|| {
+                Arc::new(Clipped {
+                    hidden_bytes,
+                    full: full(),
+                })
+            }),
+        };
         if trimmed.is_empty() {
-            return StyledLine::plain(trimmed.to_string());
+            return draft(Vec::new());
         }
 
         match highlighter {
-            SyntaxLineHighlighter::Plain => StyledLine::plain(trimmed.to_string()),
+            SyntaxLineHighlighter::Plain => draft(Vec::new()),
             SyntaxLineHighlighter::Syntect {
                 syntax_set,
                 syntax,
@@ -3227,7 +3229,7 @@ impl DiffViewer {
                 let mut parse_state = ParseState::new(syntax);
                 let mut highlight_state = HighlightState::new(highlighter, ScopeStack::new());
                 let Ok(operations) = parse_state.parse_line(trimmed, syntax_set) else {
-                    return StyledLine::plain(trimmed.to_string());
+                    return draft(Vec::new());
                 };
                 let ranges: Vec<(syntect::highlighting::Style, &str)> =
                     HighlightIterator::new(&mut highlight_state, &operations, trimmed, highlighter)
@@ -3253,10 +3255,7 @@ impl DiffViewer {
                     cursor += len;
                 }
 
-                StyledLine {
-                    text: trimmed.to_string().into(),
-                    highlights,
-                }
+                draft(highlights)
             }
         }
     }
@@ -3265,20 +3264,30 @@ impl DiffViewer {
     /// seed `UniformList::with_width_from_item` so horizontal scroll range
     /// covers the widest line in the diff. Byte length is a good-enough proxy
     /// for code diffs, which are overwhelmingly ASCII.
+    ///
+    /// gpui lays this row out on every frame, scrolled into view or not, so
+    /// it is measured by what the row draws — a cut-short line counts only
+    /// its drawn part, plus room for the note after it — which keeps that
+    /// cost bounded whatever the longest line in the file is.
     fn longest_row_ix(
         mode: DiffDisplayMode,
         display_rows: &[DisplayRow],
         sbs_rows: &[SideBySideRow],
         three_way_rows: &[ThreeWayRow],
     ) -> usize {
+        /// Roughly the width the long-line note adds, in characters.
+        const NOTE_WIDTH: usize = 40;
+        let drawn =
+            |line: &StyledLine| line.text.len() + if line.clip.is_some() { NOTE_WIDTH } else { 0 };
         match mode {
             DiffDisplayMode::Unified => display_rows
                 .iter()
                 .enumerate()
                 .map(|(i, row)| {
                     let len = match row {
-                        DisplayRow::Line { styled, .. } => styled.text.len(),
+                        DisplayRow::Line { styled, .. } => drawn(styled),
                         DisplayRow::HunkHeader { header, .. } => header.len(),
+                        DisplayRow::Continuation { text, .. } => text.len(),
                     };
                     (i, len)
                 })
@@ -3294,8 +3303,11 @@ impl DiffViewer {
                             left_styled,
                             right_styled,
                             ..
-                        } => left_styled.text.len().max(right_styled.text.len()),
+                        } => drawn(left_styled).max(drawn(right_styled)),
                         SideBySideRow::HunkHeader { header, .. } => header.len(),
+                        SideBySideRow::Continuation { left, right, .. } => {
+                            left.len().max(right.len())
+                        }
                     };
                     (i, len)
                 })
@@ -3312,12 +3324,13 @@ impl DiffViewer {
                             mid_styled,
                             right_styled,
                             ..
-                        } => left_styled
-                            .text
-                            .len()
-                            .max(mid_styled.text.len())
-                            .max(right_styled.text.len()),
+                        } => drawn(left_styled)
+                            .max(drawn(mid_styled))
+                            .max(drawn(right_styled)),
                         ThreeWayRow::HunkHeader { .. } => 0,
+                        ThreeWayRow::Continuation { texts, .. } => {
+                            texts.iter().map(|text| text.len()).max().unwrap_or(0)
+                        }
                     };
                     (i, len)
                 })
@@ -3327,9 +3340,89 @@ impl DiffViewer {
         }
     }
 
+    /// The note at the end of a cut-short line: how much of it is not drawn,
+    /// and, where the view can show it whole, the control that does.
+    /// `toggle` is `None` in a view that cannot; `expanded` says which way the
+    /// control goes.
+    fn render_long_line_note(
+        id: ElementId,
+        line: &StyledLine,
+        expanded: bool,
+        toggle: Option<LineToggle>,
+    ) -> Option<AnyElement> {
+        let hidden = line.hidden_bytes();
+        if hidden == 0 {
+            return None;
+        }
+        let mut note = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .ml(px(8.))
+            // The row under the note starts a selection on mouse down; a
+            // press on the note is for the note.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !expanded {
+            note = note.child(
+                Label::new(t!(
+                    "diff.long_line.hidden",
+                    size = format_bytes(hidden as u64)
+                ))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+            );
+        }
+        if let Some(toggle) = toggle {
+            let label = if expanded {
+                t!("diff.long_line.show_less")
+            } else {
+                t!("diff.long_line.show_full")
+            };
+            note = note.child(
+                Button::new(id, label)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        toggle
+                            .view
+                            .update(cx, |this, cx| {
+                                this.toggle_line_expansion(toggle.key, toggle.row, cx)
+                            })
+                            .ok();
+                    }),
+            );
+        }
+        Some(note.into_any_element())
+    }
+
+    /// The note for a cut-short diff or conflict line in row `row`, with the
+    /// control that shows it whole.
+    fn line_note(
+        view: &WeakEntity<DiffViewer>,
+        expanded_lines: &HashSet<LineKey>,
+        side: &'static str,
+        row: usize,
+        line: &StyledLine,
+    ) -> Option<AnyElement> {
+        let key = line.clip.as_ref()?.key();
+        Self::render_long_line_note(
+            ElementId::NamedInteger(side.into(), row as u64),
+            line,
+            expanded_lines.contains(&key),
+            Some(LineToggle {
+                view: view.clone(),
+                key,
+                row,
+            }),
+        )
+    }
+
     fn render_styled_text(
         window: &Window,
         text: &StyledLine,
+        palette: &[HighlightStyle],
         default_color: gpui::Hsla,
         row_height: f32,
         wrap: bool,
@@ -3353,7 +3446,7 @@ impl DiffViewer {
                 .into_any_element()
         } else {
             styled_text
-                .with_default_highlights(&run_style, text.highlights.iter().cloned())
+                .with_default_highlights(&run_style, text.spans.runs(palette))
                 .into_any_element()
         };
 
@@ -3391,23 +3484,21 @@ impl DiffViewer {
         deleted_word_bg: HighlightStyle,
     ) -> PreparedDisplayRows {
         // Syntax highlighting and word-level LCS are computed once for the
-        // unified representation. Side-by-side rows reuse those StyledLines
-        // instead of running a second syntect/LCS pass over the same diff.
-        let display_rows = Arc::new(Self::compute_display_rows(
-            diff,
-            path,
-            appearance,
-            added_word_bg,
-            deleted_word_bg,
-        ));
-        let sbs_rows = Arc::new(Self::compute_sbs_rows(&display_rows));
+        // unified representation. Side-by-side rows share those lines' text
+        // and colour runs instead of running a second pass or copying them.
+        let (display_rows, palette) =
+            Self::compute_display_rows(diff, path, appearance, added_word_bg, deleted_word_bg);
+        let sbs_rows = Self::compute_sbs_rows(&display_rows);
         let display_longest_row_ix =
             Self::longest_row_ix(DiffDisplayMode::Unified, &display_rows, &[], &[]);
+        let heap_bytes = prepared_heap_bytes(&display_rows, &sbs_rows, &palette, diff);
 
         PreparedDisplayRows {
-            display_rows,
-            sbs_rows,
+            display_rows: Arc::new(display_rows),
+            sbs_rows: Arc::new(sbs_rows),
+            palette,
             display_longest_row_ix,
+            heap_bytes,
         }
     }
 
@@ -3484,7 +3575,7 @@ impl DiffViewer {
                     kind: DisplayLineKind::Addition,
                     ..
                 } => pending_adds.push((*new_num, styled.clone())),
-                DisplayRow::Line { .. } => {}
+                DisplayRow::Line { .. } | DisplayRow::Continuation { .. } => {}
             }
         }
         flush(&mut rows, &mut pending_dels, &mut pending_adds);
@@ -3500,13 +3591,14 @@ impl DiffViewer {
         let mut left_line = 1;
         let mut mid_line = 1;
         let mut right_line = 1;
+        let mut next_id = 0;
         let conflict_count = diff.conflict_count();
 
         for section in &diff.sections {
             match section {
                 MergeSection::Resolved(content) => {
                     for line in Self::display_lines(content, false) {
-                        let styled = Self::plain_styled(&line);
+                        let styled = Self::plain_styled(&line, &mut next_id);
                         rows.push(ThreeWayRow::Triple {
                             left_num: next_line_number(&mut left_line, true),
                             left_styled: styled.clone(),
@@ -3602,6 +3694,7 @@ impl DiffViewer {
                             ),
                             left_styled: Self::plain_styled(
                                 ours_lines.get(line_index).map(String::as_str).unwrap_or(""),
+                                &mut next_id,
                             ),
                             left_kind: ThreeWayLineKind::Conflict,
                             mid_num: next_line_number(
@@ -3613,6 +3706,7 @@ impl DiffViewer {
                                     .get(line_index)
                                     .map(String::as_str)
                                     .unwrap_or(""),
+                                &mut next_id,
                             ),
                             mid_kind: if choice.is_some() {
                                 ThreeWayLineKind::Resolved
@@ -3628,6 +3722,7 @@ impl DiffViewer {
                                     .get(line_index)
                                     .map(String::as_str)
                                     .unwrap_or(""),
+                                &mut next_id,
                             ),
                             right_kind: ThreeWayLineKind::Conflict,
                         });
@@ -3653,12 +3748,18 @@ impl DiffViewer {
             .collect()
     }
 
-    /// Build a plain (no syntax highlighting) StyledLine from a string.
-    fn plain_styled(text: &str) -> StyledLine {
-        StyledLine {
-            text: text.to_string().into(),
-            highlights: Vec::new(),
-        }
+    /// A conflict line without colours, cut short if too long to draw. A cut
+    /// line keeps its whole text, under the next id from `next_id`: a conflict
+    /// view has no diff to read it back from.
+    fn plain_styled(text: &str, next_id: &mut u32) -> StyledLine {
+        StyledLine::plain_clipped(text, || {
+            let id = *next_id;
+            *next_id += 1;
+            FullLine::Text {
+                id,
+                text: SharedString::from(text),
+            }
+        })
     }
 
     fn compute_display_rows(
@@ -3667,8 +3768,9 @@ impl DiffViewer {
         appearance: Appearance,
         added_word_bg: HighlightStyle,
         deleted_word_bg: HighlightStyle,
-    ) -> Vec<DisplayRow> {
+    ) -> (Vec<DisplayRow>, Palette) {
         let mut rows = Vec::new();
+        let mut palette = PaletteBuilder::default();
         for (i, hunk) in diff.hunks.iter().enumerate() {
             let header_str = hunk.header.trim().to_string();
             rows.push(DisplayRow::HunkHeader {
@@ -3680,127 +3782,111 @@ impl DiffViewer {
             let mut new_line = hunk.new_start as usize;
             let mut highlighter = Self::syntax_line_highlighter(path, appearance);
 
-            let mut pending_dels: Vec<(usize, String, StyledLine)> = Vec::new();
-            let mut pending_adds: Vec<(usize, String, StyledLine)> = Vec::new();
+            let mut pending_dels: Vec<(usize, DraftLine)> = Vec::new();
+            let mut pending_adds: Vec<(usize, DraftLine)> = Vec::new();
 
             let flush = |rows: &mut Vec<DisplayRow>,
-                         dels: &mut Vec<(usize, String, StyledLine)>,
-                         adds: &mut Vec<(usize, String, StyledLine)>,
-                         deleted_word_bg: HighlightStyle,
-                         added_word_bg: HighlightStyle| {
-                let max_len = dels.len().max(adds.len());
+                         palette: &mut PaletteBuilder,
+                         dels: &mut Vec<(usize, DraftLine)>,
+                         adds: &mut Vec<(usize, DraftLine)>| {
                 // Word-diff pairs rows by index, so applying it when the
                 // deletion and addition counts disagree (reformats, insertions
                 // that split a line, etc.) produces dense token-coincidence
                 // noise instead of useful change markers. The row-level red/
                 // green coloring alone is clearer in that case.
-                let pair_word_diff = dels.len() == adds.len();
-                for j in 0..max_len {
-                    match (dels.get_mut(j), adds.get_mut(j)) {
-                        (
-                            Some((del_line, del_text, del_styled)),
-                            Some((_add_line, add_text, add_styled)),
-                        ) => {
-                            if pair_word_diff {
-                                let (del_spans, add_spans) = Self::compute_word_diff(
-                                    del_text.trim_end(),
-                                    add_text.trim_end(),
-                                );
-                                del_styled.apply_word_highlights(
-                                    del_spans,
-                                    Vec::new(),
-                                    deleted_word_bg,
-                                    added_word_bg,
-                                );
-                                add_styled.apply_word_highlights(
-                                    Vec::new(),
-                                    add_spans,
-                                    deleted_word_bg,
-                                    added_word_bg,
-                                );
-                            }
-                            rows.push(DisplayRow::Line {
-                                old_num: Some(*del_line),
-                                new_num: None,
-                                styled: del_styled.clone(),
-                                kind: DisplayLineKind::Deletion,
-                            });
-                            rows.push(DisplayRow::Line {
-                                old_num: None,
-                                new_num: Some(*_add_line),
-                                styled: add_styled.clone(),
-                                kind: DisplayLineKind::Addition,
-                            });
+                if dels.len() == adds.len() {
+                    for ((_, del), (_, add)) in dels.iter_mut().zip(adds.iter_mut()) {
+                        // A cut-short line's change could lie past the cut,
+                        // and tokenising megabytes is what cutting avoids.
+                        if del.is_clipped() || add.is_clipped() {
+                            continue;
                         }
-                        (Some((del_line, _, del_styled)), None) => {
-                            rows.push(DisplayRow::Line {
-                                old_num: Some(*del_line),
-                                new_num: None,
-                                styled: del_styled.clone(),
-                                kind: DisplayLineKind::Deletion,
-                            });
-                        }
-                        (None, Some((add_line, _, add_styled))) => {
-                            rows.push(DisplayRow::Line {
-                                old_num: None,
-                                new_num: Some(*add_line),
-                                styled: add_styled.clone(),
-                                kind: DisplayLineKind::Addition,
-                            });
-                        }
-                        (None, None) => {}
+                        let (del_spans, add_spans) = Self::compute_word_diff(&del.text, &add.text);
+                        del.apply_word_highlights(
+                            del_spans,
+                            Vec::new(),
+                            deleted_word_bg,
+                            added_word_bg,
+                        );
+                        add.apply_word_highlights(
+                            Vec::new(),
+                            add_spans,
+                            deleted_word_bg,
+                            added_word_bg,
+                        );
                     }
                 }
-                dels.clear();
-                adds.clear();
+                // A paired deletion is followed by its addition, then the
+                // rest of whichever side is longer.
+                let mut dels = dels.drain(..);
+                let mut adds = adds.drain(..);
+                loop {
+                    let (del, add) = (dels.next(), adds.next());
+                    if del.is_none() && add.is_none() {
+                        break;
+                    }
+                    if let Some((line, draft)) = del {
+                        rows.push(DisplayRow::Line {
+                            old_num: Some(line),
+                            new_num: None,
+                            styled: draft.finish(palette),
+                            kind: DisplayLineKind::Deletion,
+                        });
+                    }
+                    if let Some((line, draft)) = add {
+                        rows.push(DisplayRow::Line {
+                            old_num: None,
+                            new_num: Some(line),
+                            styled: draft.finish(palette),
+                            kind: DisplayLineKind::Addition,
+                        });
+                    }
+                }
             };
 
-            for line in &hunk.lines {
+            for (line_index, line) in hunk.lines.iter().enumerate() {
+                let full = || FullLine::Diff {
+                    hunk: i as u32,
+                    line: line_index as u32,
+                };
                 match line {
                     DiffLine::Context(text) => {
                         flush(
                             &mut rows,
+                            &mut palette,
                             &mut pending_dels,
                             &mut pending_adds,
-                            deleted_word_bg,
-                            added_word_bg,
                         );
                         rows.push(DisplayRow::Line {
                             old_num: Some(old_line),
                             new_num: Some(new_line),
-                            styled: Self::highlight_text(text, &mut highlighter),
+                            styled: Self::highlight_text(text, &mut highlighter, full)
+                                .finish(&mut palette),
                             kind: DisplayLineKind::Context,
                         });
                         old_line += 1;
                         new_line += 1;
                     }
                     DiffLine::Deletion(text) => {
-                        pending_dels.push((
-                            old_line,
-                            text.clone(),
-                            Self::highlight_text(text, &mut highlighter),
-                        ));
+                        pending_dels
+                            .push((old_line, Self::highlight_text(text, &mut highlighter, full)));
                         old_line += 1;
                     }
                     DiffLine::Addition(text) => {
-                        pending_adds.push((
-                            new_line,
-                            text.clone(),
-                            Self::highlight_text(text, &mut highlighter),
-                        ));
+                        pending_adds
+                            .push((new_line, Self::highlight_text(text, &mut highlighter, full)));
                         new_line += 1;
                     }
                 }
             }
             flush(
                 &mut rows,
+                &mut palette,
                 &mut pending_dels,
                 &mut pending_adds,
-                deleted_word_bg,
-                added_word_bg,
             );
         }
-        rows
+        (rows, palette.finish())
     }
 
     /// Compute word-level diff highlights between `old_text` and `new_text`.
@@ -3825,15 +3911,16 @@ impl DiffViewer {
         let old_trimmed = old_text.trim_end();
         let new_trimmed = new_text.trim_end();
 
-        let old_word_ranges = Self::split_word_ranges(old_trimmed);
-        let new_word_ranges = Self::split_word_ranges(new_trimmed);
+        // Cap at 100 words per line: LCS is O(NM) in space. Tokenising stops
+        // at the cap, so a long line costs no more than a short one here.
+        let (Some(old_word_ranges), Some(new_word_ranges)) = (
+            Self::split_word_ranges(old_trimmed, WORD_DIFF_MAX_TOKENS),
+            Self::split_word_ranges(new_trimmed, WORD_DIFF_MAX_TOKENS),
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
 
         if old_word_ranges.is_empty() && new_word_ranges.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-
-        // Cap at 100 words per line: LCS is O(NM) in space.
-        if old_word_ranges.len() > 100 || new_word_ranges.len() > 100 {
             return (Vec::new(), Vec::new());
         }
 
@@ -3892,7 +3979,10 @@ impl DiffViewer {
     /// This gives much finer granularity than splitting on whitespace alone:
     /// `foo.bar(x)` → `["foo", ".", "bar", "(", "x", ")"]` instead of one
     /// big token.
-    pub(crate) fn split_word_ranges(text: &str) -> Vec<Range<usize>> {
+    ///
+    /// `None` once there are more than `max_tokens`, found without reading
+    /// the rest of the text.
+    pub(crate) fn split_word_ranges(text: &str, max_tokens: usize) -> Option<Vec<Range<usize>>> {
         let mut result = Vec::new();
         let mut word_start: Option<usize> = None;
 
@@ -3912,11 +4002,14 @@ impl DiffViewer {
                 }
                 result.push(i..i + ch.len_utf8());
             }
+            if result.len() > max_tokens {
+                return None;
+            }
         }
         if let Some(start) = word_start {
             result.push(start..text.len());
         }
-        result
+        (result.len() <= max_tokens).then_some(result)
     }
 
     /// Merge spans that are close together into contiguous blocks.
@@ -4766,6 +4859,8 @@ impl Render for DiffViewer {
         };
         let selected_lines = self.selected_lines.clone();
         let display_longest_row_ix = self.display_longest_row_ix;
+        let palette = Arc::clone(&self.palette);
+        let expanded_lines = Arc::clone(&self.expanded_lines);
 
         // Restore scroll position after a display mode switch. The deferred scroll is
         // applied by GPUI's layout pass before the list content is painted, so the
@@ -4795,7 +4890,8 @@ impl Render for DiffViewer {
                     range
                         .map(|i| {
                             let row = &display_rows[i];
-                            match row {
+                            let piece;
+                            let (old_num, new_num, styled, kind, note, is_piece) = match row {
                                 DisplayRow::HunkHeader {
                                     header,
                                     context_name,
@@ -4905,177 +5001,197 @@ impl Render for DiffViewer {
                                         hunk_action_colors,
                                     ));
 
-                                    hunk_row.into_any_element()
+                                    return hunk_row.into_any_element();
                                 }
                                 DisplayRow::Line {
                                     old_num,
                                     new_num,
                                     styled,
                                     kind,
-                                } => {
-                                    let (prefix, text_col, line_bg, gutter_accent) = match kind {
-                                        DisplayLineKind::Context => {
-                                            (" ", text_color, editor_bg, gutter_bg)
-                                        }
-                                        DisplayLineKind::Addition => {
-                                            ("+", vc_added, added_line_bg, added_gutter_bg)
-                                        }
-                                        DisplayLineKind::Deletion => {
-                                            ("-", vc_deleted, deleted_line_bg, deleted_gutter_bg)
-                                        }
-                                    };
-
-                                    let old_str = line_number_label(*old_num);
-                                    let new_str = line_number_label(*new_num);
-                                    let prefix_str: SharedString = prefix.into();
-                                    let is_highlighted = highlighted_row == Some(i);
-                                    let is_selected =
-                                        selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                                    let effective_bg = row_background(
-                                        line_bg,
-                                        is_selected,
-                                        is_highlighted,
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-                                    let hover_bg = effective_bg.blend(row_hover_bg);
-                                    let number_color = if is_highlighted {
-                                        text_color
-                                    } else {
-                                        line_number_color
-                                    };
-
-                                    let view_line = view.clone();
-                                    let view_line_drag = view.clone();
-                                    let mut row_div = div()
-                                        .id(ElementId::NamedInteger(
-                                            "diff-line".into(),
-                                            i as u64,
-                                        ))
-                                        .bg(effective_bg)
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .cursor(CursorStyle::IBeam)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_line
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_line_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        );
-                                    if wrap_enabled {
-                                        // Wrap mode: w_full makes the row span the list width so
-                                        // bg is consistent; flex_shrink_0 keeps the row from being
-                                        // squeezed vertically when content totals exceed viewport,
-                                        // which would make wrapped lines overlap the row below.
-                                        row_div = row_div
-                                            .w_full()
-                                            .flex_shrink_0()
-                                            .h_flex()
-                                            .items_start()
-                                            .min_h(px(row_height));
-                                    } else {
-                                        // No-wrap: w_full spans available width so bg is
-                                        // consistent across the scrolled area; the row's min-
-                                        // content width (sum of children's min-content widths)
-                                        // is what the list uses to determine horizontal scroll
-                                        // range.
-                                        row_div = row_div.w_full().h_flex().h(px(row_height));
-                                    }
-
-                                    // One divider, between the numbers and the code,
-                                    // rather than one after each number column.
-                                    let make_gutter_cell = |val: SharedString, divider: bool| {
-                                        div()
-                                            .w(px(number_width))
-                                            .flex_shrink_0()
-                                            .min_h(px(row_height))
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .bg(gutter_accent)
-                                            .when(divider, |cell| {
-                                                cell.border_r_1().border_color(border_variant)
-                                            })
-                                            .text_xs()
-                                            .font_family("Lilex")
-                                            .text_color(number_color)
-                                            .pr(px(6.))
-                                            .child(val)
-                                    };
-                                    let prefix_cell = div()
-                                        .w(px(18.))
-                                        .flex_shrink_0()
-                                        .min_h(px(row_height))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_family("Lilex")
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(text_col)
-                                        .child(prefix_str);
-
-                                    // Text content. Wrap mode uses a flex child with min_w_0 so
-                                    // the text layouter receives a bounded width and can word-
-                                    // wrap. No-wrap mode lets the text set its natural width so
-                                    // the enclosing list can scroll horizontally.
-                                    let content_area: gpui::AnyElement = if wrap_enabled {
-                                        // No vertical padding in wrap mode — it adds ~4px
-                                        // between logical lines because the row grows with
-                                        // the padded content height, not the text box.
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .pl(px(6.))
-                                            .text_xs()
-                                            .font_family("Lilex")
-                                            .text_color(text_col)
-                                            .child(Self::render_styled_text(
-                                                window, styled, text_col, row_height, true,
-                                            ))
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .h_flex()
-                                            .h_full()
-                                            .pl(px(6.))
-                                            .pr(px(12.))
-                                            .text_xs()
-                                            .font_family("Lilex")
-                                            .text_color(text_col)
-                                            .child(Self::render_styled_text(
-                                                window, styled, text_col, row_height, false,
-                                            ))
-                                            .into_any_element()
-                                    };
-
-                                    row_div
-                                        .child(make_gutter_cell(old_str, false))
-                                        .child(make_gutter_cell(new_str, true))
-                                        .child(prefix_cell)
-                                        .child(content_area)
-                                        .into_any_element()
+                                } => (
+                                    *old_num,
+                                    *new_num,
+                                    styled,
+                                    *kind,
+                                    Self::line_note(
+                                        &view,
+                                        &expanded_lines,
+                                        "diff-long-line",
+                                        i,
+                                        styled,
+                                    ),
+                                    false,
+                                ),
+                                // A piece of a line shown whole: a line row
+                                // with no numbers, no sign and no note.
+                                DisplayRow::Continuation { text, kind, .. } => {
+                                    piece = StyledLine::plain(text.clone());
+                                    (None, None, &piece, *kind, None, true)
                                 }
+                            };
+                            let (prefix, text_col, line_bg, gutter_accent) = match kind {
+                                DisplayLineKind::Context => (" ", text_color, editor_bg, gutter_bg),
+                                DisplayLineKind::Addition => {
+                                    ("+", vc_added, added_line_bg, added_gutter_bg)
+                                }
+                                DisplayLineKind::Deletion => {
+                                    ("-", vc_deleted, deleted_line_bg, deleted_gutter_bg)
+                                }
+                            };
+                            let prefix = if is_piece { "" } else { prefix };
+
+                            let old_str = line_number_label(old_num);
+                            let new_str = line_number_label(new_num);
+                            let prefix_str: SharedString = prefix.into();
+                            let is_highlighted = highlighted_row == Some(i);
+                            let is_selected =
+                                selected_lines.as_ref().is_some_and(|r| r.contains(&i));
+                            let effective_bg = row_background(
+                                line_bg,
+                                is_selected,
+                                is_highlighted,
+                                selection_bg,
+                                highlight_bg,
+                            );
+                            let hover_bg = effective_bg.blend(row_hover_bg);
+                            let number_color = if is_highlighted {
+                                text_color
+                            } else {
+                                line_number_color
+                            };
+
+                            let view_line = view.clone();
+                            let view_line_drag = view.clone();
+                            let mut row_div = div()
+                                .id(ElementId::NamedInteger("diff-line".into(), i as u64))
+                                .bg(effective_bg)
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        let shift = event.modifiers.shift;
+                                        view_line
+                                            .update(cx, |this, cx| {
+                                                this.begin_mouse_selection(i, shift, cx);
+                                            })
+                                            .ok();
+                                    },
+                                )
+                                .on_mouse_move(
+                                    move |event: &MouseMoveEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        if event.dragging() {
+                                            view_line_drag
+                                                .update(cx, |this, cx| {
+                                                    this.extend_mouse_selection(i, cx);
+                                                })
+                                                .ok();
+                                        }
+                                    },
+                                );
+                            if wrap_enabled {
+                                // Wrap mode: w_full makes the row span the list width so
+                                // bg is consistent; flex_shrink_0 keeps the row from being
+                                // squeezed vertically when content totals exceed viewport,
+                                // which would make wrapped lines overlap the row below.
+                                row_div = row_div
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h_flex()
+                                    .items_start()
+                                    .min_h(px(row_height));
+                            } else {
+                                // No-wrap: w_full spans available width so bg is
+                                // consistent across the scrolled area; the row's min-
+                                // content width (sum of children's min-content widths)
+                                // is what the list uses to determine horizontal scroll
+                                // range.
+                                row_div = row_div.w_full().h_flex().h(px(row_height));
                             }
+
+                            // One divider, between the numbers and the code,
+                            // rather than one after each number column.
+                            let make_gutter_cell = |val: SharedString, divider: bool| {
+                                div()
+                                    .w(px(number_width))
+                                    .flex_shrink_0()
+                                    .min_h(px(row_height))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .bg(gutter_accent)
+                                    .when(divider, |cell| {
+                                        cell.border_r_1().border_color(border_variant)
+                                    })
+                                    .text_xs()
+                                    .font_family("Lilex")
+                                    .text_color(number_color)
+                                    .pr(px(6.))
+                                    .child(val)
+                            };
+                            let prefix_cell = div()
+                                .w(px(18.))
+                                .flex_shrink_0()
+                                .min_h(px(row_height))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_family("Lilex")
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(text_col)
+                                .child(prefix_str);
+
+                            // Text content. Wrap mode uses a flex child with min_w_0 so
+                            // the text layouter receives a bounded width and can word-
+                            // wrap. No-wrap mode lets the text set its natural width so
+                            // the enclosing list can scroll horizontally.
+                            let content_area: gpui::AnyElement = if wrap_enabled {
+                                // No vertical padding in wrap mode — it adds ~4px
+                                // between logical lines because the row grows with
+                                // the padded content height, not the text box.
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl(px(6.))
+                                    .text_xs()
+                                    .font_family("Lilex")
+                                    .text_color(text_col)
+                                    .child(Self::render_styled_text(
+                                        window, styled, &palette, text_col, row_height, true,
+                                    ))
+                                    .children(note)
+                                    .into_any_element()
+                            } else {
+                                // Without wrapping the end of a cut-short line
+                                // is thousands of columns to the right, so its
+                                // note leads the row, where it can be seen.
+                                div()
+                                    .h_flex()
+                                    .h_full()
+                                    .gap(px(8.))
+                                    .pl(px(6.))
+                                    .pr(px(12.))
+                                    .text_xs()
+                                    .font_family("Lilex")
+                                    .text_color(text_col)
+                                    .children(note)
+                                    .child(Self::render_styled_text(
+                                        window, styled, &palette, text_col, row_height, false,
+                                    ))
+                                    .into_any_element()
+                            };
+
+                            row_div
+                                .child(make_gutter_cell(old_str, false))
+                                .child(make_gutter_cell(new_str, true))
+                                .child(prefix_cell)
+                                .child(content_area)
+                                .into_any_element()
                         })
                         .collect()
                 };
@@ -5127,7 +5243,16 @@ impl Render for DiffViewer {
                     range
                         .map(|i| {
                             let row = &sbs_rows[i];
-                            match row {
+                            let (left_piece, right_piece);
+                            let (
+                                left_num,
+                                left_styled,
+                                left_kind,
+                                right_num,
+                                right_styled,
+                                right_kind,
+                                is_piece,
+                            ) = match row {
                                 SideBySideRow::HunkHeader {
                                     header,
                                     context_name,
@@ -5235,7 +5360,7 @@ impl Render for DiffViewer {
                                         hunk_action_colors,
                                     ));
 
-                                    hunk_row.into_any_element()
+                                    return hunk_row.into_any_element();
                                 }
                                 SideBySideRow::Pair {
                                     left_num,
@@ -5244,243 +5369,291 @@ impl Render for DiffViewer {
                                     right_num,
                                     right_styled,
                                     right_kind,
+                                } => (
+                                    *left_num,
+                                    left_styled,
+                                    *left_kind,
+                                    *right_num,
+                                    right_styled,
+                                    *right_kind,
+                                    false,
+                                ),
+                                // Pieces of a line shown whole: a pair row
+                                // with no numbers and no notes.
+                                SideBySideRow::Continuation {
+                                    left,
+                                    left_kind,
+                                    right,
+                                    right_kind,
+                                    ..
                                 } => {
-                                    let (left_bg, left_gutter_bg, left_text_col) = match left_kind {
-                                        SideBySideLineKind::Context => {
-                                            (editor_bg, gutter_bg, text_color)
+                                    left_piece = StyledLine::plain(left.clone());
+                                    right_piece = StyledLine::plain(right.clone());
+                                    (
+                                        None,
+                                        &left_piece,
+                                        *left_kind,
+                                        None,
+                                        &right_piece,
+                                        *right_kind,
+                                        true,
+                                    )
+                                }
+                            };
+                            let left_note = (!is_piece)
+                                .then(|| {
+                                    Self::line_note(
+                                        &view,
+                                        &expanded_lines,
+                                        "sbs-left-long-line",
+                                        i,
+                                        left_styled,
+                                    )
+                                })
+                                .flatten();
+                            // The two sides of a context row are one
+                            // line: its note goes on the left alone.
+                            let right_note = (!is_piece
+                                && right_kind != SideBySideLineKind::Context)
+                                .then(|| {
+                                    Self::line_note(
+                                        &view,
+                                        &expanded_lines,
+                                        "sbs-right-long-line",
+                                        i,
+                                        right_styled,
+                                    )
+                                })
+                                .flatten();
+                            let (left_bg, left_gutter_bg, left_text_col) = match left_kind {
+                                SideBySideLineKind::Context => (editor_bg, gutter_bg, text_color),
+                                SideBySideLineKind::Deletion => {
+                                    (deleted_line_bg, deleted_gutter_bg, vc_deleted)
+                                }
+                                SideBySideLineKind::Addition => {
+                                    (added_line_bg, added_gutter_bg, vc_added)
+                                }
+                                SideBySideLineKind::Empty => {
+                                    (empty_fill_bg, gutter_bg, text_placeholder_color)
+                                }
+                            };
+                            let (right_bg, right_gutter_bg, right_text_col) = match right_kind {
+                                SideBySideLineKind::Context => (editor_bg, gutter_bg, text_color),
+                                SideBySideLineKind::Addition => {
+                                    (added_line_bg, added_gutter_bg, vc_added)
+                                }
+                                SideBySideLineKind::Deletion => {
+                                    (deleted_line_bg, deleted_gutter_bg, vc_deleted)
+                                }
+                                SideBySideLineKind::Empty => {
+                                    (empty_fill_bg, gutter_bg, text_placeholder_color)
+                                }
+                            };
+
+                            let left_num_str = line_number_label(left_num);
+                            let right_num_str = line_number_label(right_num);
+                            let is_highlighted = highlighted_row == Some(i);
+                            let is_sbs_selected =
+                                selected_lines.as_ref().is_some_and(|r| r.contains(&i));
+                            let effective_left_bg = row_background(
+                                left_bg,
+                                is_sbs_selected,
+                                is_highlighted,
+                                selection_bg,
+                                highlight_bg,
+                            );
+                            let effective_right_bg = row_background(
+                                right_bg,
+                                is_sbs_selected,
+                                is_highlighted,
+                                selection_bg,
+                                highlight_bg,
+                            );
+                            let number_color = if is_highlighted {
+                                text_color
+                            } else {
+                                line_number_color
+                            };
+
+                            let view_sbs_line = view.clone();
+                            let view_sbs_line_drag = view.clone();
+                            let mut row_div = div()
+                                .id(ElementId::NamedInteger("sbs-line".into(), i as u64))
+                                .w_full()
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        let shift = event.modifiers.shift;
+                                        view_sbs_line
+                                            .update(cx, |this, cx| {
+                                                this.begin_mouse_selection(i, shift, cx);
+                                            })
+                                            .ok();
+                                    },
+                                )
+                                .on_mouse_move(
+                                    move |event: &MouseMoveEvent,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                                        if event.dragging() {
+                                            view_sbs_line_drag
+                                                .update(cx, |this, cx| {
+                                                    this.extend_mouse_selection(i, cx);
+                                                })
+                                                .ok();
                                         }
-                                        SideBySideLineKind::Deletion => {
-                                            (deleted_line_bg, deleted_gutter_bg, vc_deleted)
-                                        }
-                                        SideBySideLineKind::Addition => {
-                                            (added_line_bg, added_gutter_bg, vc_added)
-                                        }
-                                        SideBySideLineKind::Empty => {
-                                            (empty_fill_bg, gutter_bg, text_placeholder_color)
-                                        }
-                                    };
-                                    let (right_bg, right_gutter_bg, right_text_col) =
-                                        match right_kind {
-                                            SideBySideLineKind::Context => {
-                                                (editor_bg, gutter_bg, text_color)
-                                            }
-                                            SideBySideLineKind::Addition => {
-                                                (added_line_bg, added_gutter_bg, vc_added)
-                                            }
-                                            SideBySideLineKind::Deletion => {
-                                                (deleted_line_bg, deleted_gutter_bg, vc_deleted)
-                                            }
-                                            SideBySideLineKind::Empty => {
-                                                (empty_fill_bg, gutter_bg, text_placeholder_color)
-                                            }
-                                        };
+                                    },
+                                );
+                            if wrap_enabled {
+                                row_div = row_div
+                                    .flex_shrink_0()
+                                    .h_flex()
+                                    .items_start()
+                                    .min_h(px(row_height));
+                            } else {
+                                row_div = row_div.h_flex().h(px(row_height));
+                            }
 
-                                    let left_num_str = line_number_label(*left_num);
-                                    let right_num_str = line_number_label(*right_num);
-                                    let is_highlighted = highlighted_row == Some(i);
-                                    let is_sbs_selected =
-                                        selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                                    let effective_left_bg = row_background(
-                                        left_bg,
-                                        is_sbs_selected,
-                                        is_highlighted,
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-                                    let effective_right_bg = row_background(
-                                        right_bg,
-                                        is_sbs_selected,
-                                        is_highlighted,
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-                                    let number_color = if is_highlighted {
-                                        text_color
-                                    } else {
-                                        line_number_color
-                                    };
+                            // Build gutter (as wide as the largest line number, column-height).
+                            let make_gutter = |num_str: SharedString,
+                                               gutter_bg_val: gpui::Hsla|
+                             -> gpui::AnyElement {
+                                let mut g = div()
+                                    .w(px(number_width))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .bg(gutter_bg_val)
+                                    .border_r_1()
+                                    .border_color(border_variant)
+                                    .text_xs()
+                                    .font_family("Lilex")
+                                    .text_color(number_color)
+                                    .pr(px(6.))
+                                    .child(num_str);
+                                g = if wrap_enabled {
+                                    g.min_h(px(row_height))
+                                } else {
+                                    g.h_full()
+                                };
+                                g.into_any_element()
+                            };
 
-                                    let view_sbs_line = view.clone();
-                                    let view_sbs_line_drag = view.clone();
-                                    let mut row_div = div()
-                                        .id(ElementId::NamedInteger(
-                                            "sbs-line".into(),
-                                            i as u64,
-                                        ))
-                                        .w_full()
-                                        .cursor(CursorStyle::IBeam)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_sbs_line
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_sbs_line_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        );
-                                    if wrap_enabled {
-                                        row_div = row_div
-                                            .flex_shrink_0()
-                                            .h_flex()
-                                            .items_start()
-                                            .min_h(px(row_height));
-                                    } else {
-                                        row_div = row_div.h_flex().h(px(row_height));
-                                    }
-
-                                    // Build gutter (as wide as the largest line number, column-height).
-                                    let make_gutter = |num_str: SharedString,
-                                                       gutter_bg_val: gpui::Hsla|
-                                     -> gpui::AnyElement {
-                                        let mut g = div()
-                                            .w(px(number_width))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .bg(gutter_bg_val)
-                                            .border_r_1()
-                                            .border_color(border_variant)
-                                            .text_xs()
-                                            .font_family("Lilex")
-                                            .text_color(number_color)
-                                            .pr(px(6.))
-                                            .child(num_str);
-                                        g = if wrap_enabled {
-                                            g.min_h(px(row_height))
-                                        } else {
-                                            g.h_full()
-                                        };
-                                        g.into_any_element()
-                                    };
-
-                                    // Build a column: gutter (outside scroll) + text.
-                                    // - wrap mode: text_div is a plain block with flex_1 +
-                                    //   min_w_0 so it inherits column's flex share as its
-                                    //   max width; render_styled_text returns StyledText
-                                    //   directly so the text layouter word-wraps.
-                                    // - no-wrap mode: an inner scroll area (with id) holds
-                                    //   the text. The gutter stays OUTSIDE that scroll area
-                                    //   so it remains visible when the text scrolls right.
-                                    let build_column = |side: &'static str,
-                                                        bg_val: gpui::Hsla,
-                                                        gutter_bg_val: gpui::Hsla,
-                                                        num_str: SharedString,
-                                                        text_col_val: gpui::Hsla,
-                                                        styled: &StyledLine,
-                                                        window: &mut Window|
-                                     -> gpui::AnyElement {
-                                        if wrap_enabled {
-                                            let text_div = div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .pl(px(6.))
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_col_val)
-                                                .child(Self::render_styled_text(
-                                                    window,
-                                                    styled,
-                                                    text_col_val,
-                                                    row_height,
-                                                    true,
-                                                ));
-                                            div()
-                                                .h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .items_start()
-                                                .min_h(px(row_height))
-                                                .bg(bg_val)
-                                                .child(make_gutter(num_str, gutter_bg_val))
-                                                .child(text_div)
-                                                .into_any_element()
-                                        } else {
-                                            // Split view: each column has a fixed flex share
-                                            // of row width. Use per-row overflow_x_scroll so
-                                            // long lines scroll inside the column instead of
-                                            // bleeding into the adjacent column.
-                                            let scroll_area = div()
-                                                .id(ElementId::NamedInteger(
-                                                    side.into(),
-                                                    i as u64,
-                                                ))
-                                                .h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h_full()
-                                                .pl(px(6.))
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_col_val)
-                                                .overflow_x_scroll()
-                                                .child(Self::render_styled_text(
-                                                    window,
-                                                    styled,
-                                                    text_col_val,
-                                                    row_height,
-                                                    false,
-                                                ));
-                                            div()
-                                                .h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h_full()
-                                                .bg(bg_val)
-                                                .child(make_gutter(num_str, gutter_bg_val))
-                                                .child(scroll_area)
-                                                .into_any_element()
-                                        }
-                                    };
-
-                                    let mut divider =
-                                        div().w(px(2.)).flex_shrink_0().bg(border_variant);
-                                    divider = if wrap_enabled {
-                                        divider.min_h(px(row_height))
-                                    } else {
-                                        divider.h_full()
-                                    };
-
-                                    row_div
-                                        .child(build_column(
-                                            "sbs-left",
-                                            effective_left_bg,
-                                            left_gutter_bg,
-                                            left_num_str,
-                                            left_text_col,
-                                            left_styled,
+                            // Build a column: gutter (outside scroll) + text.
+                            // - wrap mode: text_div is a plain block with flex_1 +
+                            //   min_w_0 so it inherits column's flex share as its
+                            //   max width; render_styled_text returns StyledText
+                            //   directly so the text layouter word-wraps.
+                            // - no-wrap mode: an inner scroll area (with id) holds
+                            //   the text. The gutter stays OUTSIDE that scroll area
+                            //   so it remains visible when the text scrolls right.
+                            let build_column = |side: &'static str,
+                                                bg_val: gpui::Hsla,
+                                                gutter_bg_val: gpui::Hsla,
+                                                num_str: SharedString,
+                                                text_col_val: gpui::Hsla,
+                                                styled: &StyledLine,
+                                                note: Option<AnyElement>,
+                                                window: &mut Window|
+                             -> gpui::AnyElement {
+                                if wrap_enabled {
+                                    let text_div = div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pl(px(6.))
+                                        .text_xs()
+                                        .font_family("Lilex")
+                                        .text_color(text_col_val)
+                                        .child(Self::render_styled_text(
                                             window,
+                                            styled,
+                                            &palette,
+                                            text_col_val,
+                                            row_height,
+                                            true,
                                         ))
-                                        .child(divider)
-                                        .child(build_column(
-                                            "sbs-right",
-                                            effective_right_bg,
-                                            right_gutter_bg,
-                                            right_num_str,
-                                            right_text_col,
-                                            right_styled,
+                                        .children(note);
+                                    div()
+                                        .h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_start()
+                                        .min_h(px(row_height))
+                                        .bg(bg_val)
+                                        .child(make_gutter(num_str, gutter_bg_val))
+                                        .child(text_div)
+                                        .into_any_element()
+                                } else {
+                                    // Split view: each column has a fixed flex share
+                                    // of row width. Use per-row overflow_x_scroll so
+                                    // long lines scroll inside the column instead of
+                                    // bleeding into the adjacent column.
+                                    let scroll_area = div()
+                                        .id(ElementId::NamedInteger(side.into(), i as u64))
+                                        .h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .pl(px(6.))
+                                        .text_xs()
+                                        .font_family("Lilex")
+                                        .text_color(text_col_val)
+                                        .overflow_x_scroll()
+                                        .child(Self::render_styled_text(
                                             window,
+                                            styled,
+                                            &palette,
+                                            text_col_val,
+                                            row_height,
+                                            false,
                                         ))
+                                        .children(note);
+                                    div()
+                                        .h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .bg(bg_val)
+                                        .child(make_gutter(num_str, gutter_bg_val))
+                                        .child(scroll_area)
                                         .into_any_element()
                                 }
-                            }
+                            };
+
+                            let mut divider = div().w(px(2.)).flex_shrink_0().bg(border_variant);
+                            divider = if wrap_enabled {
+                                divider.min_h(px(row_height))
+                            } else {
+                                divider.h_full()
+                            };
+
+                            row_div
+                                .child(build_column(
+                                    "sbs-left",
+                                    effective_left_bg,
+                                    left_gutter_bg,
+                                    left_num_str,
+                                    left_text_col,
+                                    left_styled,
+                                    left_note,
+                                    window,
+                                ))
+                                .child(divider)
+                                .child(build_column(
+                                    "sbs-right",
+                                    effective_right_bg,
+                                    right_gutter_bg,
+                                    right_num_str,
+                                    right_text_col,
+                                    right_styled,
+                                    right_note,
+                                    window,
+                                ))
+                                .into_any_element()
                         })
                         .collect()
                 };
@@ -5525,7 +5698,19 @@ impl Render for DiffViewer {
                     range
                         .map(|i| {
                             let row = &tw_rows[i];
-                            match row {
+                            let pieces: [StyledLine; 3];
+                            let (
+                                left_num,
+                                left_styled,
+                                left_kind,
+                                mid_num,
+                                mid_styled,
+                                mid_kind,
+                                right_num,
+                                right_styled,
+                                right_kind,
+                                is_piece,
+                            ) = match row {
                                 ThreeWayRow::HunkHeader {
                                     conflict_index,
                                     conflict_count,
@@ -5557,7 +5742,7 @@ impl Render for DiffViewer {
                                     let both_incoming_view = view.clone();
                                     let reset_view = view.clone();
                                     let conflict_index = *conflict_index;
-                                    div()
+                                    return div()
                                         .id(ElementId::NamedInteger(
                                             "tw-hunk-header".into(),
                                             i as u64,
@@ -5757,7 +5942,7 @@ impl Render for DiffViewer {
                                                 }),
                                             )
                                         })
-                                        .into_any_element()
+                                        .into_any_element();
                                 }
                                 ThreeWayRow::Triple {
                                     left_num,
@@ -5769,7 +5954,44 @@ impl Render for DiffViewer {
                                     right_num,
                                     right_styled,
                                     right_kind,
-                                } => {
+                                } => (
+                                    *left_num,
+                                    left_styled,
+                                    *left_kind,
+                                    *mid_num,
+                                    mid_styled,
+                                    *mid_kind,
+                                    *right_num,
+                                    right_styled,
+                                    *right_kind,
+                                    false,
+                                ),
+                                // Pieces of lines shown whole: a row with no
+                                // numbers and no notes.
+                                ThreeWayRow::Continuation { texts, kinds, .. } => {
+                                    pieces = texts.clone().map(StyledLine::plain);
+                                    let [left_kind, mid_kind, right_kind] = *kinds;
+                                    (
+                                        None,
+                                        &pieces[0],
+                                        left_kind,
+                                        None,
+                                        &pieces[1],
+                                        mid_kind,
+                                        None,
+                                        &pieces[2],
+                                        right_kind,
+                                        true,
+                                    )
+                                }
+                            };
+                                    let note = |side: &'static str, line: &StyledLine| {
+                                        if is_piece {
+                                            None
+                                        } else {
+                                            Self::line_note(&view, &expanded_lines, side, i, line)
+                                        }
+                                    };
                                     let conflict_bg =
                                         |kind: ThreeWayLineKind, base: gpui::Hsla| -> gpui::Hsla {
                                             match kind {
@@ -5791,9 +6013,9 @@ impl Render for DiffViewer {
                                             base
                                         }
                                     };
-                                    let left_bg = row_bg(conflict_bg(*left_kind, editor_bg));
-                                    let mid_bg = row_bg(conflict_bg(*mid_kind, editor_bg));
-                                    let right_bg = row_bg(conflict_bg(*right_kind, editor_bg));
+                                    let left_bg = row_bg(conflict_bg(left_kind, editor_bg));
+                                    let mid_bg = row_bg(conflict_bg(mid_kind, editor_bg));
+                                    let right_bg = row_bg(conflict_bg(right_kind, editor_bg));
                                     let left_text_col = match left_kind {
                                         ThreeWayLineKind::Conflict => conflict_color,
                                         _ => text_color,
@@ -5864,6 +6086,7 @@ impl Render for DiffViewer {
                                                     border_right: bool,
                                                     window: &mut Window|
                                      -> gpui::AnyElement {
+                                        let note = note(side, styled);
                                         let mut num_div = div()
                                             .w(px(36.))
                                             .flex_shrink_0()
@@ -5886,10 +6109,12 @@ impl Render for DiffViewer {
                                                 .child(Self::render_styled_text(
                                                     window,
                                                     styled,
+                                                    &[],
                                                     text_col_val,
                                                     row_height,
                                                     true,
-                                                ));
+                                                ))
+                                                .children(note);
                                             let mut col = div()
                                                 .flex_1()
                                                 .min_w_0()
@@ -5928,10 +6153,12 @@ impl Render for DiffViewer {
                                                 .child(Self::render_styled_text(
                                                     window,
                                                     styled,
+                                                    &[],
                                                     text_col_val,
                                                     row_height,
                                                     false,
-                                                ));
+                                                ))
+                                                .children(note);
                                             let mut col = div()
                                                 .flex_1()
                                                 .min_w_0()
@@ -5980,8 +6207,6 @@ impl Render for DiffViewer {
                                             window,
                                         ))
                                         .into_any_element()
-                                }
-                            }
                         })
                         .collect()
                 };
@@ -6281,7 +6506,7 @@ mod tests {
                     right_num,
                     ..
                 } => Some((*left_num, *mid_num, *right_num)),
-                ThreeWayRow::HunkHeader { .. } => None,
+                ThreeWayRow::HunkHeader { .. } | ThreeWayRow::Continuation { .. } => None,
             })
             .collect::<Vec<_>>();
 
@@ -6305,6 +6530,7 @@ mod tests {
     fn mouse_selection_range_extends_backward_inclusively() {
         assert_eq!(DiffViewer::range_from_anchor(6, 2), 2..7);
     }
+    use crate::styled::MAX_LINE_BYTES;
     use rgitui_git::{DiffHunk, FileChangeKind};
 
     fn test_hunk(line: DiffLine) -> DiffHunk {
@@ -6333,16 +6559,19 @@ mod tests {
             diff.path.display().to_string(),
             true,
             DiffSource::working_tree(staged),
-            diff,
         )
     }
 
-    fn test_cached_rows(diff: &FileDiff) -> CachedDisplayRows {
+    fn test_cached_rows(diff: &Arc<FileDiff>) -> CachedDisplayRows {
         CachedDisplayRows {
-            display_rows: Arc::new(Vec::new()),
-            sbs_rows: Arc::new(Vec::new()),
-            display_longest_row_ix: 0,
-            source_diff: Arc::new(diff.clone()),
+            rows: PreparedDisplayRows {
+                display_rows: Arc::new(Vec::new()),
+                sbs_rows: Arc::new(Vec::new()),
+                palette: Palette::default(),
+                display_longest_row_ix: 0,
+                heap_bytes: diff.approx_heap_bytes(),
+            },
+            source_diff: Arc::clone(diff),
         }
     }
 
@@ -6721,16 +6950,13 @@ mod tests {
         // both a commit diff and a working-tree diff. Provenance is part of the
         // cache key so the two never share prepared rows (and therefore never
         // share a stale badge or button set).
-        let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
         let commit_key = DisplayCacheKey::new(
             "foo.txt".to_string(),
             true,
             DiffSource::Commit(OID.to_string()),
-            &diff,
         );
-        let worktree_key =
-            DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Worktree, &diff);
-        let index_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Index, &diff);
+        let worktree_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Worktree);
+        let index_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Index);
         assert_ne!(commit_key, worktree_key);
         assert_ne!(commit_key, index_key);
         assert_ne!(worktree_key, index_key);
@@ -6779,13 +7005,17 @@ mod tests {
                 assert_eq!(*right_num, Some(1));
                 assert_eq!(right_styled.text.as_ref(), "new value");
             }
-            SideBySideRow::HunkHeader { .. } => panic!("expected paired change row"),
+            _ => panic!("expected paired change row"),
         }
     }
 
     #[test]
     fn display_cache_distinguishes_staged_and_unstaged_diffs() {
-        let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
+        let diff = Arc::new(test_file_diff(
+            vec![test_hunk(DiffLine::Addition("hello".into()))],
+            1,
+            0,
+        ));
         let unstaged_key = test_cache_key(&diff, false);
         let staged_key = test_cache_key(&diff, true);
         assert_ne!(unstaged_key, staged_key);
@@ -6796,37 +7026,197 @@ mod tests {
     }
 
     #[test]
-    fn display_cache_distinguishes_same_count_changed_content() {
-        let before = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
-        let after = test_file_diff(vec![test_hunk(DiffLine::Addition("world".into()))], 1, 0);
-        assert_eq!(before.hunks.len(), after.hunks.len());
-        assert_eq!(before.additions, after.additions);
-        assert_eq!(before.deletions, after.deletions);
-
-        let before_key = test_cache_key(&before, false);
-        let after_key = test_cache_key(&after, false);
-        assert_ne!(before_key, after_key);
-
-        let mut cache = DisplayCache::default();
-        cache.insert(before_key, test_cached_rows(&before));
-        assert!(cache.get(&after_key, &after).is_none());
-    }
-
-    #[test]
-    fn display_cache_rejects_fingerprint_collision_with_different_source() {
-        let before = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
-        let after = test_file_diff(vec![test_hunk(DiffLine::Addition("world".into()))], 1, 0);
+    fn display_cache_rejects_changed_working_tree_content_under_the_same_key() {
+        // Same hunk count and the same totals: only the text tells them apart.
+        let before = Arc::new(test_file_diff(
+            vec![test_hunk(DiffLine::Addition("hello".into()))],
+            1,
+            0,
+        ));
+        let after = Arc::new(test_file_diff(
+            vec![test_hunk(DiffLine::Addition("world".into()))],
+            1,
+            0,
+        ));
         let key = test_cache_key(&before, false);
         let mut cache = DisplayCache::default();
         cache.insert(key.clone(), test_cached_rows(&before));
 
         assert!(cache.get(&key, &after).is_none());
-        assert!(!cache.entries.contains_key(&key));
+        assert!(
+            !cache.entries.contains_key(&key),
+            "rows for the old content are dropped"
+        );
+    }
+
+    #[test]
+    fn display_cache_finds_equal_working_tree_content_in_a_new_arc() {
+        let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
+        let first = Arc::new(diff.clone());
+        let key = test_cache_key(&first, false);
+        let mut cache = DisplayCache::default();
+        cache.insert(key.clone(), test_cached_rows(&first));
+        assert!(cache.get(&key, &first).is_some(), "the same Arc");
+        assert!(cache.get(&key, &Arc::new(diff)).is_some(), "equal content");
+    }
+
+    #[test]
+    fn display_cache_trusts_a_commit_to_name_its_content() {
+        let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
+        let key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Commit(OID.into()));
+        let mut cache = DisplayCache::default();
+        cache.insert(key.clone(), test_cached_rows(&Arc::new(diff.clone())));
+        // A commit's diff fetched again is another Arc with the same lines;
+        // its object id already says so, so nothing is compared.
+        assert!(cache.get(&key, &Arc::new(diff)).is_some());
+    }
+
+    /// A modified line of two megabytes on each side of a minified file.
+    fn minified_diff() -> FileDiff {
+        let line = |seed: &str| format!("{}\n", seed.repeat(2 * 1024 * 1024 / seed.len()));
+        FileDiff {
+            path: "bundle.js".into(),
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                header: "@@ -1,2 +1,2 @@".to_string(),
+                lines: vec![
+                    DiffLine::Deletion(line("var a=1;")),
+                    DiffLine::Addition(line("var b=2;")),
+                    DiffLine::Context(line("let c=3;")),
+                ],
+            }],
+            additions: 1,
+            deletions: 1,
+            kind: FileChangeKind::Modified,
+        }
+    }
+
+    #[test]
+    fn a_two_megabyte_line_prepares_into_bounded_rows() {
+        let diff = minified_diff();
+        let word_bg = HighlightStyle {
+            background_color: Some(gpui::red()),
+            ..HighlightStyle::default()
+        };
+        let prepared = DiffViewer::prepare_display_rows(
+            &diff,
+            "bundle.js",
+            Appearance::Dark,
+            word_bg,
+            word_bg,
+        );
+        let lines: Vec<&StyledLine> = prepared
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Line { styled, .. } => Some(styled),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            assert!(line.text.len() <= MAX_LINE_BYTES);
+            assert_eq!(line.text.len() + line.hidden_bytes(), 2 * 1024 * 1024);
+            // Coloured as far as it is drawn, so at most a run per drawn byte.
+            assert!(line.spans.as_slice().len() <= MAX_LINE_BYTES);
+            assert!(
+                !line.spans.as_slice().is_empty(),
+                "the drawn part is still coloured"
+            );
+            // No word-level marks: the change may lie past the cut.
+            let palette = &prepared.palette;
+            assert!(line
+                .spans
+                .runs(palette)
+                .all(|(_, style)| style.background_color.is_none()));
+        }
+        // A row holds at most its drawn text and a run per drawn byte,
+        // whatever the line's length; the rest of the cost is the diff. Uncut,
+        // these lines' runs alone came to over a hundred megabytes.
+        let per_line = MAX_LINE_BYTES * (1 + size_of::<crate::styled::Span>()) + 512;
+        let rows_only = prepared.heap_bytes - diff.approx_heap_bytes();
+        assert!(
+            rows_only <= 3 * per_line + 4096,
+            "rows hold {rows_only} bytes"
+        );
+        assert!(
+            DiffViewer::longest_row_ix(DiffDisplayMode::Unified, &prepared.display_rows, &[], &[])
+                < prepared.display_rows.len()
+        );
+    }
+
+    #[test]
+    fn split_rows_share_the_unified_rows_colours() {
+        let diff = minified_diff();
+        let prepared = DiffViewer::prepare_display_rows(
+            &diff,
+            "bundle.js",
+            Appearance::Dark,
+            HighlightStyle::default(),
+            HighlightStyle::default(),
+        );
+        let unified: Vec<*const [crate::styled::Span]> = prepared
+            .display_rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Line { styled, .. } => styled.spans.shared().map(Arc::as_ptr),
+                _ => None,
+            })
+            .collect();
+        for row in prepared.sbs_rows.iter() {
+            if let SideBySideRow::Pair {
+                left_styled,
+                right_styled,
+                ..
+            } = row
+            {
+                for line in [left_styled, right_styled] {
+                    if let Some(spans) = line.spans.shared() {
+                        assert!(unified.contains(&Arc::as_ptr(spans)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_cache_is_bounded_in_bytes() {
+        let mut cache = DisplayCache::default();
+        let entry_bytes = DISPLAY_CACHE_MAX_BYTES / 4;
+        let rows = |bytes| {
+            let diff = Arc::new(test_file_diff(Vec::new(), 0, 0));
+            let mut rows = test_cached_rows(&diff);
+            rows.rows.heap_bytes = bytes;
+            rows
+        };
+        for i in 0..10 {
+            let mut key = test_cache_key(&test_file_diff(Vec::new(), 0, 0), false);
+            key.file_path = format!("file-{i}.txt");
+            cache.insert(key, rows(entry_bytes));
+            assert!(cache.total_bytes <= DISPLAY_CACHE_MAX_BYTES);
+        }
+        assert_eq!(cache.entries.len(), 4);
+
+        let mut huge = test_cache_key(&test_file_diff(Vec::new(), 0, 0), false);
+        huge.file_path = "huge.txt".into();
+        cache.insert(huge.clone(), rows(DISPLAY_CACHE_MAX_BYTES));
+        assert!(
+            !cache.entries.contains_key(&huge),
+            "one entry over half the budget is not kept"
+        );
+        assert_eq!(cache.entries.len(), 4, "and evicts nothing");
     }
 
     #[test]
     fn display_cache_evicts_least_recently_used_entry() {
-        let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
+        let diff = Arc::new(test_file_diff(
+            vec![test_hunk(DiffLine::Addition("hello".into()))],
+            1,
+            0,
+        ));
         let mut cache = DisplayCache::default();
         let mut keys = Vec::new();
 
@@ -6980,9 +7370,25 @@ mod tests {
 
     // --- Word-level diff tests ---
 
+    /// Every token of `text`, uncapped.
+    fn words(text: &str) -> Vec<Range<usize>> {
+        DiffViewer::split_word_ranges(text, usize::MAX).expect("no cap to pass")
+    }
+
+    #[test]
+    fn tokenising_stops_at_the_cap() {
+        let line = "a ".repeat(1_000_000);
+        assert_eq!(DiffViewer::split_word_ranges(&line, 100), None);
+        assert_eq!(
+            DiffViewer::split_word_ranges("a b c", 3).map(|tokens| tokens.len()),
+            Some(3)
+        );
+        assert_eq!(DiffViewer::split_word_ranges("a b c d", 3), None);
+    }
+
     #[test]
     fn split_word_ranges_simple() {
-        let words = DiffViewer::split_word_ranges("hello world");
+        let words = words("hello world");
         assert_eq!(words.len(), 2);
         assert_eq!(words[0], 0..5); // "hello"
         assert_eq!(words[1], 6..11); // "world"
@@ -6990,26 +7396,26 @@ mod tests {
 
     #[test]
     fn split_word_ranges_single_word() {
-        let words = DiffViewer::split_word_ranges("hello");
+        let words = words("hello");
         assert_eq!(words.len(), 1);
         assert_eq!(words[0], 0..5);
     }
 
     #[test]
     fn split_word_ranges_empty() {
-        assert!(DiffViewer::split_word_ranges("").is_empty());
+        assert!(words("").is_empty());
     }
 
     #[test]
     fn split_word_ranges_only_spaces() {
         // All-whitespace input yields no word ranges
-        assert!(DiffViewer::split_word_ranges("   ").is_empty());
+        assert!(words("   ").is_empty());
     }
 
     #[test]
     fn split_word_ranges_leading_trailing_spaces() {
         // Leading/trailing spaces are trimmed; only "foo" is a word
-        let words = DiffViewer::split_word_ranges("  foo  ");
+        let words = words("  foo  ");
         assert_eq!(words.len(), 1);
         assert_eq!(words[0], 2..5);
     }
@@ -7017,7 +7423,7 @@ mod tests {
     #[test]
     fn split_word_ranges_multiple_spaces_between_words() {
         // Multiple spaces between words: each gap is a separator
-        let words = DiffViewer::split_word_ranges("foo  bar");
+        let words = words("foo  bar");
         assert_eq!(words.len(), 2);
         assert_eq!(words[0], 0..3); // "foo"
         assert_eq!(words[1], 5..8); // "bar" (indices skip the two spaces)
@@ -7025,7 +7431,7 @@ mod tests {
 
     #[test]
     fn split_word_ranges_mixed_whitespace() {
-        let words = DiffViewer::split_word_ranges("foo\tbar\nbaz");
+        let words = words("foo\tbar\nbaz");
         assert_eq!(words.len(), 3);
         assert_eq!(words[0], 0..3); // "foo"
         assert_eq!(words[1], 4..7); // "bar" (\t at index 3)
@@ -7035,7 +7441,7 @@ mod tests {
     #[test]
     fn split_word_ranges_with_unicode() {
         // Non-ASCII chars treated as word characters
-        let words = DiffViewer::split_word_ranges("日本語 English");
+        let words = words("日本語 English");
         assert_eq!(words.len(), 2);
         assert_eq!(words[0], 0..9); // "日本語" = 3 chars × 3 bytes = 9 bytes
         assert_eq!(words[1], 10..17); // " English" — space at 9, then 7 chars
@@ -7044,7 +7450,7 @@ mod tests {
     #[test]
     fn split_word_ranges_punctuation_splits_tokens() {
         // Punctuation should produce separate tokens, not stick to adjacent words.
-        let words = DiffViewer::split_word_ranges("foo.bar(x, y)");
+        let words = words("foo.bar(x, y)");
         // "foo" "." "bar" "(" "x" "," "y" ")"
         assert_eq!(words.len(), 8);
         assert_eq!(words[0], 0..3); // "foo"
@@ -7059,7 +7465,7 @@ mod tests {
 
     #[test]
     fn split_word_ranges_rust_code() {
-        let words = DiffViewer::split_word_ranges("let x = foo::bar();");
+        let words = words("let x = foo::bar();");
         // "let" "x" "=" "foo" ":" ":" "bar" "(" ")" ";"
         assert_eq!(words.len(), 10);
         assert_eq!(words[0], 0..3); // "let"
@@ -7171,7 +7577,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_skips_when_text_empty() {
-        let mut line = StyledLine::plain("");
+        let mut line = DraftLine::plain("");
         let bg = HighlightStyle::default();
         line.apply_word_highlights(one_span(0..5), vec![], bg, bg);
         assert!(line.highlights.is_empty());
@@ -7179,7 +7585,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_clips_deletion_spans_to_text_length() {
-        let mut line = StyledLine::plain("hi"); // len = 2
+        let mut line = DraftLine::plain("hi"); // len = 2
         let bg = HighlightStyle::default();
         line.apply_word_highlights(one_span(0..10), vec![], bg, bg);
         assert_eq!(line.highlights.len(), 1);
@@ -7189,7 +7595,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_clips_addition_spans_to_text_length() {
-        let mut line = StyledLine::plain("hi"); // len = 2
+        let mut line = DraftLine::plain("hi"); // len = 2
         let bg = HighlightStyle::default();
         line.apply_word_highlights(vec![], one_span(0..100), bg, bg);
         assert_eq!(line.highlights.len(), 1);
@@ -7198,7 +7604,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_drops_spans_clipped_to_empty() {
-        let mut line = StyledLine::plain("hi"); // len = 2
+        let mut line = DraftLine::plain("hi"); // len = 2
         let bg = HighlightStyle::default();
         line.apply_word_highlights(one_span(5..6), vec![], bg, bg);
         assert!(line.highlights.is_empty());
@@ -7206,7 +7612,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_preserves_valid_spans() {
-        let mut line = StyledLine::plain("hello");
+        let mut line = DraftLine::plain("hello");
         let bg = HighlightStyle::default();
         line.apply_word_highlights(vec![0..2, 3..5], vec![], bg, bg);
         assert_eq!(line.highlights.len(), 2);
@@ -7216,7 +7622,7 @@ mod tests {
 
     #[test]
     fn apply_word_highlights_both_deletion_and_addition_spans() {
-        let mut line = StyledLine::plain("hello");
+        let mut line = DraftLine::plain("hello");
         let bg = HighlightStyle::default();
         line.apply_word_highlights(one_span(0..1), one_span(0..1), bg, bg);
         // Both del and add produce word spans at 0..1 (sorted stably).
@@ -7244,7 +7650,8 @@ mod tests {
         // Text: "hello world" (11 bytes)
         // Syntect: [0..5, syn_a], [5..11, syn_b]
         // Word del: [0..5] ("hello" changed)
-        let mut line = StyledLine {
+        let mut line = DraftLine {
+            clip: None,
             text: "hello world".into(),
             highlights: vec![(0..5, syn_style_a), (5..11, syn_style_b)],
         };
@@ -7278,7 +7685,8 @@ mod tests {
         // Text: "hello world!" (12 bytes)
         // Syntect: single span covering everything [0..12]
         // Word highlight: [6..11] ("world")
-        let mut line = StyledLine {
+        let mut line = DraftLine {
+            clip: None,
             text: "hello world!".into(),
             highlights: vec![(0..12, syn)],
         };
@@ -7316,7 +7724,8 @@ mod tests {
         // Text: "hello world!" (12 bytes)
         // Syntect: [0..5, syn_a], [5..12, syn_b]
         // Word: [3..7] — crosses the syn_a/syn_b boundary
-        let mut line = StyledLine {
+        let mut line = DraftLine {
+            clip: None,
             text: "hello world!".into(),
             highlights: vec![(0..5, syn_a), (5..12, syn_b)],
         };
@@ -7516,6 +7925,63 @@ mod view_tests {
         assert!(
             requests.is_empty(),
             "a stashed diff must not be stageable, but the viewer emitted {requests:?}"
+        );
+    }
+
+    /// A line too long to draw whole is staged as the line it is: the requests
+    /// name the hunk and the line numbers, never the text a row draws, and the
+    /// rows that show the rest of the line whole add no lines of their own.
+    #[test]
+    fn a_very_long_changed_line_stages_by_its_line_numbers() {
+        let long = "x".repeat(super::styled::MAX_LINE_BYTES * 4);
+        let diff = FileDiff {
+            path: std::path::PathBuf::from(PATH),
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                header: "@@ -1 +1 @@".to_string(),
+                lines: vec![
+                    DiffLine::Deletion("short\n".to_string()),
+                    DiffLine::Addition(format!("{long}\n")),
+                ],
+            }],
+            additions: 1,
+            deletions: 1,
+            kind: FileChangeKind::Modified,
+        };
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, diff, DiffSource::Worktree);
+
+        let stage_all = |probe: &mut ViewTest<StagingProbe>| {
+            probe.update(|probe, _window, cx| {
+                probe.events.clear();
+                probe.viewer.update(cx, |viewer, cx| {
+                    viewer.select_all_lines(cx);
+                    viewer.stage_selection(cx);
+                });
+            });
+            probe.read(|probe, _| probe.requests())
+        };
+        assert_eq!(stage_all(&mut probe), vec!["HunkStageRequested(0)"]);
+
+        let rows_before = probe.read(|probe, cx| probe.viewer.read(cx).row_count());
+        probe.update(|probe, _window, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.toggle_line_expansion(
+                    super::styled::LineKey::Diff { hunk: 0, line: 1 },
+                    2,
+                    cx,
+                );
+                viewer.toggle_partial_mode(cx);
+            });
+        });
+        let rows_after = probe.read(|probe, cx| probe.viewer.read(cx).row_count());
+        assert!(rows_after > rows_before, "the line is shown whole");
+        assert_eq!(
+            stage_all(&mut probe),
+            vec!["LineStageRequested([(Some(1), None), (None, Some(1))])"]
         );
     }
 

@@ -1,11 +1,10 @@
 use anyhow::Result;
-use chrono::{TimeZone, Utc};
-use git2::Repository;
+use std::collections::HashMap;
 use std::path::Path;
 
-use crate::types::{CommitInfo, Signature};
+use crate::types::CommitInfo;
 
-use super::refresh::clean_co_author_lines;
+use super::refresh::{commit_log_format, parse_git_log_records};
 
 /// Maximum number of commits to return for file history.
 const MAX_FILE_HISTORY: usize = 100;
@@ -27,6 +26,9 @@ pub fn compute_file_history(
 ///
 /// Supplying a start commit keeps history consistent with a commit diff instead
 /// of accidentally showing changes that happened later on the current branch.
+///
+/// Every field comes from `git log`'s own output, in the format the commit
+/// list uses, rather than from looking each commit up again.
 pub fn compute_file_history_at(
     repo_path: &Path,
     file_path: &Path,
@@ -38,7 +40,7 @@ pub fn compute_file_history_at(
 
     let mut args = vec![
         "log".to_string(),
-        "--format=%H".to_string(),
+        format!("--format={}", commit_log_format()),
         format!("-{}", limit),
     ];
     if let Some(oid) = start_oid {
@@ -57,46 +59,13 @@ pub fn compute_file_history_at(
         anyhow::bail!("git log failed: {}", stderr.trim());
     }
 
-    let repo = Repository::open(repo_path)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut commits = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let oid = git2::Oid::from_str(line)?;
-        let commit = repo.find_commit(oid)?;
-
-        let author = commit.author();
-        let committer = commit.committer();
-        let time = Utc.timestamp_opt(commit.time().seconds(), 0).single();
-
-        let raw_message = commit.message().unwrap_or("").to_string();
-        let message = clean_co_author_lines(&raw_message);
-
-        commits.push(CommitInfo {
-            oid,
-            short_id: format!("{:.7}", oid),
-            summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
-            message,
-            author: Signature {
-                name: author.name().unwrap_or("").to_string(),
-                email: author.email().unwrap_or("").to_string(),
-            },
-            committer: Signature {
-                name: committer.name().unwrap_or("").to_string(),
-                email: committer.email().unwrap_or("").to_string(),
-            },
-            co_authors: Vec::new(),
-            time: time.unwrap_or_else(Utc::now),
-            parent_oids: commit.parent_ids().collect(),
-            refs: Vec::new(),
-            is_signed: false,
-        });
+    // File history carries no ref labels.
+    let mut commits = parse_git_log_records(&stdout, &HashMap::new());
+    for commit in &mut commits {
+        // A fixed width, where `%h` grows to stay unambiguous.
+        commit.short_id = format!("{:.7}", commit.oid);
     }
-
     Ok(commits)
 }
 

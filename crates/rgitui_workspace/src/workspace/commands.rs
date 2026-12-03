@@ -458,18 +458,17 @@ impl Workspace {
             }
             CommandId::NextTab => {
                 if !self.tabs.is_empty() {
-                    self.active_tab = (self.active_tab + 1) % self.tabs.len();
-                    cx.notify();
+                    self.set_active_tab((self.active_tab + 1) % self.tabs.len(), cx);
                 }
             }
             CommandId::PrevTab => {
                 if !self.tabs.is_empty() {
-                    self.active_tab = if self.active_tab == 0 {
+                    let previous = if self.active_tab == 0 {
                         self.tabs.len() - 1
                     } else {
                         self.active_tab - 1
                     };
-                    cx.notify();
+                    self.set_active_tab(previous, cx);
                 }
             }
             CommandId::CloseTab => {
@@ -853,12 +852,6 @@ impl Workspace {
                         active_tab.right_panel_mode = RightPanelMode::Details;
                     } else {
                         active_tab.right_panel_mode = RightPanelMode::Issues;
-                        let ip = active_tab.issues_panel.clone();
-                        ip.update(cx, |panel, cx| {
-                            if !panel.has_issues_loaded() && !panel.is_loading() {
-                                panel.fetch_issues(cx);
-                            }
-                        });
                     }
                     cx.notify();
                 }
@@ -869,12 +862,6 @@ impl Workspace {
                         active_tab.right_panel_mode = RightPanelMode::Details;
                     } else {
                         active_tab.right_panel_mode = RightPanelMode::PullRequests;
-                        let pp = active_tab.prs_panel.clone();
-                        pp.update(cx, |panel, cx| {
-                            if !panel.has_prs_loaded() && !panel.is_loading() {
-                                panel.fetch_prs(cx);
-                            }
-                        });
                     }
                     cx.notify();
                 }

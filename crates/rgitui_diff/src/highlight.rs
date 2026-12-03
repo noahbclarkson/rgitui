@@ -5,16 +5,18 @@
 //! here instead, with the parser's state carried from line to line, so a block
 //! comment or a multi-line string is coloured to its end.
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use gpui::HighlightStyle;
+use gpui::{App, HighlightStyle};
 use rgitui_theme::Appearance;
 use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
-use crate::{DiffViewer, SyntaxLineHighlighter};
+use crate::{DiffViewer, SyntaxLineHighlighter, SYNTAX_ASSETS};
 
 /// The most source [`highlight_code_block`] will colour. Past it the cost has
 /// no bound but the block's length, and the caller draws on the UI thread.
@@ -29,19 +31,59 @@ const BLOCK_CACHE_CAPACITY: usize = 256;
 /// same order.
 const BLOCK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
-type BlockHighlights = Vec<(Range<usize>, HighlightStyle)>;
+/// A block's colours, as byte ranges into its source. Shared, so handing
+/// them out on every frame copies nothing.
+pub type BlockHighlights = Arc<[(Range<usize>, HighlightStyle)]>;
 
 /// One block's colours, with everything they were worked out from.
 struct CachedBlock {
-    hash: u64,
     code: Box<str>,
     token: Box<str>,
     appearance: Appearance,
     highlights: BlockHighlights,
+    /// When the block was last asked for, on the cache's own clock.
+    last_used: u64,
 }
 
-/// The blocks coloured most recently, the latest last.
-static BLOCK_CACHE: Mutex<Vec<CachedBlock>> = Mutex::new(Vec::new());
+/// Coloured blocks by the hash of what they were worked out from. A hit is
+/// a lookup and a reference count; only a miss scans for the entry to evict.
+#[derive(Default)]
+struct BlockCache {
+    blocks: HashMap<u64, CachedBlock>,
+    clock: u64,
+    source_bytes: usize,
+}
+
+static BLOCK_CACHE: LazyLock<Mutex<BlockCache>> = LazyLock::new(Mutex::default);
+
+/// Set once a background load of the syntax assets has been started.
+static PRELOAD_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Load the bundled grammars and themes, blocking until they are loaded. For
+/// a background thread: the first load takes tens of milliseconds.
+pub fn load_syntax_assets() {
+    DiffViewer::syntax_assets();
+    // The highlighters are derived from the themes once each; deriving them
+    // here keeps that off the first frame that colours a code block too.
+    DiffViewer::syntax_highlighter(Appearance::Dark);
+    DiffViewer::syntax_highlighter(Appearance::Light);
+}
+
+/// Start loading the syntax assets on a background thread, once, and redraw
+/// every window when they are ready, so code blocks drawn plain until then
+/// pick up their colours.
+pub(crate) fn preload_syntax_assets(cx: &mut App) {
+    if SYNTAX_ASSETS.get().is_some() || PRELOAD_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        cx.background_executor()
+            .spawn(async { load_syntax_assets() })
+            .await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
 
 /// A highlighter that remembers where the previous line left the parser.
 pub(crate) struct DocumentHighlighter {
@@ -128,58 +170,91 @@ impl DocumentHighlighter {
 ///
 /// The last few blocks are remembered, so a view that draws the same block on
 /// every frame parses it once.
-pub fn highlight_code_block(
-    code: &str,
-    language: &str,
-    appearance: Appearance,
-) -> Vec<(Range<usize>, HighlightStyle)> {
+///
+/// Until the syntax assets have loaded — off the UI thread, started when the
+/// first diff viewer is made — blocks come back plain; the windows are
+/// redrawn when the load finishes, and asked again then.
+pub fn highlight_code_block(code: &str, language: &str, appearance: Appearance) -> BlockHighlights {
     let token = language
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | ':'))
         .next()
         .unwrap_or_default();
-    if token.is_empty() || code.len() > MAX_CODE_BLOCK_BYTES {
-        return Vec::new();
+    if token.is_empty() || code.len() > MAX_CODE_BLOCK_BYTES || SYNTAX_ASSETS.get().is_none() {
+        return BlockHighlights::default();
     }
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
     token.hash(&mut hasher);
+    (appearance == Appearance::Dark).hash(&mut hasher);
     let hash = hasher.finish();
     let is_this_block = |block: &CachedBlock| {
-        block.hash == hash
-            && block.appearance == appearance
-            && &*block.token == token
-            && &*block.code == code
+        block.appearance == appearance && &*block.token == token && &*block.code == code
     };
     {
         let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(position) = cache.iter().position(is_this_block) {
-            let block = cache.remove(position);
-            let highlights = block.highlights.clone();
-            cache.push(block);
-            return highlights;
+        cache.clock += 1;
+        let now = cache.clock;
+        if let Some(block) = cache
+            .blocks
+            .get_mut(&hash)
+            .filter(|block| is_this_block(block))
+        {
+            block.last_used = now;
+            return Arc::clone(&block.highlights);
         }
     }
 
-    let highlights = parse_code_block(code, token, appearance);
+    let highlights: BlockHighlights = parse_code_block(code, token, appearance).into();
     let mut cache = BLOCK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !cache.iter().any(is_this_block) {
-        cache.push(CachedBlock {
-            hash,
+    cache.insert(
+        hash,
+        CachedBlock {
             code: code.into(),
             token: token.into(),
             appearance,
-            highlights: highlights.clone(),
-        });
-        let mut bytes: usize = cache.iter().map(|block| block.code.len()).sum();
-        while cache.len() > BLOCK_CACHE_CAPACITY || (bytes > BLOCK_CACHE_BYTES && cache.len() > 1) {
-            bytes -= cache.remove(0).code.len();
-        }
-    }
+            highlights: Arc::clone(&highlights),
+            last_used: 0,
+        },
+    );
     highlights
 }
 
-fn parse_code_block(code: &str, token: &str, appearance: Appearance) -> BlockHighlights {
+impl BlockCache {
+    /// Keep `block` under `hash`, making room by dropping the blocks used
+    /// longest ago. A different block under the same hash is replaced.
+    fn insert(&mut self, hash: u64, mut block: CachedBlock) {
+        self.clock += 1;
+        block.last_used = self.clock;
+        if let Some(replaced) = self.blocks.remove(&hash) {
+            self.source_bytes -= replaced.code.len();
+        }
+        while !self.blocks.is_empty()
+            && (self.blocks.len() >= BLOCK_CACHE_CAPACITY
+                || self.source_bytes + block.code.len() > BLOCK_CACHE_BYTES)
+        {
+            let Some(oldest) = self
+                .blocks
+                .iter()
+                .min_by_key(|(_, block)| block.last_used)
+                .map(|(hash, _)| *hash)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.blocks.remove(&oldest) {
+                self.source_bytes -= evicted.code.len();
+            }
+        }
+        self.source_bytes += block.code.len();
+        self.blocks.insert(hash, block);
+    }
+}
+
+fn parse_code_block(
+    code: &str,
+    token: &str,
+    appearance: Appearance,
+) -> Vec<(Range<usize>, HighlightStyle)> {
     let assets = DiffViewer::syntax_assets();
     let Some(syntax) = assets
         .syntax_set
@@ -231,6 +306,7 @@ mod tests {
 
     #[test]
     fn a_known_language_is_coloured_across_lines() {
+        load_syntax_assets();
         let code = "/* open\nstill comment */\nlet x = \"é\";\n";
         let highlights = highlight_code_block(code, "rust", Appearance::Dark);
         assert!(!highlights.is_empty());
@@ -248,24 +324,65 @@ mod tests {
 
     #[test]
     fn a_block_asked_for_again_gets_the_same_colours_for_its_own_text() {
+        load_syntax_assets();
         let code = "let remembered = 1; // a block no other test colours";
         let first = highlight_code_block(code, "rust", Appearance::Dark);
-        assert_eq!(highlight_code_block(code, "rust", Appearance::Dark), first);
+        let again = highlight_code_block(code, "rust", Appearance::Dark);
+        assert!(Arc::ptr_eq(&first, &again), "a hit shares the colours");
         assert_eq!(
-            first,
+            first.to_vec(),
             parse_code_block(code, "rust", Appearance::Dark),
             "a remembered block is what parsing it gives"
         );
 
         // The same text under another language or appearance is another block.
         let as_toml = highlight_code_block(code, "toml", Appearance::Dark);
-        assert_eq!(as_toml, parse_code_block(code, "toml", Appearance::Dark));
+        assert_eq!(
+            as_toml.to_vec(),
+            parse_code_block(code, "toml", Appearance::Dark)
+        );
         let light = highlight_code_block(code, "rust", Appearance::Light);
-        assert_eq!(light, parse_code_block(code, "rust", Appearance::Light));
+        assert_eq!(
+            light.to_vec(),
+            parse_code_block(code, "rust", Appearance::Light)
+        );
+    }
+
+    #[test]
+    fn the_block_cache_drops_the_block_used_longest_ago() {
+        let block = |code: &str| CachedBlock {
+            code: code.into(),
+            token: "rust".into(),
+            appearance: Appearance::Dark,
+            highlights: BlockHighlights::default(),
+            last_used: 0,
+        };
+        let mut cache = BlockCache::default();
+        for hash in 0..BLOCK_CACHE_CAPACITY as u64 {
+            cache.insert(hash, block("x"));
+        }
+        // Block 0 is used again, so block 1 is now the oldest.
+        cache.clock += 1;
+        cache.blocks.get_mut(&0).expect("kept").last_used = cache.clock;
+        cache.insert(u64::MAX, block("y"));
+        assert_eq!(cache.blocks.len(), BLOCK_CACHE_CAPACITY);
+        assert!(cache.blocks.contains_key(&0));
+        assert!(!cache.blocks.contains_key(&1));
+        assert_eq!(cache.source_bytes, BLOCK_CACHE_CAPACITY);
+
+        let big = "z".repeat(BLOCK_CACHE_BYTES);
+        cache.insert(7, block(&big));
+        assert_eq!(
+            cache.blocks.len(),
+            1,
+            "a block of the whole budget stands alone"
+        );
+        assert_eq!(cache.source_bytes, BLOCK_CACHE_BYTES);
     }
 
     #[test]
     fn a_block_without_a_final_newline_and_with_crlf_stays_in_bounds() {
+        load_syntax_assets();
         for code in ["fn a() {}", "fn a() {\r\n    1\r\n}", "\n\n", ""] {
             let highlights = highlight_code_block(code, "rs", Appearance::Light);
             in_order_and_in_bounds(code, &highlights);
@@ -274,6 +391,7 @@ mod tests {
 
     #[test]
     fn the_language_is_the_first_word_of_the_info_string() {
+        load_syntax_assets();
         let code = "let x = 1;";
         assert!(!highlight_code_block(code, "rust,no_run", Appearance::Dark).is_empty());
         assert!(!highlight_code_block(code, "rust title=\"x\"", Appearance::Dark).is_empty());
@@ -289,6 +407,7 @@ mod tests {
 
     #[test]
     fn a_very_long_block_is_left_plain() {
+        load_syntax_assets();
         let code = "let x = 1;\n".repeat(MAX_CODE_BLOCK_BYTES / 8);
         assert!(highlight_code_block(&code, "rust", Appearance::Dark).is_empty());
     }

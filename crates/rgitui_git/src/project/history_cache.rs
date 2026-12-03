@@ -9,11 +9,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{CommitInfo, RefLabel, Signature};
 
-const SCHEMA_VERSION: u32 = 1;
+/// Version 2 saves the whole loaded window under the commit list's own key.
+/// A version 1 file sits under a different name and is never read, which is
+/// what makes it a miss rather than an error.
+const SCHEMA_VERSION: u32 = 2;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct HydratedHistory {
+/// A commit list saved by an earlier run, still valid for the repository as it
+/// is now.
+pub(super) struct SavedHistory {
     pub commits: Vec<CommitInfo>,
+    /// The commit limit the list was loaded with.
+    pub limit: usize,
     pub has_more_commits: bool,
     pub default_branch: Option<String>,
 }
@@ -22,7 +29,12 @@ pub(super) struct HydratedHistory {
 struct CacheFile {
     schema_version: u32,
     repo_identity: String,
-    ref_fingerprint: u64,
+    /// What the list depends on besides the limit: every ref, HEAD, replace
+    /// refs, the shallow and graft files and the author filter. The same key
+    /// the in-memory commit cache uses, so a list saved before
+    /// `git fetch --unshallow` is never shown after it.
+    history_key: u64,
+    limit: usize,
     has_more_commits: bool,
     default_branch: Option<String>,
     commits: Vec<CachedCommit>,
@@ -57,14 +69,19 @@ enum CachedRef {
     Tag(String),
 }
 
-fn repo_identity_and_fingerprint(repo_path: &Path) -> Result<(String, u64)> {
-    let repo = Repository::open(repo_path)?;
+/// The repository's common git directory, which every checkout of it shares.
+fn repo_identity(repo: &Repository) -> String {
     let identity_path = repo
         .commondir()
         .canonicalize()
         .unwrap_or_else(|_| repo.commondir().to_path_buf());
-    let identity = identity_path.to_string_lossy().into_owned();
-    Ok((identity, ref_state_fingerprint(&repo)))
+    identity_path.to_string_lossy().into_owned()
+}
+
+fn identity_hash(identity: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    identity.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A hash of every branch, remote-tracking branch and tag and where it points,
@@ -96,26 +113,26 @@ pub(super) fn ref_state_fingerprint(repo: &Repository) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn ref_fingerprint(repo_path: &Path) -> Result<u64> {
-    repo_identity_and_fingerprint(repo_path).map(|(_, fingerprint)| fingerprint)
-}
-
-fn cache_path(repo_path: &Path) -> Result<(PathBuf, String, u64)> {
-    let (identity, fingerprint) = repo_identity_and_fingerprint(repo_path)?;
-    let mut identity_hasher = DefaultHasher::new();
-    identity.hash(&mut identity_hasher);
-    let root = rgitui_settings::cache_dir().join("history");
-    let path = root.join(format!(
-        "v{}-{:016x}-{:016x}.json",
+/// One file per repository, rewritten in place as the loaded window changes.
+fn cache_path(root: &Path, identity: &str) -> PathBuf {
+    root.join(format!(
+        "v{}-{:016x}.json",
         SCHEMA_VERSION,
-        identity_hasher.finish(),
-        fingerprint
-    ));
-    Ok((path, identity, fingerprint))
+        identity_hash(identity)
+    ))
 }
 
-pub(super) fn load(repo_path: &Path, limit: usize) -> Option<HydratedHistory> {
-    let (path, identity, fingerprint) = cache_path(repo_path).ok()?;
+/// Where the app keeps saved histories.
+pub(super) fn cache_root() -> PathBuf {
+    rgitui_settings::cache_dir().join("history")
+}
+
+/// The commit list saved under `root` for `repo`, if one exists and was saved
+/// under `history_key`. A missing, corrupt, older-schema or stale file is a
+/// miss, and the caller runs `git log` as it would have without one.
+pub(super) fn load(root: &Path, repo: &Repository, history_key: u64) -> Option<SavedHistory> {
+    let identity = repo_identity(repo);
+    let path = cache_path(root, &identity);
     let bytes = std::fs::read(&path).ok()?;
     let parsed: CacheFile = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
@@ -124,60 +141,62 @@ pub(super) fn load(repo_path: &Path, limit: usize) -> Option<HydratedHistory> {
             return None;
         }
     };
-    hydrate(parsed, &identity, fingerprint, limit)
+    hydrate(parsed, &identity, history_key)
 }
 
-fn hydrate(
-    parsed: CacheFile,
-    identity: &str,
-    fingerprint: u64,
-    limit: usize,
-) -> Option<HydratedHistory> {
+fn hydrate(parsed: CacheFile, identity: &str, history_key: u64) -> Option<SavedHistory> {
     if parsed.schema_version != SCHEMA_VERSION
         || parsed.repo_identity != identity
-        || parsed.ref_fingerprint != fingerprint
+        || parsed.history_key != history_key
     {
         return None;
     }
-    let mut commits: Vec<CommitInfo> = parsed
+    let commits: Vec<CommitInfo> = parsed
         .commits
         .into_iter()
         .map(CachedCommit::into_commit)
         .collect::<Option<Vec<_>>>()?;
-    let truncated = commits.len() > limit;
-    commits.truncate(limit);
-    Some(HydratedHistory {
+    Some(SavedHistory {
         commits,
-        has_more_commits: parsed.has_more_commits || truncated,
+        limit: parsed.limit,
+        has_more_commits: parsed.has_more_commits,
         default_branch: parsed.default_branch,
     })
 }
 
-pub(super) fn store(
-    repo_path: &Path,
-    expected_fingerprint: u64,
-    commits: &[CommitInfo],
-    has_more_commits: bool,
-    default_branch: Option<&str>,
-) -> Result<()> {
-    let (path, identity, fingerprint) = cache_path(repo_path)?;
-    if fingerprint != expected_fingerprint {
-        anyhow::bail!("Repository refs changed while history snapshot was gathered");
-    }
-    if path.exists() {
-        return Ok(());
-    }
+/// The commit list to save, and what it was loaded under.
+pub(super) struct HistoryToSave<'a> {
+    pub history_key: u64,
+    pub limit: usize,
+    pub commits: &'a [CommitInfo],
+    pub has_more_commits: bool,
+    pub default_branch: Option<&'a str>,
+}
+
+/// Save `history` for `repo` under `root`, replacing whatever was saved
+/// before. Written to a temporary file and renamed into place, so a reader
+/// never sees half a file.
+pub(super) fn store(root: &Path, repo: &Repository, history: &HistoryToSave<'_>) -> Result<()> {
+    store_in(root, &repo_identity(repo), history)
+}
+
+fn store_in(root: &Path, identity: &str, history: &HistoryToSave<'_>) -> Result<()> {
+    let path = cache_path(root, identity);
     let cache = CacheFile {
         schema_version: SCHEMA_VERSION,
-        repo_identity: identity,
-        ref_fingerprint: fingerprint,
-        has_more_commits,
-        default_branch: default_branch.map(str::to_owned),
-        commits: commits.iter().map(CachedCommit::from_commit).collect(),
+        repo_identity: identity.to_owned(),
+        history_key: history.history_key,
+        limit: history.limit,
+        has_more_commits: history.has_more_commits,
+        default_branch: history.default_branch.map(str::to_owned),
+        commits: history
+            .commits
+            .iter()
+            .map(CachedCommit::from_commit)
+            .collect(),
     };
     let bytes = serde_json::to_vec(&cache)?;
-    let parent = path.parent().context("Cache path has no parent")?;
-    std::fs::create_dir_all(parent)?;
+    std::fs::create_dir_all(root)?;
     let temp = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
@@ -186,11 +205,7 @@ pub(super) fn store(
     std::fs::write(&temp, bytes)?;
     match std::fs::rename(&temp, &path) {
         Ok(()) => {
-            prune_old_generations(&path);
-            Ok(())
-        }
-        Err(_error) if path.exists() => {
-            let _ = std::fs::remove_file(temp);
+            prune_other_files(&path, identity);
             Ok(())
         }
         Err(error) => {
@@ -200,17 +215,13 @@ pub(super) fn store(
     }
 }
 
-fn prune_old_generations(current: &Path) {
+/// Remove this repository's other saved histories: files from an older schema,
+/// which named one file per ref state and so accumulated.
+fn prune_other_files(current: &Path, identity: &str) {
     let Some(parent) = current.parent() else {
         return;
     };
-    let Some(name) = current.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let mut parts = name.split('-');
-    let Some(version) = parts.next() else { return };
-    let Some(identity) = parts.next() else { return };
-    let prefix = format!("{version}-{identity}-");
+    let marker = format!("-{:016x}", identity_hash(identity));
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -218,7 +229,11 @@ fn prune_old_generations(current: &Path) {
                 && path
                     .file_name()
                     .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.starts_with(&prefix) && value.ends_with(".json"))
+                    .is_some_and(|value| {
+                        value.starts_with('v')
+                            && value.contains(&marker)
+                            && value.ends_with(".json")
+                    })
             {
                 let _ = std::fs::remove_file(path);
             }
@@ -339,11 +354,12 @@ mod tests {
         }
     }
 
-    fn encoded(count: usize, fingerprint: u64) -> Vec<u8> {
+    fn encoded(count: usize, history_key: u64) -> Vec<u8> {
         let file = CacheFile {
             schema_version: SCHEMA_VERSION,
             repo_identity: "repo".into(),
-            ref_fingerprint: fingerprint,
+            history_key,
+            limit: 1_000,
             has_more_commits: true,
             default_branch: Some("main".into()),
             commits: (0..count)
@@ -356,8 +372,9 @@ mod tests {
     #[test]
     fn cache_round_trip_hydrates_commit_metadata() {
         let parsed: CacheFile = serde_json::from_slice(&encoded(3, 7)).unwrap();
-        let hydrated = hydrate(parsed, "repo", 7, 10).unwrap();
+        let hydrated = hydrate(parsed, "repo", 7).unwrap();
         assert_eq!(hydrated.commits.len(), 3);
+        assert_eq!(hydrated.limit, 1_000);
         assert_eq!(hydrated.commits[0].summary, "commit 0");
         assert!(matches!(
             hydrated.commits[0].refs.as_slice(),
@@ -372,12 +389,60 @@ mod tests {
     }
 
     #[test]
-    fn ref_fingerprint_and_schema_invalidate_cache() {
+    fn history_key_and_schema_invalidate_cache() {
         let parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
-        assert!(hydrate(parsed, "repo", 8, 10).is_none());
+        assert!(hydrate(parsed, "repo", 8).is_none());
         let mut parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
         parsed.schema_version += 1;
-        assert!(hydrate(parsed, "repo", 7, 10).is_none());
+        assert!(hydrate(parsed, "repo", 7).is_none());
+        let parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
+        assert!(hydrate(parsed, "another repo", 7).is_none());
+    }
+
+    /// A file written by schema 1: no history key, no limit, keyed on the
+    /// refs alone. It must never be shown, whatever it holds.
+    #[test]
+    fn a_version_one_file_is_a_miss() {
+        let v1 = serde_json::json!({
+            "schema_version": 1,
+            "repo_identity": "repo",
+            "ref_fingerprint": 7,
+            "has_more_commits": true,
+            "default_branch": "main",
+            "commits": [],
+        });
+        assert!(serde_json::from_value::<CacheFile>(v1).is_err());
+
+        let mut parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
+        parsed.schema_version = 1;
+        assert!(hydrate(parsed, "repo", 7).is_none());
+    }
+
+    #[test]
+    fn a_saved_history_is_read_back_under_its_key_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let commits: Vec<CommitInfo> = (0..3).map(commit).collect();
+        store_in(
+            temp.path(),
+            "repo",
+            &HistoryToSave {
+                history_key: 42,
+                limit: 3,
+                commits: &commits,
+                has_more_commits: false,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+
+        let path = cache_path(temp.path(), "repo");
+        let parsed: CacheFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let restored = hydrate(parsed, "repo", 42).unwrap();
+        assert_eq!(restored.commits.len(), 3, "the whole window is saved");
+        assert!(!restored.has_more_commits);
+
+        let parsed: CacheFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(hydrate(parsed, "repo", 43).is_none());
     }
 
     #[test]
@@ -387,9 +452,9 @@ mod tests {
         let repo = fixture.repo();
         repo.reference("refs/heads/other", oid, true, "test")
             .unwrap();
-        let main = ref_fingerprint(fixture.path()).unwrap();
+        let main = ref_state_fingerprint(repo);
         repo.set_head("refs/heads/other").unwrap();
-        let other = ref_fingerprint(fixture.path()).unwrap();
+        let other = ref_state_fingerprint(repo);
         assert_ne!(main, other);
     }
 
@@ -397,21 +462,33 @@ mod tests {
     fn invalid_parent_oid_rejects_entire_cache() {
         let mut parsed: CacheFile = serde_json::from_slice(&encoded(2, 7)).unwrap();
         parsed.commits[1].parent_oids.push("not-an-oid".into());
-        assert!(hydrate(parsed, "repo", 7, 10).is_none());
+        assert!(hydrate(parsed, "repo", 7).is_none());
     }
 
     #[test]
-    fn pruning_keeps_only_current_generation_for_repo() {
+    fn saving_removes_the_repository_s_older_files_only() {
         let temp = tempfile::TempDir::new().unwrap();
-        let old = temp.path().join("v1-abc-111.json");
-        let current = temp.path().join("v1-abc-222.json");
-        let unrelated = temp.path().join("v1-def-111.json");
+        let marker = format!("{:016x}", identity_hash("repo"));
+        let old = temp.path().join(format!("v1-{marker}-111.json"));
+        let unrelated = temp.path().join("v1-0000000000000000-111.json");
         std::fs::write(&old, b"old").unwrap();
-        std::fs::write(&current, b"current").unwrap();
         std::fs::write(&unrelated, b"other").unwrap();
-        prune_old_generations(&current);
+
+        store_in(
+            temp.path(),
+            "repo",
+            &HistoryToSave {
+                history_key: 1,
+                limit: 1,
+                commits: &[commit(0)],
+                has_more_commits: false,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+
         assert!(!old.exists());
-        assert!(current.exists());
+        assert!(cache_path(temp.path(), "repo").exists());
         assert!(unrelated.exists());
     }
 
@@ -420,7 +497,7 @@ mod tests {
         let bytes = encoded(1_000, 7);
         let started = Instant::now();
         let parsed: CacheFile = serde_json::from_slice(&bytes).unwrap();
-        let hydrated = hydrate(parsed, "repo", 7, 1_000).unwrap();
+        let hydrated = hydrate(parsed, "repo", 7).unwrap();
         assert_eq!(hydrated.commits.len(), 1_000);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
