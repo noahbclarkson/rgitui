@@ -8,8 +8,8 @@ use gpui::{
 use rgitui_i18n::{key, t};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize, TextInput,
-    TextInputEvent,
+    scrollable, Button, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+    TextInput, TextInputEvent,
 };
 
 use crate::keymap;
@@ -385,7 +385,6 @@ impl Render for RepoOpener {
                 .v_flex()
                 .w_full()
                 .px(px(8.))
-                .overflow_y_scroll()
                 .max_h(px(260.));
 
             for (display_idx, &repo_idx) in self.filtered_indices.iter().enumerate() {
@@ -475,7 +474,7 @@ impl Render for RepoOpener {
                 );
             }
 
-            modal = modal.child(results);
+            modal = modal.child(scrollable("repo-opener-scroll", results));
         } else {
             modal = modal.child(
                 div()

@@ -27,8 +27,8 @@ use crate::Workspace;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, TextInput, TintColor,
+    scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
+    Label, LabelSize, Scrollbar, TextInput, TintColor,
 };
 
 use crate::keymap;
@@ -1118,13 +1118,15 @@ impl PrsPanel {
             content = content.child(self.render_review_actions(cx));
         }
 
-        div()
-            .id("pr-detail-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(content)
-            .into_any_element()
+        scrollable(
+            "pr-detail-scroll",
+            div()
+                .id("pr-detail-scroll")
+                .flex_1()
+                .min_h_0()
+                .child(content),
+        )
+        .into_any_element()
     }
 
     /// A quiet empty state: what is missing and, when there is one, what to
@@ -1263,6 +1265,8 @@ impl Render for PrsPanel {
             .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
             .track_scroll(&self.scroll_handle),
         );
+        panel =
+            panel.child(Scrollbar::vertical("prs-scrollbar", self.scroll_handle.clone()).overlay());
 
         panel.into_any_element()
     }

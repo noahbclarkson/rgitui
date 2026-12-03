@@ -27,8 +27,8 @@ use gpui::{
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize, KeyBinding,
-    Label, LabelSize, MotionExt, TextInput, TextInputEvent, Tooltip,
+    scrollable, Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize,
+    KeyBinding, Label, LabelSize, MotionExt, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap::{self, CommandBindings, CommandGroup, KeymapSummary, NoteSeverity};
@@ -507,37 +507,41 @@ impl Render for ShortcutsHelp {
                 right_col = right_col.child(Self::render_group(group, rows, cx));
             }
 
-            div()
-                .id("shortcuts-body")
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .px_4()
-                .py_3()
-                .gap_6()
-                .items_start()
-                .overflow_y_scroll()
-                .child(left_col)
-                .child(right_col)
-                .into_any_element()
+            scrollable(
+                "shortcuts-scroll",
+                div()
+                    .id("shortcuts-body")
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_6()
+                    .items_start()
+                    .child(left_col)
+                    .child(right_col),
+            )
+            .into_any_element()
         } else {
             let mut column = div().v_flex().w_full().gap_5();
             for (group, rows) in &shown {
                 column = column.child(Self::render_group(group, rows, cx));
             }
-            div()
-                .id("shortcuts-body")
-                .v_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .px_4()
-                .py_3()
-                .overflow_y_scroll()
-                .child(column)
-                .into_any_element()
+            scrollable(
+                "shortcuts-scroll",
+                div()
+                    .id("shortcuts-body")
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .child(column),
+            )
+            .into_any_element()
         };
 
         let header = div()

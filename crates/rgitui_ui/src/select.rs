@@ -20,7 +20,7 @@ use gpui::{
 };
 use rgitui_theme::{ActiveTheme, Color, MotionDuration, StyledExt};
 
-use crate::{EnterFrom, Icon, IconName, IconSize, Label, LabelSize, MotionExt};
+use crate::{EnterFrom, Icon, IconName, IconSize, Label, LabelSize, MotionExt, Scrollbar};
 
 /// How long typed letters keep building one type-ahead prefix.
 const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
@@ -547,6 +547,9 @@ impl Render for Select {
 
             menu = menu.child(row);
         }
+        let menu = menu.child(
+            Scrollbar::vertical("select-menu-scrollbar", self.menu_scroll.clone()).overlay(),
+        );
 
         // Attached to the trigger rather than offset inside it, so gpui knows
         // the menu's real size and opens it above the trigger when the window

@@ -9,7 +9,7 @@ use gpui::{
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{KeyBinding, Label, LabelSize, TextInput, TextInputEvent};
+use rgitui_ui::{KeyBinding, Label, LabelSize, Scrollbar, TextInput, TextInputEvent};
 
 use crate::keymap;
 
@@ -1242,7 +1242,9 @@ impl Render for CommandPalette {
             .h(px(list_height))
             .track_scroll(&self.scroll_handle);
 
-            modal = modal.child(div().p_1().child(list));
+            modal = modal.child(div().p_1().child(list).child(
+                Scrollbar::vertical("palette-scrollbar", self.scroll_handle.clone()).overlay(),
+            ));
         } else {
             modal = modal.child(
                 div().id("palette-empty").w_full().px_4().py_3().child(

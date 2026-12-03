@@ -16,8 +16,8 @@ use gpui::{
     canvas, div, img, linear_color_stop, linear_gradient, point, px, uniform_list, App, Background,
     BorderStyle, Bounds, ClickEvent, ContentMask, Context, CursorStyle, ElementId, Entity,
     EventEmitter, FocusHandle, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy, SharedString, Size,
-    UniformListScrollHandle, WeakEntity, Window,
+    ObjectFit, PathBuilder, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
+    Size, UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow};
 use rgitui_i18n::{key, t};
@@ -25,7 +25,7 @@ use rgitui_settings::{GraphNodeStyle, GraphStyle, SettingsState};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     AvatarCache, Badge, CheckState, Checkbox, EnterFrom, Icon, IconName, IconSize, Label,
-    LabelSize, MotionDuration, MotionExt, Spinner, SpinnerSize, Tooltip,
+    LabelSize, MotionDuration, MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
 };
 
 pub use crate::refs::ref_chips;
@@ -744,6 +744,9 @@ struct ContextMenuState {
     commit_index: usize,
     /// Screen position where the menu should appear.
     position: Point<Pixels>,
+    /// Scroll position of the menu, which scrolls when the graph is too short
+    /// to show every item. New with each menu, so one always opens at its top.
+    scroll: ScrollHandle,
 }
 
 const DRAG_THRESHOLD: Pixels = px(6.);
@@ -1680,6 +1683,7 @@ impl GraphView {
         self.context_menu = Some(ContextMenuState {
             commit_index: index,
             position,
+            scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -3527,7 +3531,9 @@ impl Render for GraphView {
             container = container.child(search_bar);
         }
 
-        container = container.child(list);
+        container = container
+            .child(list)
+            .child(Scrollbar::vertical("graph-scrollbar", self.scroll_handle.clone()).overlay());
 
         if !self.all_commits_loaded && !self.commits.is_empty() {
             let view_load = cx.weak_entity();
@@ -3599,6 +3605,7 @@ impl Render for GraphView {
                     .min_w(menu_w)
                     .max_h(menu_h)
                     .overflow_y_scroll()
+                    .track_scroll(&menu_state.scroll)
                     .py(px(3.))
                     .elevation_2(cx)
                     // Prevent left-click on menu from dismissing via container handler
@@ -3678,6 +3685,11 @@ impl Render for GraphView {
                             ),
                     );
                 }
+
+                let menu = menu.child(
+                    Scrollbar::vertical("graph-context-menu-scrollbar", menu_state.scroll.clone())
+                        .overlay(),
+                );
 
                 // Keyed by the commit, so right-clicking another row while the
                 // menu is open fades the new one in rather than jumping.

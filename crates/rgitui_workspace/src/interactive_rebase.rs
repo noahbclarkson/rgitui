@@ -7,7 +7,8 @@ use gpui::{
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput, Tooltip,
+    scrollable, Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize,
+    TextInput, Tooltip,
 };
 
 use crate::keymap;
@@ -528,7 +529,6 @@ impl Render for InteractiveRebase {
             .id("rebase-entries")
             .v_flex()
             .w_full()
-            .overflow_y_scroll()
             .max_h(px(400.))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 // Track the mouse Y so start_drag can seed the ghost at the cursor.
@@ -763,7 +763,7 @@ impl Render for InteractiveRebase {
                     .color(Color::Muted),
             )
             // Commit list
-            .child(rows)
+            .child(scrollable("rebase-entries-scroll", rows))
             // Keyboard hints
             .child(
                 div()

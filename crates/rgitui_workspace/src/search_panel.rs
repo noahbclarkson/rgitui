@@ -13,8 +13,8 @@ use rgitui_git::SearchResult;
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    EmptyState, Icon, IconName, IconSize, Label, LabelSize, Spinner, TextInput, TextInputEvent,
-    Tooltip,
+    EmptyState, Icon, IconName, IconSize, Label, LabelSize, Scrollbar, Spinner, TextInput,
+    TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -705,7 +705,9 @@ impl GlobalSearchView {
         .flex_grow(1.0)
         .track_scroll(&self.scroll_handle);
 
-        div().v_flex().flex_1().min_h_0().py_1().child(list)
+        div().v_flex().flex_1().min_h_0().py_1().child(list).child(
+            Scrollbar::vertical("search-results-scrollbar", self.scroll_handle.clone()).overlay(),
+        )
     }
 }
 

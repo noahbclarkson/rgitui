@@ -8,8 +8,8 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::text_actions;
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconButton, IconName, IconSize,
-    KeyBinding, Label, LabelSize, TextInput, TextInputEvent, Tooltip,
+    scrollable, Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconButton, IconName,
+    IconSize, KeyBinding, Label, LabelSize, TextInput, TextInputEvent, Tooltip,
 };
 
 const COMMIT_PANEL_HEADER_HEIGHT: f32 = 34.0;
@@ -1071,7 +1071,8 @@ impl Render for CommitPanel {
                     .min_h(px(120.))
                     .when(self.collapsed, |el| el.h(px(0.)).min_h(px(0.)))
                     .overflow_hidden()
-                    .child(
+                    .child(scrollable(
+                        "commit-form-scroll",
                         div()
                             .id("commit-scroll-area")
                             .v_flex()
@@ -1080,7 +1081,6 @@ impl Render for CommitPanel {
                             .pt_2()
                             .pb_1p5()
                             .gap_3()
-                            .overflow_y_scroll()
                             .child(
                                 div()
                                     .v_flex()
@@ -1140,7 +1140,7 @@ impl Render for CommitPanel {
                                     ),
                             )
                             .child(self.render_co_authors(cx)),
-                    )
+                    ))
                     // Action row pinned at bottom (never scrolls away)
                     .child(
                         div()

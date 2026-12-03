@@ -10,7 +10,8 @@ use rgitui_theme::{
 };
 use rgitui_theme::{StatusColors, ThemeColors};
 use rgitui_ui::{
-    Button, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput, TextInputEvent,
+    scrollable, Button, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput,
+    TextInputEvent,
 };
 
 use crate::keymap;
@@ -552,11 +553,11 @@ impl Render for ThemeEditorDialog {
                             ),
                     )
                     // Body
-                    .child(
+                    .child(scrollable(
+                        "theme-editor-scroll",
                         div()
                             .id("theme-editor-body")
                             .flex_1()
-                            .overflow_y_scroll()
                             .px(px(20.))
                             .py(px(16.))
                             .v_flex()
@@ -659,7 +660,7 @@ impl Render for ThemeEditorDialog {
                                         ),
                                     )),
                             ),
-                    )
+                    ))
                     // Footer
                     .child(
                         div()

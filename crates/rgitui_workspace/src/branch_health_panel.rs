@@ -15,7 +15,7 @@ use gpui::{
 use rgitui_git::{BranchInfo, GitProject, GitProjectEvent};
 use rgitui_i18n::t;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize};
+use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Scrollbar};
 
 use crate::time::format_relative_time_full;
 
@@ -279,6 +279,10 @@ impl Render for BranchHealthPanel {
                 .size_full()
                 .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
                 .track_scroll(&self.scroll_handle),
+            )
+            .child(
+                Scrollbar::vertical("branch-health-scrollbar", self.scroll_handle.clone())
+                    .overlay(),
             )
             .into_any_element()
     }

@@ -4,7 +4,9 @@ use gpui::prelude::*;
 use gpui::{div, px, ClickEvent, Context, SharedString};
 use rgitui_git::{GitOperationKind, GitOperationUpdate, PullAttempt, PullLocalChanges};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize};
+use rgitui_ui::{
+    scrollable, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+};
 
 use crate::ToastKind;
 
@@ -138,12 +140,12 @@ impl Workspace {
         bar = bar.child(header);
 
         if expanded {
-            bar = bar.child(
+            bar = bar.child(scrollable(
+                "operation-output-scroll",
                 div()
                     .id("operation-output-content")
                     .w_full()
                     .max_h(px(120.))
-                    .overflow_y_scroll()
                     .px(px(10.))
                     .pb(px(6.))
                     .child(
@@ -154,7 +156,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .child(full_output),
                     ),
-            );
+            ));
         }
 
         Some(bar.into_any_element())
