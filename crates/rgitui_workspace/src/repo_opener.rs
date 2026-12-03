@@ -8,8 +8,8 @@ use gpui::{
 use rgitui_i18n::{key, t};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Button, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    TextInput, TextInputEvent,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName,
+    IconSize, Label, LabelSize, OverlayHeader, OverlayPlacement, TextInput, TextInputEvent,
 };
 
 use crate::keymap;
@@ -252,53 +252,21 @@ impl Render for RepoOpener {
 
         let colors = cx.colors().clone();
 
-        let mut modal = div()
-            .id("repo-opener-modal")
+        let mut modal = overlay_card("repo-opener-modal", cx)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(el, "RepoOpener List", &["Menu"], cx, Self::dispatch_command)
             })
-            .v_flex()
             .w(px(500.))
-            .max_h(px(480.))
-            .elevation_3(cx)
-            .rounded(px(10.))
-            .overflow_hidden()
-            .on_click(|_: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            });
+            .max_h(px(480.));
 
         modal = modal.child(
-            div()
-                .h_flex()
-                .w_full()
-                .h(px(48.))
-                .px(px(16.))
-                .items_center()
-                .border_b_1()
-                .border_color(colors.border_variant)
-                .justify_between()
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::Folder)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(t!("common.open_repository"))
-                                .size(LabelSize::Large)
-                                .weight(FontWeight::SEMIBOLD),
-                        ),
-                )
-                .child(
+            OverlayHeader::new(t!("common.open_repository"))
+                .icon(IconName::Folder)
+                .divider()
+                .end(
                     IconButton::new("repo-opener-close-btn", IconName::X)
+                        .size(ButtonSize::Compact)
                         .color(Color::Muted)
                         .tooltip_fn(keymap::command_tooltip(
                             t!("common.cancel"),
@@ -318,8 +286,7 @@ impl Render for RepoOpener {
                 .gap(px(8.))
                 .child(
                     Label::new(t!("repo_opener.repo_path"))
-                        .size(LabelSize::Small)
-                        .weight(FontWeight::MEDIUM)
+                        .caption()
                         .color(Color::Muted),
                 )
                 .child(
@@ -370,12 +337,11 @@ impl Render for RepoOpener {
                     .pt(px(4.))
                     .pb(px(8.))
                     .border_t_1()
-                    .border_color(colors.border_variant)
+                    .border_color(colors.border)
                     .items_center()
                     .child(
                         Label::new(t!("common.recent_repositories"))
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
+                            .caption()
                             .color(Color::Muted),
                     ),
             );
@@ -412,7 +378,7 @@ impl Render for RepoOpener {
                     .px(px(16.))
                     .py(px(12.))
                     .gap(px(12.))
-                    .rounded(px(6.))
+                    .rounded_medium()
                     .cursor_pointer()
                     .when(is_selected, move |el| el.bg(selected_bg))
                     .hover(move |s| s.bg(hover_bg))
@@ -434,17 +400,21 @@ impl Render for RepoOpener {
                         div()
                             .v_flex()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 Label::new(repo_name)
-                                    .size(LabelSize::Small)
+                                    .body()
                                     .weight(FontWeight::MEDIUM)
-                                    .color(Color::Default),
+                                    .truncate(),
                             )
                             .child(
-                                Label::new(repo_path_display)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
+                                div().min_w_0().code_font_family(cx).child(
+                                    Label::new(repo_path_display)
+                                        .caption()
+                                        .color(Color::Muted)
+                                        .truncate_start(),
+                                ),
                             ),
                     );
 
@@ -481,7 +451,7 @@ impl Render for RepoOpener {
                     .w_full()
                     .py(px(32.))
                     .border_t_1()
-                    .border_color(colors.border_variant)
+                    .border_color(colors.border)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -508,8 +478,7 @@ impl Render for RepoOpener {
                 .px(px(16.))
                 .py(px(12.))
                 .border_t_1()
-                .border_color(colors.border_variant)
-                .bg(colors.surface_background)
+                .border_color(colors.border)
                 .child(
                     Button::new("cancel-open", t!("common.cancel"))
                         .style(ButtonStyle::Subtle)
@@ -518,34 +487,18 @@ impl Render for RepoOpener {
                         })),
                 )
                 .child(
-                    Button::new("open-repo", t!("repo_opener.open")).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
+                    Button::new("open-repo", t!("repo_opener.open"))
+                        .style(ButtonStyle::Primary)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.try_open(cx);
-                        },
-                    )),
+                        })),
                 ),
         );
 
-        div()
-            .id("repo-opener-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.0,
-                a: 0.4,
-            })
+        overlay("repo-opener-backdrop", OverlayPlacement::Center, modal)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.dismiss(cx);
             }))
-            .child(modal)
             .into_any_element()
     }
 }

@@ -16,8 +16,9 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, AvatarCache, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon, IconButton,
-    IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent, Tooltip,
+    scrollable, AvatarCache, Button, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon,
+    IconButton, IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
+    Tooltip,
 };
 
 use crate::keymap;
@@ -177,17 +178,42 @@ fn file_view_mode_after_toggle_request(
     }
 }
 
-/// A file's diff stat in a right-aligned slot wide enough for four-digit
-/// counts, so the change letters before it line up down the list whatever
-/// the numbers are.
+/// A file's added and removed line counts in a right-aligned slot wide enough
+/// for four-digit counts, so the change letters before it line up down the
+/// list whatever the numbers are. The proportion bar is drawn once, in the
+/// list's header, rather than on every row.
 fn diff_stat_slot(additions: usize, deletions: usize) -> gpui::Div {
     div()
-        .flex()
+        .h_flex()
         .flex_none()
         .justify_end()
-        .min_w(px(112.))
-        .child(DiffStat::new(additions, deletions))
+        .gap_1()
+        .min_w(px(76.))
+        .child(
+            Label::new(SharedString::from(format!("+{additions}")))
+                .size(LabelSize::XSmall)
+                .color(Color::Added),
+        )
+        .child(
+            Label::new(SharedString::from(format!("-{deletions}")))
+                .size(LabelSize::XSmall)
+                .color(Color::Deleted),
+        )
 }
+
+/// How far the selected commit's changed files have got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilesState {
+    /// The files are shown, or there is no commit.
+    Ready,
+    /// The commit's details are shown and its diff is still being computed.
+    Loading,
+    /// Computing the diff failed, with git's error.
+    Failed(SharedString),
+}
+
+/// Placeholder rows drawn where the changed files will appear.
+const SKELETON_ROWS: usize = 4;
 
 /// A commit's date and time in the user's own time zone, or `None` for a
 /// timestamp chrono cannot represent.
@@ -208,6 +234,9 @@ pub enum DetailPanelEvent {
     CherryPick(String),
     NavigatePrevCommit,
     NavigateNextCommit,
+    /// Loading this commit's changed files failed and the user asked to try
+    /// again.
+    RetryLoad(git2::Oid),
 }
 
 fn file_change_icon(kind: FileChangeKind) -> IconName {
@@ -431,6 +460,32 @@ fn build_cached_file_tree(files: &[Arc<FileDiff>]) -> CachedFileDiffTree {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
                 .into();
+            // A renamed or copied file reads "old → new" in whichever part
+            // of its path changed.
+            let (file_name, dir_path) = match &file.old_path {
+                Some(old) => {
+                    let old_name = old
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let old_dir = old
+                        .parent()
+                        .map(|dir| dir.display().to_string())
+                        .unwrap_or_default();
+                    let moved = |old: &str, new: &SharedString| -> SharedString {
+                        // The repository root reads as `.`.
+                        let shown =
+                            |part: &str| if part.is_empty() { "." } else { part }.to_string();
+                        if old == new.as_ref() {
+                            new.clone()
+                        } else {
+                            format!("{} → {}", shown(old), shown(new)).into()
+                        }
+                    };
+                    (moved(&old_name, &file_name), moved(&old_dir, &dir_path))
+                }
+                None => (file_name, dir_path),
+            };
             CachedFlatRow {
                 file_index: i,
                 file_name,
@@ -536,6 +591,7 @@ pub struct DetailPanel {
     commit: Option<CommitInfo>,
     working_tree: Option<WorkingTreeSummary>,
     commit_diff: Option<Arc<CommitDiff>>,
+    files_state: FilesState,
     /// Provenance of `commit_diff`'s files — a commit or a stash. Set alongside
     /// the diff so file selections can report it without guessing.
     diff_source: Option<DiffSource>,
@@ -591,6 +647,7 @@ impl DetailPanel {
             commit: None,
             working_tree: None,
             commit_diff: None,
+            files_state: FilesState::Ready,
             diff_source: None,
             cached_file_tree: None,
             visible_tree_rows: Arc::new(Vec::new()),
@@ -833,6 +890,7 @@ impl DetailPanel {
         self.commit = Some(commit);
         self.working_tree = None;
         self.commit_diff = Some(diff);
+        self.files_state = FilesState::Ready;
         self.diff_source = Some(source);
         self.selected_file_index = None;
         self.file_search_query = None;
@@ -845,12 +903,67 @@ impl DetailPanel {
         cx.notify();
     }
 
+    /// Shows `commit`'s author, date and message straight away, with
+    /// placeholder rows where its changed files will go once its diff is
+    /// computed.
+    pub(crate) fn show_commit_loading(&mut self, commit: CommitInfo, cx: &mut Context<Self>) {
+        if self.commit.as_ref().map(|current| current.oid) != Some(commit.oid) {
+            self.message_selection.clear();
+        }
+        self.diff_source = Some(DiffSource::Commit(commit.oid.to_string()));
+        self.commit = Some(commit);
+        self.working_tree = None;
+        self.commit_diff = None;
+        self.files_state = FilesState::Loading;
+        self.cached_file_tree = None;
+        self.visible_tree_rows = Arc::new(Vec::new());
+        self.selected_file_index = None;
+        self.file_search_query = None;
+        self.file_search_active = false;
+        self.collapsed_dirs.clear();
+        self.contained_in.clear();
+        self.contained_in_loading = false;
+        cx.notify();
+    }
+
+    /// Reports that the changed files of commit `oid` could not be loaded,
+    /// if that commit is still the one shown.
+    pub(crate) fn show_commit_failed(
+        &mut self,
+        oid: git2::Oid,
+        error: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit.as_ref().map(|commit| commit.oid) == Some(oid) && self.commit_diff.is_none()
+        {
+            self.files_state = FilesState::Failed(error.into());
+            cx.notify();
+        }
+    }
+
+    /// Adds what is only known once the commit has been read in full: whether
+    /// it is signed, and who co-authored it.
+    pub(crate) fn update_commit_details(
+        &mut self,
+        oid: git2::Oid,
+        is_signed: bool,
+        co_authors: Vec<Signature>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(commit) = self.commit.as_mut().filter(|commit| commit.oid == oid) {
+            commit.is_signed = is_signed;
+            commit.co_authors = co_authors;
+            cx.notify();
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         log::debug!("DetailPanel::clear");
         self.message_selection.clear();
         self.commit = None;
         self.working_tree = None;
         self.commit_diff = None;
+        self.files_state = FilesState::Ready;
         self.diff_source = None;
         self.cached_file_tree = None;
         self.visible_tree_rows = Arc::new(Vec::new());
@@ -1059,6 +1172,105 @@ impl DetailPanel {
         }
 
         avatar_circle
+    }
+
+    /// The changed-files area while the commit's diff is not there: a header
+    /// over placeholder rows while it loads, or what went wrong and a way to
+    /// try again.
+    fn render_pending_files(
+        &self,
+        oid: git2::Oid,
+        pad_h: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let colors = cx.colors().clone();
+        let row_h = cx
+            .global::<SettingsState>()
+            .settings()
+            .compactness
+            .spacing(26.0);
+        let header = |label: SharedString| {
+            div()
+                .h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .min_h_8()
+                .pl(pad_h)
+                .pr_1()
+                .border_y_1()
+                .border_color(colors.border_variant)
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+        };
+        match &self.files_state {
+            FilesState::Failed(error) => div()
+                .v_flex()
+                .w_full()
+                .child(header(t!("detail.files_failed")))
+                .child(
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .px(pad_h)
+                        .py_2()
+                        .child(
+                            Icon::new(IconName::XCircle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Error),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Label::new(error.clone())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                        .child(
+                            Button::new("detail-retry-files", t!("common.retry"))
+                                .size(ButtonSize::Compact)
+                                .style(ButtonStyle::Outlined)
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                    cx.emit(DetailPanelEvent::RetryLoad(oid));
+                                })),
+                        ),
+                )
+                .into_any_element(),
+            FilesState::Loading | FilesState::Ready => div()
+                .v_flex()
+                .w_full()
+                .child(header(t!("detail.files_loading")))
+                .children((0..SKELETON_ROWS).map(|index| {
+                    // Staggered widths, so the placeholders read as rows of
+                    // differing file names rather than one solid block.
+                    let width = [0.62, 0.48, 0.71, 0.4][index % 4];
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .h(px(row_h))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(10.))
+                                .rounded_sm()
+                                .bg(colors.element_background),
+                        )
+                        .child(
+                            div()
+                                .h(px(8.))
+                                .w(gpui::relative(width))
+                                .rounded_sm()
+                                .bg(colors.element_background),
+                        )
+                }))
+                .into_any_element(),
+        }
     }
 
     fn render_flat_file_list_filtered(
@@ -1748,7 +1960,7 @@ impl Render for DetailPanel {
                         )),
                     )
                     .child(
-                        IconButton::new("cherry-pick-btn", IconName::GitCommit)
+                        IconButton::new("cherry-pick-btn", IconName::CherryPick)
                             .size(ButtonSize::Compact)
                             .style(ButtonStyle::Transparent)
                             .color(Color::Muted)
@@ -1911,6 +2123,8 @@ impl Render for DetailPanel {
                 };
                 content = content.child(file_list);
             }
+        } else {
+            content = content.child(self.render_pending_files(commit.oid, section_pad_h, cx));
         }
 
         panel = panel.child(content);
@@ -2123,6 +2337,97 @@ mod tests {
             }
         });
         rem.get()
+    }
+
+    fn commit(seed: u8, summary: &str) -> CommitInfo {
+        let signature = Signature {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        };
+        CommitInfo {
+            oid: git2::Oid::from_bytes(&[seed; 20]).expect("20 bytes"),
+            short_id: format!("{seed:07}"),
+            summary: summary.into(),
+            message: summary.into(),
+            author: signature.clone(),
+            committer: signature,
+            co_authors: Vec::new(),
+            time: chrono::Utc::now(),
+            parent_oids: Vec::new(),
+            refs: Vec::new(),
+            is_signed: false,
+        }
+    }
+
+    fn empty_diff() -> Arc<CommitDiff> {
+        Arc::new(CommitDiff {
+            files: Vec::new(),
+            total_additions: 0,
+            total_deletions: 0,
+        })
+    }
+
+    fn open_panel() -> ViewTest<DetailPanel> {
+        ViewTest::open(|_, cx: &mut Context<DetailPanel>| {
+            rgitui_settings::init_test(cx);
+            DetailPanel::new(cx)
+        })
+    }
+
+    /// The panel used to keep the previous commit up until the new one's diff
+    /// had loaded, and to keep it for good when loading failed.
+    #[test]
+    fn a_selected_commit_shows_at_once_and_a_failed_load_says_so() {
+        let mut view = open_panel();
+        let first = commit(1, "first");
+        let second = commit(2, "second");
+        view.update(|panel, _, cx| {
+            panel.set_commit_arc(first.clone(), empty_diff(), cx);
+            panel.show_commit_loading(second.clone(), cx);
+        });
+        view.draw();
+        view.read(|panel, _| {
+            assert_eq!(panel.commit().map(|c| c.oid), Some(second.oid));
+            assert_eq!(panel.files_state, FilesState::Loading);
+            assert!(panel.commit_diff.is_none(), "no files from the old commit");
+        });
+
+        // A failure for a commit no longer shown changes nothing.
+        view.update(|panel, _, cx| panel.show_commit_failed(first.oid, "stale", cx));
+        view.read(|panel, _| assert_eq!(panel.files_state, FilesState::Loading));
+
+        view.update(|panel, _, cx| panel.show_commit_failed(second.oid, "bad object", cx));
+        view.draw();
+        view.read(|panel, _| {
+            assert_eq!(panel.files_state, FilesState::Failed("bad object".into()));
+        });
+
+        view.update(|panel, _, cx| panel.set_commit_arc(second.clone(), empty_diff(), cx));
+        view.read(|panel, _| assert_eq!(panel.files_state, FilesState::Ready));
+    }
+
+    #[test]
+    fn the_signature_and_co_authors_arrive_for_the_commit_shown() {
+        let mut view = open_panel();
+        let shown = commit(3, "shown");
+        let co_author = Signature {
+            name: "Grace".into(),
+            email: "grace@example.com".into(),
+        };
+        view.update(|panel, _, cx| {
+            panel.set_commit_arc(shown.clone(), empty_diff(), cx);
+            panel.update_commit_details(commit(4, "other").oid, true, Vec::new(), cx);
+        });
+        view.read(|panel, _| assert!(!panel.commit().is_some_and(|c| c.is_signed)));
+        view.update(|panel, _, cx| {
+            panel.update_commit_details(shown.oid, true, vec![co_author.clone()], cx)
+        });
+        view.read(|panel, _| {
+            let commit = panel.commit().expect("shown");
+            assert!(commit.is_signed);
+            let names: Vec<&str> = commit.co_authors.iter().map(|a| a.email.as_str()).collect();
+            assert_eq!(names, [co_author.email.as_str()]);
+        });
     }
 
     #[test]
@@ -2400,10 +2705,12 @@ mod tests {
     fn make_file_diff(path: &str, kind: FileChangeKind) -> Arc<FileDiff> {
         Arc::new(FileDiff {
             path: std::path::PathBuf::from(path),
+            old_path: None,
             hunks: vec![],
             additions: 10,
             deletions: 5,
             kind,
+            against_first_parent: false,
         })
     }
 

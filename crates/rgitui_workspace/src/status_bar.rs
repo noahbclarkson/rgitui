@@ -37,7 +37,6 @@ fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
 /// The bottom status bar.
 #[derive(IntoElement)]
 pub struct StatusBar {
-    branch_name: SharedString,
     ahead: usize,
     behind: usize,
     staged_count: usize,
@@ -46,7 +45,8 @@ pub struct StatusBar {
     operation_message: Option<String>,
     is_loading: bool,
     is_error: bool,
-    head_detached: bool,
+    /// When the repository last fetched, as a Unix timestamp.
+    last_fetched: Option<i64>,
     repo_path: Option<SharedString>,
     on_path_click: Option<ClickHandler>,
 }
@@ -60,7 +60,6 @@ impl Default for StatusBar {
 impl StatusBar {
     pub fn new() -> Self {
         Self {
-            branch_name: "".into(),
             ahead: 0,
             behind: 0,
             staged_count: 0,
@@ -69,15 +68,10 @@ impl StatusBar {
             operation_message: None,
             is_loading: false,
             is_error: false,
-            head_detached: false,
+            last_fetched: None,
             repo_path: None,
             on_path_click: None,
         }
-    }
-
-    pub fn branch(mut self, name: impl Into<SharedString>) -> Self {
-        self.branch_name = name.into();
-        self
     }
 
     pub fn ahead_behind(mut self, ahead: usize, behind: usize) -> Self {
@@ -126,8 +120,9 @@ impl StatusBar {
         self
     }
 
-    pub fn head_detached(mut self, detached: bool) -> Self {
-        self.head_detached = detached;
+    /// When the repository last fetched, as a Unix timestamp.
+    pub fn last_fetched(mut self, timestamp: Option<i64>) -> Self {
+        self.last_fetched = timestamp;
         self
     }
 
@@ -152,69 +147,53 @@ impl StatusBar {
     fn render_left_section(&self, colors: &rgitui_theme::ThemeColors) -> gpui::Div {
         let mut left = div().h_flex().flex_1().min_w_0().gap(px(10.));
 
-        if !self.branch_name.is_empty() {
-            let branch_color = if self.head_detached {
-                Color::Warning
-            } else {
-                Color::Default
-            };
+        // The branch is in the title bar; its distance from upstream is
+        // a state to read here, in arrows and counts without colour. The
+        // toolbar's Pull and Push carry the same numbers as a call to action.
+        if self.ahead > 0 || self.behind > 0 {
             left = left.child(
                 div()
+                    .id("status-ahead-behind")
                     .h_flex()
                     .flex_shrink_0()
-                    .gap(px(4.))
-                    .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall).color(
-                        if self.head_detached {
-                            Color::Warning
-                        } else {
-                            Color::Muted
-                        },
-                    ))
-                    .child(
-                        Label::new(self.branch_name.clone())
-                            .size(LabelSize::XSmall)
-                            .color(branch_color),
-                    )
-                    .when(self.head_detached, |el| {
-                        el.child(
-                            Label::new(t!("status_bar.detached"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Warning),
-                        )
+                    .gap(px(6.))
+                    .tooltip(Tooltip::text(t!(
+                        "status_bar.ahead_behind.tooltip",
+                        ahead = self.ahead,
+                        behind = self.behind
+                    )))
+                    .when(self.ahead > 0, |el| {
+                        el.child(Self::item(
+                            IconName::ArrowUp,
+                            self.ahead.to_string().into(),
+                            Color::Muted,
+                        ))
+                    })
+                    .when(self.behind > 0, |el| {
+                        el.child(Self::item(
+                            IconName::ArrowDown,
+                            self.behind.to_string().into(),
+                            Color::Muted,
+                        ))
                     }),
             );
+        }
 
-            // Arrows and counts, without colour: being ahead or behind is a
-            // state to read, not a warning. The toolbar's Pull and Push carry
-            // the same numbers as a call to action.
-            if self.ahead > 0 || self.behind > 0 {
-                left = left.child(
-                    div()
-                        .id("status-ahead-behind")
-                        .h_flex()
-                        .flex_shrink_0()
-                        .gap(px(6.))
-                        .tooltip(Tooltip::text(t!(
-                            "status_bar.ahead_behind.tooltip",
-                            ahead = self.ahead,
-                            behind = self.behind
-                        )))
-                        .when(self.ahead > 0, |el| {
-                            el.child(Self::item(
-                                IconName::ArrowUp,
-                                self.ahead.to_string().into(),
-                                Color::Muted,
-                            ))
-                        })
-                        .when(self.behind > 0, |el| {
-                            el.child(Self::item(
-                                IconName::ArrowDown,
-                                self.behind.to_string().into(),
-                                Color::Muted,
-                            ))
-                        }),
-                );
-            }
+        if let Some(fetched) = self.last_fetched {
+            left = left.child(
+                div()
+                    .id("status-last-fetch")
+                    .flex_shrink_0()
+                    .tooltip(Tooltip::text(t!("status_bar.fetched.tooltip")))
+                    .child(Self::item(
+                        IconName::Fetch,
+                        t!(
+                            "status_bar.fetched",
+                            when = crate::time::format_relative_time_full(fetched)
+                        ),
+                        Color::Muted,
+                    )),
+            );
         }
 
         if self.stash_count > 0 {
@@ -296,14 +275,6 @@ impl StatusBar {
                 IconName::Edit,
                 t!("status_bar.changed", count = self.unstaged_count),
                 Color::Modified,
-            ));
-        }
-
-        if self.staged_count == 0 && self.unstaged_count == 0 && !self.branch_name.is_empty() {
-            right = right.child(Self::item(
-                IconName::Check,
-                t!("status_bar.clean"),
-                Color::Muted,
             ));
         }
 

@@ -1,26 +1,18 @@
+mod builtin;
 mod colors;
 pub mod contrast;
 pub mod json_theme;
 pub mod motion;
+pub mod palette;
 mod theme;
+pub mod typography;
+pub mod zed_import;
 
+pub use builtin::{
+    builtin_theme, builtin_themes, is_builtin_theme, DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME,
+};
 pub use colors::*;
 pub use motion::{MotionDuration, MotionEasing};
+pub use palette::{ThemePalette, LANE_COUNT};
 pub use theme::*;
-
-/// Set the active theme by name. Convenience wrapper around ThemeState.
-pub fn set_theme(name: &str, cx: &mut gpui::App) {
-    use gpui::BorrowAppContext;
-    cx.update_global::<ThemeState, _>(|state: &mut ThemeState, _cx| {
-        state.set_theme_by_name(name);
-    });
-}
-
-/// Return the names of all available built-in themes.
-pub fn available_themes(cx: &gpui::App) -> Vec<String> {
-    cx.global::<ThemeState>()
-        .available_themes()
-        .iter()
-        .map(|t| t.name.clone())
-        .collect()
-}
+pub use typography::{rems_from_px, scaled_px, Radius, Typography};

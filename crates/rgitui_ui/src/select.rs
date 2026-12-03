@@ -18,7 +18,7 @@ use gpui::{
     ElementId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     Pixels, Render, ScrollHandle, SharedString, StyleRefinement, Window,
 };
-use rgitui_theme::{ActiveTheme, Color, MotionDuration, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, MotionDuration, Radius, StyledExt};
 
 use crate::{EnterFrom, Icon, IconName, IconSize, Label, LabelSize, MotionExt, Scrollbar};
 
@@ -388,9 +388,9 @@ impl Render for Select {
             .gap(px(6.))
             // Same height, padding and radius as `TextInput`, so a select and
             // a text field side by side in a form line up.
-            .h(px(32.))
+            .h(rems_from_px(32.))
             .px(px(10.))
-            .rounded(px(6.))
+            .rounded(Radius::SMALL)
             .border_1()
             .border_color(colors.border)
             .bg(if self.disabled {
@@ -494,7 +494,7 @@ impl Render for Select {
                 .gap(px(6.))
                 .px(px(8.))
                 .py(px(4.))
-                .rounded_sm()
+                .rounded_medium()
                 .when(is_highlighted && !disabled, |el| {
                     el.bg(colors.ghost_element_selected)
                 })

@@ -268,12 +268,17 @@ impl Render for ConfirmDialog {
             .button(
                 Button::new("confirm-ok", confirm_label)
                     .size(ButtonSize::Default)
-                    .style(if is_destructive {
-                        ButtonStyle::Tinted(TintColor::Error)
-                    } else {
-                        ButtonStyle::Filled
+                    .map(|button| {
+                        // A destructive action is tinted with its severity
+                        // rather than given the accent, which says "go".
+                        if is_destructive {
+                            button
+                                .style(ButtonStyle::Tinted(TintColor::Error))
+                                .color(color)
+                        } else {
+                            button.style(ButtonStyle::Primary)
+                        }
                     })
-                    .color(color)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm(cx);
                     })),

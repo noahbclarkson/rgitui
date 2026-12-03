@@ -38,16 +38,31 @@ const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// Which side panels are hidden, for the title bar's layout toggles.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PanelToggles {
+    pub sidebar_hidden: bool,
+    pub right_panel_hidden: bool,
+}
+
 /// The application title bar.
 #[derive(IntoElement)]
 pub struct TitleBar {
+    /// The open workspace's name; clicking it opens the switcher.
+    workspace_name: Option<SharedString>,
     repo_name: Option<SharedString>,
     branch_name: Option<SharedString>,
     has_changes: bool,
     head_detached: bool,
     repo_state_label: Option<SharedString>,
+    on_workspace_click: Option<ClickHandler>,
     on_repo_click: Option<ClickHandler>,
     on_branch_click: Option<ClickHandler>,
+    on_home_click: Option<ClickHandler>,
+    on_open_repo_click: Option<ClickHandler>,
+    on_commands_click: Option<ClickHandler>,
+    on_help_click: Option<ClickHandler>,
+    panel_toggles: Option<(PanelToggles, ClickHandler, ClickHandler)>,
     /// Shown in place of the repository and branch by a window that is not
     /// the workspace (the settings window).
     window_title: Option<SharedString>,
@@ -67,16 +82,76 @@ impl TitleBar {
     /// A title bar with no repository, for the home screen.
     pub fn home() -> Self {
         Self {
+            workspace_name: None,
             repo_name: None,
             branch_name: None,
             has_changes: false,
             head_detached: false,
             repo_state_label: None,
+            on_workspace_click: None,
             on_repo_click: None,
             on_branch_click: None,
+            on_home_click: None,
+            on_open_repo_click: None,
+            on_commands_click: None,
+            on_help_click: None,
+            panel_toggles: None,
             window_title: None,
             hints: true,
         }
+    }
+
+    /// The open workspace, as a control that opens the workspace switcher.
+    pub fn workspace(
+        mut self,
+        name: Option<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.workspace_name = name;
+        self.on_workspace_click = Some(Box::new(on_click));
+        self
+    }
+
+    /// Leaves out the repository name, for a workspace already named after
+    /// its one repository: the name would only be said twice.
+    pub fn hide_repo_name(mut self) -> Self {
+        self.repo_name = None;
+        self
+    }
+
+    /// The Home and Open Repository buttons. Home is left out where it would
+    /// lead nowhere: on the home screen itself.
+    pub fn navigation(
+        mut self,
+        show_home: bool,
+        on_home: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_open_repo: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_home_click = show_home.then(|| Box::new(on_home) as ClickHandler);
+        self.on_open_repo_click = Some(Box::new(on_open_repo));
+        self
+    }
+
+    /// What the Commands and Help hints do when clicked.
+    pub fn on_hints(
+        mut self,
+        on_commands: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_help: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_commands_click = Some(Box::new(on_commands));
+        self.on_help_click = Some(Box::new(on_help));
+        self
+    }
+
+    /// Buttons that show and hide the sidebar and the right column.
+    pub fn panel_toggles(
+        mut self,
+        state: PanelToggles,
+        on_sidebar: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_right_panel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.panel_toggles = Some((state, Box::new(on_sidebar), Box::new(on_right_panel)));
+        self
     }
 
     /// The caption of a secondary window: its title as the drag area and the
@@ -129,27 +204,114 @@ impl TitleBar {
             .bg(colors.border_variant)
     }
 
-    /// A `key — what it does` hint, with the keystroke read from the keymap.
+    /// A `key — what it does` hint, with the keystroke read from the keymap,
+    /// that runs the command when clicked.
     ///
     /// Returns nothing when the command is unbound, so removing a binding in
     /// `keymap.json` removes the hint rather than leaving a lie in the title bar.
     fn render_keyboard_hint(
+        id: &'static str,
         command: CommandId,
         label_text: SharedString,
+        on_click: Option<ClickHandler>,
+        colors: &rgitui_theme::ThemeColors,
         cx: &App,
-    ) -> Option<gpui::Div> {
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let key = keymap::shortcut(command, cx)?;
-        Some(
-            div()
-                .h_flex()
-                .gap_1()
-                .child(KeyBinding::new(key).chip())
-                .child(
-                    Label::new(label_text)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-        )
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
+        let mut hint = div()
+            .id(id)
+            .h_flex()
+            .h(px(22.))
+            .px(px(4.))
+            .gap_1()
+            .rounded(px(4.))
+            .child(KeyBinding::new(key).chip())
+            .child(
+                Label::new(label_text)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            );
+        if let Some(handler) = on_click {
+            hint = hint
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+                .on_click(handler);
+        }
+        Some(hint)
+    }
+
+    /// The open workspace's name and a chevron: the way to the switcher.
+    fn render_workspace_button(
+        name: SharedString,
+        on_click: Option<ClickHandler>,
+        colors: &rgitui_theme::ThemeColors,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
+        let mut button = div()
+            .id("title-workspace")
+            .h_flex()
+            .h(px(22.))
+            .px(px(6.))
+            .gap(px(5.))
+            .min_w_0()
+            .rounded(px(4.))
+            .child(
+                Icon::new(IconName::Workspace)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(name)
+                    .size(LabelSize::Small)
+                    .weight(gpui::FontWeight::MEDIUM)
+                    .truncate(),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
+        if let Some(handler) = on_click {
+            button = button
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
+                .tooltip(keymap::command_tooltip(
+                    t!("title_bar.switch_workspace.tooltip"),
+                    CommandId::SwitchWorkspace,
+                ))
+                .on_click(handler);
+        }
+        button
+    }
+
+    /// A small icon button in the title bar.
+    fn render_icon_button(
+        id: &'static str,
+        icon: IconName,
+        tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
+        on_click: ClickHandler,
+        colors: &rgitui_theme::ThemeColors,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .tooltip(tooltip)
+            .on_click(on_click)
+            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
     }
 
     /// The repository name. Clicking it opens the repository picker, the way
@@ -388,19 +550,35 @@ impl RenderOnce for TitleBar {
             );
         }
 
-        let mut identity = div().h_flex().min_w_0().pl(px(12.)).gap(px(8.)).child(
+        let mut identity = div().h_flex().min_w_0().pl(px(12.)).gap(px(6.)).child(
             Icon::new(IconName::GitCommit)
                 .size(IconSize::Small)
                 .color(Color::Accent),
         );
 
+        let has_workspace = self.workspace_name.is_some();
+        if let Some(workspace_name) = self.workspace_name {
+            identity = identity.child(claim_presses(Self::render_workspace_button(
+                workspace_name,
+                self.on_workspace_click,
+                &colors,
+            )));
+        }
+
         if let Some(repo_name) = self.repo_name {
+            if has_workspace {
+                identity = identity.child(
+                    Label::new(SharedString::new_static("/"))
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
+                );
+            }
             identity = identity.child(claim_presses(Self::render_repo_button(
                 repo_name,
                 self.on_repo_click,
                 &colors,
             )));
-        } else {
+        } else if !has_workspace {
             let title = self
                 .window_title
                 .unwrap_or_else(|| SharedString::new_static("rgitui"));
@@ -450,25 +628,90 @@ impl RenderOnce for TitleBar {
 
         bar = bar.child(identity).child(div().flex_1().min_w(px(16.)));
 
-        bar = bar.when(self.hints, |bar| {
-            bar.child(
+        let mut controls = div().h_flex().flex_shrink_0().gap(px(2.)).pr(px(8.));
+        if let Some(on_home) = self.on_home_click {
+            controls = controls.child(claim_presses(Self::render_icon_button(
+                "title-home",
+                IconName::Home,
+                keymap::command_tooltip(t!("title_bar.home.tooltip"), CommandId::WorkspaceHome),
+                on_home,
+                &colors,
+            )));
+        }
+        if let Some(on_open) = self.on_open_repo_click {
+            controls = controls.child(claim_presses(Self::render_icon_button(
+                "title-open-repo",
+                IconName::Plus,
+                keymap::command_tooltip(t!("title_bar.open_repo.tooltip"), CommandId::OpenRepo),
+                on_open,
+                &colors,
+            )));
+        }
+        if let Some((state, on_sidebar, on_right)) = self.panel_toggles {
+            controls = controls
+                .child(div().w(px(6.)))
+                .child(claim_presses(Self::render_icon_button(
+                    "title-toggle-sidebar",
+                    IconName::PanelLeft,
+                    keymap::command_tooltip(
+                        if state.sidebar_hidden {
+                            t!("title_bar.show_sidebar.tooltip")
+                        } else {
+                            t!("title_bar.hide_sidebar.tooltip")
+                        },
+                        CommandId::ToggleSidebar,
+                    ),
+                    on_sidebar,
+                    &colors,
+                )))
+                .child(claim_presses(Self::render_icon_button(
+                    "title-toggle-right-panel",
+                    IconName::PanelRight,
+                    keymap::command_tooltip(
+                        if state.right_panel_hidden {
+                            t!("title_bar.show_right_panel.tooltip")
+                        } else {
+                            t!("title_bar.hide_right_panel.tooltip")
+                        },
+                        CommandId::ToggleRightPanel,
+                    ),
+                    on_right,
+                    &colors,
+                )));
+        }
+        bar = bar.child(controls);
+
+        if self.hints {
+            bar = bar.child(
                 div()
                     .h_flex()
                     .flex_shrink_0()
-                    .gap(px(12.))
-                    .pr(px(12.))
-                    .children(Self::render_keyboard_hint(
-                        CommandId::CommandPalette,
-                        t!("title_bar.commands"),
-                        cx,
-                    ))
-                    .children(Self::render_keyboard_hint(
-                        CommandId::Shortcuts,
-                        t!("title_bar.help"),
-                        cx,
-                    )),
-            )
-        });
+                    .gap(px(6.))
+                    .pr(px(10.))
+                    .children(
+                        Self::render_keyboard_hint(
+                            "title-commands",
+                            CommandId::CommandPalette,
+                            t!("title_bar.commands"),
+                            self.on_commands_click,
+                            &colors,
+                            cx,
+                        )
+                        .map(claim_presses),
+                    )
+                    .children(
+                        Self::render_keyboard_hint(
+                            "title-help",
+                            CommandId::Shortcuts,
+                            t!("title_bar.help"),
+                            self.on_help_click,
+                            &colors,
+                            cx,
+                        )
+                        .map(claim_presses),
+                    ),
+            );
+        }
 
         if CLIENT_CAPTION && !window.is_fullscreen() {
             bar = bar.child(Self::render_caption_buttons(window, cx));

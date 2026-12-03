@@ -139,7 +139,7 @@ impl RenderOnce for Disclosure {
             .items_center()
             .cursor_pointer()
             .tab_index(self.tab_index)
-            .rounded_sm()
+            .rounded_small()
             .border_1()
             .border_color(gpui::transparent_black())
             .hover(move |s| s.bg(hover_bg))

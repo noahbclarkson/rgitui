@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, list, px, uniform_list, AnyElement, App, Context, CursorStyle, ElementId,
-    ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    SharedString, WeakEntity, Window,
+    div, list, px, uniform_list, AnyElement, App, Context, ElementId, ListHorizontalSizingBehavior,
+    ListSizingBehavior, SharedString, Window,
 };
 use rgitui_git::{DiffLine, FileDiff};
 use rgitui_theme::{ActiveTheme, Appearance, StyledExt};
-use rgitui_ui::{EstimatedListScroll, Scrollbar};
+use rgitui_ui::{EstimatedListScroll, Scrollbar, TextKey};
 
 use crate::highlight::DocumentHighlighter;
+use crate::row_view::UNIFIED_SCOPE;
 use crate::styled::{clip, FullLine, Palette, PaletteBuilder, StyledLine};
 use crate::{row_background, DiffViewer};
 
@@ -149,6 +149,7 @@ pub(crate) fn line_marks(diff: &FileDiff, line_count: usize) -> Vec<LineMark> {
                     line += 1;
                     added.end = line;
                 }
+                DiffLine::NoNewline => {}
             }
         }
         flush(&mut removed, &mut added, line);
@@ -335,7 +336,11 @@ pub(crate) fn number_column_width(largest: usize) -> f32 {
 impl DiffViewer {
     /// The virtualised list of the file's rows with its scrollbars: the body
     /// of the pane in the whole-file view.
-    pub(crate) fn render_file_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_file_rows(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.colors();
         let editor_bg = colors.editor_background;
         let text_color = colors.text;
@@ -366,15 +371,23 @@ impl DiffViewer {
         let settings = cx.global::<rgitui_settings::SettingsState>().settings();
         let wrap_enabled = settings.diff_wrap_lines;
         let row_height = settings.compactness.spacing(20.0);
+        let show_numbers = settings.show_line_numbers_in_diff;
 
         let rows = Arc::clone(&self.file.rows);
         let palette = Arc::clone(&self.file.palette);
         let row_count = rows.len();
         let longest_row_ix = self.file.longest_row_ix;
-        let number_width = number_column_width(row_count);
+        // Without numbers the gutter keeps room for the change bar and for a
+        // press that selects the row.
+        let number_width = if show_numbers {
+            number_column_width(row_count)
+        } else {
+            16.
+        };
         let highlighted_row = self.highlighted_row;
         let selected_lines = self.selected_lines.clone();
-        let view: WeakEntity<DiffViewer> = cx.weak_entity();
+        self.prepare_text_selection(cx);
+        let painter = self.row_painter(window, cx);
 
         if let Some(top) = self.pending_scroll_top.take() {
             let target = top.min(row_count.saturating_sub(1));
@@ -401,30 +414,31 @@ impl DiffViewer {
                     let background =
                         row_background(line_bg, is_selected, is_cursor, selection_bg, highlight_bg);
                     let hover_bg = background.blend(row_hover_bg);
-                    let view_down = view.clone();
-                    let view_drag = view.clone();
 
+                    // The gutter selects whole rows; the code selects text.
                     let gutter = div()
                         .relative()
                         .flex_shrink_0()
                         .w(px(number_width))
-                        .min_h(px(row_height))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .pr(px(8.))
                         .bg(gutter_bg)
                         .border_r_1()
                         .border_color(border_variant)
                         .text_xs()
-                        .font_family("Lilex")
+                        .font(painter.code_font.clone())
                         .text_color(if is_cursor {
                             text_color
                         } else {
                             line_number_color
                         })
-                        .child(row.number.clone())
+                        .child(
+                            div()
+                                .h(px(row_height))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .pr(px(8.))
+                                .when(show_numbers, |cell| cell.child(row.number.clone())),
+                        )
                         // The change bar sits on the gutter's inner edge, where
                         // an editor puts it.
                         .when_some(bar, |gutter, bar| {
@@ -470,85 +484,51 @@ impl DiffViewer {
                         false,
                         None,
                     );
-                    let content: AnyElement = if wrap_enabled {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px(10.))
-                            .text_xs()
-                            .font_family("Lilex")
-                            .text_color(text_color)
-                            .child(Self::render_styled_text(
-                                window,
-                                &row.styled,
-                                &palette,
-                                text_color,
-                                row_height,
-                                true,
-                            ))
-                            .children(note)
-                            .into_any_element()
+                    let code = painter.code(
+                        TextKey::new(UNIFIED_SCOPE, i as u32),
+                        &row.styled,
+                        &palette,
+                        text_color,
+                        window,
+                    );
+                    let content = div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(10.))
+                        .text_xs()
+                        .font(painter.code_font.clone())
+                        .text_color(text_color);
+                    let content = if wrap_enabled {
+                        content.child(code).children(note)
                     } else {
-                        div()
+                        content
                             .h_flex()
                             .h_full()
                             .gap(px(8.))
-                            .pl(px(10.))
                             .pr(px(12.))
-                            .text_xs()
-                            .font_family("Lilex")
-                            .text_color(text_color)
                             .children(note)
-                            .child(Self::render_styled_text(
-                                window,
-                                &row.styled,
-                                &palette,
-                                text_color,
-                                row_height,
-                                false,
-                            ))
-                            .into_any_element()
+                            .child(code)
                     };
 
-                    let mut row_div = div()
-                        .id(ElementId::NamedInteger("file-line".into(), i as u64))
-                        .w_full()
-                        .bg(background)
-                        .hover(move |style| style.bg(hover_bg))
-                        .cursor(CursorStyle::IBeam)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                                let shift = event.modifiers.shift;
-                                view_down
-                                    .update(cx, |this, cx| {
-                                        this.begin_mouse_selection(i, shift, cx);
-                                    })
-                                    .ok();
-                            },
-                        )
-                        .on_mouse_move(
-                            move |event: &MouseMoveEvent, _: &mut Window, cx: &mut App| {
-                                if event.dragging() {
-                                    view_drag
-                                        .update(cx, |this, cx| {
-                                            this.extend_mouse_selection(i, cx);
-                                        })
-                                        .ok();
-                                }
-                            },
-                        );
-                    row_div = if wrap_enabled {
-                        row_div
-                            .flex_shrink_0()
+                    let row_div = painter.with_context_menu(
+                        div()
+                            .id(ElementId::NamedInteger("file-line".into(), i as u64))
+                            .w_full()
                             .flex()
                             .flex_row()
-                            .items_stretch()
-                            .min_h(px(row_height))
+                            .bg(background)
+                            .hover(move |style| style.bg(hover_bg)),
+                        i,
+                    );
+                    let row_div = if wrap_enabled {
+                        row_div.flex_shrink_0().min_h(px(row_height))
                     } else {
-                        row_div.h_flex().h(px(row_height))
+                        row_div.h(px(row_height))
                     };
-                    row_div.child(gutter).child(content).into_any_element()
+                    row_div
+                        .child(painter.gutter(gutter, i))
+                        .child(content)
+                        .into_any_element()
                 })
                 .collect()
         };
@@ -600,7 +580,15 @@ impl DiffViewer {
             .h_flex()
             .items_stretch()
             .min_h(px(0.))
-            .child(rows_list)
+            .child(
+                div()
+                    .relative()
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .v_flex()
+                    .child(self.text_selection.tracker())
+                    .child(rows_list),
+            )
             .child(vscroll);
         let mut body = div().v_flex().flex_grow(1.0).min_h(px(0.)).child(list_row);
         if !wrap_enabled {
@@ -632,10 +620,12 @@ mod tests {
     fn diff(hunks: Vec<DiffHunk>) -> FileDiff {
         FileDiff {
             path: PathBuf::from("a.rs"),
+            old_path: None,
             hunks,
             additions: 0,
             deletions: 0,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 

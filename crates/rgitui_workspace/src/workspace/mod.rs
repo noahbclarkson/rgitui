@@ -11,6 +11,7 @@ mod state;
 mod tabs;
 mod undo;
 mod update_checker;
+mod workspaces;
 
 pub(crate) use layout::open_editor;
 pub(crate) use state::*;
@@ -80,6 +81,30 @@ pub(super) enum RightPanelMode {
     PullRequests,
     BranchHealth,
     Stashes,
+}
+
+impl RightPanelMode {
+    pub(super) fn from_settings(tab: rgitui_settings::RightPanelTab) -> Self {
+        use rgitui_settings::RightPanelTab;
+        match tab {
+            RightPanelTab::Details => Self::Details,
+            RightPanelTab::Issues => Self::Issues,
+            RightPanelTab::PullRequests => Self::PullRequests,
+            RightPanelTab::BranchHealth => Self::BranchHealth,
+            RightPanelTab::Stashes => Self::Stashes,
+        }
+    }
+
+    pub(super) fn to_settings(self) -> rgitui_settings::RightPanelTab {
+        use rgitui_settings::RightPanelTab;
+        match self {
+            Self::Details => RightPanelTab::Details,
+            Self::Issues => RightPanelTab::Issues,
+            Self::PullRequests => RightPanelTab::PullRequests,
+            Self::BranchHealth => RightPanelTab::BranchHealth,
+            Self::Stashes => RightPanelTab::Stashes,
+        }
+    }
 }
 
 /// Identifies the exact diff selection whose auxiliary views are cached.
@@ -320,11 +345,20 @@ impl FocusedPanel {
         }
     }
 
-    /// The panel that takes a focus request made for this one. A hidden graph
+    fn is_hidden(self, hidden: PanelVisibility) -> bool {
+        match self {
+            Self::Sidebar => hidden.sidebar_hidden,
+            Self::Graph => hidden.graph_hidden,
+            Self::DetailPanel => hidden.right_panel_hidden,
+            Self::DiffViewer => false,
+        }
+    }
+
+    /// The panel that takes a focus request made for this one. A hidden panel
     /// has no element to hold focus, so its requests go to the bottom panel,
-    /// which is what fills the space the graph gave up.
-    fn available(self, graph_hidden: bool) -> Self {
-        if graph_hidden && self == Self::Graph {
+    /// which is always drawn and fills the space the others gave up.
+    fn available(self, hidden: PanelVisibility) -> Self {
+        if self.is_hidden(hidden) {
             Self::DiffViewer
         } else {
             self
@@ -332,19 +366,19 @@ impl FocusedPanel {
     }
 
     /// Where Tab (`forward`) or Shift+Tab moves focus from `current`, stepping
-    /// over the graph while it is hidden. With nothing focused the cycle starts
-    /// at the graph, which [`Self::available`] then resolves.
-    fn cycle(current: Option<Self>, forward: bool, graph_hidden: bool) -> Self {
+    /// over hidden panels. With nothing focused the cycle starts at the graph,
+    /// which [`Self::available`] then resolves.
+    fn cycle(current: Option<Self>, forward: bool, hidden: PanelVisibility) -> Self {
         let step = |panel: Self| if forward { panel.next() } else { panel.prev() };
         let Some(current) = current else {
             return Self::Graph;
         };
-        let target = step(current);
-        if graph_hidden && target == Self::Graph {
-            step(target)
-        } else {
-            target
+        let mut target = step(current);
+        // The diff viewer is never hidden, so this ends within a lap.
+        while target.is_hidden(hidden) {
+            target = step(target);
         }
+        target
     }
 }
 
@@ -409,14 +443,21 @@ pub struct Workspace {
     pub(super) _appearance_subscriptions: [gpui::Subscription; 2],
     /// GitHub panel visibility, window focus and the automatic fetch.
     pub(super) network: network_activity::NetworkActivity,
+    /// The home screen. Shown while there are no tabs, and over them on
+    /// request (`home_visible`), leaving them as they were.
+    pub(super) home: Entity<crate::WorkspaceHome>,
+    pub(super) home_visible: bool,
+    /// Workspaces switched away from, most recent first, with their tabs
+    /// still open.
+    pub(super) parked_workspaces: Vec<(String, workspaces::ParkedWorkspace)>,
+    /// When each project last fetched in this session, as a Unix timestamp.
+    pub(super) last_fetched: std::collections::HashMap<gpui::EntityId, i64>,
 }
 
 /// Smallest width the left sidebar may take, whether reached by dragging the
 /// resize handle or loaded from persisted settings. Keeps section headers like
 /// the worktree controls readable instead of clipping their contents away.
 pub(super) const MIN_SIDEBAR_WIDTH: f32 = 200.0;
-/// Largest width the left sidebar may take.
-pub(super) const MAX_SIDEBAR_WIDTH: f32 = 600.0;
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
@@ -475,6 +516,14 @@ impl Workspace {
         let repo_clone_dialog = cx.new(crate::RepoCloneDialog::new);
         let repo_opener = cx.new(crate::RepoOpener::new);
         let shortcuts_help = cx.new(crate::ShortcutsHelp::new);
+        let workspace_switcher = cx.new(crate::WorkspaceSwitcher::new);
+        let workspace_dialog = cx.new(crate::WorkspaceDialog::new);
+        let home = cx.new(crate::WorkspaceHome::new);
+        // Until a repository opens, home is what the window shows.
+        home.update(cx, |home, cx| home.open(false, cx));
+        Self::subscribe_home(&home, cx);
+        Self::subscribe_workspace_switcher(&workspace_switcher, cx);
+        Self::subscribe_workspace_dialog(&workspace_dialog, cx);
 
         // Set up all event subscriptions
         events::subscribe_interactive_rebase(cx, &interactive_rebase);
@@ -499,27 +548,27 @@ impl Workspace {
         } else {
             rgitui_settings::LayoutSettings::default()
         };
-        let sidebar_width = layout_settings
-            .sidebar_width
-            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-        let detail_panel_width = layout_settings.detail_panel_width;
-        let diff_viewer_height = layout_settings.diff_viewer_height;
-        let commit_input_height = layout_settings.commit_input_height.max(300.0);
+        let mut layout = LayoutState {
+            sidebar_width: MIN_SIDEBAR_WIDTH,
+            detail_panel_width: layout_settings.detail_panel_width,
+            diff_viewer_height: layout_settings.diff_viewer_height,
+            commit_input_height: layout_settings.commit_input_height,
+            visibility: PanelVisibility::default(),
+            focus_mode_restore: None,
+            right_panel_tab: layout_settings.right_panel_tab,
+            sidebar_sections: None,
+            content_bounds: Bounds::default(),
+            right_panel_bounds: Bounds::default(),
+            right_tab_scroll: gpui::ScrollHandle::new(),
+        };
+        layout.apply(&layout_settings);
 
         Self {
             tabs: Vec::new(),
             active_tab: 0,
             ai,
             github_data,
-            layout: LayoutState {
-                sidebar_width,
-                detail_panel_width,
-                diff_viewer_height,
-                commit_input_height,
-                graph_hidden: layout_settings.graph_hidden,
-                content_bounds: Bounds::default(),
-                right_panel_bounds: Bounds::default(),
-            },
+            layout,
             dialogs: DialogState {
                 branch_dialog,
                 tag_dialog,
@@ -530,6 +579,7 @@ impl Workspace {
                 stash_branch_dialog,
                 create_pr_dialog,
                 repo_clone_dialog,
+                workspace_dialog,
             },
             overlays: OverlayState {
                 command_palette,
@@ -537,10 +587,12 @@ impl Workspace {
                 repo_opener,
                 shortcuts_help,
                 theme_editor,
+                workspace_switcher,
             },
             operations: OperationState {
                 active_git_operation: None,
                 last_failed_git_operation: None,
+                auth_retry: None,
                 active_operations: Vec::new(),
                 last_operation_output: None,
                 ai_target: None,
@@ -572,6 +624,10 @@ impl Workspace {
                 cx.observe_global::<rgitui_settings::SettingsState>(|_, cx| cx.refresh_windows()),
             ],
             network: Default::default(),
+            home,
+            home_visible: false,
+            parked_workspaces: Vec::new(),
+            last_fetched: Default::default(),
         }
     }
 
@@ -581,8 +637,15 @@ impl Workspace {
     /// duplicate-window guard. Stale handles (a window that closed before the
     /// `on_window_closed` observer cleared the field) are detected and replaced.
     pub(crate) fn open_or_focus_settings(&mut self, cx: &mut Context<Self>) {
+        // The Accounts page shows this checkout's identity override.
+        let repository = (!self.tabs.is_empty()).then(|| self.effective_worktree_path(cx));
         if let Some(handle) = self.settings_window {
-            match handle.update(cx, |_, window, _| window.activate_window()) {
+            match handle.update(cx, |settings_window, window, cx| {
+                window.activate_window();
+                settings_window
+                    .view()
+                    .update(cx, |view, cx| view.set_repository(repository.clone(), cx));
+            }) {
                 Ok(()) => return,
                 Err(_) => {
                     self.settings_window = None;
@@ -604,6 +667,11 @@ impl Workspace {
         };
 
         self.settings_window = Some(handle);
+        let _ = handle.update(cx, |settings_window, _window, cx| {
+            settings_window
+                .view()
+                .update(cx, |view, cx| view.set_repository(repository, cx));
+        });
 
         let target_id = handle.window_id();
         let weak = cx.entity().downgrade();
@@ -735,7 +803,42 @@ impl Workspace {
             crate::SettingsWindowAction::Toast(kind, message) => {
                 self.show_toast(message, kind, cx);
             }
+            crate::SettingsWindowAction::AccountConnected { host } => {
+                self.on_settings_changed(cx);
+                let retry = self.operations.auth_retry.take_if(|update| {
+                    crate::accounts::failure_host(update).is_none_or(|failed| {
+                        failed.eq_ignore_ascii_case(&host)
+                            || failed.ends_with(&format!(".{}", host.to_lowercase()))
+                    })
+                });
+                if let Some(update) = retry {
+                    self.retry_git_operation(&update, false, cx);
+                }
+            }
         }
+    }
+
+    /// Open (or focus) the settings window on the Accounts page, at the
+    /// account for `host` when one is given.
+    ///
+    /// `retry` is an operation refused for its credentials: it runs again
+    /// once an account for its host connects.
+    pub(crate) fn open_accounts_settings(
+        &mut self,
+        host: Option<String>,
+        retry: Option<rgitui_git::GitOperationUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.operations.auth_retry = retry;
+        self.open_or_focus_settings(cx);
+        let Some(handle) = self.settings_window else {
+            return;
+        };
+        let _ = handle.update(cx, |settings_window, _window, cx| {
+            settings_window
+                .view()
+                .update(cx, |view, cx| view.show_accounts_section(host, cx));
+        });
     }
 
     /// Re-configure issues and PR panels with the latest GitHub token after
@@ -883,13 +986,6 @@ impl Workspace {
         self.show_toast(format!("Opening {}", path.display()), ToastKind::Info, cx);
     }
 
-    /// Mark a clean exit when the user explicitly closes or goes home.
-    pub fn mark_clean_exit(&self, cx: &mut Context<Self>) {
-        cx.update_global::<rgitui_settings::SettingsState, _>(|settings, _| {
-            settings.mark_clean_exit();
-        });
-    }
-
     /// Show a temporary toast notification.
     pub(super) fn show_toast(
         &mut self,
@@ -937,15 +1033,20 @@ impl Workspace {
             })
     }
 
-    /// Open the GitHub PR creation dialog with the current branch as head
-    /// and "main" as the default base.
+    /// Open the GitHub PR creation dialog with the branch of the checkout in
+    /// view as head — the inspected worktree's, while one is inspected, as
+    /// the toolbar shows — and "main" as the default base.
     pub fn open_create_pr_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let head_branch = self
-            .active_project()
-            .and_then(|p| p.read(cx).head_branch().map(String::from));
+        let project = tab.project.read(cx);
+        let head_branch = match &tab.inspecting_worktree {
+            Some(inspecting) => project
+                .worktree_at(&inspecting.path)
+                .and_then(|worktree| worktree.branch.clone()),
+            None => project.head_branch().map(String::from),
+        };
         let Some(head) = head_branch else { return };
         let token = tab.prs_panel.read(cx).github_token().map(String::from);
         let owner = tab.prs_panel.read(cx).github_owner().to_string();
@@ -954,9 +1055,10 @@ impl Workspace {
             .active_project()
             .and_then(|p| p.read(cx).default_branch().map(String::from))
             .unwrap_or_else(|| "main".to_string());
+        let repo_path = self.effective_worktree_path(cx);
         self.dialogs.create_pr_dialog.update(cx, |d, cx| {
             d.configure(token, owner, repo, cx);
-            d.show_visible(head, base, cx);
+            d.show_visible(head, base, repo_path, cx);
         });
     }
 
@@ -989,14 +1091,14 @@ impl Workspace {
     /// Cycle focus to the next panel in order.
     pub(super) fn focus_next_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_focused_panel(window, cx);
-        let next = FocusedPanel::cycle(current, true, self.layout.graph_hidden);
+        let next = FocusedPanel::cycle(current, true, self.layout.visibility);
         self.focus_panel(next, window, cx);
     }
 
     /// Cycle focus to the previous panel in order.
     pub(super) fn focus_prev_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_focused_panel(window, cx);
-        let prev = FocusedPanel::cycle(current, false, self.layout.graph_hidden);
+        let prev = FocusedPanel::cycle(current, false, self.layout.visibility);
         self.focus_panel(prev, window, cx);
     }
 
@@ -1008,7 +1110,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.get(self.active_tab) {
-            match panel.available(self.layout.graph_hidden) {
+            match panel.available(self.layout.visibility) {
                 FocusedPanel::Sidebar => {
                     tab.sidebar.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -1068,28 +1170,44 @@ mod tests {
         assert_eq!(*path, "/tmp/repo");
     }
 
+    const SHOWN: PanelVisibility = PanelVisibility {
+        sidebar_hidden: false,
+        right_panel_hidden: false,
+        graph_hidden: false,
+    };
+    const NO_GRAPH: PanelVisibility = PanelVisibility {
+        graph_hidden: true,
+        ..SHOWN
+    };
+
     #[test]
     fn tab_order_is_unchanged_while_the_graph_shows() {
         use FocusedPanel::*;
-        assert_eq!(FocusedPanel::cycle(Some(Sidebar), true, false), Graph);
-        assert_eq!(FocusedPanel::cycle(Some(Graph), true, false), DetailPanel);
-        assert_eq!(FocusedPanel::cycle(Some(DetailPanel), false, false), Graph);
-        assert_eq!(FocusedPanel::cycle(Some(Sidebar), false, false), DiffViewer);
-        assert_eq!(FocusedPanel::cycle(None, true, false), Graph);
-        assert_eq!(FocusedPanel::cycle(None, false, false), Graph);
+        assert_eq!(FocusedPanel::cycle(Some(Sidebar), true, SHOWN), Graph);
+        assert_eq!(FocusedPanel::cycle(Some(Graph), true, SHOWN), DetailPanel);
+        assert_eq!(FocusedPanel::cycle(Some(DetailPanel), false, SHOWN), Graph);
+        assert_eq!(FocusedPanel::cycle(Some(Sidebar), false, SHOWN), DiffViewer);
+        assert_eq!(FocusedPanel::cycle(None, true, SHOWN), Graph);
+        assert_eq!(FocusedPanel::cycle(None, false, SHOWN), Graph);
     }
 
     #[test]
     fn tab_order_steps_over_a_hidden_graph() {
         use FocusedPanel::*;
-        assert_eq!(FocusedPanel::cycle(Some(Sidebar), true, true), DetailPanel);
-        assert_eq!(FocusedPanel::cycle(Some(DetailPanel), false, true), Sidebar);
+        assert_eq!(
+            FocusedPanel::cycle(Some(Sidebar), true, NO_GRAPH),
+            DetailPanel
+        );
+        assert_eq!(
+            FocusedPanel::cycle(Some(DetailPanel), false, NO_GRAPH),
+            Sidebar
+        );
 
         let lap = |forward: bool| {
             let mut panel = Sidebar;
             (0..3)
                 .map(|_| {
-                    panel = FocusedPanel::cycle(Some(panel), forward, true);
+                    panel = FocusedPanel::cycle(Some(panel), forward, NO_GRAPH);
                     panel
                 })
                 .collect::<Vec<_>>()
@@ -1098,18 +1216,32 @@ mod tests {
         assert_eq!(lap(false), [DiffViewer, DetailPanel, Sidebar]);
     }
 
+    /// Focus mode hides everything but the diff, which then holds every stop.
+    #[test]
+    fn tab_order_with_only_the_diff_shown_stays_on_the_diff() {
+        use FocusedPanel::*;
+        for current in [None, Some(Sidebar), Some(DiffViewer)] {
+            let next = FocusedPanel::cycle(current, true, PanelVisibility::FOCUSED);
+            assert_eq!(next.available(PanelVisibility::FOCUSED), DiffViewer);
+        }
+        assert_eq!(
+            FocusedPanel::cycle(Some(DiffViewer), false, PanelVisibility::FOCUSED),
+            DiffViewer
+        );
+    }
+
     /// Initial focus, focus restoration and Alt+2 all ask for the graph by
     /// name; while it is hidden each of them has to land somewhere real.
     #[test]
     fn a_hidden_graph_hands_its_focus_to_the_diff_viewer() {
         use FocusedPanel::*;
-        assert_eq!(Graph.available(true), DiffViewer);
-        assert_eq!(Graph.available(false), Graph);
+        assert_eq!(Graph.available(NO_GRAPH), DiffViewer);
+        assert_eq!(Graph.available(SHOWN), Graph);
         for panel in [Sidebar, DetailPanel, DiffViewer] {
-            assert_eq!(panel.available(true), panel);
+            assert_eq!(panel.available(NO_GRAPH), panel);
         }
         assert_eq!(
-            FocusedPanel::cycle(None, true, true).available(true),
+            FocusedPanel::cycle(None, true, NO_GRAPH).available(NO_GRAPH),
             DiffViewer
         );
     }

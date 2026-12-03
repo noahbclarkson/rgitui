@@ -9,22 +9,29 @@
 //!    back up.
 //! 2. **Model** — folded into the expanded provider row, so it is always shown
 //!    against the credentials it will actually be used with.
-//! 3. **Behaviour** — commit style with a live example, and the two toggles
-//!    that cost money, each stating what it costs.
+//! 3. **Behaviour** — commit style and the message options with a live
+//!    example, and the two toggles that cost money, each stating what it
+//!    costs.
 
 use gpui::prelude::*;
-use gpui::{div, px, App, ClickEvent, Context, ElementId, FontWeight, SharedString, Window};
+use gpui::{
+    div, px, App, ClickEvent, Context, ElementId, Entity, FontWeight, SharedString, Window,
+};
 use rgitui_ai::catalog::{
     self, classify_pinned, filter_models, CatalogSource, ModelFilter, ModelInfo, PinnedModelStatus,
     ToolSupport,
 };
-use rgitui_ai::CommitStyle;
-use rgitui_i18n::{t, tp};
-use rgitui_settings::{AiProvider, SettingsState};
+use rgitui_ai::{example_message, failure_of, CommitStyle, FailureKind, LOCAL_PRESETS};
+use rgitui_i18n::{key, t, tp};
+use rgitui_settings::{
+    AiEndpoint, AiMessageOptions, AiProvider, AiSettings, CommitBody, CommitEmoji, CommitScope,
+    SettingsState,
+};
 use rgitui_theme::{ActiveTheme, Color};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Disclosure, Icon,
-    IconButton, IconName, IconSize, Label, LabelSize, PickerChip, PickerRow, StatusPill,
+    IconButton, IconName, IconSize, Label, LabelSize, PickerChip, PickerRow, StatusPill, TextInput,
+    TextInputEvent,
 };
 
 use super::view::{
@@ -38,6 +45,37 @@ const CONNECTION_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// How long to wait after the last keystroke before writing a secret.
 const SECRET_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// How long a verified key stays "Connected" before opening the page checks
+/// it again.
+const VERIFICATION_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// The output limits offered on the page.
+const OUTPUT_TOKEN_CHOICES: [u32; 5] = [1_024, 2_048, 4_096, 8_192, 16_384];
+
+/// What the page shows for a provider, from what it knows. Pure.
+///
+/// A stored key is only "key saved" until a test or a request proves it; a
+/// verification older than a day, or made against another endpoint, proves
+/// nothing about today.
+fn derived_connection_state(
+    configured: bool,
+    verified_at: Option<i64>,
+    now: i64,
+) -> ConnectionState {
+    match (configured, verified_at) {
+        (false, _) => ConnectionState::Unconfigured,
+        (true, Some(at)) if now.saturating_sub(at) < VERIFICATION_TTL_SECS => {
+            ConnectionState::Connected
+        }
+        (true, _) => ConnectionState::KeySaved,
+    }
+}
+
+/// Whether opening the page should check `provider` in the background. Pure.
+fn needs_background_check(configured: bool, verified_at: Option<i64>, now: i64) -> bool {
+    configured && verified_at.is_none_or(|at| now.saturating_sub(at) >= VERIFICATION_TTL_SECS)
+}
+
 impl SettingsView {
     // ── Behaviour ────────────────────────────────────────────────────
 
@@ -45,9 +83,174 @@ impl SettingsView {
     /// here so the complaint and its fix are one click apart.
     pub fn show_ai_section(&mut self, cx: &mut Context<Self>) {
         self.active_section = SettingsSection::Ai;
-        let provider = self.ai_provider;
+        self.expand_ai_provider(self.ai_provider, cx);
+        self.verify_stale_ai_providers(cx);
+        cx.notify();
+    }
+
+    /// The AI page was opened from the navigation: open the provider in use,
+    /// or the first one when nothing is set up yet, and re-check any key not
+    /// verified in the last day.
+    pub(super) fn ai_page_opened(&mut self, cx: &mut Context<Self>) {
+        let any_configured = AiProvider::ALL
+            .iter()
+            .any(|provider| self.provider_is_configured(*provider, cx));
+        let provider = if any_configured {
+            self.ai_provider
+        } else {
+            AiProvider::ALL[0]
+        };
+        if self.expanded_ai_provider.is_none() {
+            self.expand_ai_provider(provider, cx);
+        }
+        self.verify_stale_ai_providers(cx);
+        cx.notify();
+    }
+
+    /// Check every configured provider whose key has not been verified in the
+    /// last day, with the model-list request, which costs nothing.
+    fn verify_stale_ai_providers(&mut self, cx: &mut Context<Self>) {
+        let now = catalog::now_unix();
+        let stale: Vec<AiProvider> = AiProvider::ALL
+            .iter()
+            .copied()
+            .filter(|provider| !self.ai_test_in_flight.contains_key(provider))
+            .filter(|provider| !self.ai_connection.contains_key(provider))
+            .filter(|provider| {
+                needs_background_check(
+                    self.provider_is_configured(*provider, cx),
+                    self.ai_verified_at(*provider, cx),
+                    now,
+                )
+            })
+            .collect();
+        for provider in stale {
+            self.test_ai_connection(provider, cx);
+        }
+    }
+
+    /// Open `provider`'s row, with its endpoint in the base URL field.
+    fn expand_ai_provider(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
         self.expanded_ai_provider = Some(provider);
+        self.ai_model_picker_provider = None;
+        let base_url = self.ai_endpoint(provider, cx).base_url;
+        self.ai_base_url_editor
+            .update(cx, |editor, cx| editor.set_text(base_url, cx));
         self.load_ai_catalog(provider, cx);
+    }
+
+    /// Where `provider`'s requests go, as saved.
+    pub(super) fn ai_endpoint(&self, provider: AiProvider, cx: &App) -> AiEndpoint {
+        cx.read_global::<SettingsState, _>(|state, _cx| state.settings().ai.endpoint_for(provider))
+    }
+
+    /// When `provider`'s key was last verified against its current endpoint.
+    fn ai_verified_at(&self, provider: AiProvider, cx: &App) -> Option<i64> {
+        cx.read_global::<SettingsState, _>(|state, _cx| {
+            state.settings().ai.verified_at_for(provider)
+        })
+    }
+
+    /// Save `endpoint` for `provider`, dropping whatever was known about the
+    /// old one.
+    fn set_ai_endpoint(
+        &mut self,
+        provider: AiProvider,
+        endpoint: AiEndpoint,
+        cx: &mut Context<Self>,
+    ) {
+        cx.update_global::<SettingsState, _>(|state, _cx| {
+            state.settings_mut().ai.set_endpoint_for(provider, endpoint);
+        });
+        self.save_settings(cx);
+        // A catalogue and a connection result describe the endpoint they came
+        // from, so retargeting the provider invalidates both.
+        self.invalidate_ai_provider(provider, cx);
+        if self.expanded_ai_provider == Some(provider) {
+            self.load_ai_catalog(provider, cx);
+        }
+        cx.notify();
+    }
+
+    /// The language field and the custom-instructions field of the message
+    /// options, filled from `settings` and saved as they change.
+    pub(super) fn new_ai_message_editors(
+        settings: &AiSettings,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TextInput>, Entity<TextInput>) {
+        let language = cx.new(|cx| {
+            let mut input = TextInput::new(cx);
+            input.set_placeholder_message(key!("settings.ai.language.placeholder"));
+            input.set_text(settings.message.language.clone(), cx);
+            input
+        });
+        let instructions = cx.new(|cx| {
+            let mut input = TextInput::new(cx).multiline();
+            input.set_placeholder_message(key!("settings.ai.instructions.placeholder"));
+            input.set_line_limits(3, 8);
+            input.set_text(settings.message.custom_instructions.clone(), cx);
+            input
+        });
+        cx.subscribe(
+            &language,
+            |this: &mut Self, input, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit | TextInputEvent::Blurred) {
+                    let text = input.read(cx).text().trim().to_string();
+                    this.update_ai_message_options(cx, |options| options.language = text);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &instructions,
+            |this: &mut Self, input, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Blurred) {
+                    let text = input.read(cx).text().trim().to_string();
+                    this.update_ai_message_options(cx, |options| {
+                        options.custom_instructions = text
+                    });
+                }
+            },
+        )
+        .detach();
+        (language, instructions)
+    }
+
+    /// Put the saved message options back into the two text fields.
+    pub(super) fn reload_ai_message_editors(&mut self, cx: &mut Context<Self>) {
+        let (language, instructions, base_url) = cx.read_global::<SettingsState, _>(|state, _| {
+            let ai = &state.settings().ai;
+            let provider = self.expanded_ai_provider.unwrap_or(ai.provider);
+            (
+                ai.message.language.clone(),
+                ai.message.custom_instructions.clone(),
+                ai.endpoint_for(provider).base_url,
+            )
+        });
+        self.ai_language_editor
+            .update(cx, |editor, cx| editor.set_text(language, cx));
+        self.ai_instructions_editor
+            .update(cx, |editor, cx| editor.set_text(instructions, cx));
+        self.ai_base_url_editor
+            .update(cx, |editor, cx| editor.set_text(base_url, cx));
+    }
+
+    fn ai_message_options(&self, cx: &App) -> AiMessageOptions {
+        cx.read_global::<SettingsState, _>(|state, _cx| state.settings().ai.message.sanitized())
+    }
+
+    /// Change the message options and save them.
+    fn update_ai_message_options(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut AiMessageOptions),
+    ) {
+        cx.update_global::<SettingsState, _>(|state, _cx| {
+            let options = &mut state.settings_mut().ai.message;
+            change(options);
+            *options = options.sanitized();
+        });
+        self.save_settings(cx);
         cx.notify();
     }
 
@@ -94,9 +297,10 @@ impl SettingsView {
         self.ai_provider = provider;
         self.ai_model = cx
             .read_global::<SettingsState, _>(|state, _cx| state.settings().ai.model_for(provider));
-        self.expanded_ai_provider = Some(provider);
         self.save_settings(cx);
-        self.load_ai_catalog(provider, cx);
+        if self.expanded_ai_provider != Some(provider) {
+            self.expand_ai_provider(provider, cx);
+        }
         cx.notify();
     }
 
@@ -105,9 +309,7 @@ impl SettingsView {
         if self.expanded_ai_provider == Some(provider) {
             self.expanded_ai_provider = None;
         } else {
-            self.expanded_ai_provider = Some(provider);
-            self.ai_model_picker_provider = None;
-            self.load_ai_catalog(provider, cx);
+            self.expand_ai_provider(provider, cx);
         }
         cx.notify();
     }
@@ -141,34 +343,52 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Save the base URL field to the open provider's endpoint, once it
+    /// passes validation. Each provider has its own: one shared override used
+    /// to redirect OpenAI, DeepSeek and OpenRouter all at once.
     pub(super) fn commit_base_url_override(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self
+            .expanded_ai_provider
+            .filter(|provider| provider.is_openai_compatible())
+        else {
+            return;
+        };
         let value = self.ai_base_url_editor.read(cx).text().trim().to_string();
-        if let Err(error) = rgitui_ai::validate_base_url(&value) {
+        let mut endpoint = self.ai_endpoint(provider, cx);
+        if let Err(error) = rgitui_ai::validate_base_url(&value, endpoint.allow_insecure_http) {
             self.set_feedback(error.message(), true, cx);
             return;
         }
-        if value == self.ai_base_url_override {
+        if value == endpoint.base_url {
             return;
         }
-        self.ai_base_url_override = value;
-        self.save_settings(cx);
+        endpoint.base_url = value;
+        self.set_ai_endpoint(provider, endpoint, cx);
+    }
 
-        // A catalogue and a connection result describe the endpoint they came
-        // from, so retargeting the OpenAI-compatible family invalidates both.
-        for provider in AiProvider::ALL
-            .iter()
-            .copied()
-            .filter(|provider| provider.is_openai_compatible())
+    /// Fill the base URL field from a local server preset and save it.
+    fn apply_local_preset(&mut self, base_url: &'static str, cx: &mut Context<Self>) {
+        self.ai_base_url_editor
+            .update(cx, |editor, cx| editor.set_text(base_url, cx));
+        let mut endpoint = self.ai_endpoint(AiProvider::Local, cx);
+        endpoint.base_url = base_url.to_string();
+        self.set_ai_endpoint(AiProvider::Local, endpoint, cx);
+    }
+
+    /// Allow or refuse plain HTTP to a private-network address for
+    /// `provider`. Turning it off drops a base URL that only it allowed.
+    fn toggle_insecure_http(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
+        let mut endpoint = self.ai_endpoint(provider, cx);
+        endpoint.allow_insecure_http = !endpoint.allow_insecure_http;
+        let draft = self.ai_base_url_editor.read(cx).text().trim().to_string();
+        if rgitui_ai::validate_base_url(&draft, endpoint.allow_insecure_http).is_ok() {
+            endpoint.base_url = draft;
+        } else if rgitui_ai::validate_base_url(&endpoint.base_url, endpoint.allow_insecure_http)
+            .is_err()
         {
-            self.invalidate_ai_provider(provider, cx);
+            endpoint.base_url.clear();
         }
-        if let Some(provider) = self
-            .expanded_ai_provider
-            .filter(|provider| provider.is_openai_compatible())
-        {
-            self.load_ai_catalog(provider, cx);
-        }
-        cx.notify();
+        self.set_ai_endpoint(provider, endpoint, cx);
     }
 
     /// Forget what is known about `provider`'s connection, and any test still
@@ -180,7 +400,11 @@ impl SettingsView {
     ) {
         let had_state = self.ai_connection.remove(&provider).is_some();
         self.ai_connection_error.remove(&provider);
-        self.ai_verified_at.remove(&provider);
+        // A verification vouches for the key it was made with; the next save
+        // writes this through.
+        cx.update_global::<SettingsState, _>(|state, _cx| {
+            state.settings_mut().ai.clear_verified(provider);
+        });
         if self.ai_test_in_flight.remove(&provider).is_some() || had_state {
             cx.notify();
         }
@@ -214,7 +438,8 @@ impl SettingsView {
             .get(&provider)
             .map(|editor| editor.read(cx).text().trim().to_string())
             .unwrap_or_default();
-        if key.is_empty() && rgitui_ai::requires_api_key(provider, &self.ai_base_url_override) {
+        let endpoint = self.ai_endpoint(provider, cx);
+        if key.is_empty() && rgitui_ai::requires_api_key(provider, &endpoint) {
             self.ai_connection
                 .insert(provider, ConnectionState::Unconfigured);
             cx.notify();
@@ -233,23 +458,34 @@ impl SettingsView {
         // Probe the endpoint generation will actually use. Testing the
         // official host instead sent a gateway-only key to the provider and
         // then called a working configuration broken.
-        let base_url = self.ai_base_url_override.clone();
         let task = cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             // The round-trip and the parse both run off the UI thread.
             let executor = cx.background_executor().clone();
+            let probe_endpoint = endpoint.clone();
             let probe = executor.spawn(async move {
                 let key = Some(key.as_str()).filter(|key| !key.is_empty());
-                catalog::fetch_models(provider, &client, key, &base_url).await
+                catalog::fetch_models(provider, &client, key, &probe_endpoint).await
             });
             let timeout = cx.background_executor().timer(CONNECTION_TEST_TIMEOUT);
             let result = futures::future::select(Box::pin(probe), Box::pin(timeout)).await;
 
             let outcome = match result {
-                futures::future::Either::Left((outcome, _)) => outcome,
-                futures::future::Either::Right(((), _)) => Err(anyhow::anyhow!(
-                    "{} did not respond within {}s.",
-                    provider.display_name(),
-                    CONNECTION_TEST_TIMEOUT.as_secs()
+                futures::future::Either::Left((outcome, _)) => outcome.map_err(|error| {
+                    let failure = failure_of(&error);
+                    let message = connection_error_message(
+                        provider,
+                        failure.kind,
+                        failure.message.translated(),
+                    );
+                    (failure.kind, message)
+                }),
+                futures::future::Either::Right(((), _)) => Err((
+                    FailureKind::Unreachable,
+                    t!(
+                        "settings.ai.test_timeout",
+                        provider = provider.display_name(),
+                        seconds = CONNECTION_TEST_TIMEOUT.as_secs()
+                    ),
                 )),
             };
 
@@ -266,17 +502,34 @@ impl SettingsView {
                         this.ai_connection
                             .insert(provider, ConnectionState::Connected);
                         this.ai_connection_error.remove(&provider);
-                        this.ai_verified_at
-                            .insert(provider, std::time::Instant::now());
+                        cx.update_global::<SettingsState, _>(|state, _cx| {
+                            let ai = &mut state.settings_mut().ai;
+                            if ai.endpoint_for(provider) == endpoint {
+                                ai.mark_verified(provider, catalog::now_unix());
+                            }
+                            if let Err(error) = state.save() {
+                                log::warn!("Failed to save the AI verification: {error}");
+                            }
+                        });
                         // The test already fetched the catalogue; keep it rather
                         // than making a second identical request.
                         this.apply_ai_catalog(provider, models, CatalogSource::Live, cx);
                         cx.notify();
                     }
-                    Err(error) => {
+                    Err((kind, message)) => {
                         this.ai_connection.insert(provider, ConnectionState::Failed);
                         this.ai_connection_error
-                            .insert(provider, connection_error_message(provider, &error));
+                            .insert(provider, message.to_string());
+                        // Refused as unauthorised: the key is proven not to
+                        // work, so it stops counting as verified.
+                        if matches!(kind, FailureKind::Status(401 | 403)) {
+                            cx.update_global::<SettingsState, _>(|state, _cx| {
+                                state.settings_mut().ai.clear_verified(provider);
+                                if let Err(error) = state.save() {
+                                    log::warn!("Failed to save the AI verification: {error}");
+                                }
+                            });
+                        }
                         cx.notify();
                     }
                 }
@@ -329,7 +582,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let key = cx.read_global::<SettingsState, _>(|state, _cx| state.ai_api_key_for(provider));
-        if catalog::catalog_needs_key(provider, &self.ai_base_url_override) && key.is_none() {
+        let endpoint = self.ai_endpoint(provider, cx);
+        if catalog::catalog_needs_key(provider, &endpoint) && key.is_none() {
             // Not an error: the user simply has not connected this provider
             // yet, and the bundled list is already showing.
             return;
@@ -342,7 +596,6 @@ impl SettingsView {
         }
 
         let client = cx.http_client();
-        let base_url = self.ai_base_url_override.clone();
         let generation = self.ai_catalog_generation.wrapping_add(1);
         self.ai_catalog_generation = generation;
         self.ai_catalog_in_flight.insert(provider, generation);
@@ -352,10 +605,10 @@ impl SettingsView {
             // Cache read, JSON parse, request, and cache write: all off the UI
             // thread. An unfiltered OpenRouter catalogue is around 700 KB in
             // either direction.
-            let cache_base_url = base_url.clone();
+            let cache_endpoint = endpoint.clone();
             let cached = cx
                 .background_executor()
-                .spawn(async move { catalog::read_cached(provider, &cache_base_url) })
+                .spawn(async move { catalog::read_cached(provider, &cache_endpoint) })
                 .await;
             let cached_at = cached.as_ref().map(|cached| cached.fetched_at);
 
@@ -405,7 +658,7 @@ impl SettingsView {
 
             let fetched = cx
                 .background_executor()
-                .spawn(async move { fetch_catalog(provider, &client, key, &base_url).await })
+                .spawn(async move { fetch_catalog(provider, &client, key, &endpoint).await })
                 .await;
             this.update(cx, |this, cx| {
                 if !current(this) {
@@ -563,31 +816,44 @@ impl SettingsView {
     pub(super) fn render_ai_status_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         let provider = self.ai_provider;
-        let state = self.connection_state(provider);
+        let state = self.connection_state(provider, cx);
         let enabled = self.ai_enabled;
+        let verified_age = self
+            .ai_verified_at(provider, cx)
+            .map(|at| verification_age(at, catalog::now_unix()));
 
         let detail = if !enabled {
             t!("settings.ai.status_off").to_string()
         } else {
             match state {
-                ConnectionState::Connected => {
-                    let verified = self
-                        .ai_verified_at
-                        .get(&provider)
-                        .map(|at| {
-                            format!(
-                                " · {}",
-                                t!("settings.ai.verified", age = relative_age(at.elapsed()))
-                            )
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        "{} · {}{}",
-                        provider.display_name(),
-                        self.ai_model,
-                        verified
+                ConnectionState::Connected => match verified_age {
+                    Some(age) => t!(
+                        "settings.ai.status_connected_verified",
+                        provider = provider.display_name(),
+                        model = self.ai_model.clone(),
+                        age = age
                     )
-                }
+                    .to_string(),
+                    None => t!(
+                        "settings.ai.status_connected",
+                        provider = provider.display_name(),
+                        model = self.ai_model.clone()
+                    )
+                    .to_string(),
+                },
+                ConnectionState::KeySaved if self.provider_has_key(provider) => t!(
+                    "settings.ai.status_key_saved",
+                    provider = provider.display_name(),
+                    model = self.ai_model.clone()
+                )
+                .to_string(),
+                // A keyless endpoint has no key to have saved.
+                ConnectionState::KeySaved => t!(
+                    "settings.ai.status_unverified",
+                    provider = provider.display_name(),
+                    model = self.ai_model.clone()
+                )
+                .to_string(),
                 ConnectionState::Testing => t!(
                     "settings.ai.status_testing",
                     provider = provider.display_name()
@@ -683,17 +949,19 @@ impl SettingsView {
             .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
     }
 
-    fn connection_state(&self, provider: AiProvider) -> ConnectionState {
+    /// What the page says about `provider`: the result of a test run this
+    /// session if there is one, otherwise what the saved verification shows.
+    /// Being configured is "key saved", never "connected" — the difference is
+    /// the whole point of the Test button.
+    fn connection_state(&self, provider: AiProvider, cx: &App) -> ConnectionState {
         if let Some(state) = self.ai_connection.get(&provider) {
             return *state;
         }
-        if self.provider_is_configured(provider) {
-            // Being configured is "configured", never "verified" — the
-            // difference is the whole point of the Test button.
-            ConnectionState::Connected
-        } else {
-            ConnectionState::Unconfigured
-        }
+        derived_connection_state(
+            self.provider_is_configured(provider, cx),
+            self.ai_verified_at(provider, cx),
+            catalog::now_unix(),
+        )
     }
 
     fn provider_has_key(&self, provider: AiProvider) -> bool {
@@ -706,9 +974,20 @@ impl SettingsView {
     /// is pointed at a custom endpoint that needs none. Gating the model row
     /// on the key alone hid the picker for a keyless local gateway, whose
     /// model ids are exactly the ones the built-in default does not have.
-    fn provider_is_configured(&self, provider: AiProvider) -> bool {
-        self.provider_has_key(provider)
-            || !rgitui_ai::requires_api_key(provider, &self.ai_base_url_override)
+    ///
+    /// A local server needs nothing to be usable, so it counts as set up only
+    /// once the user has chosen it, given it an address or stored a key.
+    fn provider_is_configured(&self, provider: AiProvider, cx: &App) -> bool {
+        if self.provider_has_key(provider) {
+            return true;
+        }
+        let endpoint = self.ai_endpoint(provider, cx);
+        match provider {
+            AiProvider::Local => {
+                provider == self.ai_provider || !endpoint.base_url.trim().is_empty()
+            }
+            _ => !rgitui_ai::requires_api_key(provider, &endpoint),
+        }
     }
 
     fn render_provider_accordion(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -718,7 +997,14 @@ impl SettingsView {
         for (index, provider) in AiProvider::ALL.iter().copied().enumerate() {
             let is_expanded = self.expanded_ai_provider == Some(provider);
             let is_active = self.ai_provider == provider;
-            let state = self.connection_state(provider);
+            let state = self.connection_state(provider, cx);
+            // A keyless endpoint has no key to have saved.
+            let pill_label = match state {
+                ConnectionState::KeySaved if !self.provider_has_key(provider) => {
+                    t!("settings.ai.status.not_verified")
+                }
+                state => state.default_label(),
+            };
             // The header alone answers "which providers am I set up on, and
             // which am I using?" without expanding anything.
             let pinned_model = cx.read_global::<SettingsState, _>(|settings, _cx| {
@@ -767,9 +1053,10 @@ impl SettingsView {
                     ),
                 )
                 .child(div().flex_1().min_w_0())
-                .child(div().flex_shrink_0().child(StatusPill::for_state(
+                .child(div().flex_shrink_0().child(StatusPill::new(
                     ElementId::Name(format!("ai-state-{}", provider.id()).into()),
                     state,
+                    pill_label,
                 )))
                 .child(
                     div().flex_shrink_0().min_w(px(140.)).child(
@@ -816,8 +1103,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = cx.colors().clone();
-        let state = self.connection_state(provider);
-        let configured = self.provider_is_configured(provider);
+        let state = self.connection_state(provider, cx);
+        let configured = self.provider_is_configured(provider, cx);
+        let endpoint = self.ai_endpoint(provider, cx);
+        let verified_age = self
+            .ai_verified_at(provider, cx)
+            .map(|at| verification_age(at, catalog::now_unix()));
         let tab_base = SETTINGS_TAB_INDEX_BASE + 20 + (index as isize * 10);
 
         // `div().flex().flex_col()`, never `v_flex()`/`h_flex()` here: the
@@ -834,7 +1125,11 @@ impl SettingsView {
             .pr(px(6.))
             .pb(px(6.));
 
-        if !configured {
+        if provider == AiProvider::Local {
+            // A local server is set up by where it is, so its address comes
+            // first and outside Advanced.
+            body = body.child(self.render_local_endpoint(tab_base, cx));
+        } else if !configured {
             // A provider with nothing configured opens onto onboarding, not an
             // empty text box. This is the first thing a new user sees.
             body = body.child(
@@ -866,24 +1161,31 @@ impl SettingsView {
 
         // Status line under the field: what the app actually knows.
         let status_line: Option<SharedString> = match state {
-            ConnectionState::Connected if self.provider_has_key(provider) => {
-                Some(match self.ai_verified_at.get(&provider) {
-                    Some(at) => t!(
-                        "settings.ai.key_verified",
-                        age = relative_age(at.elapsed()),
-                        store = credential_store_name()
-                    ),
-                    None => t!(
-                        "settings.ai.key_stored_hint",
-                        store = credential_store_name()
-                    ),
-                })
+            ConnectionState::Connected | ConnectionState::KeySaved
+                if self.provider_has_key(provider) =>
+            {
+                Some(
+                    match verified_age
+                        .clone()
+                        .filter(|_| state == ConnectionState::Connected)
+                    {
+                        Some(age) => t!(
+                            "settings.ai.key_verified",
+                            age = age,
+                            store = credential_store_name()
+                        ),
+                        None => t!(
+                            "settings.ai.key_stored_hint",
+                            store = credential_store_name()
+                        ),
+                    },
+                )
             }
             // A keyless custom endpoint is configured without a stored key,
             // so it needs its own line rather than the "add a key" default.
-            ConnectionState::Connected if configured => Some(t!(
+            ConnectionState::Connected | ConnectionState::KeySaved if configured => Some(t!(
                 "settings.ai.no_key_hint",
-                host = rgitui_ai::effective_host(provider, &self.ai_base_url_override)
+                host = rgitui_ai::effective_host(provider, &endpoint)
             )),
             ConnectionState::Testing => Some(t!(
                 "settings.ai.status_testing",
@@ -913,8 +1215,8 @@ impl SettingsView {
 
         body = body.child(self.render_provider_actions(provider, configured, tab_base, cx));
 
-        if provider.is_openai_compatible() {
-            body = body.child(self.render_advanced(provider, tab_base, cx));
+        if provider.is_openai_compatible() && provider != AiProvider::Local {
+            body = body.child(self.render_ai_advanced(provider, &endpoint, tab_base, cx));
         }
 
         body.border_t_1()
@@ -950,9 +1252,13 @@ impl SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        Label::new(t!("settings.ai.api_key"))
-                            .size(LabelSize::Small)
-                            .weight(FontWeight::SEMIBOLD),
+                        Label::new(if provider == AiProvider::Local {
+                            t!("settings.ai.api_key_optional")
+                        } else {
+                            t!("settings.ai.api_key")
+                        })
+                        .size(LabelSize::Small)
+                        .weight(FontWeight::SEMIBOLD),
                     )
                     .when(!tail.is_empty() && !unmasked, |el| {
                         // The last four characters answer "is this the right
@@ -964,20 +1270,22 @@ impl SettingsView {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        Button::new(
-                            ElementId::Name(format!("ai-key-url-{}", provider.id()).into()),
-                            t!("settings.ai.get_key"),
+                    .when_some(provider.key_url(), |el, key_url| {
+                        el.child(
+                            Button::new(
+                                ElementId::Name(format!("ai-key-url-{}", provider.id()).into()),
+                                t!("settings.ai.get_key"),
+                            )
+                            .style(ButtonStyle::Subtle)
+                            .size(ButtonSize::Compact)
+                            .icon(IconName::ExternalLink)
+                            .color(Color::Accent)
+                            .tab_index(tab_base + 3)
+                            .on_click(move |_event, _window, cx| {
+                                cx.open_url(key_url);
+                            }),
                         )
-                        .style(ButtonStyle::Subtle)
-                        .size(ButtonSize::Compact)
-                        .icon(IconName::ExternalLink)
-                        .color(Color::Accent)
-                        .tab_index(tab_base + 3)
-                        .on_click(move |_event, _window, cx| {
-                            cx.open_url(provider.key_url());
-                        }),
-                    ),
+                    }),
             )
             .child(
                 div()
@@ -1159,7 +1467,7 @@ impl SettingsView {
                 // The highest-value check: an opaque runtime 404 becomes a
                 // settings-time warning.
                 column = column.child(
-                    Label::new(reason.clone())
+                    Label::new(reason.translated())
                         .size(LabelSize::XSmall)
                         .color(Color::Warning),
                 );
@@ -1226,7 +1534,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let is_active = self.ai_provider == provider;
-        let testing = self.connection_state(provider) == ConnectionState::Testing;
+        let testing = self.connection_state(provider, cx) == ConnectionState::Testing;
 
         let mut row = div()
             .flex()
@@ -1323,16 +1631,193 @@ impl SettingsView {
         self.ai_connection
             .insert(provider, ConnectionState::Unconfigured);
         self.ai_connection_error.remove(&provider);
-        self.ai_verified_at.remove(&provider);
+        cx.update_global::<SettingsState, _>(|state, _cx| {
+            state.settings_mut().ai.clear_verified(provider);
+        });
         self.flush_secret_save(cx);
         cx.notify();
     }
 
     /// The `base_url_override` field, behind an Advanced disclosure so it does
     /// not clutter the common path.
-    fn render_advanced(
+    /// The base URL field for `provider`, what it means, and the opt-in for
+    /// plain HTTP on the user's own network.
+    fn render_base_url_field(
         &self,
         provider: AiProvider,
+        endpoint: &AiEndpoint,
+        tab_base: isize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let host = rgitui_ai::effective_host(provider, endpoint);
+        let overridden = !endpoint.base_url.trim().is_empty();
+        let default_host = provider.default_host();
+        let draft = self.ai_base_url_editor.read(cx).text().trim().to_string();
+        // Offered only where it applies: a draft or a saved address on a
+        // private network. Anywhere else plain HTTP stays refused.
+        let private_http_relevant = endpoint.allow_insecure_http
+            || [draft.as_str(), endpoint.base_url.as_str()]
+                .iter()
+                .any(|url| url_is_private_http(url));
+        let allow_http = endpoint.allow_insecure_http;
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(6.))
+            .child(
+                Label::new(t!("settings.ai.base_url"))
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::SEMIBOLD),
+            )
+            .child(div().w_full().child(self.ai_base_url_editor.clone()))
+            .child(
+                Label::new(match (overridden, provider) {
+                    // Say plainly where the key goes. A user pointing this at
+                    // a third-party gateway should see that stated.
+                    (true, AiProvider::Local) => t!("settings.ai.local_target", host = host),
+                    (true, _) => t!(
+                        "settings.ai.base_url_overridden",
+                        host = host,
+                        default_host = default_host
+                    ),
+                    (false, AiProvider::Local) => {
+                        t!("settings.ai.local_default", host = default_host)
+                    }
+                    (false, _) => t!("settings.ai.base_url_empty", default_host = default_host),
+                })
+                .size(LabelSize::XSmall)
+                .color(if overridden && provider != AiProvider::Local {
+                    Color::Warning
+                } else {
+                    Color::Muted
+                }),
+            )
+            .when(private_http_relevant, |el| {
+                el.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("ai-insecure-http-{}", provider.id()).into(),
+                        ))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .tab_index(tab_base + 11)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_insecure_http(provider, cx);
+                        }))
+                        .child(Checkbox::new(
+                            ElementId::Name(
+                                format!("ai-insecure-http-cb-{}", provider.id()).into(),
+                            ),
+                            if allow_http {
+                                CheckState::Checked
+                            } else {
+                                CheckState::Unchecked
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Label::new(t!("settings.ai.insecure_http.title"))
+                                        .size(LabelSize::Small),
+                                )
+                                .child(
+                                    Label::new(t!("settings.ai.insecure_http.description"))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Where a local server is, with one-click presets for the common ones.
+    fn render_local_endpoint(&self, tab_base: isize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let endpoint = self.ai_endpoint(AiProvider::Local, cx);
+        let current = endpoint.base_url.trim().trim_end_matches('/').to_string();
+        let mut presets = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                Label::new(t!("settings.ai.local_presets"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            );
+        for (index, preset) in LOCAL_PRESETS.iter().enumerate() {
+            let selected = current == preset.base_url
+                || (current.is_empty() && preset.base_url == rgitui_ai::LOCAL_DEFAULT_BASE_URL);
+            let base_url = preset.base_url;
+            presets = presets.child(
+                Button::new(
+                    ElementId::NamedInteger("ai-local-preset".into(), index as u64),
+                    preset.name,
+                )
+                .style(if selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Outlined
+                })
+                .size(ButtonSize::Compact)
+                .tooltip(SharedString::from(base_url))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.apply_local_preset(base_url, cx);
+                })),
+            );
+        }
+        let custom = !current.is_empty()
+            && !LOCAL_PRESETS
+                .iter()
+                .any(|preset| preset.base_url == current);
+        presets = presets.child(
+            Button::new("ai-local-preset-custom", t!("settings.ai.local_custom"))
+                .style(if custom {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Outlined
+                })
+                .size(ButtonSize::Compact)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.ai_base_url_editor.update(cx, |editor, cx| {
+                        editor.select_all(cx);
+                        editor.focus(window, cx);
+                    });
+                })),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                Label::new(t!("settings.ai.local_intro"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(presets)
+            .child(self.render_base_url_field(AiProvider::Local, &endpoint, tab_base, cx))
+            .into_any_element()
+    }
+
+    fn render_ai_advanced(
+        &self,
+        provider: AiProvider,
+        endpoint: &AiEndpoint,
         tab_base: isize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1354,38 +1839,10 @@ impl SettingsView {
             return column.into_any_element();
         }
 
-        let host = rgitui_ai::effective_host(provider, &self.ai_base_url_override);
-        let overridden = !self.ai_base_url_override.trim().is_empty();
-
-        column = column
-            .child(
-                Label::new(t!("settings.ai.base_url"))
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            )
-            .child(div().w_full().child(self.ai_base_url_editor.clone()))
-            .child(
-                Label::new(if overridden {
-                    // Say plainly where the key goes. A user pointing this at
-                    // a third-party gateway should see that stated.
-                    t!(
-                        "settings.ai.base_url_overridden",
-                        host = host,
-                        default_host = provider.default_host()
-                    )
-                } else {
-                    t!(
-                        "settings.ai.base_url_empty",
-                        default_host = provider.default_host()
-                    )
-                })
-                .size(LabelSize::XSmall)
-                .color(if overridden {
-                    Color::Warning
-                } else {
-                    Color::Muted
-                }),
-            );
+        // A local server's address is shown above, outside Advanced.
+        if provider != AiProvider::Local {
+            column = column.child(self.render_base_url_field(provider, endpoint, tab_base, cx));
+        }
 
         if provider == AiProvider::OpenRouter {
             let attribution = self.ai_openrouter_attribution;
@@ -1432,10 +1889,22 @@ impl SettingsView {
 
     fn render_behaviour_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let style = CommitStyle::from_id(&self.ai_commit_style).unwrap_or_default();
-        let options: Vec<(CommitStyle, SharedString)> = CommitStyle::ALL
+        let styles: Vec<(CommitStyle, SharedString)> = CommitStyle::ALL
             .iter()
-            .map(|style| (*style, SharedString::new_static(style.id())))
+            .map(|style| (*style, style.name()))
             .collect();
+        let message = self.ai_message_options(cx);
+        let example_note = match message.language.as_str() {
+            "" => t!(
+                "settings.ai.example_note_auto",
+                limit = message.subject_limit
+            ),
+            language => t!(
+                "settings.ai.example_note_language",
+                limit = message.subject_limit,
+                language = language
+            ),
+        };
 
         Self::setting_card(cx)
             .child(Self::setting_label(
@@ -1444,7 +1913,7 @@ impl SettingsView {
             ))
             .child(self.pill_group(
                 "commit-style",
-                &options,
+                &styles,
                 style,
                 |this, value, cx| {
                     this.ai_commit_style = value.id().to_string();
@@ -1452,13 +1921,28 @@ impl SettingsView {
                 },
                 cx,
             ))
-            // A live example: the three labels are guesses until you see
-            // output, which makes this the highest-value line on the page.
+            // A live example: the labels are guesses until you see output,
+            // which makes this the highest-value line on the page. It follows
+            // every option below.
             .child(
-                Label::new(style.example())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Accent),
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(4.))
+                    .child(
+                        Label::new(SharedString::from(example_message(style, &message)))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                    .child(
+                        Label::new(example_note)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
             )
+            .child(Self::section_divider(cx))
+            .child(self.render_message_options(style, &message, cx))
             .child(Self::section_divider(cx))
             .child(self.render_behaviour_toggle(
                 BehaviourToggle {
@@ -1488,6 +1972,254 @@ impl SettingsView {
                     this.save_settings(cx);
                 },
                 cx,
+            ))
+            .child(Self::section_divider(cx))
+            .child(self.render_generation_limits(&message, cx))
+    }
+
+    /// One option: its name and what it does on the left, its control on the
+    /// right, wrapping under the text when the page is narrow.
+    fn option_row(
+        title: SharedString,
+        detail: SharedString,
+        control: impl IntoElement,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .gap(px(2.))
+                    .child(
+                        Label::new(title)
+                            .size(LabelSize::Small)
+                            .weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Label::new(detail)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(control))
+    }
+
+    /// A number with a minus and a plus button.
+    fn ai_stepper(
+        id: &'static str,
+        value: SharedString,
+        on_step: impl Fn(&mut Self, i32, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on_step = std::rc::Rc::new(on_step);
+        let down = on_step.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                IconButton::new(
+                    ElementId::Name(format!("{id}-down").into()),
+                    IconName::Minus,
+                )
+                .size(ButtonSize::Compact)
+                .color(Color::Muted)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    down(this, -1, cx);
+                })),
+            )
+            .child(
+                div()
+                    .min_w(px(36.))
+                    .flex()
+                    .justify_center()
+                    .child(Label::new(value).size(LabelSize::Small)),
+            )
+            .child(
+                IconButton::new(ElementId::Name(format!("{id}-up").into()), IconName::Plus)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        on_step(this, 1, cx);
+                    })),
+            )
+    }
+
+    /// How generated messages are written: body, subject length, scope,
+    /// emoji, language, style examples and custom instructions.
+    fn render_message_options(
+        &mut self,
+        style: CommitStyle,
+        message: &AiMessageOptions,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bodies = [
+            (CommitBody::None, t!("settings.ai.body.none")),
+            (CommitBody::Short, t!("settings.ai.body.short")),
+            (CommitBody::Detailed, t!("settings.ai.body.detailed")),
+        ];
+        let limits: Vec<(usize, SharedString)> = AiMessageOptions::SUBJECT_LIMITS
+            .iter()
+            .map(|limit| (*limit, SharedString::from(limit.to_string())))
+            .collect();
+        let scopes = [
+            (CommitScope::Auto, t!("settings.ai.scope.auto")),
+            (CommitScope::Never, t!("settings.ai.scope.never")),
+        ];
+        let emojis = [
+            (CommitEmoji::None, t!("settings.ai.emoji.none")),
+            (CommitEmoji::Gitmoji, t!("settings.ai.emoji.gitmoji")),
+        ];
+
+        let body_detail = if style == CommitStyle::Brief {
+            t!("settings.ai.body.brief_note")
+        } else {
+            t!("settings.ai.body.description")
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(14.))
+            .child(Self::option_row(
+                t!("settings.ai.body.title"),
+                body_detail,
+                self.pill_group(
+                    "ai-body",
+                    &bodies,
+                    message.body,
+                    |this, body, cx| this.update_ai_message_options(cx, |o| o.body = body),
+                    cx,
+                ),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.subject_limit.title"),
+                t!("settings.ai.subject_limit.description"),
+                self.pill_group(
+                    "ai-subject-limit",
+                    &limits,
+                    message.subject_limit,
+                    |this, limit, cx| {
+                        this.update_ai_message_options(cx, |o| o.subject_limit = limit)
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.scope.title"),
+                t!("settings.ai.scope.description"),
+                self.pill_group(
+                    "ai-scope",
+                    &scopes,
+                    message.scope,
+                    |this, scope, cx| this.update_ai_message_options(cx, |o| o.scope = scope),
+                    cx,
+                ),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.emoji.title"),
+                t!("settings.ai.emoji.description"),
+                self.pill_group(
+                    "ai-emoji",
+                    &emojis,
+                    message.emoji,
+                    |this, emoji, cx| this.update_ai_message_options(cx, |o| o.emoji = emoji),
+                    cx,
+                ),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.language.title"),
+                t!("settings.ai.language.description"),
+                div().w(px(200.)).child(self.ai_language_editor.clone()),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.style_examples.title"),
+                t!("settings.ai.style_examples.description"),
+                Self::ai_stepper(
+                    "ai-style-examples",
+                    SharedString::from(message.style_examples.to_string()),
+                    |this, step, cx| {
+                        this.update_ai_message_options(cx, |o| {
+                            o.style_examples = o.style_examples.saturating_add_signed(step as isize)
+                        })
+                    },
+                    cx,
+                ),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(Self::setting_label(
+                        t!("settings.ai.instructions.title"),
+                        t!("settings.ai.instructions.description"),
+                    ))
+                    .child(div().w_full().child(self.ai_instructions_editor.clone())),
+            )
+    }
+
+    /// Temperature and the output limit: rarely changed, so they come last.
+    fn render_generation_limits(
+        &mut self,
+        message: &AiMessageOptions,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens: Vec<(u32, SharedString)> = OUTPUT_TOKEN_CHOICES
+            .iter()
+            .map(|tokens| (*tokens, SharedString::from(format!("{}K", tokens / 1_024))))
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(14.))
+            .child(
+                Label::new(t!("settings.ai.advanced"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(Self::option_row(
+                t!("settings.ai.temperature.title"),
+                t!("settings.ai.temperature.description"),
+                Self::ai_stepper(
+                    "ai-temperature",
+                    SharedString::from(format!("{:.1}", message.temperature)),
+                    |this, step, cx| {
+                        this.update_ai_message_options(cx, |o| {
+                            o.temperature = step_temperature(o.temperature, step)
+                        })
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::option_row(
+                t!("settings.ai.max_tokens.title"),
+                t!("settings.ai.max_tokens.description"),
+                self.pill_group(
+                    "ai-max-tokens",
+                    &tokens,
+                    message.max_output_tokens,
+                    |this, tokens, cx| {
+                        this.update_ai_message_options(cx, |o| o.max_output_tokens = tokens)
+                    },
+                    cx,
+                ),
             ))
     }
 
@@ -1570,17 +2302,17 @@ async fn fetch_catalog(
     provider: AiProvider,
     client: &std::sync::Arc<dyn gpui::http_client::HttpClient>,
     key: Option<String>,
-    base_url: &str,
+    endpoint: &AiEndpoint,
 ) -> Result<Vec<ModelInfo>, String> {
-    let models = catalog::fetch_models(provider, client, key.as_deref(), base_url)
+    let models = catalog::fetch_models(provider, client, key.as_deref(), endpoint)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure_of(&error).message.translated().to_string())?;
     let envelope = catalog::CachedCatalog {
         schema: catalog::CATALOG_SCHEMA,
         fetched_at: catalog::now_unix(),
         models: models.clone(),
     };
-    if let Err(error) = catalog::write_cached(provider, base_url, &envelope) {
+    if let Err(error) = catalog::write_cached(provider, endpoint, &envelope) {
         log::warn!("Failed to cache the {} model list: {}", provider, error);
     }
     Ok(models)
@@ -1635,32 +2367,67 @@ fn catalog_source_label(source: CatalogSource) -> SharedString {
     }
 }
 
-/// Map a failed connection test onto the sentence that says what to do.
-fn connection_error_message(provider: AiProvider, error: &anyhow::Error) -> String {
-    let text = error.to_string();
-    let name = provider.display_name();
+/// `temperature` moved `step` tenths, kept between 0 and 2. Pure.
+fn step_temperature(temperature: f32, step: i32) -> f32 {
+    let tenths = (temperature * 10.0).round() as i32 + step;
+    tenths.clamp(0, 20) as f32 / 10.0
+}
 
-    // Order matters: a rate limit is transient and a bad key is not, so the
-    // 429 check must come before the auth check rather than being swallowed by
-    // it.
-    if text.contains("429") || text.contains("Rate limited") {
-        return format!("Rate limited by {name}. This usually clears in a minute.");
+/// Whether `url` is plain `http://` to a private-network host — the case the
+/// "send over unencrypted HTTP" opt-in exists for. Pure.
+fn url_is_private_http(url: &str) -> bool {
+    let url = url.trim();
+    let Some(scheme) = url.get(..7) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http://") {
+        return false;
     }
-    if text.contains("401") || text.contains("403") || text.contains("did not accept") {
-        let hint = match provider {
-            AiProvider::Gemini => " Keys usually start with \"AIza\".",
-            AiProvider::OpenAi => " Keys usually start with \"sk-\".",
-            AiProvider::Anthropic => " Keys usually start with \"sk-ant-\".",
-            AiProvider::OpenRouter => " Keys usually start with \"sk-or-\".",
-            // No hint rather than an invented one.
-            AiProvider::DeepSeek => "",
-        };
-        return format!("{name} did not accept this key.{hint}");
+    let authority = url[7..].split('/').next().unwrap_or_default();
+    !authority.contains('@') && rgitui_ai::is_private_network_host(authority)
+}
+
+/// How long ago `verified_at` was, as the page words it.
+fn verification_age(verified_at: i64, now: i64) -> SharedString {
+    let seconds = now.saturating_sub(verified_at).max(0) as u64;
+    relative_age(std::time::Duration::from_secs(seconds))
+}
+
+/// The prefix a provider's keys start with, when there is one to name.
+fn key_prefix(provider: AiProvider) -> Option<&'static str> {
+    match provider {
+        AiProvider::Gemini => Some("AIza"),
+        AiProvider::OpenAi => Some("sk-"),
+        AiProvider::Anthropic => Some("sk-ant-"),
+        AiProvider::OpenRouter => Some("sk-or-"),
+        // No hint rather than an invented one.
+        AiProvider::DeepSeek | AiProvider::Local => None,
     }
-    if text.contains("Couldn't reach") || text.contains("did not respond") {
-        return text;
+}
+
+/// Map a failed connection test onto the sentence that says what to do, from
+/// the HTTP status it failed with rather than from words in its text.
+fn connection_error_message(
+    provider: AiProvider,
+    kind: FailureKind,
+    detail: SharedString,
+) -> SharedString {
+    let name = provider.display_name();
+    match kind {
+        FailureKind::Status(429) => t!("settings.ai.test_rate_limited", provider = name),
+        FailureKind::Status(401 | 403) => match key_prefix(provider) {
+            Some(prefix) => t!(
+                "settings.ai.test_key_rejected_hint",
+                provider = name,
+                prefix = prefix
+            ),
+            None => t!("settings.ai.test_key_rejected", provider = name),
+        },
+        FailureKind::Unreachable => detail,
+        FailureKind::Status(_) | FailureKind::Other => {
+            t!("settings.ai.test_failed", provider = name, detail = detail)
+        }
     }
-    format!("{name} could not be reached: {text}")
 }
 
 #[cfg(test)]
@@ -1769,37 +2536,127 @@ mod tests {
         .contains("h ago"));
     }
 
+    fn detail() -> SharedString {
+        "provider text".into()
+    }
+
     #[test]
     fn an_auth_failure_names_the_key_prefix_the_provider_uses() {
-        let error = anyhow::anyhow!("Google Gemini rejected the request (401)");
-        let message = connection_error_message(AiProvider::Gemini, &error);
+        let message =
+            connection_error_message(AiProvider::Gemini, FailureKind::Status(401), detail());
         assert!(message.contains("did not accept this key"));
         assert!(message.contains("AIza"));
     }
 
     #[test]
     fn a_rate_limit_says_it_will_clear_rather_than_looking_permanent() {
-        let error = anyhow::anyhow!("OpenAI rejected the request (429)");
-        let message = connection_error_message(AiProvider::OpenAi, &error);
+        let message =
+            connection_error_message(AiProvider::OpenAi, FailureKind::Status(429), detail());
         assert!(message.contains("clears in a minute"));
         // A transient limit must not be reported as a bad key.
         assert!(!message.contains("did not accept"));
     }
 
+    /// The status decides, not the words: a body that happens to mention
+    /// "401" no longer reads as a bad key.
+    #[test]
+    fn text_that_mentions_a_status_is_not_mistaken_for_one() {
+        let message = connection_error_message(
+            AiProvider::OpenAi,
+            FailureKind::Status(500),
+            "error 401 in upstream".into(),
+        );
+        assert!(!message.contains("did not accept"));
+        assert!(message.contains("error 401 in upstream"));
+    }
+
     #[test]
     fn a_network_failure_is_passed_through_unchanged() {
-        let error = anyhow::anyhow!("Couldn't reach api.openai.com. Check your connection.");
         assert_eq!(
-            connection_error_message(AiProvider::OpenAi, &error),
+            connection_error_message(
+                AiProvider::OpenAi,
+                FailureKind::Unreachable,
+                "Couldn't reach api.openai.com. Check your connection.".into()
+            ),
             "Couldn't reach api.openai.com. Check your connection."
         );
     }
 
     #[test]
-    fn deepseek_gets_no_fabricated_key_prefix_hint() {
-        let error = anyhow::anyhow!("DeepSeek rejected the request (401)");
-        let message = connection_error_message(AiProvider::DeepSeek, &error);
-        assert!(message.contains("did not accept this key"));
-        assert!(!message.contains("start with"));
+    fn deepseek_and_local_get_no_fabricated_key_prefix_hint() {
+        for provider in [AiProvider::DeepSeek, AiProvider::Local] {
+            let message = connection_error_message(provider, FailureKind::Status(401), detail());
+            assert!(message.contains("did not accept this key"));
+            assert!(!message.contains("start with"));
+        }
+    }
+
+    // ── honest connection state ───────────────────────────────────
+
+    /// A stored key used to show a green "Connected" although nothing had
+    /// tested it.
+    #[test]
+    fn a_stored_key_is_only_saved_until_something_verifies_it() {
+        let now = 1_000_000;
+        assert_eq!(
+            derived_connection_state(false, Some(now), now),
+            ConnectionState::Unconfigured
+        );
+        assert_eq!(
+            derived_connection_state(true, None, now),
+            ConnectionState::KeySaved
+        );
+        assert_eq!(
+            derived_connection_state(true, Some(now - 60), now),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            derived_connection_state(true, Some(now - VERIFICATION_TTL_SECS), now),
+            ConnectionState::KeySaved
+        );
+    }
+
+    #[test]
+    fn only_configured_providers_unverified_for_a_day_are_rechecked() {
+        let now = 1_000_000;
+        assert!(needs_background_check(true, None, now));
+        assert!(needs_background_check(
+            true,
+            Some(now - VERIFICATION_TTL_SECS),
+            now
+        ));
+        assert!(!needs_background_check(true, Some(now - 60), now));
+        assert!(!needs_background_check(false, None, now));
+    }
+
+    #[test]
+    fn temperature_steps_in_tenths_and_stays_in_range() {
+        assert_eq!(step_temperature(0.3, 1), 0.4);
+        assert_eq!(step_temperature(0.3, -1), 0.2);
+        assert_eq!(step_temperature(0.0, -1), 0.0);
+        assert_eq!(step_temperature(2.0, 1), 2.0);
+        assert_eq!(step_temperature(0.34, 0), 0.3);
+    }
+
+    #[test]
+    fn the_http_opt_in_is_offered_only_for_a_private_address() {
+        assert!(url_is_private_http("http://192.168.1.5:11434/v1"));
+        assert!(url_is_private_http("HTTP://nas.local/v1"));
+        assert!(!url_is_private_http("http://localhost:11434/v1"));
+        assert!(!url_is_private_http("https://192.168.1.5/v1"));
+        assert!(!url_is_private_http("http://gw.example.com/v1"));
+        assert!(!url_is_private_http("http://user@192.168.1.5/v1"));
+        assert!(!url_is_private_http(""));
+    }
+
+    #[test]
+    fn every_output_limit_offered_is_inside_the_allowed_range() {
+        for tokens in OUTPUT_TOKEN_CHOICES {
+            assert!(
+                (AiMessageOptions::MIN_OUTPUT_TOKENS..=AiMessageOptions::MAX_OUTPUT_TOKENS)
+                    .contains(&tokens)
+            );
+        }
+        assert!(OUTPUT_TOKEN_CHOICES.contains(&AiMessageOptions::default().max_output_tokens));
     }
 }

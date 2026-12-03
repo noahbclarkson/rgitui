@@ -13,7 +13,7 @@ use rgitui_git::{
     RebaseEntryAction, RebasePlanEntry, Signature,
 };
 use rgitui_graph::{GraphView, GraphViewEvent, WorktreeGraphInfo};
-use rgitui_i18n::{msg, Message};
+use rgitui_i18n::msg;
 
 use crate::{
     cache::LruCache, BisectView, BisectViewEvent, BlameView, BlameViewEvent, BranchDialog,
@@ -365,7 +365,7 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
             // The status bar alone. A toast here was a third signal for one
             // event, and it expired at 3s while a tool-calling generation runs
             // 30s or more.
-            this.set_status_message(Message::verbatim("Generating AI commit message..."), cx);
+            this.set_status_message(msg!("workspace.ai.generating"), cx);
         }
         AiEvent::ToolCallStarted(id, description) => {
             // Routed to the chip as well as the status bar: this text is the
@@ -375,9 +375,12 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 let description = description.clone();
                 panel.update(cx, |cp, cx| cp.set_ai_progress(Some(description), cx));
             }
-            this.set_status_message(Message::verbatim(format!("AI: {}", description)), cx);
+            this.set_status_message(
+                msg!("workspace.ai.progress", step = description.clone()),
+                cx,
+            );
         }
-        AiEvent::GenerationCompleted(id, message) => {
+        AiEvent::GenerationCompleted(id, result) => {
             let panel = commit_panel_for(this, id);
             clear_ai_target(this, id);
             let Some(panel) = panel else {
@@ -385,24 +388,39 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 // to report.
                 return;
             };
-            let message = message.clone();
-            panel.update(cx, |cp, cx| cp.apply_ai_message(message, cx));
-            this.set_status_message(Message::verbatim("AI commit message ready."), cx);
+            let usage = result.usage;
+            match result.output.clone() {
+                rgitui_ai::AiOutput::Message(message) => {
+                    panel.update(cx, |cp, cx| cp.apply_ai_message(message, usage, cx));
+                    this.set_status_message(msg!("workspace.ai.ready"), cx);
+                }
+                rgitui_ai::AiOutput::Alternatives(alternatives) => {
+                    panel.update(cx, |cp, cx| {
+                        cp.show_ai_alternatives(alternatives, usage, cx)
+                    });
+                    this.set_status_message(msg!("workspace.ai.alternatives_ready"), cx);
+                }
+                // Pull requests are drafted by their own dialog's generator,
+                // so a commit panel never receives one.
+                rgitui_ai::AiOutput::PullRequest { .. } => {
+                    panel.update(cx, |cp, cx| cp.cancel_ai_generation(cx));
+                }
+            }
         }
-        AiEvent::GenerationFailed(id, error) => {
-            log::error!("AI generation failed: {}", error);
+        AiEvent::GenerationFailed(id, failure) => {
+            log::error!("AI generation failed: {}", failure);
             if let Some(panel) = commit_panel_for(this, id) {
                 panel.update(cx, |cp, cx| cp.fail_ai_generation(cx));
             }
             clear_ai_target(this, id);
-            this.set_status_message(Message::verbatim(error.clone()), cx);
+            this.set_status_message(failure.message.clone(), cx);
             // Sticky, and carrying the fix: an AI failure is almost always a
             // key or a model choice, both of which live one click away.
             let workspace = cx.entity().downgrade();
             this.show_toast_with_action(
-                error.clone(),
+                failure.message.translated().to_string(),
                 ToastKind::Error,
-                "Open Settings",
+                rgitui_i18n::t!("workspace.ai.open_settings").to_string(),
                 move |_event, _window, cx| {
                     workspace
                         .update(cx, |this, cx| this.open_ai_settings(cx))
@@ -418,24 +436,21 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 panel.update(cx, |cp, cx| cp.cancel_ai_generation(cx));
             }
             clear_ai_target(this, id);
-            this.set_status_message(Message::verbatim("AI generation cancelled."), cx);
+            this.set_status_message(msg!("workspace.ai.cancelled"), cx);
         }
         AiEvent::RateLimited { wait } => {
             // Info, not an error, and deliberately without touching any
             // panel's spinner: reporting the cooldown as a failure used to
             // clear the indicator of a request that was still running.
-            let message = format!(
-                "Waiting {}s before the next AI request.",
-                wait.as_secs() + 1
-            );
+            let message = msg!("workspace.ai.cooldown", seconds = wait.as_secs() + 1);
             // A refused request that nothing else is covering leaves the user
             // watching a button they just pressed do nothing: retrying inside
             // the cooldown clears the "AI failed" marker first, so the status
             // line was the only sign anything had happened at all.
             if !ai.read(cx).is_generating() {
-                this.show_toast(message.clone(), ToastKind::Info, cx);
+                this.show_toast(message.translated().to_string(), ToastKind::Info, cx);
             }
-            this.set_status_message(Message::verbatim(message), cx);
+            this.set_status_message(message, cx);
         }
     })
     .detach();
@@ -1360,6 +1375,13 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                         this.operations
                             .active_operations
                             .retain(|op| op.id != operation_id);
+                        if matches!(
+                            update.kind,
+                            rgitui_git::GitOperationKind::Fetch
+                                | rgitui_git::GitOperationKind::Pull
+                        ) {
+                            this.note_fetched(&project);
+                        }
                         this.set_status_message(update.summary.clone(), cx);
                         if this
                             .operations
@@ -1793,10 +1815,9 @@ pub(super) fn subscribe_sidebar(
                     cd.show_visible(ConfirmAction::BranchDelete(name), cx);
                 });
             }
-            SidebarEvent::OpenRepo => {
-                this.overlays.repo_opener.update(cx, |ro, cx| {
-                    ro.toggle_visible(cx);
-                });
+            SidebarEvent::SectionsChanged(ids) => {
+                this.layout.sidebar_sections = Some(ids.clone());
+                this.schedule_layout_save(cx);
             }
             SidebarEvent::TagCheckout(name) => {
                 let name = name.clone();
@@ -2095,28 +2116,37 @@ pub(super) fn subscribe_graph(
                             dv.update(cx, |dv, cx| dv.clear(cx));
                             dv.read(cx).generation()
                         };
-                        // Enrich commit info (is_signed, co_authors) in background
-                        if let Some(mut info) = commit_info.clone() {
-                            let enrich_path = repo_path.clone();
-                            cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                                let enriched = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        rgitui_git::enrich_commit_info(&enrich_path, commit_oid)
-                                    })
-                                    .await;
-                                if let Ok((is_signed, co_authors)) = enriched {
-                                    info.is_signed = is_signed;
-                                    info.co_authors = co_authors;
-                                }
-                                cx.update(|cx| {
-                                    if dv.read(cx).generation() != display_generation {
+                        // Everything but the signature and co-authors is known
+                        // now, so the panel shows the commit straight away and
+                        // those two arrive when the commit has been read.
+                        match commit_info.clone() {
+                            Some(info) => {
+                                dp.update(cx, |dp, cx| dp.set_commit_arc(info, cached, cx));
+                                let enrich_path = repo_path.clone();
+                                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                                    let enriched = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rgitui_git::enrich_commit_info(&enrich_path, commit_oid)
+                                        })
+                                        .await;
+                                    let Ok((is_signed, co_authors)) = enriched else {
                                         return;
-                                    }
-                                    dp.update(cx, |dp, cx| dp.set_commit_arc(info, cached, cx));
-                                });
-                            })
-                            .detach();
+                                    };
+                                    cx.update(|cx| {
+                                        if dv.read(cx).generation() != display_generation {
+                                            return;
+                                        }
+                                        dp.update(cx, |dp, cx| {
+                                            dp.update_commit_details(
+                                                commit_oid, is_signed, co_authors, cx,
+                                            )
+                                        });
+                                    });
+                                })
+                                .detach();
+                            }
+                            None => dp.update(cx, |dp, cx| dp.clear(cx)),
                         }
                     } else {
                         // Cache miss — submit selected commit first so it gets
@@ -2127,6 +2157,15 @@ pub(super) fn subscribe_graph(
                         let oid_str = commit_oid.to_string();
                         let enrich_path = repo_path.clone();
                         let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
+                        // The author, date and message come from the loaded
+                        // history, so they show now; the changed files fill in
+                        // when the diff is ready. Leaving the previous commit up
+                        // until then showed one commit's details under another
+                        // commit's selection.
+                        dp.update(cx, |dp, cx| match commit_info.clone() {
+                            Some(info) => dp.show_commit_loading(info, cx),
+                            None => dp.clear(cx),
+                        });
 
                         cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                             // Compute diff and enrich commit info in parallel
@@ -2180,6 +2219,9 @@ pub(super) fn subscribe_graph(
                                                 format!("Failed to load commit: {}", e),
                                                 cx,
                                             )
+                                        });
+                                        dp.update(cx, |dp, cx| {
+                                            dp.show_commit_failed(commit_oid, e.to_string(), cx)
                                         });
                                     }
                                 }
@@ -2548,6 +2590,19 @@ pub(super) fn subscribe_detail_panel(
                             this.push_undo(label, UndoAction::ResetTo(oid_hex), cx);
                         }
                     }
+                }
+            }
+            // Loading the commit again is selecting it again: the graph's
+            // selection path is the one place that knows how.
+            DetailPanelEvent::RetryLoad(oid) => {
+                let oid = *oid;
+                let graph = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.detail_panel == detail_panel_cloned)
+                    .map(|tab| tab.graph.clone());
+                if let Some(graph) = graph {
+                    graph.update(cx, |_, cx| cx.emit(GraphViewEvent::CommitSelected(oid)));
                 }
             }
             DetailPanelEvent::NavigatePrevCommit | DetailPanelEvent::NavigateNextCommit => {
@@ -3030,7 +3085,11 @@ pub(super) fn subscribe_commit_panel(
 
     cx.subscribe(commit_panel, {
         move |this, _cp, event: &CommitPanelEvent, cx| match event {
-            CommitPanelEvent::CommitRequested { message, amend } => {
+            CommitPanelEvent::CommitRequested {
+                message,
+                amend,
+                skip_hooks,
+            } => {
                 let worktree_path = this.effective_worktree_path(cx);
                 // Capture the pre-commit HEAD of the worktree the commit targets
                 // (not the main repo's log, which may be a different branch) so a
@@ -3041,8 +3100,12 @@ pub(super) fn subscribe_commit_panel(
                     .map(|o| o.to_string());
                 let msg = message.clone();
                 let is_amend = *amend;
+                let options = rgitui_git::CommitOptions {
+                    amend: is_amend,
+                    skip_hooks: *skip_hooks,
+                };
                 let commit = project.update(cx, |proj, cx| {
-                    proj.commit_at(&msg, is_amend, &worktree_path, cx)
+                    proj.commit_at(&msg, options, &worktree_path, cx)
                 });
                 commit_panel_ref.update(cx, |cp, cx| {
                     cp.set_message(String::new(), cx);
@@ -3072,31 +3135,19 @@ pub(super) fn subscribe_commit_panel(
                 }
             }
             CommitPanelEvent::AmendRequested => {
-                // Read from the loaded snapshot rather than the repository, so
-                // ticking a checkbox never touches the disk on the UI thread.
                 let worktree_path = this.effective_worktree_path(cx);
-                let head_message = {
-                    let proj = project.read(cx);
-                    let head_oid = proj
-                        .worktree_at(&worktree_path)
-                        .and_then(|worktree| worktree.head_oid);
-                    proj.recent_commits()
-                        .iter()
-                        .find(|commit| match head_oid {
-                            Some(oid) => commit.oid == oid,
-                            None => commit.refs.contains(&rgitui_git::RefLabel::Head),
-                        })
-                        .map(|commit| commit.message.clone())
-                };
-                if let Some(message) = head_message {
+                if let Some(message) = head_message(&project, &worktree_path, cx) {
                     commit_panel_ref.update(cx, |cp, cx| cp.prefill_amend_message(message, cx));
                 }
             }
             CommitPanelEvent::GenerateAiMessage => {
-                start_ai_generation(this, &project, &ai, None, cx);
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Generate, cx);
             }
             CommitPanelEvent::RegenerateAiMessage { style } => {
-                start_ai_generation(this, &project, &ai, *style, cx);
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Regenerate(*style), cx);
+            }
+            CommitPanelEvent::SuggestAiAlternatives => {
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Alternatives, cx);
             }
             CommitPanelEvent::CancelAiMessage => {
                 ai.update(cx, |generator, cx| generator.cancel(cx));
@@ -3110,6 +3161,39 @@ pub(super) fn subscribe_commit_panel(
     .detach();
 }
 
+/// The message of the commit HEAD points at in `worktree_path`.
+///
+/// Read from the loaded snapshot rather than the repository, so ticking a
+/// checkbox never touches the disk on the UI thread.
+fn head_message(
+    project: &Entity<GitProject>,
+    worktree_path: &std::path::Path,
+    cx: &gpui::App,
+) -> Option<String> {
+    let proj = project.read(cx);
+    let head_oid = proj
+        .worktree_at(worktree_path)
+        .and_then(|worktree| worktree.head_oid);
+    proj.recent_commits()
+        .iter()
+        .find(|commit| match head_oid {
+            Some(oid) => commit.oid == oid,
+            None => commit.refs.contains(&rgitui_git::RefLabel::Head),
+        })
+        .map(|commit| commit.message.clone())
+}
+
+/// What the commit panel asked the AI for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CommitAiRequest {
+    /// The button, Ctrl+G or the command palette.
+    Generate,
+    /// Regenerate, optionally in a different style for this request only.
+    Regenerate(Option<rgitui_ai::CommitStyle>),
+    /// Three alternatives to choose from.
+    Alternatives,
+}
+
 /// Start a generation for the active tab.
 ///
 /// The one place a request is built, so the button, Ctrl+G and the command
@@ -3117,19 +3201,20 @@ pub(super) fn subscribe_commit_panel(
 /// checked `ai.enabled` and `has_api_key`, so Ctrl+G with AI turned off still
 /// fired a full request and spent tokens.
 ///
-/// `style_override` regenerates in a different commit style for this one
-/// request without changing the saved preference.
+/// A regenerate or a request for alternatives is the user asking again on
+/// purpose, so it skips the cooldown that stops a double press.
 pub(super) fn start_ai_generation(
     workspace: &mut Workspace,
     project: &Entity<GitProject>,
     ai: &Entity<AiGenerator>,
-    style_override: Option<rgitui_ai::CommitStyle>,
+    request: CommitAiRequest,
     cx: &mut Context<Workspace>,
 ) {
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
     let commit_panel = tab.commit_panel.clone();
+    let amend = commit_panel.read(cx).is_amending();
 
     let settings_state = cx.global::<rgitui_settings::SettingsState>();
     let settings = settings_state.settings();
@@ -3137,12 +3222,13 @@ pub(super) fn start_ai_generation(
         settings.ai.enabled,
         rgitui_ai::ai_credentials_ready(&settings.ai, settings_state.has_ai_api_key()),
         commit_panel.read(cx).staged_count(),
+        amend,
     );
     let use_tools = settings.ai.use_tools;
 
     match blocker {
         Some(crate::commit_panel::AiBlocker::NothingStaged) => {
-            workspace.set_status_message(Message::verbatim("Stage some changes first."), cx);
+            workspace.set_status_message(msg!("workspace.ai.nothing_staged"), cx);
             return;
         }
         Some(blocker) => {
@@ -3152,7 +3238,7 @@ pub(super) fn start_ai_generation(
             workspace.show_toast_with_action(
                 blocker.tooltip(),
                 ToastKind::Warning,
-                "Open Settings",
+                rgitui_i18n::t!("workspace.ai.open_settings").to_string(),
                 move |_event, _window, cx| {
                     handle.update(cx, |this, cx| this.open_ai_settings(cx)).ok();
                 },
@@ -3167,16 +3253,34 @@ pub(super) fn start_ai_generation(
     // repository here made "generate message" summarise the main checkout's
     // staged changes while the commit went to the worktree.
     let repo_path = workspace.effective_worktree_path(cx);
-    let summary = project.read(cx).staged_summary_at(&repo_path);
+    // An amend replaces HEAD, so the model sees HEAD's parent against the
+    // index — the old commit and the fix-up together — and the message it
+    // already has, to improve rather than start over.
+    let (base, existing_message) = if amend {
+        (
+            rgitui_git::PromptDiffBase::HeadParent,
+            head_message(project, &repo_path, cx),
+        )
+    } else {
+        (rgitui_git::PromptDiffBase::Head, None)
+    };
+    let (style_override, alternatives, bypass_cooldown) = match request {
+        CommitAiRequest::Generate => (None, false, false),
+        CommitAiRequest::Regenerate(style) => (style, false, true),
+        CommitAiRequest::Alternatives => (None, true, true),
+    };
     let ai_entity = ai.clone();
     let diff_repo_path = repo_path.clone();
 
     let target_panel = commit_panel.downgrade();
     cx.spawn(async move |workspace, cx: &mut gpui::AsyncApp| {
-        let diff_text = cx
+        let files = cx
             .background_executor()
             .spawn(async move {
-                rgitui_git::compute_staged_diff_text(&diff_repo_path).unwrap_or_default()
+                rgitui_git::compute_prompt_diff(&diff_repo_path, base).unwrap_or_else(|error| {
+                    log::warn!("Couldn't read the staged change for the AI prompt: {error}");
+                    Vec::new()
+                })
             })
             .await;
         cx.update(|cx| {
@@ -3185,12 +3289,18 @@ pub(super) fn start_ai_generation(
                 // returns `None` when it refuses, emitting its own event; the
                 // panel's spinner is driven by `GenerationStarted`, so nothing
                 // here needs to pre-set it.
-                generator.generate_commit_message_with_tools(
-                    diff_text,
-                    summary,
-                    repo_path,
-                    use_tools,
-                    style_override,
+                generator.generate(
+                    rgitui_ai::AiRequest {
+                        task: rgitui_ai::AiTask::Commit(rgitui_ai::CommitTask {
+                            files,
+                            existing_message,
+                            style_override,
+                            alternatives,
+                        }),
+                        repo_path,
+                        use_tools,
+                        bypass_cooldown,
+                    },
                     cx,
                 )
             });

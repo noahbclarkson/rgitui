@@ -72,6 +72,7 @@ impl Render for Probe {
 fn small_diff() -> FileDiff {
     FileDiff {
         path: std::path::PathBuf::from(PATH),
+        old_path: None,
         hunks: vec![DiffHunk {
             old_start: 2,
             old_lines: 3,
@@ -89,6 +90,7 @@ fn small_diff() -> FileDiff {
         additions: 2,
         deletions: 1,
         kind: FileChangeKind::Modified,
+        against_first_parent: false,
     }
 }
 

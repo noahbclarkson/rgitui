@@ -1,3 +1,4 @@
+use super::failure::{failure_of, OperationFailure};
 use super::messages::{error, error_message};
 use anyhow::{Context as _, Result};
 use git2::Repository;
@@ -352,11 +353,11 @@ impl GitProject {
                         }
                         Err(e) => {
                             log::error!("Fetch failed: {}", e);
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
                                 GitOperationKind::Fetch,
                                 msg!("git.fetch.failed", remote = &remote_name),
-                                error_message(&e),
+                                &e,
                                 (Some(remote_name.clone()), this.head_branch.clone(), true),
                                 cx,
                             );
@@ -465,6 +466,7 @@ impl GitProject {
                                   summary: Message,
                                   details: Message,
                                   (retryable, blocked_by_local_changes): (bool, bool),
+                                  failure: Option<OperationFailure>,
                                   cx: &mut Context<Self>| {
                         cx.emit(GitProjectEvent::OperationUpdated(GitOperationUpdate {
                             id: operation_id,
@@ -480,6 +482,7 @@ impl GitProject {
                                 local_changes,
                                 blocked_by_local_changes,
                             }),
+                            failure,
                         }));
                     };
 
@@ -513,6 +516,7 @@ impl GitProject {
                                         msg!("git.pull.conflict", remote = &remote_name),
                                         details,
                                         (false, false),
+                                        None,
                                         cx,
                                     );
                                 }
@@ -526,6 +530,7 @@ impl GitProject {
                                     ),
                                     output.unwrap_or(msg!("git.pull.detail")),
                                     (false, false),
+                                    None,
                                     cx,
                                 ),
                                 PullOutcome::Updated => finish(
@@ -538,6 +543,7 @@ impl GitProject {
                                     ),
                                     output.unwrap_or(msg!("git.pull.detail")),
                                     (false, false),
+                                    None,
                                     cx,
                                 ),
                             }
@@ -562,6 +568,7 @@ impl GitProject {
                                 },
                                 error_message(&failure.error),
                                 (true, failure.blocked_by_local_changes),
+                                failure_of(&failure.error),
                                 cx,
                             );
                         }
@@ -668,8 +675,11 @@ impl GitProject {
                         validate_branch_name(&task_remote_branch_name)?;
 
                         let mut args = vec!["push"];
+                        // The lease refuses to overwrite commits on the remote
+                        // that this checkout has not fetched, which a plain
+                        // --force silently throws away.
                         if force {
-                            args.push("--force");
+                            args.push("--force-with-lease");
                         }
                         if set_upstream {
                             args.push("--set-upstream");
@@ -729,7 +739,7 @@ impl GitProject {
                         }
                         Err(e) => {
                             log::error!("Push failed: {}", e);
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
                                 kind,
                                 if force {
@@ -737,7 +747,7 @@ impl GitProject {
                                 } else {
                                     msg!("git.push.failed", remote = &remote_name)
                                 },
-                                error_message(&e),
+                                &e,
                                 (
                                     Some(remote_name.clone()),
                                     Some(remote_branch_name.clone()),

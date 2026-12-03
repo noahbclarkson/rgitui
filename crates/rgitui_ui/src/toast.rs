@@ -1,6 +1,6 @@
 use gpui::prelude::*;
-use gpui::{div, px, App, ClickEvent, ElementId, SharedString, Window};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use gpui::{div, App, ClickEvent, ElementId, SharedString, Window};
+use rgitui_theme::{Color, StyledExt};
 
 use crate::{ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize, Tooltip};
 
@@ -119,18 +119,10 @@ impl Toast {
 
 impl RenderOnce for Toast {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let status = cx.status();
         let level_color = self.level.color();
 
-        let accent = match self.level {
-            ToastLevel::Success => status.success,
-            ToastLevel::Error => status.error,
-            ToastLevel::Warning => status.warning,
-            ToastLevel::Info => status.info,
-        };
-
         // Severity is carried by the icon's shape (check, cross, triangle,
-        // info) and the edge bar; the message itself stays in the default text
+        // info) and colour; the message itself stays in the default text
         // colour so it reads first.
         div()
             .id(self.id)
@@ -139,14 +131,13 @@ impl RenderOnce for Toast {
             .items_stretch()
             .elevation_3(cx)
             .overflow_hidden()
-            .child(div().flex_shrink_0().w(px(3.)).bg(accent))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_flex()
                     .gap_2()
-                    .pl_2()
+                    .pl_3()
                     .pr_1()
                     .py_1p5()
                     .child(

@@ -17,10 +17,12 @@ use gpui::{
 use rgitui_i18n::t;
 use rgitui_theme::contrast::{contrast_ratio, MIN_SECONDARY_TEXT_CONTRAST, MIN_TEXT_CONTRAST};
 use rgitui_theme::{ActiveTheme, Color, StatusColors, StyledExt, ThemeColors};
-use rgitui_ui::{Icon, IconName, IconSize, Tooltip};
+use rgitui_ui::{
+    Icon, IconName, IconSize, SelectableText, SelectionColors, Separator, TextKey, Tooltip,
+};
 
 use super::parse::{Block, ColumnAlign, Document, ImageRef, Inline, LinkSpan, List, QuoteKind};
-use super::selection::{SelectableText, SelectionColors, SelectionScope, Separator, TextKey};
+use super::SelectionScope;
 
 /// Code is set in the bundled monospace face whatever the UI font is.
 pub(crate) const MONO_FONT: &str = "Lilex";
@@ -633,7 +635,7 @@ impl<'a> Renderer<'a> {
                     scope: scope.scope,
                     index,
                 },
-                scope.selection.clone(),
+                scope.selection.text_selection().clone(),
                 text,
                 separator,
                 layout,

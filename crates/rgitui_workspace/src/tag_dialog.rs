@@ -1,10 +1,9 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
-use rgitui_i18n::t;
-use rgitui_theme::Color;
+use rgitui_i18n::{key, t};
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
-use crate::dialog_frame::{context_line, field, field_note, Dialog};
+use crate::dialog_frame::{field, field_note, Dialog};
 use crate::ref_name::{self, NameProblem, RefKind};
 use crate::CommandId;
 
@@ -40,9 +39,7 @@ impl TagDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
-            // An example of the expected shape, not prose: the same in every
-            // language.
-            ti.set_placeholder("v1.0.0");
+            ti.set_placeholder_message(key!("tag_dialog.placeholder"));
             ti
         });
         cx.subscribe(
@@ -161,15 +158,13 @@ impl Render for TagDialog {
             .icon(IconName::Tag)
             .child(
                 field(t!("tag_dialog.name"), self.editor.clone()).child(field_note(
-                    None,
+                    Some(t!(
+                        "tag_dialog.at_commit_ref",
+                        commit = self.target_sha_short
+                    )),
                     self.error.as_ref().map(NameProblem::message),
                 )),
             )
-            .child(context_line(
-                t!("tag_dialog.at_commit"),
-                IconName::GitCommit,
-                self.target_sha_short.clone(),
-            ))
             .button(
                 Button::new("cancel-tag", t!("common.cancel"))
                     .size(ButtonSize::Default)
@@ -179,11 +174,9 @@ impl Render for TagDialog {
                     })),
             )
             .button(
-                Button::new("create-tag", t!("tag_dialog.title"))
-                    .icon(IconName::Tag)
+                Button::new("create-tag", t!("common.create"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_create)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_create(cx);

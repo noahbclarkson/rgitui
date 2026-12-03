@@ -18,7 +18,7 @@ use rgitui_git::{
     BranchInfo, FileChangeKind, FileStatus, RemoteInfo, StashEntry, TagInfo, WorktreeInfo,
 };
 use rgitui_i18n::{key, t};
-use rgitui_settings::{Compactness, SettingsState};
+use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, DiffStat, EnterFrom, IconButton,
@@ -64,7 +64,8 @@ pub enum SidebarEvent {
     UnstageAll,
     DiscardFile(String),
     ConflictFileSelected(String),
-    OpenRepo,
+    /// A section was opened or closed; carries the ids of the open ones.
+    SectionsChanged(Vec<String>),
     ToggleDir(String), // dir_key: "staged:path" or "unstaged:path"
     /// Show or hide per-file line counts in the Staged and Unstaged lists.
     SetChangeLineStats(bool),
@@ -81,6 +82,57 @@ enum SidebarSection {
     Worktrees,
     StagedChanges,
     UnstagedChanges,
+}
+
+impl SidebarSection {
+    const ALL: [Self; 8] = [
+        Self::LocalBranches,
+        Self::Remotes,
+        Self::RemoteBranches,
+        Self::Tags,
+        Self::Stashes,
+        Self::Worktrees,
+        Self::StagedChanges,
+        Self::UnstagedChanges,
+    ];
+
+    /// The name a section is saved under in a workspace's layout.
+    fn id(self) -> &'static str {
+        match self {
+            Self::LocalBranches => "branches",
+            Self::Remotes => "remotes",
+            Self::RemoteBranches => "remote_branches",
+            Self::Tags => "tags",
+            Self::Stashes => "stashes",
+            Self::Worktrees => "worktrees",
+            Self::StagedChanges => "staged",
+            Self::UnstagedChanges => "unstaged",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|section| section.id() == id)
+    }
+}
+
+/// The sections a fresh sidebar opens with.
+const DEFAULT_EXPANDED_SECTIONS: [SidebarSection; 4] = [
+    SidebarSection::LocalBranches,
+    SidebarSection::Remotes,
+    SidebarSection::StagedChanges,
+    SidebarSection::UnstagedChanges,
+];
+
+/// The sections saved as `ids`, in the order they were opened; unknown ids,
+/// from a newer or older version, are skipped.
+fn sections_from_ids(ids: &[String]) -> Vec<SidebarSection> {
+    let mut sections = Vec::new();
+    for section in ids.iter().filter_map(|id| SidebarSection::from_id(id)) {
+        if !sections.contains(&section) {
+            sections.push(section);
+        }
+    }
+    sections
 }
 
 #[derive(Default, Clone)]
@@ -242,33 +294,6 @@ fn outside_press_closes_popover(
     open.is_some() && open != hovered_trigger
 }
 
-/// Most tag rows the Tags section shows before it scrolls.
-const TAG_VIEWPORT_ROWS: usize = 8;
-
-fn branch_viewport_rows(compactness: Compactness) -> usize {
-    match compactness {
-        Compactness::Compact => 12,
-        Compactness::Default => 10,
-        Compactness::Comfortable => 8,
-    }
-}
-
-/// Most rows `section` shows before it scrolls, or `None` for a section that
-/// grows to fit its content while there is room.
-fn section_row_cap(section: SidebarSection, compactness: Compactness) -> Option<usize> {
-    match section {
-        SidebarSection::LocalBranches | SidebarSection::RemoteBranches => {
-            Some(branch_viewport_rows(compactness))
-        }
-        SidebarSection::Tags => Some(TAG_VIEWPORT_ROWS),
-        SidebarSection::Remotes
-        | SidebarSection::Stashes
-        | SidebarSection::Worktrees
-        | SidebarSection::StagedChanges
-        | SidebarSection::UnstagedChanges => None,
-    }
-}
-
 /// Heights of the virtualized section lists, in render order.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct SidebarListHeights {
@@ -363,8 +388,6 @@ pub struct Sidebar {
     /// hides untracked files). Empty means "show all". Ephemeral, toggled via
     /// the header chips.
     unstaged_hidden_kinds: HashSet<FileChangeKind>,
-    /// Current repository name displayed in the sidebar header.
-    repo_name: String,
     /// Focus handle for keyboard navigation.
     focus_handle: FocusHandle,
     /// Redraws the sidebar when focus enters or leaves it; made on first draw.
@@ -500,12 +523,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let expanded_sections = vec![
-            SidebarSection::LocalBranches,
-            SidebarSection::Remotes,
-            SidebarSection::StagedChanges,
-            SidebarSection::UnstagedChanges,
-        ];
+        let expanded_sections = DEFAULT_EXPANDED_SECTIONS.to_vec();
         let cached_nav_items = vec![
             SidebarItem::SectionHeader(SidebarSection::LocalBranches),
             SidebarItem::SectionHeader(SidebarSection::Remotes),
@@ -571,7 +589,6 @@ impl Sidebar {
             collapsed_dirs: HashSet::new(),
             staged_hidden_kinds: HashSet::new(),
             unstaged_hidden_kinds: HashSet::new(),
-            repo_name: String::new(),
             focus_handle: cx.focus_handle(),
             focus_subscriptions: Vec::new(),
             chevron_turn: None,
@@ -1175,11 +1192,6 @@ impl Sidebar {
         self.focus_handle.is_focused(window)
     }
 
-    pub fn set_repo_name(&mut self, name: String, cx: &mut Context<Self>) {
-        self.repo_name = name;
-        cx.notify();
-    }
-
     /// Set the current user email for "My Branches" filtering.
     pub fn set_current_user_email(&mut self, email: Option<&str>, cx: &mut Context<Self>) {
         let same = match (&self.current_user_email, email) {
@@ -1369,7 +1381,33 @@ impl Sidebar {
             self.expanded_sections.push(section);
         }
         self.rebuild_nav_items();
+        cx.emit(SidebarEvent::SectionsChanged(self.expanded_section_ids()));
         cx.notify();
+    }
+
+    /// The open sections, by the ids a workspace layout saves them under.
+    pub(crate) fn expanded_section_ids(&self) -> Vec<String> {
+        self.expanded_sections
+            .iter()
+            .map(|section| section.id().to_string())
+            .collect()
+    }
+
+    /// Opens the sections saved as `ids`, or the default ones for `None`.
+    pub(crate) fn set_expanded_section_ids(
+        &mut self,
+        ids: Option<&[String]>,
+        cx: &mut Context<Self>,
+    ) {
+        let sections = match ids {
+            Some(ids) => sections_from_ids(ids),
+            None => DEFAULT_EXPANDED_SECTIONS.to_vec(),
+        };
+        if sections != self.expanded_sections {
+            self.expanded_sections = sections;
+            self.rebuild_nav_items();
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_dir(&mut self, prefix: &str, dir: &str, cx: &mut Context<Self>) {
@@ -1720,10 +1758,11 @@ impl Sidebar {
     }
 
     /// Height of everything in the sidebar that is not a virtualized list:
-    /// the repo header, the eight section headers, placeholder rows of
-    /// expanded-but-empty sections, and the separator.
-    fn chrome_height(&self, item_h: f32, header_h: f32) -> f32 {
-        let mut chrome = header_h + 8.0 * item_h + SIDEBAR_SEPARATOR_HEIGHT;
+    /// the eight section headers, placeholder rows of expanded-but-empty
+    /// sections, and the separator. The change lists have no placeholder: an
+    /// empty one is just its header.
+    fn chrome_height(&self, item_h: f32) -> f32 {
+        let mut chrome = 8.0 * item_h + SIDEBAR_SEPARATOR_HEIGHT;
 
         let placeholders = [
             (
@@ -1738,8 +1777,6 @@ impl Sidebar {
             (SidebarSection::Tags, self.tags.is_empty()),
             (SidebarSection::Stashes, self.stashes.is_empty()),
             (SidebarSection::Worktrees, self.worktrees.is_empty()),
-            (SidebarSection::StagedChanges, self.staged.is_empty()),
-            (SidebarSection::UnstagedChanges, self.unstaged.is_empty()),
         ];
         for (section, is_empty) in placeholders {
             if is_empty && self.is_expanded(section) {
@@ -1751,21 +1788,16 @@ impl Sidebar {
     }
 
     /// Sizes every expanded section list so the sections together fill the
-    /// sidebar viewport. Without this the last expanded section would stop at a
-    /// fixed row count and leave dead space below it, hiding rows that are only
-    /// reachable by scrolling inside the section.
-    fn plan_list_heights(
-        &self,
-        item_h: f32,
-        header_h: f32,
-        compactness: Compactness,
-    ) -> SidebarListHeights {
+    /// sidebar viewport. Each list asks for all of its rows: a list that fits
+    /// shows them all, and only lists that do not fit share what is left and
+    /// scroll. A fixed row count per section left a branch list scrolling
+    /// above empty sidebar.
+    fn plan_list_heights(&self, item_h: f32) -> SidebarListHeights {
         let rows = |section: SidebarSection, count: usize| -> f32 {
             if !self.is_expanded(section) {
                 return 0.0;
             }
-            let visible = section_row_cap(section, compactness).map_or(count, |cap| count.min(cap));
-            visible as f32 * item_h
+            count as f32 * item_h
         };
 
         let desired = [
@@ -1794,7 +1826,7 @@ impl Sidebar {
         } else {
             SIDEBAR_UNMEASURED_VIEWPORT_HEIGHT
         };
-        let available = viewport - self.chrome_height(item_h, header_h);
+        let available = viewport - self.chrome_height(item_h);
         let heights = distribute_sidebar_list_heights(
             available,
             &desired,
@@ -2513,6 +2545,25 @@ fn empty_row(text: SharedString) -> gpui::Div {
         )
 }
 
+/// What a remote's row shows for its `url`: the last two segments of the path,
+/// which on every common host are the owner and the repository
+/// (`owner/repo`), without `.git`. The row's tooltip carries the full URL.
+fn remote_short_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let segments: Vec<&str> = trimmed
+        .split(['/', '\\', ':'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [.., owner, repo] if !owner.contains('@') && !owner.contains('.') => {
+            format!("{owner}/{repo}")
+        }
+        [.., repo] => (*repo).to_string(),
+        [] => url.to_string(),
+    }
+}
+
 /// Whether a panel that can scroll `max_offset` further has anything worth a
 /// scrollbar. Layout rounding can leave a fraction of a pixel to scroll.
 fn panel_overflows(max_offset: Pixels) -> bool {
@@ -2620,8 +2671,7 @@ impl Render for Sidebar {
         let colors = cx.colors().clone();
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let item_h = compactness.spacing(24.0);
-        let header_h = compactness.spacing(26.0);
-        let list_heights = self.plan_list_heights(item_h, header_h, compactness);
+        let list_heights = self.plan_list_heights(item_h);
         let style = RowStyle::new(
             item_h,
             self.focus_handle.contains_focused(window, cx),
@@ -2672,8 +2722,7 @@ impl Render for Sidebar {
             .id("sidebar-content")
             .v_flex()
             .w_full()
-            .flex_shrink_0()
-            .child(self.render_repo_header(header_h, &colors, cx));
+            .flex_shrink_0();
 
         // Flat keyboard-navigation index of the next row drawn; it walks the
         // same order `rebuild_nav_items` lists the rows in.
@@ -2767,55 +2816,6 @@ impl Render for Sidebar {
 }
 
 impl Sidebar {
-    fn render_repo_header(
-        &self,
-        header_h: f32,
-        colors: &rgitui_theme::ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let repo_label: SharedString = if self.repo_name.is_empty() {
-            t!("sidebar.no_repository")
-        } else {
-            self.repo_name.clone().into()
-        };
-
-        div()
-            .id("sidebar-header")
-            .h_flex()
-            .w_full()
-            .h(px(header_h))
-            .pl(px(1. + ROW_INSET))
-            .pr(px(6.))
-            .gap(px(4.))
-            .bg(colors.toolbar_background)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(row_glyph(Some(
-                rgitui_ui::Icon::new(IconName::Folder)
-                    .size(rgitui_ui::IconSize::XSmall)
-                    .color(Color::Muted)
-                    .into_any_element(),
-            )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Label::new(repo_label).size(LabelSize::Small).truncate()),
-            )
-            .child(
-                IconButton::new("sidebar-open-repo", IconName::Plus)
-                    .size(ButtonSize::Compact)
-                    .color(Color::Muted)
-                    .tooltip_fn(keymap::command_tooltip(
-                        t!("sidebar.open_repo.tooltip"),
-                        CommandId::OpenRepo,
-                    ))
-                    .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
-                        cx.emit(SidebarEvent::OpenRepo);
-                    })),
-            )
-    }
-
     fn render_local_branches(
         &self,
         content: gpui::Stateful<gpui::Div>,
@@ -3091,11 +3091,15 @@ impl Sidebar {
                         let remote = &remotes[flattened[i]];
                         let nav_index = nav_base + i;
                         let name: SharedString = remote.name.clone().into();
-                        let url: SharedString =
-                            match remote.url.as_deref().or(remote.push_url.as_deref()) {
-                                Some(url) => url.to_owned().into(),
-                                None => t!("sidebar.remote.no_url"),
-                            };
+                        let full_url = remote.url.as_deref().or(remote.push_url.as_deref());
+                        let url: SharedString = match full_url {
+                            Some(url) => url.to_owned().into(),
+                            None => t!("sidebar.remote.no_url"),
+                        };
+                        let short: SharedString = match full_url {
+                            Some(url) => remote_short_name(url).into(),
+                            None => url.clone(),
+                        };
                         let w_click = sidebar.clone();
                         style
                             .row(
@@ -3114,7 +3118,7 @@ impl Sidebar {
                                     Label::new(name.clone()).size(LabelSize::XSmall).truncate(),
                                 ),
                             )
-                            .child(row_name(url, Color::Muted, false))
+                            .child(row_name(short, Color::Muted, false))
                             .child(style.hover_actions(
                                 false,
                                 [
@@ -3831,15 +3835,10 @@ impl Sidebar {
         );
         let content = content.child(header);
 
-        if !self.is_expanded(section) {
+        // An empty list is its header and its zero count; a placeholder row
+        // would only say the same thing again.
+        if !self.is_expanded(section) || files.is_empty() {
             return content;
-        }
-        if files.is_empty() {
-            return content.child(empty_row(if staged {
-                t!("sidebar.no_staged")
-            } else {
-                t!("sidebar.working_clean")
-            }));
         }
 
         let nav_base = *nav_idx;
@@ -4839,13 +4838,6 @@ mod tests {
     }
 
     #[test]
-    fn branch_viewport_rows_follow_density() {
-        assert_eq!(branch_viewport_rows(Compactness::Compact), 12);
-        assert_eq!(branch_viewport_rows(Compactness::Default), 10);
-        assert_eq!(branch_viewport_rows(Compactness::Comfortable), 8);
-    }
-
-    #[test]
     fn a_press_outside_closes_the_open_popover() {
         let staged = SidebarPopover::ChangeListOptions(ChangeList::Staged);
         let local = SidebarPopover::BranchFilter(BranchFilterTarget::Local);
@@ -4869,23 +4861,43 @@ mod tests {
         ));
     }
 
+    /// Twenty branches in a tall sidebar used to stop at ten rows and scroll
+    /// above a quarter of the sidebar left empty.
     #[test]
-    fn tags_stop_growing_at_eight_rows_and_scroll() {
-        for compactness in [
-            Compactness::Compact,
-            Compactness::Default,
-            Compactness::Comfortable,
-        ] {
-            assert_eq!(section_row_cap(SidebarSection::Tags, compactness), Some(8));
-            assert_eq!(
-                section_row_cap(SidebarSection::LocalBranches, compactness),
-                Some(branch_viewport_rows(compactness))
-            );
-            assert_eq!(
-                section_row_cap(SidebarSection::UnstagedChanges, compactness),
-                None
-            );
+    fn a_branch_list_that_fits_shows_every_branch() {
+        let row = 24.0;
+        let heights =
+            distribute_sidebar_list_heights(700.0, &[20.0 * row, 1.0 * row, 0.0], 3.0 * row);
+        assert_eq!(heights, vec![20.0 * row, row, 0.0]);
+    }
+
+    #[test]
+    fn saved_sections_round_trip_and_unknown_ids_are_skipped() {
+        for section in SidebarSection::ALL {
+            assert_eq!(SidebarSection::from_id(section.id()), Some(section));
         }
+        let ids: Vec<String> = ["tags", "nonsense", "staged", "tags"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            sections_from_ids(&ids),
+            vec![SidebarSection::Tags, SidebarSection::StagedChanges]
+        );
+    }
+
+    #[test]
+    fn remote_rows_name_the_owner_and_repository() {
+        for url in [
+            "https://github.com/noahbclarkson/rgitui.git",
+            "https://github.com/noahbclarkson/rgitui/",
+            "git@github.com:noahbclarkson/rgitui.git",
+            "ssh://git@github.com:22/noahbclarkson/rgitui",
+        ] {
+            assert_eq!(remote_short_name(url), "noahbclarkson/rgitui", "{url}");
+        }
+        assert_eq!(remote_short_name("https://example.com/repo.git"), "repo");
+        assert_eq!(remote_short_name("/srv/git/project.git"), "git/project");
     }
 
     #[test]
@@ -5108,12 +5120,11 @@ mod popover_view_tests {
         let mut host = ViewTest::open(Host::new);
         host.draw();
 
-        // Repo header, then the eight section headers: Branches and Remotes
-        // are open and empty (a placeholder row each), the separator, then the
-        // Staged header and its "src/" directory row; the file row is next.
+        // The eight section headers: Branches and Remotes are open and empty
+        // (a placeholder row each), the separator, then the Staged header and
+        // its "src/" directory row; the file row is next.
         let item_h = 24.0;
-        let file_row_top = 26.0
-            + item_h
+        let file_row_top = item_h
             + super::SIDEBAR_EMPTY_ROW_HEIGHT
             + item_h
             + super::SIDEBAR_EMPTY_ROW_HEIGHT

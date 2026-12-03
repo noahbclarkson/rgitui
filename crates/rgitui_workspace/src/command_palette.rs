@@ -3,13 +3,16 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, relative, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, FontWeight, HighlightStyle, Render, ScrollStrategy, SharedString, StyledText,
+    div, px, uniform_list, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    FontWeight, HighlightStyle, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{KeyBinding, Label, LabelSize, Scrollbar, TextInput, TextInputEvent};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
+use rgitui_ui::{
+    overlay, overlay_card, KeyBinding, Label, LabelSize, OverlayPlacement, Scrollbar, TextInput,
+    TextInputEvent,
+};
 
 use crate::keymap;
 
@@ -592,6 +595,54 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             "Workspace",
         ),
         PaletteCommand::new(
+            CommandId::SwitchWorkspace,
+            "Workspace: Switch",
+            Some("Open another workspace or a recent repository"),
+            "Workspace",
+        ),
+        PaletteCommand::new(
+            CommandId::NewWorkspace,
+            "Workspace: New",
+            Some("Start an empty, named workspace"),
+            "Workspace",
+        ),
+        PaletteCommand::new(
+            CommandId::RenameWorkspace,
+            "Workspace: Rename",
+            Some("Give the open workspace a name of your own"),
+            "Workspace",
+        ),
+        PaletteCommand::new(
+            CommandId::DuplicateWorkspace,
+            "Workspace: Duplicate",
+            Some("Copy the open workspace under a new name"),
+            "Workspace",
+        ),
+        PaletteCommand::new(
+            CommandId::DeleteWorkspace,
+            "Workspace: Delete",
+            Some("Forget the open workspace; its repositories stay in the recent list"),
+            "Workspace",
+        ),
+        PaletteCommand::new(
+            CommandId::ToggleSidebar,
+            "View: Toggle Sidebar",
+            Some("Hide the branch and change lists, or bring them back"),
+            "View",
+        ),
+        PaletteCommand::new(
+            CommandId::ToggleRightPanel,
+            "View: Toggle Right Panel",
+            Some("Hide the details and commit column, or bring it back"),
+            "View",
+        ),
+        PaletteCommand::new(
+            CommandId::ToggleFocusMode,
+            "View: Toggle Focus Mode",
+            Some("Hide everything but the diff, or put back what was hidden"),
+            "View",
+        ),
+        PaletteCommand::new(
             CommandId::Shortcuts,
             "Help: Keyboard Shortcuts",
             Some("Show available keyboard shortcuts"),
@@ -614,6 +665,30 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             "View: File History",
             Some("Show commit history for the selected file"),
             "View",
+        ),
+        PaletteCommand::new(
+            CommandId::CopyDiffAsPatch,
+            "Edit: Copy Diff as Patch",
+            Some("Copy the selected diff lines as a patch git apply accepts"),
+            "Edit",
+        ),
+        PaletteCommand::new(
+            CommandId::CopyDiffNewLines,
+            "Edit: Copy New Lines Only",
+            Some("Copy the new version of the selected diff lines"),
+            "Edit",
+        ),
+        PaletteCommand::new(
+            CommandId::CopyDiffOldLines,
+            "Edit: Copy Old Lines Only",
+            Some("Copy the old version of the selected diff lines"),
+            "Edit",
+        ),
+        PaletteCommand::new(
+            CommandId::CopyDiffWithLineNumbers,
+            "Edit: Copy Diff with Line Numbers",
+            Some("Copy the selected diff lines with their line numbers"),
+            "Edit",
         ),
         PaletteCommand::new(
             CommandId::Undo,
@@ -1069,8 +1144,7 @@ impl Render for CommandPalette {
         let query = self.query_editor.read(cx).text().trim().to_owned();
         let filtered_count = self.filtered.len();
 
-        let mut modal = div()
-            .id("command-palette-modal")
+        let mut modal = overlay_card("command-palette-modal", cx)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(
@@ -1081,11 +1155,7 @@ impl Render for CommandPalette {
                     Self::dispatch_command,
                 )
             })
-            .v_flex()
             .w(px(640.))
-            .max_w(relative(0.9))
-            .elevation_3(cx)
-            .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -1104,7 +1174,7 @@ impl Render for CommandPalette {
                 .py_2()
                 .gap_2()
                 .border_b_1()
-                .border_color(colors.border_variant)
+                .border_color(colors.border)
                 .child(div().flex_1().min_w_0().child(self.query_editor.clone())),
         );
 
@@ -1171,10 +1241,10 @@ impl Render for CommandPalette {
                                 .flex_row()
                                 .items_center()
                                 .w_full()
-                                .h(px(ROW_HEIGHT))
+                                .h(rems_from_px(ROW_HEIGHT))
                                 .px_2()
                                 .gap_3()
-                                .rounded(px(4.))
+                                .rounded_medium()
                                 // Hover never restyles the selected row. On the
                                 // frame the palette opens under a resting
                                 // pointer, gpui can still report the previous
@@ -1239,7 +1309,7 @@ impl Render for CommandPalette {
                         .collect()
                 },
             )
-            .h(px(list_height))
+            .h(rems_from_px(list_height))
             .track_scroll(&self.scroll_handle);
 
             modal = modal.child(div().p_1().child(list).child(
@@ -1265,7 +1335,7 @@ impl Render for CommandPalette {
                 .py_1p5()
                 .gap_4()
                 .border_t_1()
-                .border_color(colors.border_variant)
+                .border_color(colors.border)
                 .child(
                     Label::new(t!("palette.hint.navigate"))
                         .size(LabelSize::XSmall)
@@ -1291,23 +1361,11 @@ impl Render for CommandPalette {
                 }),
         );
 
-        div()
-            .id("command-palette-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(relative(0.12))
-            .bg(crate::dialog_frame::backdrop(colors.background))
+        overlay("command-palette-backdrop", OverlayPlacement::Top, modal)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.dismiss(cx)),
             )
-            .child(modal)
             .into_any_element()
     }
 }

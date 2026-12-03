@@ -1,7 +1,9 @@
 use anyhow::{Context as _, Result};
+use rgitui_i18n::Message;
 use rgitui_settings::{current_git_auth_runtime, GitAuthRuntime, GitProviderRuntime};
 
 use super::argsafe::sh_quote;
+use super::failure::{failure, AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
 use std::path::Path;
 use std::process::Command;
 
@@ -10,6 +12,9 @@ use std::process::Command;
 /// If the command fails with an SSH auth error and HTTPS credentials are
 /// available (provider token, system credential helper like `gh`), the
 /// command is automatically retried with SSH-to-HTTPS URL rewriting.
+///
+/// A failure caused by credentials carries an [`AuthFailure`] naming the host
+/// and what went wrong; its text is still git's own output.
 pub(crate) fn run_git_network_command(repo_path: &Path, args: &[&str]) -> Result<Option<String>> {
     let auth = current_git_auth_runtime();
     let remote_url = resolve_remote_url(repo_path, args);
@@ -18,19 +23,110 @@ pub(crate) fn run_git_network_command(repo_path: &Path, args: &[&str]) -> Result
     let result = run_git_command(repo_path, args, &auth, &remote_url, false);
 
     // --- If SSH auth failed, retry with HTTPS rewriting ---
-    if let Err(ref e) = result {
-        let err_msg = e.to_string();
-        if is_ssh_auth_error(&err_msg) {
-            if let Some(ref url) = remote_url {
-                if is_ssh_url(url) && can_use_https(repo_path, &auth, url) {
-                    log::info!("SSH auth failed, retrying with HTTPS rewriting for {}", url);
-                    return run_git_command(repo_path, args, &auth, &remote_url, true);
-                }
+    let (result, effective_url) = match result {
+        Err(e) if is_ssh_auth_error(&e.to_string()) => match remote_url.as_deref() {
+            Some(url) if is_ssh_url(url) && can_use_https(repo_path, &auth, url) => {
+                log::info!("SSH auth failed, retrying with HTTPS rewriting for {}", url);
+                (
+                    run_git_command(repo_path, args, &auth, &remote_url, true),
+                    ssh_to_https(url),
+                )
             }
-        }
-    }
+            _ => (Err(e), remote_url.clone()),
+        },
+        other => (other, remote_url.clone()),
+    };
 
-    result
+    result.map_err(|e| {
+        let text = e.to_string();
+        match classify_auth_failure(&text, effective_url.as_deref()) {
+            Some(auth_failure) => failure(
+                OperationFailure::Auth(auth_failure),
+                Message::verbatim(text),
+            ),
+            None => e,
+        }
+    })
+}
+
+/// Recognise a failure caused by credentials in git's output (which
+/// [`super::git_command`] keeps in English), and say what kind it was.
+///
+/// This is the one place git's text is read for authentication: everything
+/// downstream acts on the [`AuthFailure`] it returns. `remote_url` is the URL
+/// git was talking to, for when the output does not name the host.
+pub(crate) fn classify_auth_failure(output: &str, remote_url: Option<&str>) -> Option<AuthFailure> {
+    let lower = output.to_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+
+    let (reason, transport) = if has("permission denied (publickey") {
+        (AuthFailureReason::PublicKeyDenied, AuthTransport::Ssh)
+    } else if has("host key verification failed") {
+        (AuthFailureReason::HostKeyUnknown, AuthTransport::Ssh)
+    } else if has("without `workflow` scope") || has("without 'workflow' scope") {
+        (
+            AuthFailureReason::MissingWorkflowScope,
+            AuthTransport::Https,
+        )
+    } else if has("saml sso") || has("saml single sign-on") || has("saml enforcement") {
+        (AuthFailureReason::SsoRequired, AuthTransport::Https)
+    } else if has("could not read username")
+        || has("could not read password")
+        || has("terminal prompts disabled")
+    {
+        (AuthFailureReason::NoCredentials, AuthTransport::Https)
+    } else if has("authentication failed")
+        || has("invalid username or password")
+        || has("http basic: access denied")
+        || has("the requested url returned error: 401")
+        || has("the requested url returned error: 403")
+        || has("bad credentials")
+    {
+        (AuthFailureReason::Rejected, AuthTransport::Https)
+    } else {
+        return None;
+    };
+
+    let host = quoted_url_host(output)
+        .or_else(|| remote_url.and_then(url_host))
+        .filter(|host| !host.is_empty());
+    Some(AuthFailure {
+        host,
+        transport,
+        reason,
+    })
+}
+
+/// The host of the first `'http(s)://…'` URL git quotes in its output.
+fn quoted_url_host(output: &str) -> Option<String> {
+    let start = output.find("'http")?;
+    let rest = &output[start + 1..];
+    let url = rest.split('\'').next()?;
+    url_host(url)
+}
+
+/// The host of an HTTPS, `ssh://` or scp-style (`git@host:path`) remote URL.
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let host = if url.starts_with("https://") || url.starts_with("http://") {
+        extract_host(url).to_string()
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        let authority = rest.split('/').next()?;
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        authority.split(':').next()?.to_string()
+    } else {
+        let (authority, _) = url.split_once(':')?;
+        if authority.contains('/') {
+            return None;
+        }
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host)
+            .to_string()
+    };
+    Some(host.to_lowercase()).filter(|host| !host.is_empty())
 }
 
 /// The stock pack program to pin for a subcommand, if it accepts one.
@@ -147,10 +243,12 @@ fn ssh_command(key_path: Option<&Path>) -> String {
 }
 
 /// Check if an error message indicates SSH authentication failure.
+///
+/// "Could not read from remote repository" alone is not one: git prints it
+/// after every SSH failure, a missing repository and a dropped connection
+/// included, and retrying those over HTTPS only hides the real error.
 fn is_ssh_auth_error(msg: &str) -> bool {
-    msg.contains("Permission denied (publickey)")
-        || msg.contains("Host key verification failed")
-        || msg.contains("Could not read from remote repository")
+    msg.contains("Permission denied (publickey") || msg.contains("Host key verification failed")
 }
 
 /// Check if we have HTTPS credentials available for this SSH URL.
@@ -202,36 +300,74 @@ fn extract_host(url: &str) -> &str {
     host.split(':').next().unwrap_or(host)
 }
 
-fn find_https_credentials(auth: &GitAuthRuntime, remote_url: &str) -> Option<(String, String)> {
-    let host = extract_host(remote_url);
-
-    let matching_provider: Option<&GitProviderRuntime> = auth
-        .providers
-        .iter()
-        .find(|p| p.use_for_https && p.token.is_some() && host_matches(&p.host, host));
-
-    if let Some(provider) = matching_provider {
-        if let Some(ref token) = provider.token {
-            let username = if provider.username.is_empty() {
-                "x-access-token".to_string()
-            } else {
-                provider.username.clone()
-            };
-            return Some((username, token.clone()));
-        }
-    }
-
-    if let Some(ref token) = auth.default_https_token {
-        return Some(("x-access-token".to_string(), token.clone()));
-    }
-
-    None
+/// The user a URL names before its host (`https://alice@host/...`).
+fn extract_user(url: &str) -> Option<&str> {
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?
+        .split('/')
+        .next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let user = userinfo.split(':').next()?;
+    (!user.is_empty()).then_some(user)
 }
 
+/// The account whose token goes to `remote_url`, if any.
+///
+/// Only an account saved for the remote's host — or for a domain the host
+/// is under — qualifies; nothing is sent anywhere else. With several, the one
+/// whose username or login the URL names wins, then one saved for exactly
+/// this host over one for a parent domain.
+fn find_https_provider<'a>(
+    auth: &'a GitAuthRuntime,
+    remote_url: &str,
+) -> Option<&'a GitProviderRuntime> {
+    let host = extract_host(remote_url);
+    let user = extract_user(remote_url);
+    let candidates: Vec<&GitProviderRuntime> = auth
+        .providers
+        .iter()
+        .filter(|p| {
+            p.use_for_https
+                && p.token.as_deref().is_some_and(|token| !token.is_empty())
+                && host_matches(&p.host, host)
+        })
+        .collect();
+    let named = |p: &&GitProviderRuntime| {
+        user.is_some_and(|user| {
+            p.username.eq_ignore_ascii_case(user)
+                || p.login
+                    .as_deref()
+                    .is_some_and(|login| login.eq_ignore_ascii_case(user))
+        })
+    };
+    let exact = |p: &&GitProviderRuntime| p.host.trim().eq_ignore_ascii_case(host);
+    candidates
+        .iter()
+        .find(|p| named(p))
+        .or_else(|| candidates.iter().find(|p| exact(p)))
+        .or_else(|| candidates.first())
+        .copied()
+}
+
+fn find_https_credentials(auth: &GitAuthRuntime, remote_url: &str) -> Option<(String, String)> {
+    let provider = find_https_provider(auth, remote_url)?;
+    let token = provider.token.clone()?;
+    let username = if provider.username.is_empty() {
+        "x-access-token".to_string()
+    } else {
+        provider.username.clone()
+    };
+    Some((username, token))
+}
+
+/// Whether an account saved for `provider_host` may serve `remote_host`: the
+/// same host, or one under it (`corp.com` serves `git.corp.com`). Never the
+/// reverse, so a token saved for one host cannot reach its parent domain.
 fn host_matches(provider_host: &str, remote_host: &str) -> bool {
     let ph = provider_host.trim().to_lowercase();
     let rh = remote_host.trim().to_lowercase();
-    ph == rh || rh.ends_with(&format!(".{ph}")) || ph.ends_with(&format!(".{rh}"))
+    !ph.is_empty() && (ph == rh || rh.ends_with(&format!(".{ph}")))
 }
 
 fn resolve_remote_url(repo_path: &Path, args: &[&str]) -> Option<String> {
@@ -379,8 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn is_ssh_auth_error_detects_remote_read() {
-        assert!(is_ssh_auth_error("Could not read from remote repository"));
+    fn a_missing_repository_is_not_an_ssh_auth_error() {
+        // Git ends every SSH failure with this line, a missing repository
+        // and a dropped connection included.
+        assert!(!is_ssh_auth_error(
+            "ERROR: Repository not found.\nfatal: Could not read from remote repository."
+        ));
+        assert!(is_ssh_auth_error(
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."
+        ));
     }
 
     #[test]
@@ -405,12 +548,217 @@ mod tests {
     }
 
     #[test]
-    fn host_matches_subdomain() {
-        // Provider is the bare domain, remote has a subdomain
+    fn host_matches_downward_only() {
+        // An account for a domain serves the hosts under it.
         assert!(host_matches("github.com", "github.com"));
-        assert!(host_matches("github.com", "foo.github.com"));
-        // Remote is the bare domain, provider has a subdomain
-        assert!(host_matches("foo.github.com", "github.com"));
+        assert!(host_matches("corp.com", "git.corp.com"));
+        // An account for one host never serves its parent domain.
+        assert!(!host_matches("git.corp.com", "corp.com"));
+        assert!(!host_matches("foo.github.com", "github.com"));
+        assert!(!host_matches("", "github.com"));
+    }
+
+    fn account(id: &str, host: &str, username: &str, login: Option<&str>) -> GitProviderRuntime {
+        GitProviderRuntime {
+            id: id.into(),
+            host: host.into(),
+            username: username.into(),
+            login: login.map(String::from),
+            token: Some(format!("{id}-token")),
+            use_for_https: true,
+            ..Default::default()
+        }
+    }
+
+    fn token_for(auth: &GitAuthRuntime, url: &str) -> Option<String> {
+        find_https_credentials(auth, url).map(|(_, token)| token)
+    }
+
+    #[test]
+    fn a_token_only_goes_to_the_host_it_was_saved_for() {
+        let auth = GitAuthRuntime {
+            providers: vec![account("corp", "git.corp.com", "", None)],
+            ..Default::default()
+        };
+        assert_eq!(
+            token_for(&auth, "https://git.corp.com/o/r.git").as_deref(),
+            Some("corp-token")
+        );
+        assert_eq!(token_for(&auth, "https://corp.com/o/r.git"), None);
+        assert_eq!(token_for(&auth, "https://evil.example/o/r.git"), None);
+    }
+
+    #[test]
+    fn an_account_not_used_for_https_or_without_a_token_is_skipped() {
+        let mut off = account("off", "github.com", "", None);
+        off.use_for_https = false;
+        let mut empty = account("empty", "github.com", "", None);
+        empty.token = Some(String::new());
+        let auth = GitAuthRuntime {
+            providers: vec![off, empty],
+            ..Default::default()
+        };
+        assert_eq!(token_for(&auth, "https://github.com/o/r.git"), None);
+    }
+
+    #[test]
+    fn the_account_the_url_names_wins_over_the_first() {
+        let auth = GitAuthRuntime {
+            providers: vec![
+                account("personal", "github.com", "", Some("alice")),
+                account("work", "github.com", "", Some("alice-work")),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            token_for(&auth, "https://alice-work@github.com/acme/app.git").as_deref(),
+            Some("work-token")
+        );
+        assert_eq!(
+            token_for(&auth, "https://github.com/acme/app.git").as_deref(),
+            Some("personal-token")
+        );
+    }
+
+    #[test]
+    fn an_exact_host_wins_over_a_parent_domain() {
+        let auth = GitAuthRuntime {
+            providers: vec![
+                account("domain", "corp.com", "", None),
+                account("exact", "git.corp.com", "", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            token_for(&auth, "https://git.corp.com/o/r.git").as_deref(),
+            Some("exact-token")
+        );
+    }
+
+    #[test]
+    fn the_user_is_read_from_the_url() {
+        assert_eq!(extract_user("https://alice@github.com/o/r"), Some("alice"));
+        assert_eq!(
+            extract_user("https://alice:pw@github.com/o/r"),
+            Some("alice")
+        );
+        assert_eq!(extract_user("https://github.com/o/r"), None);
+        assert_eq!(extract_user("git@github.com:o/r"), None);
+    }
+
+    // ─── classify_auth_failure ─────────────────────────────────────────────
+
+    fn reason(output: &str) -> Option<AuthFailureReason> {
+        classify_auth_failure(output, None).map(|failure| failure.reason)
+    }
+
+    #[test]
+    fn missing_https_credentials_are_recognised_with_their_host() {
+        let failure = classify_auth_failure(
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            None,
+        )
+        .unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::NoCredentials);
+        assert_eq!(failure.transport, AuthTransport::Https);
+        assert_eq!(failure.host.as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn refused_credentials_are_recognised() {
+        assert_eq!(
+            reason("remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'"),
+            Some(AuthFailureReason::Rejected)
+        );
+        assert_eq!(
+            reason("remote: HTTP Basic: Access denied\nfatal: Authentication failed for 'https://gitlab.com/o/r.git/'"),
+            Some(AuthFailureReason::Rejected)
+        );
+        assert_eq!(
+            reason("fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"),
+            Some(AuthFailureReason::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_push_needing_the_workflow_scope_is_recognised() {
+        let output = " ! [remote rejected] HEAD -> main (refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope)\nerror: failed to push some refs to 'https://github.com/o/r.git'";
+        let failure = classify_auth_failure(output, None).unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::MissingWorkflowScope);
+        assert_eq!(failure.host.as_deref(), Some("github.com"));
+    }
+
+    #[test]
+    fn sso_enforcement_is_recognised() {
+        assert_eq!(
+            reason("remote: The 'acme' organization has enabled or enforced SAML SSO. To access this repository, you must re-authorize the OAuth Application.\nfatal: unable to access 'https://github.com/acme/r.git/': The requested URL returned error: 403"),
+            Some(AuthFailureReason::SsoRequired)
+        );
+    }
+
+    #[test]
+    fn ssh_failures_take_their_host_from_the_remote() {
+        let failure = classify_auth_failure(
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+            Some("git@github.com:o/r.git"),
+        )
+        .unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::PublicKeyDenied);
+        assert_eq!(failure.transport, AuthTransport::Ssh);
+        assert_eq!(failure.host.as_deref(), Some("github.com"));
+
+        assert_eq!(
+            reason("Host key verification failed.\nfatal: Could not read from remote repository."),
+            Some(AuthFailureReason::HostKeyUnknown)
+        );
+    }
+
+    #[test]
+    fn other_failures_are_not_blamed_on_credentials() {
+        for output in [
+            "ssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.",
+            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+            "ERROR: Repository not found.\nfatal: Could not read from remote repository.",
+            " ! [rejected]        main -> main (fetch first)",
+        ] {
+            assert_eq!(reason(output), None, "for {output:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_read_from_every_remote_form() {
+        assert_eq!(
+            url_host("https://GitHub.com/o/r.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            url_host("https://u@git.corp.com:8443/o/r").as_deref(),
+            Some("git.corp.com")
+        );
+        assert_eq!(
+            url_host("ssh://git@gitlab.com:2222/o/r.git").as_deref(),
+            Some("gitlab.com")
+        );
+        assert_eq!(
+            url_host("git@github.com:o/r.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(url_host("/srv/repos/r.git"), None);
+    }
+
+    #[test]
+    fn a_classified_failure_keeps_gits_text() {
+        let error = failure(
+            OperationFailure::Auth(
+                classify_auth_failure("fatal: Authentication failed for 'https://h/'", None)
+                    .unwrap(),
+            ),
+            Message::verbatim("fatal: Authentication failed for 'https://h/'"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "fatal: Authentication failed for 'https://h/'"
+        );
     }
 
     #[test]

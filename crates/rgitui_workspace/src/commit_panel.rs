@@ -3,8 +3,8 @@ use gpui::{
     div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent,
     Render, SharedString, Window,
 };
-use rgitui_ai::CommitStyle;
-use rgitui_i18n::{key, t, tp};
+use rgitui_ai::{format_tokens, CommitStyle, TokenUsage};
+use rgitui_i18n::{key, t, tp, Message};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::text_actions;
 use rgitui_ui::{
@@ -45,6 +45,8 @@ pub enum CommitPanelEvent {
     CommitRequested {
         message: String,
         amend: bool,
+        /// Skip the `pre-commit` and `commit-msg` hooks for this commit.
+        skip_hooks: bool,
     },
     GenerateAiMessage,
     /// Regenerate, optionally overriding the configured commit style for this
@@ -53,6 +55,8 @@ pub enum CommitPanelEvent {
     RegenerateAiMessage {
         style: Option<CommitStyle>,
     },
+    /// Ask for three alternative messages to choose from.
+    SuggestAiAlternatives,
     CancelAiMessage,
     /// Nothing is configured for AI yet, and the user asked to fix that.
     OpenAiSettings,
@@ -76,16 +80,9 @@ pub enum AiBlocker {
 }
 
 impl AiBlocker {
-    /// The button's own label. The reason belongs in the control, not only in
-    /// a hover tooltip on something that reads as inert.
-    pub fn button_label(self) -> SharedString {
-        match self {
-            AiBlocker::Disabled => t!("commit.ai.blocked.disabled"),
-            AiBlocker::NoApiKey => t!("commit.ai.blocked.no_key"),
-            AiBlocker::NothingStaged => t!("commit.ai.blocked.nothing_staged"),
-        }
-    }
-
+    /// Why the AI button cannot run. The button keeps its short label, so
+    /// the header has room for the panel title and the staged count; the
+    /// reason lives here, in its tooltip.
     pub fn tooltip(self) -> SharedString {
         match self {
             AiBlocker::Disabled => t!("commit.ai.blocked.disabled.tooltip"),
@@ -138,17 +135,37 @@ fn long_body_lines(body: &str) -> usize {
 
 /// Resolve whether AI generation can run. Pure, so all three entry points can
 /// share it and it is testable without a display.
-pub fn ai_blocker(enabled: bool, has_api_key: bool, staged_count: usize) -> Option<AiBlocker> {
+///
+/// Amending needs nothing staged: rewording the last commit describes the
+/// commit itself.
+pub fn ai_blocker(
+    enabled: bool,
+    has_api_key: bool,
+    staged_count: usize,
+    amend: bool,
+) -> Option<AiBlocker> {
     if !enabled {
         return Some(AiBlocker::Disabled);
     }
     if !has_api_key {
         return Some(AiBlocker::NoApiKey);
     }
-    if staged_count == 0 {
+    if staged_count == 0 && !amend {
         return Some(AiBlocker::NothingStaged);
     }
     None
+}
+
+/// Which provider and model a generation runs on, as the tooltip and the
+/// generating chip name them.
+fn ai_model_label(cx: &gpui::App) -> Option<SharedString> {
+    let state = cx.try_global::<rgitui_settings::SettingsState>()?;
+    let ai = &state.settings().ai;
+    Some(t!(
+        "commit.ai.model_label",
+        provider = ai.provider.display_name(),
+        model = ai.model.clone()
+    ))
 }
 
 /// What the panel is doing about AI right now.
@@ -157,13 +174,38 @@ enum AiState {
     Idle,
     /// Running, with the latest tool-progress line if there is one.
     Generating {
-        progress: Option<String>,
+        progress: Option<Message>,
     },
     /// Just finished. Offers Regenerate and Undo for a short window.
-    Completed,
+    Completed {
+        usage: TokenUsage,
+    },
+    /// Alternatives are waiting to be picked.
+    Choosing {
+        alternatives: Vec<String>,
+        usage: TokenUsage,
+    },
     /// Failed, and the panel keeps saying so — a dismissed toast leaves no
     /// trace of why the field is still empty.
     Failed,
+}
+
+/// The quiet "1.2k in / 180 out" line, or nothing when the provider reported
+/// no usage.
+fn usage_label(usage: TokenUsage) -> Option<SharedString> {
+    (!usage.is_empty()).then(|| {
+        t!(
+            "commit.ai.usage",
+            input = format_tokens(usage.input),
+            output = format_tokens(usage.output)
+        )
+    })
+}
+
+/// Whether the panel folds to its header on its own: nothing to commit,
+/// nothing written, nothing running. Pure.
+fn auto_collapses(staged_count: usize, amend: bool, fields_empty: bool, ai_idle: bool) -> bool {
+    staged_count == 0 && !amend && fields_empty && ai_idle
 }
 
 pub struct CommitPanel {
@@ -182,10 +224,20 @@ pub struct CommitPanel {
     adding_co_author: bool,
     new_author_name: Entity<TextInput>,
     new_author_email: Entity<TextInput>,
+    /// Folded by the user.
     collapsed: bool,
+    /// Both editors and the co-author list are empty. Cached, because the
+    /// layout asks [`Self::is_collapsed`] without a context to read them.
+    fields_empty: bool,
+    /// The user opened the panel while it had folded itself; it stays open
+    /// until the next commit or until the last staged file is unstaged.
+    held_open: bool,
     /// The HEAD message amend filled the editors with, so switching amend
     /// back off can take it out again if it was left untouched.
     amend_prefill: Option<String>,
+    /// Skip hooks for the next commit only, overriding the setting; `None`
+    /// follows the setting.
+    skip_hooks_override: Option<bool>,
 }
 
 /// A snapshot of the commit editors, taken before the AI overwrites them.
@@ -241,6 +293,16 @@ impl CommitPanel {
             })
             .detach();
         }
+        // Typing is what keeps a folded-away panel open; programmatic changes
+        // resync on their own, since a field does not report them.
+        for input in [&summary_editor, &description_editor] {
+            cx.subscribe(input, |this: &mut Self, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Changed(_) = event {
+                    this.sync_collapse(cx);
+                }
+            })
+            .detach();
+        }
 
         Self {
             summary_editor,
@@ -256,17 +318,74 @@ impl CommitPanel {
             new_author_name,
             new_author_email,
             collapsed: false,
+            fields_empty: true,
+            held_open: false,
             amend_prefill: None,
+            skip_hooks_override: None,
         }
     }
 
+    /// Recompute whether the panel folds itself, telling the workspace when
+    /// that changes the height it needs.
+    fn sync_collapse(&mut self, cx: &mut Context<Self>) {
+        let was_collapsed = self.is_collapsed();
+        self.fields_empty = self.summary_editor.read(cx).is_empty()
+            && self.description_editor.read(cx).is_empty()
+            && self.co_authors.is_empty();
+        if self.is_collapsed() != was_collapsed {
+            cx.emit(CommitPanelEvent::CollapsedChanged);
+        }
+        cx.notify();
+    }
+
+    fn auto_collapsed(&self) -> bool {
+        !self.held_open
+            && auto_collapses(
+                self.staged_count,
+                self.amend,
+                self.fields_empty,
+                matches!(self.ai_state, AiState::Idle | AiState::Failed),
+            )
+    }
+
+    /// Whether the next commit skips the verification hooks: the panel's
+    /// toggle when it was used, the setting otherwise.
+    fn skip_hooks(&self, cx: &gpui::App) -> bool {
+        self.skip_hooks_override.unwrap_or_else(|| {
+            cx.try_global::<rgitui_settings::SettingsState>()
+                .is_some_and(|state| state.settings().git.skip_commit_hooks)
+        })
+    }
+
+    /// Folded to its header, by the user or on its own while there is
+    /// nothing to commit, so the panel stops taking room from the detail
+    /// panel above it on a clean tree.
     pub fn is_collapsed(&self) -> bool {
-        self.collapsed
+        self.collapsed || self.auto_collapsed()
     }
 
     fn toggle_collapsed(&mut self, cx: &mut Context<Self>) {
-        self.collapsed = !self.collapsed;
+        if self.is_collapsed() {
+            self.collapsed = false;
+            self.held_open = true;
+        } else {
+            self.collapsed = true;
+        }
         cx.emit(CommitPanelEvent::CollapsedChanged);
+        cx.notify();
+    }
+
+    /// Open the panel if it folded itself away, as focusing it does.
+    fn hold_open(&mut self, cx: &mut Context<Self>) {
+        if self.held_open && !self.collapsed {
+            return;
+        }
+        let was_collapsed = self.is_collapsed();
+        self.collapsed = false;
+        self.held_open = true;
+        if was_collapsed {
+            cx.emit(CommitPanelEvent::CollapsedChanged);
+        }
         cx.notify();
     }
 
@@ -278,7 +397,7 @@ impl CommitPanel {
             .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
         self.co_authors.clear();
         self.adding_co_author = false;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// Whether a commit can be made right now: a summary has been typed and
@@ -306,6 +425,7 @@ impl CommitPanel {
         cx.emit(CommitPanelEvent::CommitRequested {
             message: self.message(cx),
             amend: self.amend,
+            skip_hooks: self.skip_hooks(cx),
         });
 
         self.summary_editor
@@ -314,9 +434,11 @@ impl CommitPanel {
             .update(cx, |e: &mut TextInput, cx| e.clear(cx));
         self.amend = false;
         self.amend_prefill = None;
+        self.skip_hooks_override = None;
         self.co_authors.clear();
         self.adding_co_author = false;
-        cx.notify();
+        self.held_open = false;
+        self.sync_collapse(cx);
         true
     }
 
@@ -334,7 +456,7 @@ impl CommitPanel {
         self.description_editor
             .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
         self.amend = amend;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// Switches amend on or off. Turning it on with empty editors asks the
@@ -356,7 +478,12 @@ impl CommitPanel {
                     .update(cx, |e: &mut TextInput, cx| e.clear(cx));
             }
         }
-        cx.notify();
+        self.sync_collapse(cx);
+    }
+
+    /// Whether the next commit amends HEAD.
+    pub fn is_amending(&self) -> bool {
+        self.amend
     }
 
     /// Fills the editors with the message of the commit being amended, unless
@@ -374,7 +501,7 @@ impl CommitPanel {
         self.description_editor
             .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
         self.amend_prefill = Some(self.message(cx));
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     pub fn message(&self, cx: &Context<Self>) -> String {
@@ -397,8 +524,12 @@ impl CommitPanel {
     }
 
     pub fn set_staged_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        // Unstaging the last file lets the panel fold away again.
+        if count == 0 && self.staged_count > 0 {
+            self.held_open = false;
+        }
         self.staged_count = count;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     pub fn is_ai_generating(&self) -> bool {
@@ -413,11 +544,11 @@ impl CommitPanel {
         self.ai_state = AiState::Generating { progress: None };
         self.regenerate_menu_open = false;
         self.set_editors_read_only(true, cx);
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// Report what the model is doing right now ("Reading diff.rs").
-    pub fn set_ai_progress(&mut self, progress: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_ai_progress(&mut self, progress: Option<Message>, cx: &mut Context<Self>) {
         if let AiState::Generating { progress: slot } = &mut self.ai_state {
             *slot = progress;
             cx.notify();
@@ -429,13 +560,55 @@ impl CommitPanel {
     ///
     /// The old behaviour overwrote both editors and cleared every co-author
     /// with no undo, so typing while waiting lost the work outright.
-    pub fn apply_ai_message(&mut self, message: String, cx: &mut Context<Self>) {
+    pub fn apply_ai_message(&mut self, message: String, usage: TokenUsage, cx: &mut Context<Self>) {
+        self.write_ai_message(&message, cx);
+        self.ai_state = AiState::Completed { usage };
+        self.sync_collapse(cx);
+    }
+
+    /// Offer `alternatives` to pick from. Nothing is written until one is
+    /// picked.
+    pub fn show_ai_alternatives(
+        &mut self,
+        alternatives: Vec<String>,
+        usage: TokenUsage,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_editors_read_only(false, cx);
+        self.ai_state = AiState::Choosing {
+            alternatives,
+            usage,
+        };
+        self.sync_collapse(cx);
+    }
+
+    /// Use one of the offered alternatives.
+    fn pick_ai_alternative(&mut self, index: usize, cx: &mut Context<Self>) {
+        let AiState::Choosing {
+            alternatives,
+            usage,
+        } = &self.ai_state
+        else {
+            return;
+        };
+        let Some(message) = alternatives.get(index).cloned() else {
+            return;
+        };
+        let usage = *usage;
+        self.write_ai_message(&message, cx);
+        self.ai_state = AiState::Completed { usage };
+        self.sync_collapse(cx);
+    }
+
+    /// Write a generated message into the editors, keeping what was there
+    /// for Undo.
+    fn write_ai_message(&mut self, message: &str, cx: &mut Context<Self>) {
         let previous = self.snapshot(cx);
         self.set_editors_read_only(false, cx);
 
         // Undoable, so Ctrl+Z in either field also takes the generated text
         // back to what the user had written there.
-        let (summary, description) = split_message(&message);
+        let (summary, description) = split_message(message);
         self.summary_editor
             .update(cx, |e: &mut TextInput, cx| e.set_text_undoable(summary, cx));
         self.description_editor.update(cx, |e: &mut TextInput, cx| {
@@ -446,15 +619,13 @@ impl CommitPanel {
         self.adding_co_author = false;
 
         self.ai_undo = (!previous.is_empty()).then_some(previous);
-        self.ai_state = AiState::Completed;
-        cx.notify();
     }
 
     /// The generation failed.
     pub fn fail_ai_generation(&mut self, cx: &mut Context<Self>) {
         self.set_editors_read_only(false, cx);
         self.ai_state = AiState::Failed;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// The user cancelled the generation.
@@ -465,7 +636,7 @@ impl CommitPanel {
     pub fn cancel_ai_generation(&mut self, cx: &mut Context<Self>) {
         self.set_editors_read_only(false, cx);
         self.ai_state = AiState::Idle;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// Restore the message the AI replaced.
@@ -481,7 +652,7 @@ impl CommitPanel {
         });
         self.co_authors = previous.co_authors;
         self.ai_state = AiState::Idle;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     /// Dismiss the post-generation controls without changing the message.
@@ -489,7 +660,7 @@ impl CommitPanel {
         self.ai_state = AiState::Idle;
         self.ai_undo = None;
         self.regenerate_menu_open = false;
-        cx.notify();
+        self.sync_collapse(cx);
     }
 
     fn snapshot(&self, cx: &Context<Self>) -> PreviousMessage {
@@ -507,7 +678,8 @@ impl CommitPanel {
             .update(cx, |e: &mut TextInput, _cx| e.set_read_only(read_only));
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hold_open(cx);
         self.summary_editor
             .update(cx, |e: &mut TextInput, cx| e.focus(window, cx));
     }
@@ -603,10 +775,11 @@ impl CommitPanel {
     /// The button always names the action; why it is unavailable is said
     /// beside it, in [`commit_blocker`], rather than replacing its label.
     fn commit_button_label(&self) -> SharedString {
-        if self.amend {
-            t!("commit.amend_commit")
-        } else {
-            t!("commit.commit")
+        match (self.amend, self.staged_count) {
+            (true, _) => t!("commit.amend_commit"),
+            (false, 0) => t!("commit.commit"),
+            // Says how much the click will commit.
+            (false, count) => tp!("commit.commit_files", count),
         }
     }
 
@@ -629,11 +802,11 @@ impl CommitPanel {
                 // bar: "Reading diff.rs" turns an opaque spinner into a
                 // legible trace of what the model is actually doing.
                 let label: SharedString = match progress {
-                    Some(description) => description.clone().into(),
+                    Some(description) => description.translated(),
                     None if use_tools => t!("commit.ai.generating_tools"),
                     None => t!("commit.ai.generating"),
                 };
-                div()
+                let chip = div()
                     .h_flex()
                     .flex_shrink_0()
                     .h(px(22.))
@@ -665,11 +838,30 @@ impl CommitPanel {
                                 cx.stop_propagation();
                                 cx.emit(CommitPanelEvent::CancelAiMessage);
                             })),
-                    )
+                    );
+                // Which model is running, beside the chip, so a slow answer
+                // can be put down to the model the user picked.
+                div()
+                    .h_flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .when_some(ai_model_label(cx), |el, model| {
+                        el.child(
+                            div().min_w_0().max_w(px(160.)).child(
+                                Label::new(model)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                        )
+                    })
+                    .child(chip)
                     .into_any_element()
             }
 
-            AiState::Completed => self.render_post_generation_controls(cx),
+            AiState::Completed { usage } => self.render_post_generation_controls(*usage, cx),
+
+            AiState::Choosing { .. } => self.render_choosing_controls(cx),
 
             AiState::Failed => div()
                 .h_flex()
@@ -707,12 +899,14 @@ impl CommitPanel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let summary_present = !self.summary_editor.read(cx).is_empty();
-        let label = match blocker {
-            Some(blocker) => blocker.button_label(),
+        // Short in every state; why it cannot run is in the tooltip.
+        let label = if blocker.is_none() && summary_present {
             // Say plainly that this will replace what is already written.
-            None if summary_present => t!("commit.ai.rewrite"),
-            None => t!("commit.ai.button"),
+            t!("commit.ai.rewrite")
+        } else {
+            t!("commit.ai.button")
         };
+        let model = ai_model_label(cx);
 
         let mut button = Button::new("ai-btn", label)
             .icon(IconName::Sparkle)
@@ -724,12 +918,20 @@ impl CommitPanel {
             // the self-correcting case does.
             .disabled(blocker.is_some_and(|blocker| !blocker.is_actionable()));
 
-        button = match blocker {
-            Some(blocker) => button.tooltip(blocker.tooltip()),
+        button = match (blocker, model) {
+            (Some(blocker), Some(model)) if blocker != AiBlocker::Disabled => button.tooltip(
+                SharedString::from(format!("{}\n{model}", blocker.tooltip())),
+            ),
+            (Some(blocker), _) => button.tooltip(blocker.tooltip()),
             // Surface the shortcut. It was registered all along and never
             // shown, so the fastest path to the feature was invisible.
-            None => button.tooltip_fn(crate::keymap::command_tooltip(
-                t!("commit.ai.generate.tooltip"),
+            (None, model) => button.tooltip_fn(crate::keymap::command_tooltip(
+                match model {
+                    Some(model) => {
+                        SharedString::from(format!("{}\n{model}", t!("commit.ai.generate.tooltip")))
+                    }
+                    None => t!("commit.ai.generate.tooltip"),
+                },
                 crate::CommandId::AiMessage,
             )),
         };
@@ -752,13 +954,25 @@ impl CommitPanel {
     /// Regenerate (with an optional style override) and Undo, offered right
     /// where dissatisfaction happens rather than in a settings page in another
     /// window.
-    fn render_post_generation_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_post_generation_controls(
+        &self,
+        usage: TokenUsage,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let colors = cx.colors().clone();
         let mut row = div()
             .h_flex()
             .flex_shrink_0()
             .gap(px(4.))
             .items_center()
+            .when_some(usage_label(usage), |el, usage| {
+                el.child(
+                    Label::new(usage)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .single_line(),
+                )
+            })
             .child(
                 Button::new("ai-regenerate", t!("commit.ai.regenerate"))
                     .icon(IconName::Refresh)
@@ -822,30 +1036,46 @@ impl CommitPanel {
             .bg(colors.elevated_surface_background)
             .elevation_2(cx);
 
+        let menu_item = |id: ElementId, label: SharedString| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(26.))
+                .mx(px(4.))
+                .px(px(8.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(colors.ghost_element_hover))
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Default),
+                )
+        };
+
+        menu = menu.child(
+            menu_item("ai-suggest-3".into(), t!("commit.ai.suggest_three")).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.regenerate_menu_open = false;
+                    cx.emit(CommitPanelEvent::SuggestAiAlternatives);
+                },
+            )),
+        );
         for style in CommitStyle::ALL {
             let style = *style;
             menu = menu.child(
-                div()
-                    .id(ElementId::Name(format!("ai-style-{}", style.id()).into()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(26.))
-                    .mx(px(4.))
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(colors.ghost_element_hover))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.regenerate_menu_open = false;
-                        cx.emit(CommitPanelEvent::RegenerateAiMessage { style: Some(style) });
-                    }))
-                    .child(
-                        Label::new(style.display_name())
-                            .size(LabelSize::XSmall)
-                            .color(Color::Default),
-                    ),
+                menu_item(
+                    ElementId::Name(format!("ai-style-{}", style.id()).into()),
+                    t!("commit.ai.regenerate_as", style = style.name()),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.regenerate_menu_open = false;
+                    cx.emit(CommitPanelEvent::RegenerateAiMessage { style: Some(style) });
+                })),
             );
         }
 
@@ -858,6 +1088,101 @@ impl CommitPanel {
                     .child(div().absolute().top(px(26.)).right(px(0.)).child(menu)),
             ))
             .into_any_element()
+    }
+
+    /// The header while suggestions wait to be picked: what they cost, and
+    /// a way to put them away.
+    fn render_choosing_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let usage = match &self.ai_state {
+            AiState::Choosing { usage, .. } => *usage,
+            _ => TokenUsage::default(),
+        };
+        div()
+            .h_flex()
+            .flex_shrink_0()
+            .gap(px(4.))
+            .when_some(usage_label(usage), |el, usage| {
+                el.child(
+                    Label::new(usage)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .single_line(),
+                )
+            })
+            .child(
+                IconButton::new("ai-dismiss-suggestions", IconName::X)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip(t!("common.dismiss"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_ai_state(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The suggestions to choose from, at the top of the form: one row each,
+    /// subject first, the start of the body under it.
+    fn render_alternatives(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let AiState::Choosing { alternatives, .. } = &self.ai_state else {
+            return None;
+        };
+        let colors = cx.colors().clone();
+        let mut list = div().v_flex().gap_1().w_full().flex_shrink_0().child(
+            Label::new(t!("commit.ai.pick_one"))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        );
+        for (index, message) in alternatives.iter().enumerate() {
+            let (subject, body) = split_message(message);
+            let body_preview = body.lines().find(|line| !line.trim().is_empty());
+            list = list.child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "ai-alternative".into(),
+                        index as u64,
+                    ))
+                    .v_flex()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(|s| s.bg(colors.ghost_element_hover))
+                    .focus_visible({
+                        let focus = colors.border_focused;
+                        move |s| s.border_color(focus)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.pick_ai_alternative(index, cx);
+                    }))
+                    .child(
+                        div().w_full().min_w_0().child(
+                            Label::new(SharedString::from(subject))
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        ),
+                    )
+                    .when_some(body_preview, |el, line| {
+                        el.child(
+                            div().w_full().min_w_0().child(
+                                Label::new(SharedString::from(line.trim().to_string()))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                        )
+                    }),
+            );
+        }
+        Some(list.into_any_element())
     }
 
     fn start_adding_co_author(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -888,14 +1213,14 @@ impl CommitPanel {
         if !name.is_empty() && !email.is_empty() {
             self.co_authors.push(CoAuthor { name, email });
             self.adding_co_author = false;
-            cx.notify();
+            self.sync_collapse(cx);
         }
     }
 
     fn remove_co_author(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.co_authors.len() {
             self.co_authors.remove(index);
-            cx.notify();
+            self.sync_collapse(cx);
         }
     }
 }
@@ -906,17 +1231,26 @@ fn commit_ready(has_summary: bool, staged_count: usize, amend: bool) -> bool {
     has_summary && (staged_count > 0 || amend)
 }
 
-/// The summary's length counter: measured against the conventional 50
-/// characters while within them, then against the 72 git tools cut off at,
-/// so passing 50 changes both the colour and what the count is out of.
-fn summary_counter(len: usize) -> (SharedString, Color) {
+/// The summary's length counter against the subject limit chosen in Settings.
+///
+/// With a 50-character limit it counts against 50 while within it, then
+/// warns up to the 72 git tools cut off at; with a 72-character limit the
+/// count is against 72 throughout.
+fn summary_counter(len: usize, limit: usize) -> (SharedString, Color) {
     if len > 72 {
         (format!("{len}/72").into(), Color::Error)
-    } else if len > 50 {
+    } else if len > limit {
         (format!("{len}/72").into(), Color::Warning)
     } else {
-        (format!("{len}/50").into(), Color::Muted)
+        (format!("{len}/{limit}").into(), Color::Muted)
     }
+}
+
+/// The subject limit from Settings, 72 when there is no settings state.
+fn subject_limit(cx: &gpui::App) -> usize {
+    cx.try_global::<rgitui_settings::SettingsState>()
+        .map(|state| state.settings().ai.message.sanitized().subject_limit)
+        .unwrap_or(72)
 }
 
 impl Render for CommitPanel {
@@ -939,7 +1273,7 @@ impl Render for CommitPanel {
             t!("commit.staged_none")
         };
 
-        let (char_count_label, char_count_color) = summary_counter(summary_len);
+        let (char_count_label, char_count_color) = summary_counter(summary_len, subject_limit(cx));
 
         let long_lines = long_body_lines(self.description_editor.read(cx).text());
         let desc_count_color = if long_lines > 0 {
@@ -960,10 +1294,7 @@ impl Render for CommitPanel {
         };
 
         let commit_label = self.commit_button_label();
-        // Nothing staged is the one reason worth spelling out: an empty
-        // summary field already says what it wants with its placeholder.
-        let blocked_hint =
-            (self.staged_count == 0 && !self.amend).then(|| t!("commit.no_staged_hint"));
+        let collapsed = self.is_collapsed();
 
         // `has_ai_api_key()` reads the cached flag. The old
         // `ai_api_key().is_some()` deep-cloned the AI key, the HTTPS token and
@@ -984,11 +1315,11 @@ impl Render for CommitPanel {
             })
             .unwrap_or((false, false, false));
         let (ai_enabled, has_api_key, ai_use_tools) = ai_settings;
-        let blocker = ai_blocker(ai_enabled, has_api_key, self.staged_count);
+        let blocker = ai_blocker(ai_enabled, has_api_key, self.staged_count, self.amend);
         // Built before the tree so it can take `&mut Context` without
         // conflicting with the immutable borrows the layout holds.
-        let ai_control =
-            (!self.collapsed).then(|| self.render_ai_control(blocker, ai_use_tools, cx));
+        let ai_control = (!collapsed).then(|| self.render_ai_control(blocker, ai_use_tools, cx));
+        let alternatives = self.render_alternatives(cx);
 
         let field_label =
             |text: SharedString| Label::new(text).size(LabelSize::XSmall).color(Color::Muted);
@@ -1013,15 +1344,19 @@ impl Render for CommitPanel {
                     .border_color(colors.border_variant)
                     // Left group: disclosure, title and what is staged — the
                     // count as plain text, not another pill.
+                    // Shrinks before the AI control does: the staged count
+                    // truncates, the title and the control keep their size.
                     .child(
                         div()
                             .h_flex()
                             .gap_1()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 IconButton::new(
                                     "toggle-commit-panel",
-                                    if self.collapsed {
+                                    if collapsed {
                                         IconName::ChevronUp
                                     } else {
                                         IconName::ChevronDown
@@ -1029,7 +1364,7 @@ impl Render for CommitPanel {
                                 )
                                 .size(ButtonSize::Compact)
                                 .color(Color::Muted)
-                                .tooltip(if self.collapsed {
+                                .tooltip(if collapsed {
                                     t!("commit.expand_commit.tooltip")
                                 } else {
                                     t!("commit.collapse_commit.tooltip")
@@ -1041,7 +1376,11 @@ impl Render for CommitPanel {
                                     },
                                 )),
                             )
-                            .child(Label::new(t!("commit.commit")).size(LabelSize::Small))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(Label::new(t!("commit.commit")).size(LabelSize::Small)),
+                            )
                             .child(
                                 div().min_w_0().child(
                                     Label::new(staged_label)
@@ -1051,9 +1390,11 @@ impl Render for CommitPanel {
                                 ),
                             ),
                     )
-                    // Right group: the AI control, in whichever of its four
-                    // states applies.
-                    .when_some(ai_control, |el, control| el.child(control)),
+                    // Right group: the AI control, in whichever of its states
+                    // applies.
+                    .when_some(ai_control, |el, control| {
+                        el.child(div().flex_shrink_0().child(control))
+                    }),
             )
             .child(
                 div()
@@ -1069,7 +1410,7 @@ impl Render for CommitPanel {
                     .v_flex()
                     .flex_1()
                     .min_h(px(120.))
-                    .when(self.collapsed, |el| el.h(px(0.)).min_h(px(0.)))
+                    .when(collapsed, |el| el.h(px(0.)).min_h(px(0.)))
                     .overflow_hidden()
                     .child(scrollable(
                         "commit-form-scroll",
@@ -1081,6 +1422,7 @@ impl Render for CommitPanel {
                             .pt_2()
                             .pb_1p5()
                             .gap_3()
+                            .when_some(alternatives, |el, list| el.child(list))
                             .child(
                                 div()
                                     .v_flex()
@@ -1156,6 +1498,8 @@ impl Render for CommitPanel {
                                 div()
                                     .id("amend-toggle")
                                     .h_flex()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .gap_1()
                                     .px_0p5()
                                     .rounded_sm()
@@ -1189,6 +1533,42 @@ impl Render for CommitPanel {
                                             .color(Color::Muted),
                                     ),
                             )
+                            .child({
+                                let skip_hooks = self.skip_hooks(cx);
+                                div()
+                                    .id("skip-hooks-toggle")
+                                    .h_flex()
+                                    .gap_1()
+                                    .px_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .tab_index(0)
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .focus_visible({
+                                        let focus = colors.border_focused;
+                                        move |s| s.border_color(focus)
+                                    })
+                                    .tooltip(Tooltip::text(t!("commit.skip_hooks.tooltip")))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.skip_hooks_override = Some(!skip_hooks);
+                                        cx.notify();
+                                    }))
+                                    .child(Checkbox::new(
+                                        "skip-hooks-checkbox",
+                                        if skip_hooks {
+                                            CheckState::Checked
+                                        } else {
+                                            CheckState::Unchecked
+                                        },
+                                    ))
+                                    .child(
+                                        Label::new(t!("commit.skip_hooks"))
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                            })
                             .when(!summary_empty || !description_empty, |el| {
                                 el.child(
                                     // An icon, so the row keeps room for the
@@ -1206,37 +1586,44 @@ impl Render for CommitPanel {
                                                 .update(cx, |e: &mut TextInput, cx| e.clear(cx));
                                             this.co_authors.clear();
                                             this.amend_prefill = None;
-                                            cx.notify();
+                                            this.sync_collapse(cx);
                                         })),
                                 )
                             })
-                            .child(div().flex_1())
-                            .when_some(blocked_hint, |el, hint| {
-                                el.child(
-                                    Label::new(hint).size(LabelSize::XSmall).color(Color::Muted),
-                                )
-                            })
+                            .child(div().flex_1().min_w_0())
                             .when_some(
                                 crate::keymap::shortcut(crate::CommandId::Commit, cx)
                                     .filter(|_| can_commit),
-                                |el, keystrokes| el.child(KeyBinding::new(keystrokes)),
+                                |el, keystrokes| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(KeyBinding::new(keystrokes)),
+                                    )
+                                },
                             )
+                            // Never shrinks: everything else in the row gives
+                            // way first, so a narrow panel cannot clip the
+                            // button out of reach.
                             .child(
-                                Button::new("commit-btn", commit_label)
-                                    .icon(IconName::GitCommit)
-                                    .style(if can_commit {
-                                        ButtonStyle::Filled
-                                    } else {
-                                        ButtonStyle::Outlined
-                                    })
-                                    .size(ButtonSize::Default)
-                                    .disabled(!can_commit)
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            this.commit_and_refocus(window, cx);
-                                        },
-                                    )),
+                                div().flex_shrink_0().child(
+                                    Button::new("commit-btn", commit_label)
+                                        .icon(IconName::GitCommit)
+                                        .style(if can_commit {
+                                            ButtonStyle::Filled
+                                        } else {
+                                            ButtonStyle::Outlined
+                                        })
+                                        .size(ButtonSize::Default)
+                                        .disabled(!can_commit)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.commit_and_refocus(window, cx);
+                                            },
+                                        )),
+                                ),
                             ),
                     ),
             )
@@ -1423,17 +1810,55 @@ mod tests {
     /// with AI turned off still fired a full request and spent tokens.
     #[test]
     fn generation_is_allowed_only_when_everything_is_in_place() {
-        assert_eq!(ai_blocker(true, true, 3), None);
+        assert_eq!(ai_blocker(true, true, 3, false), None);
     }
 
     #[test]
     fn each_missing_precondition_is_reported_in_priority_order() {
         // Disabled outranks everything: with AI off, "add a key" would be the
         // wrong instruction.
-        assert_eq!(ai_blocker(false, false, 0), Some(AiBlocker::Disabled));
-        assert_eq!(ai_blocker(false, true, 3), Some(AiBlocker::Disabled));
-        assert_eq!(ai_blocker(true, false, 3), Some(AiBlocker::NoApiKey));
-        assert_eq!(ai_blocker(true, true, 0), Some(AiBlocker::NothingStaged));
+        assert_eq!(
+            ai_blocker(false, false, 0, false),
+            Some(AiBlocker::Disabled)
+        );
+        assert_eq!(ai_blocker(false, true, 3, false), Some(AiBlocker::Disabled));
+        assert_eq!(ai_blocker(true, false, 3, false), Some(AiBlocker::NoApiKey));
+        assert_eq!(
+            ai_blocker(true, true, 0, false),
+            Some(AiBlocker::NothingStaged)
+        );
+    }
+
+    /// Rewording HEAD stages nothing, and used to be refused with "Stage
+    /// files to use AI".
+    #[test]
+    fn amending_with_nothing_staged_may_use_ai() {
+        assert_eq!(ai_blocker(true, true, 0, true), None);
+        assert_eq!(ai_blocker(true, false, 0, true), Some(AiBlocker::NoApiKey));
+    }
+
+    // ── folding away on a clean tree ──────────────────────────────
+
+    #[test]
+    fn the_panel_folds_only_when_there_is_nothing_to_commit_or_keep() {
+        assert!(auto_collapses(0, false, true, true));
+        assert!(!auto_collapses(1, false, true, true), "something staged");
+        assert!(!auto_collapses(0, true, true, true), "amending");
+        assert!(!auto_collapses(0, false, false, true), "a message written");
+        assert!(!auto_collapses(0, false, true, false), "AI at work");
+    }
+
+    #[test]
+    fn usage_is_shown_only_when_the_provider_reported_some() {
+        assert_eq!(usage_label(TokenUsage::default()), None);
+        assert_eq!(
+            usage_label(TokenUsage {
+                input: 1_200,
+                output: 180
+            })
+            .as_deref(),
+            Some("1.2k in / 180 out")
+        );
     }
 
     /// Never render a dead end when the fix is one click away — and disabled
@@ -1447,15 +1872,13 @@ mod tests {
     }
 
     #[test]
-    fn every_blocker_states_its_reason_in_the_control_and_the_tooltip() {
+    fn every_blocker_states_its_reason_in_the_tooltip() {
         for blocker in [
             AiBlocker::Disabled,
             AiBlocker::NoApiKey,
             AiBlocker::NothingStaged,
         ] {
-            assert!(!blocker.button_label().is_empty());
             assert!(!blocker.tooltip().is_empty());
-            assert_ne!(blocker.button_label(), blocker.tooltip());
         }
     }
 
@@ -1477,11 +1900,17 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_counter_warns_past_50_and_errs_past_72() {
-        assert_eq!(summary_counter(50), ("50/50".into(), Color::Muted));
-        assert_eq!(summary_counter(51), ("51/72".into(), Color::Warning));
-        assert_eq!(summary_counter(72), ("72/72".into(), Color::Warning));
-        assert_eq!(summary_counter(73), ("73/72".into(), Color::Error));
+    fn with_a_50_limit_the_counter_warns_past_50_and_errs_past_72() {
+        assert_eq!(summary_counter(50, 50), ("50/50".into(), Color::Muted));
+        assert_eq!(summary_counter(51, 50), ("51/72".into(), Color::Warning));
+        assert_eq!(summary_counter(72, 50), ("72/72".into(), Color::Warning));
+        assert_eq!(summary_counter(73, 50), ("73/72".into(), Color::Error));
+    }
+
+    #[test]
+    fn with_a_72_limit_the_counter_is_quiet_until_72() {
+        assert_eq!(summary_counter(60, 72), ("60/72".into(), Color::Muted));
+        assert_eq!(summary_counter(73, 72), ("73/72".into(), Color::Error));
     }
 
     #[test]

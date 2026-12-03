@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::AsyncReadExt;
@@ -8,11 +9,12 @@ use gpui::{
     SharedString, Window,
 };
 use http_client::HttpClient;
-use rgitui_i18n::{key, t};
+use rgitui_ai::{AiEvent, AiGenerator, AiOutput, AiRequest, AiTask, GenerationId, PullRequestTask};
+use rgitui_i18n::{key, msg, t, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconName, Label, LabelSize, Spinner,
-    SpinnerSize, TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconButton, IconName, Label, LabelSize,
+    Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
 
 use crate::dialog_frame::{context_line, field, field_note, Dialog, DIALOG_WIDTH_WIDE};
@@ -50,12 +52,44 @@ impl PrError {
     }
 }
 
+/// Where drafting the title and description with AI stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AiDraft {
+    Idle,
+    /// Reading the branch, then waiting on the model.
+    Drafting {
+        progress: Option<Message>,
+    },
+    Failed(Message),
+}
+
+/// Why drafting cannot start, or `None` when it can. Pure.
+fn ai_draft_blocker(enabled: bool, credentials_ready: bool, has_repo: bool) -> Option<Message> {
+    if !enabled {
+        Some(msg!("create_pr.ai.disabled"))
+    } else if !credentials_ready {
+        Some(msg!("create_pr.ai.no_key"))
+    } else if !has_repo {
+        Some(msg!("create_pr.ai.no_repo"))
+    } else {
+        None
+    }
+}
+
 /// A modal dialog for creating a GitHub pull request.
 pub struct CreatePrDialog {
     title_input: Entity<TextInput>,
     body_input: Entity<TextInput>,
     head_branch: String,
     base_branch: String,
+    /// The checkout the branches belong to, read when drafting with AI.
+    repo_path: Option<PathBuf>,
+    /// The dialog's own generator, so a draft never competes with the commit
+    /// panel's and its events need no routing.
+    ai: Entity<AiGenerator>,
+    ai_draft: AiDraft,
+    /// The generation this dialog is waiting on.
+    ai_generation: Option<GenerationId>,
     draft: bool,
     visible: bool,
     /// True while the request is in flight. The dialog stays open, says so in
@@ -105,11 +139,21 @@ impl CreatePrDialog {
         )
         .detach();
 
+        let ai = cx.new(|_cx| AiGenerator::new());
+        cx.subscribe(&ai, |this: &mut Self, _, event: &AiEvent, cx| {
+            this.on_ai_event(event, cx);
+        })
+        .detach();
+
         Self {
             title_input,
             body_input,
             head_branch: String::new(),
             base_branch: String::new(),
+            repo_path: None,
+            ai,
+            ai_draft: AiDraft::Idle,
+            ai_generation: None,
             draft: false,
             visible: false,
             pending_focus: false,
@@ -142,12 +186,17 @@ impl CreatePrDialog {
         &mut self,
         head_branch: String,
         base_branch: String,
+        repo_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
         self.visible = true;
         self.pending_focus = true;
         self.head_branch = head_branch;
         self.base_branch = base_branch;
+        self.repo_path = Some(repo_path);
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
+        self.ai_draft = AiDraft::Idle;
+        self.ai_generation = None;
         self.is_loading = false;
         self.error = None;
         self.title_input.update(cx, |e, cx| e.clear(cx));
@@ -162,8 +211,204 @@ impl CreatePrDialog {
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        // A draft nobody will see is not worth paying for.
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
         cx.emit(CreatePrDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Draft the title and description from the branch's commits and diff.
+    fn draft_with_ai(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.ai_draft, AiDraft::Drafting { .. }) {
+            return;
+        }
+        let (enabled, credentials_ready) = cx
+            .try_global::<rgitui_settings::SettingsState>()
+            .map(|state| {
+                let ai = &state.settings().ai;
+                (
+                    ai.enabled,
+                    rgitui_ai::ai_credentials_ready(ai, state.has_ai_api_key()),
+                )
+            })
+            .unwrap_or((false, false));
+        if let Some(reason) = ai_draft_blocker(enabled, credentials_ready, self.repo_path.is_some())
+        {
+            self.ai_draft = AiDraft::Failed(reason);
+            cx.notify();
+            return;
+        }
+        let Some(repo_path) = self.repo_path.clone() else {
+            return;
+        };
+        self.ai_draft = AiDraft::Drafting { progress: None };
+        cx.notify();
+
+        let base = self.base_branch.clone();
+        let head = self.head_branch.clone();
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let range_repo = repo_path.clone();
+            let range_base = base.clone();
+            let range_head = head.clone();
+            let range = cx
+                .background_executor()
+                .spawn(async move {
+                    rgitui_git::compute_range_prompt(&range_repo, &range_base, &range_head)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // Closed, or reopened for other branches, while the branch
+                // was being read.
+                if this.ai_draft != (AiDraft::Drafting { progress: None })
+                    || this.head_branch != head
+                    || this.base_branch != base
+                {
+                    return;
+                }
+                let range = match range {
+                    Ok(range) => range,
+                    Err(error) => {
+                        this.ai_draft = AiDraft::Failed(msg!(
+                            "create_pr.ai.range_failed",
+                            error = error.to_string()
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let started = this.ai.update(cx, |ai, cx| {
+                    ai.generate(
+                        AiRequest {
+                            task: AiTask::PullRequest(PullRequestTask { base, head, range }),
+                            repo_path,
+                            use_tools: false,
+                            bypass_cooldown: true,
+                        },
+                        cx,
+                    )
+                });
+                if started.is_none() {
+                    this.ai_draft = AiDraft::Idle;
+                }
+                this.ai_generation = started;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn cancel_ai_draft(&mut self, cx: &mut Context<Self>) {
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
+        self.ai_draft = AiDraft::Idle;
+        cx.notify();
+    }
+
+    fn on_ai_event(&mut self, event: &AiEvent, cx: &mut Context<Self>) {
+        let id = match event {
+            AiEvent::GenerationStarted(id)
+            | AiEvent::ToolCallStarted(id, _)
+            | AiEvent::GenerationCompleted(id, _)
+            | AiEvent::GenerationFailed(id, _)
+            | AiEvent::GenerationCancelled(id) => id,
+            AiEvent::RateLimited { .. } => return,
+        };
+        if self.ai_generation.as_ref() != Some(id) {
+            return;
+        }
+        match event {
+            AiEvent::ToolCallStarted(_, progress) => {
+                self.ai_draft = AiDraft::Drafting {
+                    progress: Some(progress.clone()),
+                };
+            }
+            AiEvent::GenerationCompleted(_, result) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Idle;
+                if let AiOutput::PullRequest { title, body } = &result.output {
+                    let (title, body) = (title.clone(), body.clone());
+                    // Undoable, so Ctrl+Z gets back whatever was typed.
+                    self.title_input
+                        .update(cx, |input, cx| input.set_text_undoable(title, cx));
+                    self.body_input
+                        .update(cx, |input, cx| input.set_text_undoable(body, cx));
+                    if self.error == Some(PrError::TitleMissing) {
+                        self.error = None;
+                    }
+                }
+            }
+            AiEvent::GenerationFailed(_, failure) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Failed(failure.message.clone());
+            }
+            AiEvent::GenerationCancelled(_) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Idle;
+            }
+            AiEvent::GenerationStarted(_) | AiEvent::RateLimited { .. } => {}
+        }
+        cx.notify();
+    }
+
+    /// The "Draft with AI" row: the button, or progress and a way to stop,
+    /// or what went wrong.
+    fn render_ai_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let status: Option<gpui::AnyElement> = match &self.ai_draft {
+            AiDraft::Idle => None,
+            AiDraft::Drafting { progress } => Some(
+                Spinner::new()
+                    .size(SpinnerSize::Small)
+                    .label(match progress {
+                        Some(progress) => progress.translated(),
+                        None => t!("create_pr.ai.drafting"),
+                    })
+                    .into_any_element(),
+            ),
+            AiDraft::Failed(message) => Some(
+                Label::new(message.translated())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error)
+                    .into_any_element(),
+            ),
+        };
+        let drafting = matches!(self.ai_draft, AiDraft::Drafting { .. });
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(
+                Button::new("create-pr-ai-draft", t!("create_pr.ai.draft"))
+                    .icon(IconName::Sparkle)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Outlined)
+                    .color(Color::Accent)
+                    .disabled(drafting)
+                    .tooltip(t!("create_pr.ai.draft.tooltip"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.draft_with_ai(cx);
+                    })),
+            )
+            .when_some(status, |el, status| {
+                el.child(div().flex_1().min_w_0().overflow_hidden().child(status))
+            })
+            .when(drafting, |el| {
+                el.child(
+                    IconButton::new("create-pr-ai-cancel", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("commit.ai.stop.tooltip"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_ai_draft(cx);
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -274,6 +519,7 @@ impl Render for CreatePrDialog {
             self.body_input.focus_handle(cx),
         ];
         let can_submit = !self.is_loading && !self.title_input.read(cx).text().trim().is_empty();
+        let ai_row = self.render_ai_row(cx);
 
         let draft = div()
             .flex()
@@ -329,6 +575,7 @@ impl Render for CreatePrDialog {
                     base = self.base_branch.clone()
                 ),
             ))
+            .child(ai_row)
             .child(field(t!("create_pr.pr_title"), self.title_input.clone()))
             .child(field(
                 t!("common.description"),
@@ -446,6 +693,22 @@ async fn create_github_pr(req: CreatePrRequest<'_>) -> Result<(u64, String), Str
 
 #[cfg(test)]
 mod tests {
+    use super::ai_draft_blocker;
+
+    #[test]
+    fn drafting_says_what_is_missing_before_spending_anything() {
+        assert_eq!(
+            ai_draft_blocker(false, true, true).map(|m| m.english()),
+            Some(rgitui_i18n::msg!("create_pr.ai.disabled").english())
+        );
+        assert_eq!(
+            ai_draft_blocker(true, false, true).map(|m| m.english()),
+            Some(rgitui_i18n::msg!("create_pr.ai.no_key").english())
+        );
+        assert!(ai_draft_blocker(true, true, false).is_some());
+        assert_eq!(ai_draft_blocker(true, true, true), None);
+    }
+
     #[test]
     fn create_pr_request_body_with_title_only() {
         // When body is None, only title/head/base/draft should be in JSON

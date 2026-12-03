@@ -14,6 +14,9 @@ use super::auth::inject_https_credentials;
 use super::autostash::{
     keep_pending_autostash, pending_autostash, restore_autostash, AutostashRestore,
 };
+use super::hooks::{CommitHookKind, CommitHookPlan, Hooks};
+use super::identity::commit_signature;
+use super::signing::{resolve_sign_plan, sign_buffer, GitSigningConfig};
 use super::worktree_patch::{clean_worktree_bytes, smudge_canonical_bytes};
 use super::{ensure_clean_worktree, head_branch_name, GitProject, GitProjectEvent, RefreshData};
 
@@ -32,11 +35,18 @@ fn finish_merge_commit(repo: &Repository) -> Result<String> {
         return Err(error(msg!("git.error.not_merging")));
     }
 
+    let runtime = current_git_auth_runtime();
+    let sig = commit_signature(repo)?;
+    let hooks = Hooks::for_repo(repo)?;
+    let plan = CommitHookPlan::new(CommitHookKind::ConcludeMerge, runtime.skip_commit_hooks);
+    hooks.run_pre(&plan)?;
+
+    // The hook may have restaged files.
     let mut index = repo.index()?;
+    index.read(true)?;
     let tree_oid = index.write_tree()?;
     let tree = repo.find_tree(tree_oid)?;
 
-    let sig = repo.signature()?;
     let head_commit = repo.head()?.peel_to_commit()?;
 
     let merge_msg_path = repo.path().join("MERGE_MSG");
@@ -45,6 +55,7 @@ fn finish_merge_commit(repo: &Repository) -> Result<String> {
     } else {
         "Merge commit".to_string()
     };
+    let message = hooks.run_message_hooks(&plan, &message)?;
 
     let mut parents = vec![head_commit];
     let contents = std::fs::read_to_string(&merge_head_path)?;
@@ -57,10 +68,209 @@ fn finish_merge_commit(repo: &Repository) -> Result<String> {
     }
 
     let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-    repo.commit(Some("HEAD"), &sig, &sig, &message, &tree, &parent_refs)?;
+    let summary = message.lines().next().unwrap_or("Merge commit").to_string();
+    write_commit(
+        repo,
+        &NewCommit {
+            author: &sig,
+            committer: &sig,
+            message: &message,
+            tree: &tree,
+            parents: &parent_refs,
+            reflog: format!("commit (merge): {summary}"),
+        },
+        &runtime,
+    )?;
     repo.cleanup_state()?;
+    hooks.run_post(&plan);
 
-    Ok(message.lines().next().unwrap_or("Merge commit").to_string())
+    Ok(summary)
+}
+
+/// How to make the commit [`GitProject::commit_at`] writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Replace HEAD rather than adding to it, keeping its author.
+    pub amend: bool,
+    /// Skip the `pre-commit` and `commit-msg` hooks, as
+    /// `git commit --no-verify` does.
+    pub skip_hooks: bool,
+}
+
+/// Everything about a commit object except its signature.
+struct NewCommit<'a> {
+    author: &'a git2::Signature<'a>,
+    committer: &'a git2::Signature<'a>,
+    message: &'a str,
+    tree: &'a git2::Tree<'a>,
+    parents: &'a [&'a git2::Commit<'a>],
+    /// The reflog entry for moving HEAD, in git's words.
+    reflog: String,
+}
+
+/// Write `commit`, signed when the settings and git config say to sign, and
+/// move HEAD — the branch it points at, or HEAD itself when detached — to it.
+///
+/// Every commit rgitui creates goes through here, so ordinary commits,
+/// amends and merge commits are signed alike.
+fn write_commit(
+    repo: &Repository,
+    commit: &NewCommit<'_>,
+    runtime: &rgitui_settings::GitAuthRuntime,
+) -> Result<git2::Oid> {
+    let buffer = repo.commit_create_buffer(
+        commit.author,
+        commit.committer,
+        commit.message,
+        commit.tree,
+        commit.parents,
+    )?;
+    let config = GitSigningConfig::read(&repo.config()?);
+    let oid = match resolve_sign_plan(
+        runtime.signing_mode,
+        runtime.signing_key.as_deref(),
+        &config,
+    ) {
+        Some(plan) => {
+            let text =
+                std::str::from_utf8(&buffer).context("commit buffer contains invalid UTF-8")?;
+            let signature = sign_buffer(&plan, &buffer)?;
+            repo.commit_signed(text, &signature, Some("gpgsig"))?
+        }
+        None => repo.odb()?.write(git2::ObjectType::Commit, &buffer)?,
+    };
+
+    let head = repo.find_reference("HEAD")?;
+    match head.symbolic_target()? {
+        Some(branch) => {
+            repo.reference(branch, oid, true, &commit.reflog)?;
+        }
+        None => repo.set_head_detached(oid)?,
+    }
+    Ok(oid)
+}
+
+/// Commit what is staged in `worktree_path` as `git commit -m` would: hooks
+/// around it, the identity checked first, and signing as configured. A commit
+/// made while a merge is stopped concludes the merge.
+pub(super) fn commit_in_worktree(
+    worktree_path: &Path,
+    message: &str,
+    options: CommitOptions,
+    runtime: &rgitui_settings::GitAuthRuntime,
+) -> Result<(git2::Oid, Option<AutostashRestore>)> {
+    let repo = Repository::open(worktree_path)?;
+
+    // Amending must never silently destroy an in-progress rebase (the working
+    // tree would be reset to ORIG_HEAD and all rebase progress/conflict
+    // resolution lost). Refuse instead.
+    if options.amend
+        && matches!(
+            repo.state(),
+            git2::RepositoryState::Rebase
+                | git2::RepositoryState::RebaseInteractive
+                | git2::RepositoryState::RebaseMerge
+        )
+    {
+        return Err(error(msg!("git.error.amend_during_rebase")));
+    }
+    if repo.index()?.is_empty() {
+        return Err(error(msg!("git.error.no_staged_changes")));
+    }
+    let sig = commit_signature(&repo)?;
+
+    // A plain commit made while a merge is in progress must finalize it as a
+    // real merge commit (HEAD + MERGE_HEAD parents) and clear the merge state;
+    // otherwise the second parent is dropped and the repository stays stuck
+    // in the 'Merging' state.
+    let merge_parent_oids: Vec<git2::Oid> = if !options.amend
+        && (repo.state() == git2::RepositoryState::Merge || repo.path().join("MERGE_HEAD").exists())
+    {
+        let merge_head_path = repo.path().join("MERGE_HEAD");
+        let mut oids = Vec::new();
+        if let Ok(contents) = std::fs::read_to_string(&merge_head_path) {
+            for line in contents.lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    oids.push(git2::Oid::from_str(line)?);
+                }
+            }
+        }
+        oids
+    } else {
+        Vec::new()
+    };
+    let finalizing_merge = !merge_parent_oids.is_empty();
+
+    let hooks = Hooks::for_repo(&repo)?;
+    let plan = CommitHookPlan::new(CommitHookKind::Commit, options.skip_hooks);
+    hooks.run_pre(&plan)?;
+
+    // A pre-commit hook may have staged or unstaged files (formatters do), so
+    // the index is read again rather than taken from before it ran.
+    let mut index = repo.index()?;
+    index.read(true)?;
+    if index.is_empty() {
+        return Err(error(msg!("git.error.no_staged_changes")));
+    }
+    let tree = repo.find_tree(index.write_tree()?)?;
+    let message = hooks.run_message_hooks(&plan, message)?;
+    let summary = message.lines().next().unwrap_or("").to_string();
+
+    let head = repo
+        .head()
+        .ok()
+        .map(|head| head.peel_to_commit())
+        .transpose()?;
+    let (author, parents, reflog) = if options.amend {
+        let head = head.ok_or_else(|| error(msg!("git.error.nothing_to_amend")))?;
+        let author: git2::Signature<'static> = head.author().to_owned();
+        (
+            author,
+            head.parents().collect::<Vec<_>>(),
+            format!("commit (amend): {summary}"),
+        )
+    } else {
+        let initial = head.is_none();
+        let mut parents: Vec<git2::Commit> = head.into_iter().collect();
+        for oid in &merge_parent_oids {
+            parents.push(repo.find_commit(*oid)?);
+        }
+        let reflog = if finalizing_merge {
+            format!("commit (merge): {summary}")
+        } else if initial {
+            format!("commit (initial): {summary}")
+        } else {
+            format!("commit: {summary}")
+        };
+        (sig.clone(), parents, reflog)
+    };
+    let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+    let oid = write_commit(
+        &repo,
+        &NewCommit {
+            author: &author,
+            committer: &sig,
+            message: &message,
+            tree: &tree,
+            parents: &parent_refs,
+            reflog,
+        },
+        runtime,
+    )?;
+
+    // Clear MERGE_HEAD/MERGE_MSG so the repository leaves the 'Merging' state
+    // once the merge commit has been created, then give back whatever git
+    // stashed before the merge.
+    let autostash = if finalizing_merge {
+        let pending = pending_autostash(&repo);
+        repo.cleanup_state()?;
+        pending.map(|pending| restore_autostash(worktree_path, &pending))
+    } else {
+        None
+    };
+    hooks.run_post(&plan);
+    Ok((oid, autostash))
 }
 
 /// Run `git <subcommand> --continue` in `worktree_path`.
@@ -593,18 +803,18 @@ impl GitProject {
         })
     }
 
-    /// Create a commit with the current staged changes.
-    /// Create a commit in the given worktree with the current staged changes.
+    /// Create a commit in the given worktree from what is staged there,
+    /// running the repository's commit hooks around it.
     pub fn commit_at(
         &mut self,
         message: &str,
-        amend: bool,
+        options: CommitOptions,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<git2::Oid>> {
-        log::info!("commit: amend={}", amend);
-        let message = message.to_string();
-        let task_message = message.clone();
+        let amend = options.amend;
+        log::info!("commit: amend={} skip_hooks={}", amend, options.skip_hooks);
+        let task_message = message.to_string();
         let commit_summary = message.lines().next().unwrap_or("").to_string();
         let worktree_path = worktree_path.to_path_buf();
         let refresh = self.operation_refresh(&worktree_path);
@@ -624,157 +834,9 @@ impl GitProject {
             let result: anyhow::Result<(git2::Oid, Option<AutostashRestore>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let sig = repo.signature()?;
-                    let mut index = repo.index()?;
-                    if index.is_empty() {
-                        return Err(error(msg!("git.error.no_staged_changes")));
-                    }
-                    let tree_oid = index.write_tree()?;
-                    let tree = repo.find_tree(tree_oid)?;
-
-                    let auth = current_git_auth_runtime();
-
-                    // Amending must never silently destroy an in-progress rebase
-                    // (the working tree would be reset to ORIG_HEAD and all rebase
-                    // progress/conflict resolution lost). Refuse instead.
-                    if amend
-                        && matches!(
-                            repo.state(),
-                            git2::RepositoryState::Rebase
-                                | git2::RepositoryState::RebaseInteractive
-                                | git2::RepositoryState::RebaseMerge
-                        )
-                    {
-                        return Err(error(msg!("git.error.amend_during_rebase")));
-                    }
-
-                    // A plain commit made while a merge is in progress must finalize
-                    // it as a real merge commit (HEAD + MERGE_HEAD parents) and clear
-                    // the merge state; otherwise the second parent is dropped and the
-                    // repository stays stuck in the 'Merging' state.
-                    let merge_parent_oids: Vec<git2::Oid> = if !amend
-                        && (repo.state() == git2::RepositoryState::Merge
-                            || repo.path().join("MERGE_HEAD").exists())
-                    {
-                        let merge_head_path = repo.path().join("MERGE_HEAD");
-                        let mut oids = Vec::new();
-                        if let Ok(contents) = std::fs::read_to_string(&merge_head_path) {
-                            for line in contents.lines() {
-                                let line = line.trim();
-                                if !line.is_empty() {
-                                    oids.push(git2::Oid::from_str(line)?);
-                                }
-                            }
-                        }
-                        oids
-                    } else {
-                        Vec::new()
-                    };
-                    let finalizing_merge = !merge_parent_oids.is_empty();
-
-                    let oid = if amend {
-                        if auth.sign_commits {
-                            let gpg_key = auth.gpg_key_id.as_deref().ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "GPG signing enabled but no key ID configured in settings"
-                                )
-                            })?;
-
-                            let head = repo.head()?.peel_to_commit()?;
-                            let parents: Vec<git2::Commit> = head.parents().collect();
-                            let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-                            let buf = repo.commit_create_buffer(
-                                &sig,
-                                &sig,
-                                &task_message,
-                                &tree,
-                                &parent_refs,
-                            )?;
-                            let buf_str = std::str::from_utf8(&buf)
-                                .context("commit buffer contains invalid UTF-8")?;
-                            let signature = sign_with_gpg(buf_str, gpg_key)?;
-                            let commit_oid =
-                                repo.commit_signed(buf_str, &signature, Some("gpgsig"))?;
-                            if let Ok(mut head_ref) = repo.head() {
-                                head_ref.set_target(commit_oid, "commit (gpg signed amend)")?;
-                            } else {
-                                repo.reference(
-                                    "HEAD",
-                                    commit_oid,
-                                    true,
-                                    "commit (gpg signed amend)",
-                                )?;
-                            }
-                            commit_oid
-                        } else {
-                            let head = repo.head()?.peel_to_commit()?;
-                            head.amend(
-                                Some("HEAD"),
-                                Some(&sig),
-                                Some(&sig),
-                                None,
-                                Some(&task_message),
-                                Some(&tree),
-                            )?
-                        }
-                    } else {
-                        let mut parents: Vec<git2::Commit> = if let Ok(head) = repo.head() {
-                            vec![head.peel_to_commit()?]
-                        } else {
-                            vec![]
-                        };
-                        for oid in &merge_parent_oids {
-                            parents.push(repo.find_commit(*oid)?);
-                        }
-                        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-                        if auth.sign_commits {
-                            let gpg_key = auth.gpg_key_id.as_deref().ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "GPG signing enabled but no key ID configured in settings"
-                                )
-                            })?;
-                            let buf = repo.commit_create_buffer(
-                                &sig,
-                                &sig,
-                                &task_message,
-                                &tree,
-                                &parent_refs,
-                            )?;
-                            let buf_str = std::str::from_utf8(&buf)
-                                .context("commit buffer contains invalid UTF-8")?;
-                            let signature = sign_with_gpg(buf_str, gpg_key)?;
-                            let commit_oid =
-                                repo.commit_signed(buf_str, &signature, Some("gpgsig"))?;
-                            if let Ok(mut head_ref) = repo.head() {
-                                head_ref.set_target(commit_oid, "commit (gpg signed)")?;
-                            } else {
-                                repo.reference("HEAD", commit_oid, true, "commit (gpg signed)")?;
-                            }
-                            commit_oid
-                        } else {
-                            repo.commit(
-                                Some("HEAD"),
-                                &sig,
-                                &sig,
-                                &task_message,
-                                &tree,
-                                &parent_refs,
-                            )?
-                        }
-                    };
-
-                    // Clear MERGE_HEAD/MERGE_MSG so the repository leaves the
-                    // 'Merging' state once the merge commit has been created,
-                    // then give back whatever git stashed before the merge.
-                    let autostash = if finalizing_merge {
-                        let pending = pending_autostash(&repo);
-                        repo.cleanup_state()?;
-                        pending.map(|pending| restore_autostash(&worktree_path, &pending))
-                    } else {
-                        None
-                    };
-
+                    let runtime = current_git_auth_runtime();
+                    let (oid, autostash) =
+                        commit_in_worktree(&worktree_path, &task_message, options, &runtime)?;
                     let data = refresh.gather()?;
                     Ok((oid, autostash, data))
                 })
@@ -807,7 +869,7 @@ impl GitProject {
                         Ok(oid)
                     }
                     Err(e) => {
-                        this.fail_op(
+                        this.fail_op_with_error(
                             operation_id,
                             GitOperationKind::Commit,
                             if amend {
@@ -815,7 +877,7 @@ impl GitProject {
                             } else {
                                 msg!("git.commit.failed")
                             },
-                            error_message(&e),
+                            &e,
                             (None, branch_name.clone(), false),
                             cx,
                         );
@@ -2587,11 +2649,11 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Err(e) => {
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
                                 kind,
                                 msg!("git.continue.failed", operation = &operation),
-                                error_message(&e),
+                                &e,
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
@@ -2655,11 +2717,15 @@ impl GitProject {
                                 &format!("Fast-forward merge of '{}'", task_branch_name),
                             )?;
                             repo.set_head(&refname)?;
+                            Hooks::for_repo(&repo)?.run_after("post-merge", &["0"]);
                             (
                                 msg!("git.merge.done_fast_forward", branch = &task_branch_name),
                                 false,
                             )
                         } else if analysis.is_normal() {
+                            // Checked before merging, so a missing identity
+                            // does not leave a merge half-done behind it.
+                            let sig = commit_signature(&repo)?;
                             repo.merge(&[&annotated_commit], None, None)?;
 
                             let has_conflicts = repo.index()?.has_conflicts();
@@ -2674,25 +2740,44 @@ impl GitProject {
                                     true,
                                 )
                             } else {
-                                let sig = repo.signature()?;
+                                // As `git merge` does: a failing
+                                // pre-merge-commit hook leaves the merge
+                                // staged and in progress, to be committed.
+                                let runtime = current_git_auth_runtime();
+                                let hooks = Hooks::for_repo(&repo)?;
+                                let plan = CommitHookPlan::new(
+                                    CommitHookKind::AutoMerge,
+                                    runtime.skip_commit_hooks,
+                                );
+                                hooks.run_pre(&plan)?;
                                 let mut index = repo.index()?;
+                                index.read(true)?;
                                 let tree_oid = index.write_tree()?;
                                 let tree = repo.find_tree(tree_oid)?;
                                 let head_commit = repo.head()?.peel_to_commit()?;
                                 let merge_commit = repo.find_commit(annotated_commit.id())?;
-                                repo.commit(
-                                    Some("HEAD"),
-                                    &sig,
-                                    &sig,
+                                let message = hooks.run_message_hooks(
+                                    &plan,
                                     &format!(
                                         "Merge branch '{}' into {}",
                                         task_branch_name,
                                         repo.head()?.shorthand().unwrap_or("HEAD")
                                     ),
-                                    &tree,
-                                    &[&head_commit, &merge_commit],
+                                )?;
+                                write_commit(
+                                    &repo,
+                                    &NewCommit {
+                                        author: &sig,
+                                        committer: &sig,
+                                        message: &message,
+                                        tree: &tree,
+                                        parents: &[&head_commit, &merge_commit],
+                                        reflog: format!("merge {task_branch_name}: Merge made"),
+                                    },
+                                    &runtime,
                                 )?;
                                 repo.cleanup_state()?;
+                                hooks.run_post(&plan);
                                 (msg!("git.merge.done", branch = &task_branch_name), false)
                             }
                         } else {
@@ -2731,11 +2816,11 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Err(e) => {
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
                                 GitOperationKind::Merge,
                                 msg!("git.merge.failed", branch = &branch_name),
-                                error_message(&e),
+                                &e,
                                 (None, current_branch.clone(), false),
                                 cx,
                             );
@@ -5481,35 +5566,6 @@ enum ConflictSide {
     Theirs,
 }
 
-fn sign_with_gpg(content: &str, key_id: &str) -> Result<String> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut cmd = std::process::Command::new("gpg");
-    cmd.args(["--status-fd=2", "-bsau", key_id])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .spawn()
-        .context("Failed to start gpg. Is GPG installed?")?;
-
-    child.stdin.take().unwrap().write_all(content.as_bytes())?;
-    let output = child.wait_with_output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("GPG signing failed: {}", stderr);
-    }
-
-    Ok(String::from_utf8(output.stdout)?)
-}
-
 /// Count the entries `git clean -n` reports it would remove.
 ///
 /// The dry run writes `Would remove <path>` lines to **stdout**; stderr stays
@@ -8107,6 +8163,207 @@ mod tests {
             super::count_would_remove(&stderr),
             0,
             "stderr should carry no report, got: {stderr:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::super::failure::failure_of;
+    use super::super::hooks::test_hooks::install;
+    use super::*;
+    use crate::OperationFailure;
+    use rgitui_settings::{GitAuthRuntime, SigningMode};
+    use rgitui_test_support::TempRepo;
+
+    /// Signing off, so the machine's own `commit.gpgsign` cannot reach a key.
+    fn unsigned() -> GitAuthRuntime {
+        GitAuthRuntime {
+            signing_mode: SigningMode::Off,
+            ..Default::default()
+        }
+    }
+
+    fn staged(repo: &TempRepo, file: &str, contents: &str) {
+        repo.write_file(file, contents);
+        repo.stage(file);
+    }
+
+    fn commit(repo: &TempRepo, message: &str, options: CommitOptions) -> Result<git2::Oid> {
+        commit_in_worktree(repo.path(), message, options, &unsigned()).map(|(oid, _)| oid)
+    }
+
+    fn head_message(repo: &TempRepo) -> String {
+        let repo = Repository::open(repo.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        head.message().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_failing_pre_commit_hook_blocks_the_commit() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let head = repo.head_oid();
+        install(
+            repo.path(),
+            "pre-commit",
+            "echo 'lint failed: a.txt' >&2\nexit 1",
+        );
+        staged(&repo, "a.txt", "changed\n");
+
+        let error = commit(&repo, "second", CommitOptions::default()).unwrap_err();
+
+        assert_eq!(
+            failure_of(&error),
+            Some(OperationFailure::HookRejected {
+                hook: "pre-commit".into()
+            })
+        );
+        assert!(error.to_string().contains("lint failed: a.txt"));
+        assert_eq!(repo.head_oid(), head);
+    }
+
+    #[test]
+    fn skipping_hooks_commits_past_a_failing_pre_commit_hook() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        install(repo.path(), "pre-commit", "exit 1");
+        install(repo.path(), "commit-msg", "exit 1");
+        staged(&repo, "a.txt", "changed\n");
+
+        let options = CommitOptions {
+            skip_hooks: true,
+            ..Default::default()
+        };
+        let oid = commit(&repo, "second", options).unwrap();
+        assert_eq!(repo.head_oid(), oid);
+        assert_eq!(head_message(&repo), "second");
+    }
+
+    #[test]
+    fn a_commit_msg_hook_that_rewrites_the_message_is_honoured() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        install(
+            repo.path(),
+            "commit-msg",
+            "printf 'fixed: %s\\n\\nRefs: #12\\n' \"$(head -n1 \"$1\")\" > \"$1\"",
+        );
+        staged(&repo, "a.txt", "changed\n");
+
+        commit(&repo, "typo", CommitOptions::default()).unwrap();
+        assert_eq!(head_message(&repo), "fixed: typo\n\nRefs: #12\n");
+    }
+
+    #[test]
+    fn a_file_the_pre_commit_hook_stages_is_included() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        install(
+            repo.path(),
+            "pre-commit",
+            "echo generated > generated.txt && git add generated.txt",
+        );
+        staged(&repo, "a.txt", "changed\n");
+
+        let oid = commit(&repo, "second", CommitOptions::default()).unwrap();
+        let git = Repository::open(repo.path()).unwrap();
+        let tree = git.find_commit(oid).unwrap().tree().unwrap();
+        assert!(tree.get_name("generated.txt").is_some());
+        assert!(tree.get_name("a.txt").is_some());
+    }
+
+    #[test]
+    fn post_commit_runs_after_and_cannot_fail_the_commit() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        install(repo.path(), "post-commit", "touch post-commit-ran\nexit 1");
+        staged(&repo, "a.txt", "changed\n");
+
+        let oid = commit(&repo, "second", CommitOptions::default()).unwrap();
+        assert_eq!(repo.head_oid(), oid);
+        assert!(repo.path().join("post-commit-ran").exists());
+    }
+
+    #[test]
+    fn amending_keeps_the_author_and_runs_the_hooks() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let original = repo.repo().find_commit(repo.head_oid()).unwrap();
+        let author_time = original.author().when().seconds();
+        let parents: Vec<_> = original.parent_ids().collect();
+        install(repo.path(), "pre-commit", "exit 1");
+
+        let options = CommitOptions {
+            amend: true,
+            skip_hooks: false,
+        };
+        assert!(commit(&repo, "reworded", options).is_err());
+
+        std::fs::remove_file(repo.path().join(".git/hooks/pre-commit")).unwrap();
+        let oid = commit(&repo, "reworded", options).unwrap();
+        let git = Repository::open(repo.path()).unwrap();
+        let amended = git.find_commit(oid).unwrap();
+        assert_eq!(amended.message().unwrap(), "reworded");
+        assert_eq!(amended.author().when().seconds(), author_time);
+        assert_eq!(amended.parent_ids().collect::<Vec<_>>(), parents);
+    }
+
+    #[test]
+    fn signing_off_ignores_commit_gpgsign() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let mut config = repo.repo().config().unwrap();
+        config.set_bool("commit.gpgsign", true).unwrap();
+        config.set_str("gpg.program", "rgitui-no-such-gpg").unwrap();
+        staged(&repo, "a.txt", "changed\n");
+
+        let oid = commit(&repo, "second", CommitOptions::default()).unwrap();
+        let git = Repository::open(repo.path()).unwrap();
+        assert!(git.extract_signature(&oid, None).is_err(), "unsigned");
+    }
+
+    #[test]
+    fn following_git_config_signs_with_its_program() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let mut config = repo.repo().config().unwrap();
+        config.set_bool("commit.gpgsign", true).unwrap();
+        config.set_str("gpg.format", "openpgp").unwrap();
+        // A program that cannot exist: the commit must fail rather than be
+        // written unsigned, and the error must name the program.
+        config.set_str("gpg.program", "rgitui-no-such-gpg").unwrap();
+        staged(&repo, "a.txt", "changed\n");
+        let head = repo.head_oid();
+
+        let runtime = GitAuthRuntime {
+            signing_mode: SigningMode::FollowGitConfig,
+            ..Default::default()
+        };
+        let error = commit_in_worktree(repo.path(), "second", CommitOptions::default(), &runtime)
+            .unwrap_err();
+        assert!(error.to_string().contains("rgitui-no-such-gpg"), "{error}");
+        assert_eq!(repo.head_oid(), head);
+    }
+
+    #[test]
+    fn the_first_commit_lands_on_the_branch_head_points_at() {
+        let repo = TempRepo::init();
+        staged(&repo, "a.txt", "a\n");
+        let oid = commit(&repo, "root", CommitOptions::default()).unwrap();
+        let git = Repository::open(repo.path()).unwrap();
+        assert_eq!(
+            git.find_reference("HEAD")
+                .unwrap()
+                .symbolic_target()
+                .unwrap(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(git.refname_to_id("refs/heads/main").unwrap(), oid);
+        let reflog = git.reflog("HEAD").unwrap();
+        assert_eq!(
+            reflog.get(0).unwrap().message().unwrap(),
+            Some("commit (initial): root")
         );
     }
 }

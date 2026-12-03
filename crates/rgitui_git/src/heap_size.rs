@@ -110,13 +110,15 @@ impl HeapSize for WorkingTreeStatus {
     }
 }
 
-/// Every variant owns one line of text, so the discriminant costs nothing extra.
+/// Every line variant owns one line of text, so the discriminant costs nothing
+/// extra; the no-newline marker owns nothing.
 impl HeapSize for DiffLine {
     fn heap_size(&self, census: &mut Census) -> usize {
         match self {
             DiffLine::Context(text) | DiffLine::Addition(text) | DiffLine::Deletion(text) => {
                 text.heap_size(census)
             }
+            DiffLine::NoNewline => 0,
         }
     }
 }
@@ -300,6 +302,7 @@ mod tests {
         let mut census = Census::new();
         let diff = FileDiff {
             path: std::path::PathBuf::from("src/main.rs"),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: 2,
@@ -314,6 +317,7 @@ mod tests {
             additions: 1,
             deletions: 0,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         };
 
         assert_eq!(diff.heap_count(), Some(2));

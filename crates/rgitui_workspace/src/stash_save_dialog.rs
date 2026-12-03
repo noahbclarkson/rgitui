@@ -6,7 +6,6 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::{key, t};
-use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
 use crate::dialog_frame::{field, field_note, Dialog};
@@ -160,11 +159,9 @@ impl Render for StashSaveDialog {
                     })),
             )
             .button(
-                Button::new("stash-save-confirm", t!("stash_dialog.title"))
-                    .icon(IconName::Stash)
+                Button::new("stash-save-confirm", t!("stash_dialog.confirm"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(self.message_too_long)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_create(cx);

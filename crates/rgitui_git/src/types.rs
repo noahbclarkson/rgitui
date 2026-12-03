@@ -325,21 +325,79 @@ pub struct DiffHunk {
 }
 
 /// A single line in a diff hunk.
+///
+/// The text of a context, added or deleted line is the line as git gives it,
+/// terminator included, so a change to trailing whitespace or to the line
+/// ending is part of the line; [`DiffLine::content`] and
+/// [`DiffLine::ending`] read the two apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLine {
     Context(String),
     Addition(String),
     Deletion(String),
+    /// git's "\ No newline at end of file": the line before this one is the
+    /// last of its version and has no terminator.
+    NoNewline,
+}
+
+/// How a line of a diff ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineEnding {
+    /// `\n`.
+    Lf,
+    /// `\r\n`.
+    CrLf,
+    /// The last line of a file that does not end in a newline.
+    None,
+}
+
+impl DiffLine {
+    /// The line as git gives it, terminator included; `None` for the
+    /// no-newline marker, which is not a line of either version.
+    pub fn raw(&self) -> Option<&str> {
+        match self {
+            DiffLine::Context(text) | DiffLine::Addition(text) | DiffLine::Deletion(text) => {
+                Some(text)
+            }
+            DiffLine::NoNewline => None,
+        }
+    }
+
+    /// The line without its terminator, every other character kept.
+    pub fn content(&self) -> &str {
+        self.raw().map_or("", |raw| split_line_ending(raw).0)
+    }
+
+    /// How the line ends.
+    pub fn ending(&self) -> LineEnding {
+        self.raw()
+            .map_or(LineEnding::None, |raw| split_line_ending(raw).1)
+    }
+}
+
+/// `line` without its terminator, and the terminator it had.
+pub fn split_line_ending(line: &str) -> (&str, LineEnding) {
+    match line.strip_suffix('\n') {
+        Some(rest) => match rest.strip_suffix('\r') {
+            Some(content) => (content, LineEnding::CrLf),
+            None => (rest, LineEnding::Lf),
+        },
+        None => (line, LineEnding::None),
+    }
 }
 
 /// A complete file diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: PathBuf,
+    /// Where the file was before, when the change renamed or copied it.
+    pub old_path: Option<PathBuf>,
     pub hunks: Vec<DiffHunk>,
     pub additions: usize,
     pub deletions: usize,
     pub kind: FileChangeKind,
+    /// The diff is of a merge commit, taken against its first parent only.
+    pub against_first_parent: bool,
 }
 
 impl FileDiff {
@@ -358,6 +416,7 @@ impl FileDiff {
                         DiffLine::Context(text)
                         | DiffLine::Addition(text)
                         | DiffLine::Deletion(text) => text.capacity(),
+                        DiffLine::NoNewline => 0,
                     })
                     .sum();
                 hunk.header.capacity()
@@ -367,6 +426,10 @@ impl FileDiff {
             .sum();
         std::mem::size_of::<Self>()
             + self.path.as_os_str().len()
+            + self
+                .old_path
+                .as_ref()
+                .map_or(0, |path| path.as_os_str().len())
             + self.hunks.capacity() * std::mem::size_of::<DiffHunk>()
             + hunks
     }
@@ -729,6 +792,9 @@ pub struct GitOperationUpdate {
     pub retryable: bool,
     /// Set on the updates that finish a pull; `None` for everything else.
     pub pull: Option<PullAttempt>,
+    /// Why a failed operation failed, when the workspace can offer a way
+    /// forward for it.
+    pub failure: Option<crate::OperationFailure>,
 }
 
 /// What a finished pull was asked to do about uncommitted changes, and whether

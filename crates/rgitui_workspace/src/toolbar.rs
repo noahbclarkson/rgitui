@@ -246,7 +246,7 @@ impl Toolbar {
 
         let fetch = Self::network_button(
             "tb-fetch",
-            IconName::Refresh,
+            IconName::Fetch,
             t!("toolbar.fetch"),
             None,
             ToolbarButtonState {

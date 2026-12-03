@@ -25,7 +25,7 @@ use gpui::{
     FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
 };
-use rgitui_theme::{ActiveTheme, Color};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{IconButton, IconName};
@@ -1220,11 +1220,11 @@ impl Render for TextInput {
         let show_clear = self.clearable && !self.is_empty() && self.editable();
 
         let min_h = if multiline {
-            px(0.)
+            rems_from_px(0.)
         } else if self.compact {
-            px(24.0)
+            rems_from_px(24.0)
         } else {
-            px(32.0)
+            rems_from_px(32.0)
         };
 
         let text_area = div()
@@ -1376,7 +1376,7 @@ impl Render for TextInput {
             .min_h(min_h)
             .px(if self.compact { px(8.) } else { px(10.) })
             .py(if self.compact { px(2.) } else { px(5.) })
-            .rounded(px(6.))
+            .rounded(Radius::SMALL)
             .border_1()
             .border_color(border_color)
             .bg(bg)

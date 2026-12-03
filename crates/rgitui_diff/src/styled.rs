@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{HighlightStyle, SharedString};
+use rgitui_git::LineEnding;
 
 /// A line longer than this is drawn cut short, with the rest a click away.
 pub(crate) const MAX_LINE_BYTES: usize = 4000;
@@ -175,6 +176,10 @@ pub(crate) struct StyledLine {
     pub spans: Spans,
     /// Set when `text` is only the start of the line.
     pub clip: Option<Arc<Clipped>>,
+    /// How the line ends, shown when the line it replaces or is replaced by
+    /// ends differently: an otherwise identical pair of lines then says why
+    /// it is a change.
+    pub eol: Option<LineEnding>,
 }
 
 impl StyledLine {
@@ -198,6 +203,7 @@ impl StyledLine {
                     full: full(),
                 })
             }),
+            eol: None,
         }
     }
 
@@ -232,6 +238,7 @@ pub(crate) struct DraftLine {
     pub text: SharedString,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
     pub clip: Option<Arc<Clipped>>,
+    pub eol: Option<LineEnding>,
 }
 
 impl DraftLine {
@@ -241,6 +248,7 @@ impl DraftLine {
             text: text.into(),
             highlights: Vec::new(),
             clip: None,
+            eol: None,
         }
     }
 
@@ -253,6 +261,7 @@ impl DraftLine {
             spans: palette.spans(&self.highlights),
             text: self.text,
             clip: self.clip,
+            eol: self.eol,
         }
     }
 

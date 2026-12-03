@@ -214,7 +214,7 @@ impl RenderOnce for TabBar {
         let mut bar = div()
             .h_flex()
             .w_full()
-            .h(px(30.))
+            .h(rgitui_theme::rems_from_px(30.))
             .bg(colors.tab_bar_background)
             .border_b_1()
             .border_color(colors.border_variant)

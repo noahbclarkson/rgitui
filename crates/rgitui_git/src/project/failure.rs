@@ -1,0 +1,112 @@
+//! Why an operation failed, as data the UI can act on.
+//!
+//! A failure's text is for reading; what the workspace offers next (sign in,
+//! set up an identity) follows from an [`OperationFailure`] carried beside it,
+//! never from matching the text.
+
+use rgitui_i18n::Message;
+use std::fmt;
+
+/// How git reached the remote that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthTransport {
+    Https,
+    Ssh,
+}
+
+/// What went wrong with the credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailureReason {
+    /// Git had no credentials to send and was not allowed to ask.
+    NoCredentials,
+    /// The remote refused the credentials it was given.
+    Rejected,
+    /// The token works but lacks the `workflow` scope a push touching
+    /// `.github/workflows` needs.
+    MissingWorkflowScope,
+    /// The organisation requires the token to be authorised for SAML SSO.
+    SsoRequired,
+    /// The SSH server accepted none of the offered keys.
+    PublicKeyDenied,
+    /// SSH does not know the server's host key.
+    HostKeyUnknown,
+}
+
+/// A network operation refused for its credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthFailure {
+    /// The host that refused, when git's output or the remote URL names it.
+    pub host: Option<String>,
+    pub transport: AuthTransport,
+    pub reason: AuthFailureReason,
+}
+
+/// A failure the workspace has a way forward for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationFailure {
+    Auth(AuthFailure),
+    /// `user.name` or `user.email` is not set, so there is no one to commit
+    /// as.
+    IdentityMissing,
+    /// A git hook exited with an error and stopped the operation.
+    HookRejected {
+        hook: String,
+    },
+}
+
+/// An error carrying its [`OperationFailure`]. Its text is `message`.
+#[derive(Debug)]
+pub(crate) struct FailureError {
+    pub cause: OperationFailure,
+    pub message: Message,
+}
+
+impl fmt::Display for FailureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl std::error::Error for FailureError {}
+
+/// An error whose text is `message` and whose cause is `cause`.
+pub(crate) fn failure(cause: OperationFailure, message: Message) -> anyhow::Error {
+    anyhow::Error::new(FailureError { cause, message })
+}
+
+/// The typed cause somewhere in `error`'s chain, if any.
+pub(crate) fn failure_of(error: &anyhow::Error) -> Option<OperationFailure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<FailureError>())
+        .map(|failure| failure.cause.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn the_cause_survives_added_context() {
+        let error = Err::<(), _>(failure(
+            OperationFailure::IdentityMissing,
+            Message::verbatim("no identity"),
+        ))
+        .context("Could not commit")
+        .unwrap_err();
+        assert_eq!(failure_of(&error), Some(OperationFailure::IdentityMissing));
+        assert_eq!(failure_of(&anyhow::anyhow!("plain")), None);
+    }
+
+    #[test]
+    fn the_text_is_the_message() {
+        let error = failure(
+            OperationFailure::HookRejected {
+                hook: "pre-commit".into(),
+            },
+            Message::verbatim("lint failed"),
+        );
+        assert_eq!(error.to_string(), "lint failed");
+    }
+}

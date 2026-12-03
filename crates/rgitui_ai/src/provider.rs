@@ -6,7 +6,9 @@
 //! which meant that provider had never once worked — is precisely the class of
 //! bug these functions exist to make visible.
 
-use rgitui_settings::AiProvider;
+use gpui::SharedString;
+use rgitui_i18n::t;
+use rgitui_settings::{AiEndpoint, AiProvider, AiSettings};
 use serde_json::Value;
 
 /// Attribution headers for OpenRouter's public model leaderboard. Optional and
@@ -34,9 +36,38 @@ pub(crate) fn auth_style(provider: AiProvider) -> AuthStyle {
     match provider {
         AiProvider::Gemini => AuthStyle::GoogleHeader,
         AiProvider::Anthropic => AuthStyle::AnthropicHeader,
-        AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter => AuthStyle::Bearer,
+        AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter | AiProvider::Local => {
+            AuthStyle::Bearer
+        }
     }
 }
+
+/// Where a local server is looked for when no base URL is set: Ollama's
+/// OpenAI-compatible API, the most common local setup.
+pub const LOCAL_DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
+
+/// A local server's address, as offered in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPreset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+}
+
+/// The local servers Settings offers to fill in.
+pub const LOCAL_PRESETS: &[LocalPreset] = &[
+    LocalPreset {
+        name: "Ollama",
+        base_url: LOCAL_DEFAULT_BASE_URL,
+    },
+    LocalPreset {
+        name: "LM Studio",
+        base_url: "http://localhost:1234/v1",
+    },
+    LocalPreset {
+        name: "llama.cpp",
+        base_url: "http://localhost:8080/v1",
+    },
+];
 
 /// A resolved OpenAI-compatible chat endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +85,7 @@ fn builtin_openai_compat_url(provider: AiProvider) -> &'static str {
         AiProvider::OpenAi => "https://api.openai.com/v1/chat/completions",
         AiProvider::DeepSeek => "https://api.deepseek.com/chat/completions",
         AiProvider::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+        AiProvider::Local => "http://localhost:11434/v1/chat/completions",
         // Gemini and Anthropic have their own request shapes and never route
         // through here; the OpenAI URL is the only sane placeholder and the
         // caller is guarded by `is_openai_compatible`.
@@ -62,17 +94,17 @@ fn builtin_openai_compat_url(provider: AiProvider) -> &'static str {
 }
 
 /// Resolve the endpoint for an OpenAI-compatible provider, honouring a
-/// validated `base_url_override` when one is set.
+/// validated base URL when one is set.
 ///
 /// The override applies only to this family: Gemini and Anthropic keep their
 /// fixed endpoints, so pointing the field at a gateway can never silently
 /// redirect a request the gateway does not understand.
 pub(crate) fn openai_compat_endpoint(
     provider: AiProvider,
-    base_url_override: &str,
+    endpoint: &AiEndpoint,
     openrouter_attribution: bool,
 ) -> OpenAiCompatEndpoint {
-    let url = match normalize_base_url(base_url_override) {
+    let url = match normalize_base_url(endpoint) {
         Some(base) if provider.is_openai_compatible() => format!("{base}/chat/completions"),
         _ => builtin_openai_compat_url(provider).to_string(),
     };
@@ -99,11 +131,12 @@ pub(crate) fn openai_compat_endpoint(
 /// the one choke point every consumer goes through, so a plain-`http` gateway
 /// cannot become a live endpoint by a route that skips the field's validation
 /// — a hand-edited `settings.json` included.
-fn normalize_base_url(base_url_override: &str) -> Option<String> {
-    if validate_base_url(base_url_override).is_err() {
+fn normalize_base_url(endpoint: &AiEndpoint) -> Option<String> {
+    let base_url = endpoint.base_url.as_str();
+    if validate_base_url(base_url, endpoint.allow_insecure_http).is_err() {
         return None;
     }
-    let trimmed = base_url_override.trim().trim_end_matches('/');
+    let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
@@ -118,31 +151,27 @@ fn normalize_base_url(base_url_override: &str) -> Option<String> {
     }
 }
 
-/// Why a `base_url_override` was rejected, phrased as something the user can
-/// act on. Settings shows this inline; nothing is persisted until it passes.
+/// Why a base URL was rejected, phrased as something the user can act on.
+/// Settings shows this inline; nothing is persisted until it passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseUrlError {
     NotAUrl,
+    /// Plain `http://` to a public host.
     InsecureScheme,
+    /// Plain `http://` to a private-network host, without the opt-in.
+    PrivateHttpNotAllowed,
     HasQueryOrFragment,
     HasUserinfo,
 }
 
 impl BaseUrlError {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> SharedString {
         match self {
-            BaseUrlError::NotAUrl => {
-                "Enter a full URL, for example https://my-gateway.example.com/v1"
-            }
-            BaseUrlError::InsecureScheme => {
-                "Use https://. Plain http:// is only allowed for localhost and 127.0.0.1."
-            }
-            BaseUrlError::HasQueryOrFragment => {
-                "Remove the query string or #fragment — only the base path is used."
-            }
-            BaseUrlError::HasUserinfo => {
-                "Remove the user:password@ part — credentials belong in the API key field."
-            }
+            BaseUrlError::NotAUrl => t!("ai.base_url.not_a_url"),
+            BaseUrlError::InsecureScheme => t!("ai.base_url.insecure"),
+            BaseUrlError::PrivateHttpNotAllowed => t!("ai.base_url.private_http"),
+            BaseUrlError::HasQueryOrFragment => t!("ai.base_url.query"),
+            BaseUrlError::HasUserinfo => t!("ai.base_url.userinfo"),
         }
     }
 }
@@ -151,8 +180,10 @@ impl BaseUrlError {
 ///
 /// An empty field is valid and means "use the built-in URL"; the default is
 /// deliberately never stored in the field, so it cannot freeze at whatever
-/// shipped.
-pub fn validate_base_url(value: &str) -> Result<(), BaseUrlError> {
+/// shipped. Plain `http://` is accepted for loopback always, for a private
+/// network address only with `allow_private_http`, and never for anything
+/// else: the API key and the staged diff travel in that request.
+pub fn validate_base_url(value: &str, allow_private_http: bool) -> Result<(), BaseUrlError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -183,9 +214,24 @@ pub fn validate_base_url(value: &str) -> Result<(), BaseUrlError> {
         // Ollama's `/v1` on the loopback interface is the main local case, and
         // it does not serve TLS.
         "http" if is_loopback_host(host) => Ok(()),
+        "http" if is_private_network_host(host) => match allow_private_http {
+            true => Ok(()),
+            false => Err(BaseUrlError::PrivateHttpNotAllowed),
+        },
         "http" => Err(BaseUrlError::InsecureScheme),
         _ => Err(BaseUrlError::NotAUrl),
     }
+}
+
+/// Whether `host` (with any port) is an RFC 1918 address or a `.local` mDNS
+/// name — somewhere on the user's own network.
+pub fn is_private_network_host(host: &str) -> bool {
+    let host = host_without_port(host);
+    if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+        return address.is_private();
+    }
+    let lower = host.to_ascii_lowercase();
+    lower.len() > ".local".len() && lower.ends_with(".local")
 }
 
 /// The host of an authority, with any port removed.
@@ -208,8 +254,8 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// The host a request will actually reach, for the settings warning that says
 /// plainly where the user's API key is being sent.
-pub fn effective_host(provider: AiProvider, base_url_override: &str) -> String {
-    match normalize_base_url(base_url_override) {
+pub fn effective_host(provider: AiProvider, endpoint: &AiEndpoint) -> String {
+    match normalize_base_url(endpoint) {
         Some(base) if provider.is_openai_compatible() => base
             .split_once("://")
             .map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_string())
@@ -218,9 +264,11 @@ pub fn effective_host(provider: AiProvider, base_url_override: &str) -> String {
     }
 }
 
-/// Whether `base_url_override` actually redirects this provider's requests.
-pub fn uses_custom_endpoint(provider: AiProvider, base_url_override: &str) -> bool {
-    provider.is_openai_compatible() && normalize_base_url(base_url_override).is_some()
+/// Whether `endpoint` actually redirects this provider's requests. A local
+/// server is always a custom endpoint, set or defaulted.
+pub fn uses_custom_endpoint(provider: AiProvider, endpoint: &AiEndpoint) -> bool {
+    provider == AiProvider::Local
+        || (provider.is_openai_compatible() && normalize_base_url(endpoint).is_some())
 }
 
 /// Whether a request can be sent at all without a stored API key.
@@ -228,16 +276,17 @@ pub fn uses_custom_endpoint(provider: AiProvider, base_url_override: &str) -> bo
 /// A custom endpoint may be a keyless local service — Ollama's `/v1` is the
 /// motivating case — so demanding a credential there turns a configuration the
 /// app supports into one reachable only by inventing a dummy key.
-pub fn requires_api_key(provider: AiProvider, base_url_override: &str) -> bool {
-    !uses_custom_endpoint(provider, base_url_override)
+pub fn requires_api_key(provider: AiProvider, endpoint: &AiEndpoint) -> bool {
+    !uses_custom_endpoint(provider, endpoint)
 }
 
 /// Whether the saved AI configuration has the credential it needs to run.
 ///
 /// The three entry points that gate the AI button share this so they cannot
 /// disagree about whether a keyless gateway counts as configured.
-pub fn ai_credentials_ready(settings: &rgitui_settings::AiSettings, has_stored_key: bool) -> bool {
-    has_stored_key || !requires_api_key(settings.provider, &settings.base_url_override)
+pub fn ai_credentials_ready(settings: &AiSettings, has_stored_key: bool) -> bool {
+    has_stored_key
+        || !requires_api_key(settings.provider, &settings.endpoint_for(settings.provider))
 }
 
 /// The `/models` URL for an OpenAI-compatible provider pointed at a gateway,
@@ -249,12 +298,16 @@ pub fn ai_credentials_ready(settings: &rgitui_settings::AiSettings, has_stored_k
 /// correctly reaching the gateway all along.
 pub(crate) fn openai_compat_models_url(
     provider: AiProvider,
-    base_url_override: &str,
+    endpoint: &AiEndpoint,
 ) -> Option<String> {
     if !provider.is_openai_compatible() {
         return None;
     }
-    normalize_base_url(base_url_override).map(|base| format!("{base}/models"))
+    match normalize_base_url(endpoint) {
+        Some(base) => Some(format!("{base}/models")),
+        None if provider == AiProvider::Local => Some(format!("{LOCAL_DEFAULT_BASE_URL}/models")),
+        None => None,
+    }
 }
 
 /// The Gemini `generateContent` URL. The key travels in a header, never here.
@@ -265,15 +318,21 @@ pub(crate) fn gemini_endpoint(model: &str) -> String {
 pub(crate) const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// The maximum tokens a commit message may consume. Generous enough for a
-/// reasoning model's hidden tokens plus a real message body.
-pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
+/// The parts of a request body that do not change between round trips.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestShape<'a> {
+    pub model: &'a str,
+    /// The system prompt.
+    pub prompt: &'a str,
+    /// The user turn that opens every conversation. Anthropic rejects an
+    /// empty `messages` array with a 400.
+    pub opening_turn: &'a str,
+    pub temperature: f32,
+    pub max_tokens: u32,
+}
 
-/// The opening user turn of every conversation.
-///
-/// Anthropic rejects an empty `messages` array with a 400, which is why that
-/// provider had never once produced a commit message.
-pub(crate) const OPENING_USER_TURN: &str = "Generate a commit message for these changes.";
+/// Anthropic's temperature range ends at 1.
+const ANTHROPIC_MAX_TEMPERATURE: f32 = 1.0;
 
 /// Prompt length below which an Anthropic cache breakpoint is not worth
 /// writing. The smallest minimum cacheable prefix across the models offered is
@@ -298,12 +357,18 @@ pub(crate) enum ToolUse {
 /// is the case every provider must handle by seeding an opening turn.
 pub(crate) fn build_request_body(
     provider: AiProvider,
-    model: &str,
-    prompt: &str,
+    shape: &RequestShape<'_>,
     tools: Option<&Value>,
     tool_use: ToolUse,
     messages: &[Value],
 ) -> Value {
+    let RequestShape {
+        model,
+        prompt,
+        opening_turn,
+        temperature,
+        max_tokens,
+    } = *shape;
     match provider {
         AiProvider::Gemini => {
             let mut contents: Vec<Value> = vec![serde_json::json!({
@@ -314,8 +379,8 @@ pub(crate) fn build_request_body(
             let mut body = serde_json::json!({
                 "contents": contents,
                 "generationConfig": {
-                    "temperature": 0.3,
-                    "maxOutputTokens": MAX_OUTPUT_TOKENS,
+                    "temperature": temperature,
+                    "maxOutputTokens": max_tokens,
                     "topP": 0.8
                 }
             });
@@ -332,7 +397,7 @@ pub(crate) fn build_request_body(
         AiProvider::Anthropic => {
             let mut turns: Vec<Value> = vec![serde_json::json!({
                 "role": "user",
-                "content": OPENING_USER_TURN
+                "content": opening_turn
             })];
             turns.extend(messages.iter().cloned());
             let mut system = serde_json::json!({ "type": "text", "text": prompt });
@@ -347,7 +412,8 @@ pub(crate) fn build_request_body(
             }
             let mut body = serde_json::json!({
                 "model": model,
-                "max_tokens": MAX_OUTPUT_TOKENS,
+                "max_tokens": max_tokens,
+                "temperature": temperature.min(ANTHROPIC_MAX_TEMPERATURE),
                 "system": [system],
                 "messages": turns,
             });
@@ -364,14 +430,14 @@ pub(crate) fn build_request_body(
         _ => {
             let mut turns: Vec<Value> = vec![
                 serde_json::json!({ "role": "system", "content": prompt }),
-                serde_json::json!({ "role": "user", "content": OPENING_USER_TURN }),
+                serde_json::json!({ "role": "user", "content": opening_turn }),
             ];
             turns.extend(messages.iter().cloned());
             let mut body = serde_json::json!({
                 "model": model,
                 "messages": turns,
-                "temperature": 0.3,
-                "max_tokens": MAX_OUTPUT_TOKENS,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
             });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
@@ -402,6 +468,188 @@ mod tests {
 
     fn all_tools() -> Value {
         serde_json::json!([{ "name": "get_diff" }])
+    }
+
+    const OPENING: &str = "Generate a commit message for these changes.";
+    const MAX_TOKENS: u32 = 4096;
+
+    /// The body for `prompt` with the default temperature and output limit.
+    fn build_request_body(
+        provider: AiProvider,
+        model: &str,
+        prompt: &str,
+        tools: Option<&Value>,
+        tool_use: ToolUse,
+        messages: &[Value],
+    ) -> Value {
+        super::build_request_body(
+            provider,
+            &RequestShape {
+                model,
+                prompt,
+                opening_turn: OPENING,
+                temperature: 0.3,
+                max_tokens: MAX_TOKENS,
+            },
+            tools,
+            tool_use,
+            messages,
+        )
+    }
+
+    fn endpoint(base_url: &str) -> AiEndpoint {
+        AiEndpoint {
+            base_url: base_url.to_string(),
+            allow_insecure_http: false,
+        }
+    }
+
+    // The endpoint functions with a base URL and no private-network opt-in,
+    // which is what every test below that does not say otherwise is about.
+
+    fn openai_compat_endpoint(
+        provider: AiProvider,
+        base_url: &str,
+        attribution: bool,
+    ) -> OpenAiCompatEndpoint {
+        super::openai_compat_endpoint(provider, &endpoint(base_url), attribution)
+    }
+
+    fn openai_compat_models_url(provider: AiProvider, base_url: &str) -> Option<String> {
+        super::openai_compat_models_url(provider, &endpoint(base_url))
+    }
+
+    fn effective_host(provider: AiProvider, base_url: &str) -> String {
+        super::effective_host(provider, &endpoint(base_url))
+    }
+
+    fn requires_api_key(provider: AiProvider, base_url: &str) -> bool {
+        super::requires_api_key(provider, &endpoint(base_url))
+    }
+
+    fn validate_base_url(value: &str) -> Result<(), BaseUrlError> {
+        super::validate_base_url(value, false)
+    }
+
+    // ── private networks and the local provider ───────────────────
+
+    #[test]
+    fn plain_http_to_a_private_network_needs_the_opt_in() {
+        for url in [
+            "http://192.168.1.20:11434/v1",
+            "http://10.0.0.5/v1",
+            "http://172.16.4.2:8080/v1",
+            "http://gpu-box.local:1234/v1",
+        ] {
+            assert_eq!(
+                validate_base_url(url),
+                Err(BaseUrlError::PrivateHttpNotAllowed),
+                "{url}"
+            );
+            assert_eq!(super::validate_base_url(url, true), Ok(()), "{url}");
+        }
+    }
+
+    /// The opt-in is for the user's own network, never the internet.
+    #[test]
+    fn the_opt_in_never_admits_a_public_host() {
+        for url in [
+            "http://gw.example.com/v1",
+            "http://8.8.8.8/v1",
+            "http://172.32.0.1/v1",
+            "http://.local/v1",
+        ] {
+            assert_ne!(super::validate_base_url(url, true), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_private_endpoint_without_the_opt_in_never_becomes_live() {
+        let url = "http://192.168.1.20:11434/v1";
+        assert_eq!(
+            openai_compat_endpoint(AiProvider::OpenAi, url, true).url,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        let allowed = AiEndpoint {
+            base_url: url.into(),
+            allow_insecure_http: true,
+        };
+        assert_eq!(
+            super::openai_compat_endpoint(AiProvider::OpenAi, &allowed, true).url,
+            "http://192.168.1.20:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn the_local_provider_defaults_to_ollama_and_needs_no_key() {
+        assert_eq!(
+            openai_compat_endpoint(AiProvider::Local, "", false).url,
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_compat_models_url(AiProvider::Local, ""),
+            Some("http://localhost:11434/v1/models".to_string())
+        );
+        assert!(!requires_api_key(AiProvider::Local, ""));
+        assert_eq!(
+            openai_compat_endpoint(AiProvider::Local, "http://localhost:1234/v1", false).url,
+            "http://localhost:1234/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn every_local_preset_is_a_valid_loopback_url() {
+        for preset in LOCAL_PRESETS {
+            assert_eq!(
+                validate_base_url(preset.base_url),
+                Ok(()),
+                "{}",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_configured_temperature_and_output_limit_reach_every_provider() {
+        let shape = RequestShape {
+            model: "m",
+            prompt: "P",
+            opening_turn: OPENING,
+            temperature: 0.9,
+            max_tokens: 1234,
+        };
+        let openai =
+            super::build_request_body(AiProvider::OpenAi, &shape, None, ToolUse::Allowed, &[]);
+        assert_eq!(openai["max_tokens"], 1234);
+        assert!((openai["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+        let gemini =
+            super::build_request_body(AiProvider::Gemini, &shape, None, ToolUse::Allowed, &[]);
+        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 1234);
+
+        let hot = RequestShape {
+            temperature: 1.6,
+            ..shape
+        };
+        let anthropic =
+            super::build_request_body(AiProvider::Anthropic, &hot, None, ToolUse::Allowed, &[]);
+        assert_eq!(anthropic["temperature"], 1.0, "Anthropic's range ends at 1");
+    }
+
+    #[test]
+    fn the_opening_turn_is_the_tasks_own() {
+        let shape = RequestShape {
+            model: "m",
+            prompt: "P",
+            opening_turn: "Write the pull request title and description.",
+            temperature: 0.3,
+            max_tokens: 100,
+        };
+        let body =
+            super::build_request_body(AiProvider::OpenAi, &shape, None, ToolUse::Allowed, &[]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            "Write the pull request title and description."
+        );
     }
 
     // ── the C1 regression test ────────────────────────────────────
@@ -442,7 +690,7 @@ mod tests {
         );
         assert_eq!(body["system"][0]["text"], "PROMPT");
         assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["messages"][0]["content"], OPENING_USER_TURN);
+        assert_eq!(body["messages"][0]["content"], OPENING);
     }
 
     /// A cache write costs more than a plain read, so it only pays where later
@@ -637,7 +885,7 @@ mod tests {
             ToolUse::Allowed,
             &[],
         );
-        assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
+        assert_eq!(body["max_tokens"], MAX_TOKENS);
         assert!(body.get("max_completion_tokens").is_none());
     }
 

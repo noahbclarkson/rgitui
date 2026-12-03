@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
-use gpui::{point, px, App, BoxShadow, Global, Hsla, Styled};
-use rgitui_settings::AppearanceMode;
+use gpui::{
+    point, px, App, BorrowAppContext, BoxShadow, Global, Hsla, Styled, Window, WindowAppearance,
+};
+use rgitui_settings::{AppSettings, AppearanceMode, SettingsState};
 use serde::Serialize;
 
-use crate::colors::{
-    catppuccin_latte_colors, catppuccin_latte_status, catppuccin_mocha_colors,
-    catppuccin_mocha_status, cream_blue_colors, cream_blue_status, dracula_colors, dracula_status,
-    github_dark_colors, github_dark_status, high_contrast_dark_colors, high_contrast_dark_status,
-    one_dark_colors, one_dark_status, StatusColors, ThemeColors,
-};
+use crate::builtin::{builtin_themes, DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME};
+use crate::colors::{hex_to_hsla_strict, StatusColors, ThemeColors};
+use crate::palette::{apply_accent, derive, ThemePalette};
+use crate::typography::{Radius, Typography};
 
 /// Visual appearance mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -17,6 +17,15 @@ use crate::colors::{
 pub enum Appearance {
     Light,
     Dark,
+}
+
+impl From<WindowAppearance> for Appearance {
+    fn from(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+        }
+    }
 }
 
 /// A complete theme definition.
@@ -28,10 +37,119 @@ pub struct Theme {
     pub status: StatusColors,
 }
 
+impl Theme {
+    /// The theme designed from `palette`.
+    pub fn from_palette(
+        name: impl Into<String>,
+        appearance: Appearance,
+        palette: &ThemePalette,
+    ) -> Self {
+        let (colors, status) = derive(palette, appearance);
+        Self {
+            name: name.into(),
+            appearance,
+            colors,
+            status,
+        }
+    }
+
+    /// The palette this theme's colours come from.
+    pub fn palette(&self) -> ThemePalette {
+        ThemePalette::from_colors(&self.colors, &self.status)
+    }
+
+    /// The colour of commit-graph lane `index` in this theme.
+    pub fn lane_color(&self, index: usize) -> Hsla {
+        self.colors.lane(index)
+    }
+}
+
+/// What the settings ask the theme to be. Compared with the last applied
+/// choice so an unrelated settings change does no theme work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeChoice {
+    pub mode: AppearanceMode,
+    /// The theme last picked, whatever its appearance; read when the slot
+    /// for an appearance is empty (settings from before per-appearance
+    /// themes).
+    pub theme: String,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub accent_color: String,
+}
+
+impl ThemeChoice {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            mode: settings.appearance_mode,
+            theme: settings.theme.clone(),
+            light_theme: settings.light_theme.clone(),
+            dark_theme: settings.dark_theme.clone(),
+            accent_color: settings.accent_color.clone(),
+        }
+    }
+
+    /// The appearance shown when the system is `system`.
+    pub fn appearance(&self, system: Appearance) -> Appearance {
+        match self.mode {
+            AppearanceMode::Auto => system,
+            AppearanceMode::Light => Appearance::Light,
+            AppearanceMode::Dark => Appearance::Dark,
+        }
+    }
+
+    /// The accent override, if one is set and parses.
+    pub fn accent(&self) -> Option<Hsla> {
+        let hex = self.accent_color.trim();
+        if hex.is_empty() {
+            None
+        } else {
+            hex_to_hsla_strict(hex)
+        }
+    }
+}
+
+/// The name of the theme to show for `choice` while the system appearance is
+/// `system`, among `available`.
+///
+/// The slot for the wanted appearance wins when it names an available theme;
+/// otherwise the last picked theme, if it has that appearance; otherwise the
+/// default for that appearance.
+pub fn resolve_theme_name(
+    choice: &ThemeChoice,
+    system: Appearance,
+    available: &[Arc<Theme>],
+) -> String {
+    let wanted = choice.appearance(system);
+    let slot = match wanted {
+        Appearance::Light => &choice.light_theme,
+        Appearance::Dark => &choice.dark_theme,
+    };
+    let exists = |name: &str| available.iter().any(|t| t.name == name);
+    if !slot.is_empty() && exists(slot) {
+        return slot.clone();
+    }
+    if available
+        .iter()
+        .any(|t| t.name == choice.theme && t.appearance == wanted)
+    {
+        return choice.theme.clone();
+    }
+    match wanted {
+        Appearance::Light => DEFAULT_LIGHT_THEME.to_string(),
+        Appearance::Dark => DEFAULT_DARK_THEME.to_string(),
+    }
+}
+
 /// Global theme state stored in GPUI's global system.
 pub struct ThemeState {
     active: Arc<Theme>,
     available: Vec<Arc<Theme>>,
+    /// The appearance the system reported last.
+    system: Appearance,
+    /// The theme and accent the active theme was last built from, so a
+    /// settings change that touches neither does nothing.
+    applied: Option<(Arc<Theme>, Option<Hsla>)>,
 }
 
 impl Global for ThemeState {}
@@ -57,41 +175,60 @@ impl ThemeState {
         &self.available
     }
 
-    /// Returns themes filtered by the given appearance mode.
-    pub fn themes_for_appearance(&self, mode: AppearanceMode) -> Vec<Arc<Theme>> {
-        match mode {
-            AppearanceMode::Auto => self.available.clone(),
-            AppearanceMode::Light => self
-                .available
-                .iter()
-                .filter(|t| t.appearance == Appearance::Light)
-                .cloned()
-                .collect(),
-            AppearanceMode::Dark => self
-                .available
-                .iter()
-                .filter(|t| t.appearance == Appearance::Dark)
-                .cloned()
-                .collect(),
-        }
-    }
-
-    pub fn set_theme_by_name(&mut self, name: &str) {
-        if let Some(theme) = self.available.iter().find(|t| t.name == name) {
-            self.active = theme.clone();
-        }
-    }
-
-    /// Set the active theme directly (used for custom themes).
+    /// Set the active theme directly, without adding it to the list: a
+    /// preview, such as the theme editor's live edits.
     pub fn set_active_theme(&mut self, theme: Arc<Theme>) {
         self.active = theme;
+        self.applied = None;
     }
 
-    /// Insert a custom theme into the available list and activate it.
-    /// If a theme with the same name already exists, it is replaced.
-    pub fn insert_theme(&mut self, theme: Arc<Theme>) {
-        upsert_theme_by_name(&mut self.available, theme.clone());
-        self.active = theme;
+    /// Add or replace themes in the list without changing the active one.
+    pub fn add_themes(&mut self, themes: impl IntoIterator<Item = Arc<Theme>>) {
+        for theme in themes {
+            upsert_theme_by_name(&mut self.available, theme);
+        }
+        self.applied = None;
+    }
+
+    /// Remove a user theme. A built-in of the same name that the user theme
+    /// replaced is restored in its place.
+    pub fn remove_theme(&mut self, name: &str) {
+        match crate::builtin::builtin_theme(name) {
+            Some(builtin) => upsert_theme_by_name(&mut self.available, Arc::new(builtin)),
+            None => self.available.retain(|theme| theme.name != name),
+        }
+        self.applied = None;
+    }
+
+    /// Show the theme `choice` asks for. Returns whether the active theme
+    /// changed.
+    fn apply_choice(&mut self, choice: &ThemeChoice) -> bool {
+        let name = resolve_theme_name(choice, self.system, &self.available);
+        let Some(base) = self
+            .available
+            .iter()
+            .find(|theme| theme.name == name)
+            .or_else(|| self.available.first())
+            .cloned()
+        else {
+            return false;
+        };
+        let accent = choice.accent();
+        if let Some((applied, applied_accent)) = &self.applied {
+            if Arc::ptr_eq(applied, &base) && *applied_accent == accent {
+                return false;
+            }
+        }
+        self.active = match accent {
+            Some(accent) => {
+                let mut theme = (*base).clone();
+                apply_accent(&mut theme.colors, accent, theme.appearance);
+                Arc::new(theme)
+            }
+            None => base.clone(),
+        };
+        self.applied = Some((base, accent));
+        true
     }
 }
 
@@ -100,6 +237,9 @@ pub trait ActiveTheme {
     fn theme(&self) -> &Arc<Theme>;
     fn colors(&self) -> &ThemeColors;
     fn status(&self) -> &StatusColors;
+    /// The code font: `cx.typography().code_font()` for family, fallbacks
+    /// and ligature features, `.code_font_size()` for its size.
+    fn typography(&self) -> &Typography;
 }
 
 impl ActiveTheme for App {
@@ -114,90 +254,157 @@ impl ActiveTheme for App {
     fn status(&self) -> &StatusColors {
         &self.global::<ThemeState>().theme().status
     }
+
+    fn typography(&self) -> &Typography {
+        self.global::<Typography>()
+    }
 }
 
-/// Build all built-in themes.
-///
-/// This is the source of truth for the built-in themes loaded at runtime by
-/// [`init`]. They are defined in Rust so they are always available and cannot
-/// drift from on-disk assets. JSON is used at runtime only for user-defined
-/// themes loaded from the config directory and for exporting/importing themes.
-pub fn builtin_themes() -> Vec<Arc<Theme>> {
-    vec![
-        Arc::new(Theme {
-            name: "Catppuccin Mocha".into(),
-            appearance: Appearance::Dark,
-            colors: catppuccin_mocha_colors(),
-            status: catppuccin_mocha_status(),
-        }),
-        Arc::new(Theme {
-            name: "Catppuccin Latte".into(),
-            appearance: Appearance::Light,
-            colors: catppuccin_latte_colors(),
-            status: catppuccin_latte_status(),
-        }),
-        Arc::new(Theme {
-            name: "Cream & Blue".into(),
-            appearance: Appearance::Light,
-            colors: cream_blue_colors(),
-            status: cream_blue_status(),
-        }),
-        Arc::new(Theme {
-            name: "One Dark".into(),
-            appearance: Appearance::Dark,
-            colors: one_dark_colors(),
-            status: one_dark_status(),
-        }),
-        Arc::new(Theme {
-            name: "GitHub Dark".into(),
-            appearance: Appearance::Dark,
-            colors: github_dark_colors(),
-            status: github_dark_status(),
-        }),
-        Arc::new(Theme {
-            name: "Dracula".into(),
-            appearance: Appearance::Dark,
-            colors: dracula_colors(),
-            status: dracula_status(),
-        }),
-        Arc::new(Theme {
-            name: "High Contrast Dark".into(),
-            appearance: Appearance::Dark,
-            colors: high_contrast_dark_colors(),
-            status: high_contrast_dark_status(),
-        }),
-    ]
-}
-
-/// Initialize the theme system. Must be called during app init.
-///
-/// Built-in themes come from [`builtin_themes`]; any user-defined JSON themes
-/// in the config directory are loaded on top, replacing a built-in only when
-/// their names match.
-pub fn init(cx: &mut App) {
-    let mut available = builtin_themes();
-
+/// Read every user theme in the config directory. Disk work: call it off the
+/// UI thread except during startup, before the first window exists.
+pub fn load_user_themes() -> Vec<Theme> {
     let themes_dir = crate::json_theme::themes_dir();
-    if let Ok(entries) = std::fs::read_dir(&themes_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json") {
-                match std::fs::read_to_string(&path) {
-                    Ok(json) => match crate::json_theme::load_theme_from_json(&json) {
-                        Ok(theme) => {
-                            log::info!("Loaded custom theme: {}", theme.name);
-                            upsert_theme_by_name(&mut available, Arc::new(theme));
-                        }
-                        Err(e) => log::warn!("Failed to parse theme {}: {}", path.display(), e),
-                    },
-                    Err(e) => log::warn!("Failed to read theme {}: {}", path.display(), e),
+    let Ok(entries) = std::fs::read_dir(&themes_dir) else {
+        return Vec::new();
+    };
+    let mut themes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(json) => match crate::json_theme::load_theme_from_json(&json) {
+                Ok(theme) => {
+                    log::info!("Loaded custom theme: {}", theme.name);
+                    themes.push(theme);
                 }
-            }
+                Err(e) => log::warn!("Failed to parse theme {}: {}", path.display(), e),
+            },
+            Err(e) => log::warn!("Failed to read theme {}: {}", path.display(), e),
         }
     }
+    themes
+}
 
-    let active = available[0].clone(); // Catppuccin Mocha default
-    cx.set_global(ThemeState { active, available });
+/// Initialize the theme system. Must be called during app init, before any
+/// window opens.
+///
+/// Built-in themes come from [`builtin_themes`]; user themes in the config
+/// directory are loaded on top, replacing a built-in only when their names
+/// match. Call [`follow_settings`] once the settings are loaded to show the
+/// configured theme and fonts.
+pub fn init(cx: &mut App) {
+    let mut available = builtin_themes();
+    for theme in load_user_themes() {
+        upsert_theme_by_name(&mut available, Arc::new(theme));
+    }
+
+    let active = available[0].clone();
+    let system = Appearance::from(cx.window_appearance());
+    cx.set_global(ThemeState {
+        active,
+        available,
+        system,
+        applied: None,
+    });
+    cx.set_global(Typography::default());
+}
+
+/// The code font the settings ask for, as a key that changes only when one
+/// of the code font settings does.
+fn typography_key(settings: &AppSettings) -> (String, u32, bool) {
+    (
+        settings.code_font.clone(),
+        settings.code_font_size,
+        settings.code_font_ligatures,
+    )
+}
+
+/// Show the configured theme and code font now, and again whenever the
+/// settings change. Call once, after both [`init`] and
+/// `rgitui_settings::init`.
+pub fn follow_settings(cx: &mut App) {
+    let mut typography = None;
+    sync_with_settings(&mut typography, cx);
+    cx.observe_global::<SettingsState>(move |cx| sync_with_settings(&mut typography, cx))
+        .detach();
+}
+
+fn sync_with_settings(typography: &mut Option<(String, u32, bool)>, cx: &mut App) {
+    let Some(settings) = cx.try_global::<SettingsState>().map(|s| s.settings()) else {
+        return;
+    };
+    let choice = ThemeChoice::from_settings(settings);
+    let key = typography_key(settings);
+    let mut changed = false;
+    if typography.as_ref() != Some(&key) {
+        cx.set_global(Typography::new(&key.0, key.1, key.2));
+        *typography = Some(key);
+        changed = true;
+    }
+    if cx.has_global::<ThemeState>() {
+        changed |= cx.update_global::<ThemeState, _>(|state, _| state.apply_choice(&choice));
+    }
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+/// Re-apply the configured theme: after a user theme was added, replaced or
+/// removed, so the active theme picks up the change.
+pub fn reapply_settings_theme(cx: &mut App) {
+    let Some(choice) = cx
+        .try_global::<SettingsState>()
+        .map(|s| ThemeChoice::from_settings(s.settings()))
+    else {
+        return;
+    };
+    let changed = cx.update_global::<ThemeState, _>(|state, _| {
+        state.applied = None;
+        state.apply_choice(&choice)
+    });
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+/// Follow the system's light or dark appearance through `window`: Auto
+/// switches theme when the system does. Call once, for the main window.
+pub fn follow_window_appearance(window: &mut Window, cx: &mut App) {
+    set_system_appearance(window.appearance().into(), cx);
+    window
+        .observe_window_appearance(|window, cx| {
+            set_system_appearance(window.appearance().into(), cx);
+        })
+        .detach();
+}
+
+fn set_system_appearance(appearance: Appearance, cx: &mut App) {
+    let Some(choice) = cx
+        .try_global::<SettingsState>()
+        .map(|s| ThemeChoice::from_settings(s.settings()))
+    else {
+        return;
+    };
+    let changed = cx.update_global::<ThemeState, _>(|state, _| {
+        state.system = appearance;
+        state.apply_choice(&choice)
+    });
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+/// The dimming behind a dialog or overlay: black at a fixed strength, so it
+/// darkens light and dark themes alike instead of washing a light one out.
+pub fn modal_backdrop() -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 0.35,
+    }
 }
 
 /// The font the interface is drawn in, published by the workspace.
@@ -279,7 +486,7 @@ pub trait StyledExt: Styled + Sized {
         let colors = cx.colors();
         let shadows = ElevationIndex::Surface.shadow();
         self.bg(colors.surface_background)
-            .rounded_lg()
+            .rounded(Radius::LARGE)
             .border_1()
             .border_color(colors.border)
             .shadow(shadows)
@@ -290,7 +497,7 @@ pub trait StyledExt: Styled + Sized {
         let colors = cx.colors();
         let shadows = ElevationIndex::ElevatedSurface.shadow();
         self.bg(colors.elevated_surface_background)
-            .rounded_lg()
+            .rounded(Radius::LARGE)
             .border_1()
             .border_color(colors.border)
             .shadow(shadows)
@@ -301,10 +508,44 @@ pub trait StyledExt: Styled + Sized {
         let colors = cx.colors();
         let shadows = ElevationIndex::ModalSurface.shadow();
         self.bg(colors.elevated_surface_background)
-            .rounded_lg()
+            .rounded(Radius::LARGE)
             .border_1()
             .border_color(colors.border)
             .shadow(shadows)
+    }
+
+    /// Corner radius for chips, badges and inputs.
+    fn rounded_small(self) -> Self {
+        self.rounded(Radius::SMALL)
+    }
+
+    /// Corner radius for buttons and list rows.
+    fn rounded_medium(self) -> Self {
+        self.rounded(Radius::MEDIUM)
+    }
+
+    /// Corner radius for overlays: menus, popovers, dialogs.
+    fn rounded_large(self) -> Self {
+        self.rounded(Radius::LARGE)
+    }
+
+    /// Draw text in the code font (family, fallbacks, ligature setting),
+    /// keeping the element's own text size and weight. The drop-in
+    /// replacement for `.font_family("Lilex")`.
+    fn code_font_family(mut self, cx: &App) -> Self {
+        let font = cx.typography().code_font();
+        let style = self.text_style();
+        style.font_family = Some(font.family.clone());
+        style.font_features = Some(font.features.clone());
+        style.font_fallbacks = font.fallbacks.clone();
+        self
+    }
+
+    /// Draw text in the code font at the code font size: for code, hashes
+    /// and paths that are not sized to sit in a rem-scaled row.
+    fn code_text(self, cx: &App) -> Self {
+        let size = cx.typography().code_font_size();
+        self.code_font_family(cx).text_size(size)
     }
 
     /// Apply a primary border using the theme's main border color.
@@ -338,15 +579,157 @@ impl<E: Styled> StyledExt for E {}
 mod tests {
     use super::*;
 
+    fn named(name: &str, appearance: Appearance) -> Arc<Theme> {
+        let palette = crate::builtin::catppuccin_mocha();
+        Arc::new(Theme::from_palette(name, appearance, &palette))
+    }
+
+    fn choice(mode: AppearanceMode, theme: &str, light: &str, dark: &str) -> ThemeChoice {
+        ThemeChoice {
+            mode,
+            theme: theme.into(),
+            light_theme: light.into(),
+            dark_theme: dark.into(),
+            accent_color: String::new(),
+        }
+    }
+
+    #[test]
+    fn auto_follows_the_system_between_the_light_and_dark_slots() {
+        let available = builtin_themes();
+        let c = choice(AppearanceMode::Auto, "", "GitHub Light", "Nord");
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Light, &available),
+            "GitHub Light"
+        );
+        assert_eq!(resolve_theme_name(&c, Appearance::Dark, &available), "Nord");
+    }
+
+    #[test]
+    fn a_fixed_mode_ignores_the_system() {
+        let available = builtin_themes();
+        let c = choice(AppearanceMode::Dark, "", "GitHub Light", "Nord");
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Light, &available),
+            "Nord"
+        );
+        let c = choice(AppearanceMode::Light, "", "GitHub Light", "Nord");
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Dark, &available),
+            "GitHub Light"
+        );
+    }
+
+    #[test]
+    fn an_empty_slot_falls_back_to_the_last_pick_of_that_appearance_then_the_default() {
+        let available = builtin_themes();
+        // Settings from before per-appearance themes: only `theme` is set.
+        let c = choice(AppearanceMode::Auto, "Dracula", "", "");
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Dark, &available),
+            "Dracula"
+        );
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Light, &available),
+            DEFAULT_LIGHT_THEME
+        );
+        let c = choice(AppearanceMode::Auto, "", "", "No Such Theme");
+        assert_eq!(
+            resolve_theme_name(&c, Appearance::Dark, &available),
+            DEFAULT_DARK_THEME
+        );
+    }
+
+    #[test]
+    fn an_accent_override_applies_and_a_bad_one_is_ignored() {
+        let mut c = choice(AppearanceMode::Dark, "", "", "");
+        c.accent_color = "#ff8800".into();
+        assert!(c.accent().is_some());
+        c.accent_color = "not a colour".into();
+        assert!(c.accent().is_none());
+        c.accent_color = String::new();
+        assert!(c.accent().is_none());
+    }
+
+    fn state(system: Appearance) -> ThemeState {
+        let available = builtin_themes();
+        ThemeState {
+            active: available[0].clone(),
+            available,
+            system,
+            applied: None,
+        }
+    }
+
+    #[test]
+    fn applying_the_same_choice_twice_does_no_work() {
+        let mut state = state(Appearance::Dark);
+        let c = choice(AppearanceMode::Auto, "", "", "Nord");
+        assert!(state.apply_choice(&c));
+        assert_eq!(state.theme().name, "Nord");
+        assert!(!state.apply_choice(&c), "an unrelated settings change");
+    }
+
+    #[test]
+    fn the_system_appearance_picks_the_slot_and_an_accent_patches_the_theme() {
+        let mut state = state(Appearance::Light);
+        let mut c = choice(AppearanceMode::Auto, "", "GitHub Light", "Nord");
+        c.accent_color = "#ff8800".into();
+        assert!(state.apply_choice(&c));
+        assert_eq!(state.theme().name, "GitHub Light");
+        assert_eq!(
+            crate::hsla_to_hex(state.theme().colors.accent),
+            "#ff8800",
+            "the override is the fill"
+        );
+        let listed = state
+            .available_themes()
+            .iter()
+            .find(|t| t.name == "GitHub Light")
+            .expect("listed");
+        assert_ne!(
+            listed.colors.accent,
+            state.theme().colors.accent,
+            "the list keeps the theme's own"
+        );
+    }
+
+    #[test]
+    fn removing_a_user_theme_that_shadowed_a_builtin_restores_the_builtin() {
+        let mut state = state(Appearance::Dark);
+        let shadow = named("Nord", Appearance::Light);
+        state.add_themes([shadow]);
+        assert!(state
+            .available_themes()
+            .iter()
+            .any(|t| t.name == "Nord" && t.appearance == Appearance::Light));
+        state.remove_theme("Nord");
+        let nord = state
+            .available_themes()
+            .iter()
+            .find(|t| t.name == "Nord")
+            .expect("built-in restored");
+        assert_eq!(nord.appearance, Appearance::Dark);
+        state.add_themes([named("Mine", Appearance::Dark)]);
+        state.remove_theme("Mine");
+        assert!(!state.available_themes().iter().any(|t| t.name == "Mine"));
+    }
+
+    #[test]
+    fn every_builtin_theme_has_a_unique_name_and_both_appearances_exist() {
+        let themes = builtin_themes();
+        let mut names: Vec<_> = themes.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), themes.len());
+        assert!(themes.iter().any(|t| t.appearance == Appearance::Light));
+        assert_eq!(themes[0].name, DEFAULT_DARK_THEME);
+    }
+
     #[test]
     fn upsert_theme_by_name_replaces_existing_theme() {
         let mut available = builtin_themes();
-        let replacement = Arc::new(Theme {
-            name: "Catppuccin Mocha".into(),
-            appearance: Appearance::Light,
-            colors: catppuccin_latte_colors(),
-            status: catppuccin_latte_status(),
-        });
+        let replacement = named("Catppuccin Mocha", Appearance::Light);
 
         upsert_theme_by_name(&mut available, replacement.clone());
 
@@ -362,12 +745,7 @@ mod tests {
     fn upsert_theme_by_name_inserts_new_theme() {
         let mut available = builtin_themes();
         let initial_len = available.len();
-        let new_theme = Arc::new(Theme {
-            name: "My Custom Theme".into(),
-            appearance: Appearance::Dark,
-            colors: catppuccin_mocha_colors(),
-            status: catppuccin_mocha_status(),
-        });
+        let new_theme = named("My Custom Theme", Appearance::Dark);
 
         upsert_theme_by_name(&mut available, new_theme.clone());
 

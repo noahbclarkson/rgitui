@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{div, App, SharedString, Window};
-use rgitui_theme::{ActiveTheme, Color};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
 use crate::{Label, LabelSize};
 
@@ -60,7 +60,7 @@ impl RenderOnce for KeyBinding {
         let el = div().flex().flex_none().items_center();
         if self.chip {
             el.px_1()
-                .rounded_sm()
+                .rounded_small()
                 .bg(cx.colors().ghost_element_hover)
                 .child(label)
         } else {

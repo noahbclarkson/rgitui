@@ -355,9 +355,270 @@ pub(crate) fn format_github_detail_error(status: StatusCode, body: &str) -> Stri
     }
 }
 
+/// The kind of a GitHub token, from the prefix GitHub gives each kind.
+pub(crate) fn github_token_kind(token: &str, reports_scopes: bool) -> rgitui_settings::TokenKind {
+    use rgitui_settings::TokenKind;
+    if token.starts_with("gho_") {
+        TokenKind::OAuth
+    } else if token.starts_with("ghp_") {
+        TokenKind::ClassicPat
+    } else if token.starts_with("github_pat_") {
+        TokenKind::FineGrainedPat
+    } else if reports_scopes {
+        TokenKind::ClassicPat
+    } else {
+        TokenKind::Other
+    }
+}
+
+/// The REST API root for a GitHub host: `api.github.com` for github.com, and
+/// `/api/v3` on the host itself for GitHub Enterprise Server.
+pub(crate) fn github_api_root(host: &str) -> String {
+    let host = host.trim().trim_end_matches('/').to_lowercase();
+    if host == "github.com" || host == "www.github.com" {
+        "https://api.github.com".to_string()
+    } else {
+        format!("https://{host}/api/v3")
+    }
+}
+
+/// What a forge said about a token.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AccountCheck {
+    Verified(rgitui_settings::VerifiedAccount),
+    /// The forge refused the token: revoked, expired or mistyped.
+    Rejected,
+    /// The token is valid but an organisation requires SAML SSO
+    /// authorisation for it.
+    SsoRequired,
+    /// No answer arrived; the token may be fine.
+    Offline(String),
+    /// Any other answer, as a sentence.
+    Failed(String),
+}
+
+#[derive(serde::Deserialize)]
+struct GithubUser {
+    login: String,
+    id: Option<u64>,
+    name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+/// `github-authentication-token-expiration`: `2026-01-31 12:00:00 UTC`, or
+/// with a numeric offset.
+pub(crate) fn parse_token_expiration(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let value = value.trim();
+    if let Some(utc) = value.strip_suffix(" UTC") {
+        return chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M:%S")
+            .ok()
+            .map(|naive| naive.and_utc());
+    }
+    chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S %z")
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Utc))
+}
+
+/// Read GitHub's answer to `GET /user` made with `token`.
+pub(crate) fn parse_github_user_response(
+    status: u16,
+    headers: &http_client::http::HeaderMap,
+    body: &str,
+    token: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AccountCheck {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    match status {
+        200 => {
+            let Ok(user) = serde_json::from_str::<GithubUser>(body) else {
+                return AccountCheck::Failed("GitHub sent an answer rgitui could not read".into());
+            };
+            let scopes = header("x-oauth-scopes").map(|scopes| {
+                scopes
+                    .split(',')
+                    .map(|scope| scope.trim().to_string())
+                    .filter(|scope| !scope.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            AccountCheck::Verified(rgitui_settings::VerifiedAccount {
+                login: user.login,
+                user_id: user.id,
+                name: user.name.filter(|name| !name.trim().is_empty()),
+                avatar_url: user.avatar_url,
+                token_kind: github_token_kind(token, scopes.is_some()),
+                scopes,
+                expires_at: header("github-authentication-token-expiration")
+                    .and_then(parse_token_expiration),
+                verified_at: now,
+            })
+        }
+        401 => AccountCheck::Rejected,
+        403 if header("x-github-sso").is_some_and(|sso| sso.starts_with("required")) => {
+            AccountCheck::SsoRequired
+        }
+        _ => AccountCheck::Failed(format_github_detail_error(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            body,
+        )),
+    }
+}
+
+/// Ask `host`'s GitHub API who `token` belongs to, and what it may do.
+pub(crate) async fn check_github_account(
+    http: &Arc<dyn HttpClient>,
+    host: &str,
+    token: &str,
+) -> AccountCheck {
+    let url = format!("{}/user", github_api_root(host));
+    let request = match http_client::http::Request::builder()
+        .uri(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "rgitui")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Default::default())
+    {
+        Ok(request) => request,
+        Err(error) => return AccountCheck::Failed(error.to_string()),
+    };
+    let response = match http.send(request).await {
+        Ok(response) => response,
+        Err(error) => return AccountCheck::Offline(error.to_string()),
+    };
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let mut body = String::new();
+    if let Err(error) = response.into_body().read_to_string(&mut body).await {
+        return AccountCheck::Offline(error.to_string());
+    }
+    parse_github_user_response(status, &headers, &body, token, chrono::Utc::now())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http_client::http::HeaderMap {
+        let mut map = http_client::http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, value.parse().unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn a_verified_account_carries_its_scopes_and_expiry() {
+        let now = chrono::Utc::now();
+        let check = parse_github_user_response(
+            200,
+            &headers(&[
+                ("x-oauth-scopes", "repo, read:org"),
+                (
+                    "github-authentication-token-expiration",
+                    "2026-01-31 12:00:00 UTC",
+                ),
+            ]),
+            r#"{"login":"octocat","id":583231,"name":"The Octocat","avatar_url":"https://avatars.example/u/583231"}"#,
+            "ghp_abc",
+            now,
+        );
+        let AccountCheck::Verified(account) = check else {
+            panic!("expected a verified account, got {check:?}");
+        };
+        assert_eq!(account.login, "octocat");
+        assert_eq!(account.user_id, Some(583231));
+        assert_eq!(account.name.as_deref(), Some("The Octocat"));
+        assert_eq!(account.token_kind, rgitui_settings::TokenKind::ClassicPat);
+        assert_eq!(
+            account.scopes,
+            Some(vec!["repo".to_string(), "read:org".to_string()])
+        );
+        assert_eq!(
+            account.expires_at.map(|time| time.to_rfc3339()),
+            Some("2026-01-31T12:00:00+00:00".to_string())
+        );
+        assert_eq!(account.verified_at, now);
+    }
+
+    #[test]
+    fn a_fine_grained_token_reports_no_scopes() {
+        let check = parse_github_user_response(
+            200,
+            &headers(&[]),
+            r#"{"login":"octocat"}"#,
+            "github_pat_11AB",
+            chrono::Utc::now(),
+        );
+        let AccountCheck::Verified(account) = check else {
+            panic!("expected a verified account");
+        };
+        assert_eq!(
+            account.token_kind,
+            rgitui_settings::TokenKind::FineGrainedPat
+        );
+        assert_eq!(account.scopes, None);
+    }
+
+    #[test]
+    fn refusals_are_told_apart() {
+        let now = chrono::Utc::now();
+        assert_eq!(
+            parse_github_user_response(401, &headers(&[]), "{}", "gho_x", now),
+            AccountCheck::Rejected
+        );
+        assert_eq!(
+            parse_github_user_response(
+                403,
+                &headers(&[(
+                    "x-github-sso",
+                    "required; url=https://github.com/orgs/acme/sso"
+                )]),
+                "{}",
+                "gho_x",
+                now
+            ),
+            AccountCheck::SsoRequired
+        );
+        assert!(matches!(
+            parse_github_user_response(500, &headers(&[]), "{}", "gho_x", now),
+            AccountCheck::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn token_kinds_follow_githubs_prefixes() {
+        use rgitui_settings::TokenKind;
+        assert_eq!(github_token_kind("gho_x", true), TokenKind::OAuth);
+        assert_eq!(github_token_kind("ghp_x", true), TokenKind::ClassicPat);
+        assert_eq!(
+            github_token_kind("github_pat_x", false),
+            TokenKind::FineGrainedPat
+        );
+        assert_eq!(
+            github_token_kind("legacy40hex", true),
+            TokenKind::ClassicPat
+        );
+        assert_eq!(github_token_kind("ghs_x", false), TokenKind::Other);
+    }
+
+    #[test]
+    fn enterprise_hosts_use_their_own_api() {
+        assert_eq!(github_api_root("github.com"), "https://api.github.com");
+        assert_eq!(github_api_root("GitHub.com"), "https://api.github.com");
+        assert_eq!(
+            github_api_root("github.acme.corp"),
+            "https://github.acme.corp/api/v3"
+        );
+    }
+
+    #[test]
+    fn token_expiry_is_read_in_both_forms() {
+        assert!(parse_token_expiration("2026-01-31 12:00:00 UTC").is_some());
+        assert_eq!(
+            parse_token_expiration("2026-01-31 12:00:00 -0700").map(|t| t.to_rfc3339()),
+            Some("2026-01-31T19:00:00+00:00".to_string())
+        );
+        assert_eq!(parse_token_expiration("never"), None);
+    }
 
     #[test]
     fn parses_next_link_from_multi_relation_header() {

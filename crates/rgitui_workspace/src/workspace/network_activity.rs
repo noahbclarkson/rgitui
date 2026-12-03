@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{Context, Entity, EntityId, Subscription, Task, Window};
-use rgitui_git::{GitOperationKind, GitOperationState, GitOperationUpdate, GitProject};
+use rgitui_git::{
+    GitOperationKind, GitOperationState, GitOperationUpdate, GitProject, OperationFailure,
+};
 use rgitui_settings::AutoFetchInterval;
 
 use super::{RightPanelMode, Workspace};
@@ -67,26 +69,6 @@ pub(super) fn auto_fetch_decision(inputs: AutoFetchInputs) -> Result<(), AutoFet
     }
 }
 
-/// Whether git's own report of a failed fetch says the remote refused the
-/// credentials. This reads git's output because that is all git gives: the
-/// exit status is the same for a refused token and a dropped connection.
-pub(super) fn is_credential_failure(git_output: &str) -> bool {
-    const SIGNS: &[&str] = &[
-        "authentication failed",
-        "invalid username or password",
-        "could not read username",
-        "could not read password",
-        "terminal prompts disabled",
-        "permission denied (publickey",
-        "host key verification failed",
-        "http basic: access denied",
-        "the requested url returned error: 401",
-        "the requested url returned error: 403",
-    ];
-    let output = git_output.to_lowercase();
-    SIGNS.iter().any(|sign| output.contains(sign))
-}
-
 /// What the workspace should do with an operation update as far as the
 /// automatic fetch is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +110,14 @@ impl RepoNetworkState {
         self.credentials_rejected = false;
     }
 
-    /// Record an operation update; `details` is git's report of a failure.
+    /// Record an operation update; `credentials_refused` says a failure was
+    /// the remote refusing the credentials.
     pub(super) fn observe(
         &mut self,
         id: u64,
         kind: GitOperationKind,
         state: GitOperationState,
-        details: Option<&str>,
+        credentials_refused: bool,
     ) -> Observation {
         let starts_auto_fetch = self.awaiting_auto_fetch && kind == GitOperationKind::Fetch;
         match state {
@@ -171,7 +154,7 @@ impl RepoNetworkState {
                 }
                 self.auto_fetch_id = None;
                 self.awaiting_auto_fetch = false;
-                if details.is_some_and(is_credential_failure) {
+                if credentials_refused {
                     self.credentials_rejected = true;
                 }
                 let announce = !self.failure_reported;
@@ -323,18 +306,13 @@ impl Workspace {
         update: &GitOperationUpdate,
         cx: &mut Context<Self>,
     ) -> bool {
-        let details = update.details.as_ref().map(|details| details.translated());
+        let credentials_refused = matches!(update.failure, Some(OperationFailure::Auth(_)));
         let observation = self
             .network
             .repos
             .entry(project.entity_id())
             .or_default()
-            .observe(
-                update.id,
-                update.kind,
-                update.state,
-                details.as_ref().map(|details| details.as_ref()),
-            );
+            .observe(update.id, update.kind, update.state, credentials_refused);
         if update.state == GitOperationState::Succeeded && update.kind.is_push() {
             if let Some(tab) = self.tabs.iter().find(|tab| &tab.project == project) {
                 tab.prs_panel
@@ -412,25 +390,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refused_credentials_are_told_apart_from_a_dropped_connection() {
-        assert!(is_credential_failure(
-            "remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'"
-        ));
-        assert!(is_credential_failure(
-            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
-        ));
-        assert!(is_credential_failure(
-            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."
-        ));
-        assert!(!is_credential_failure(
-            "ssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository."
-        ));
-        assert!(!is_credential_failure(
-            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com"
-        ));
-    }
-
     const FETCH: GitOperationKind = GitOperationKind::Fetch;
     const RUNNING: GitOperationState = GitOperationState::Running;
     const DONE: GitOperationState = GitOperationState::Succeeded;
@@ -440,14 +399,14 @@ mod tests {
     fn an_automatic_fetch_that_works_raises_no_toast() {
         let mut repo = RepoNetworkState::default();
         repo.begin_auto_fetch();
-        assert!(repo.observe(7, FETCH, RUNNING, None).announce);
+        assert!(repo.observe(7, FETCH, RUNNING, false).announce);
         assert!(repo.has_running_operation());
-        assert!(!repo.observe(7, FETCH, DONE, None).announce);
+        assert!(!repo.observe(7, FETCH, DONE, false).announce);
         assert!(!repo.has_running_operation());
 
         // The user's own fetch is announced as always.
-        repo.observe(8, FETCH, RUNNING, None);
-        assert!(repo.observe(8, FETCH, DONE, None).announce);
+        repo.observe(8, FETCH, RUNNING, false);
+        assert!(repo.observe(8, FETCH, DONE, false).announce);
     }
 
     #[test]
@@ -455,21 +414,19 @@ mod tests {
         let mut repo = RepoNetworkState::default();
         let mut fail = |id| {
             repo.begin_auto_fetch();
-            repo.observe(id, FETCH, RUNNING, None);
-            repo.observe(id, FETCH, FAILED, Some("Could not resolve host"))
-                .announce
+            repo.observe(id, FETCH, RUNNING, false);
+            repo.observe(id, FETCH, FAILED, false).announce
         };
         assert!(fail(1));
         assert!(!fail(2));
         assert!(!fail(3));
 
-        repo.observe(4, FETCH, RUNNING, None);
-        repo.observe(4, FETCH, DONE, None);
+        repo.observe(4, FETCH, RUNNING, false);
+        repo.observe(4, FETCH, DONE, false);
         repo.begin_auto_fetch();
-        repo.observe(5, FETCH, RUNNING, None);
+        repo.observe(5, FETCH, RUNNING, false);
         assert!(
-            repo.observe(5, FETCH, FAILED, Some("Could not resolve host"))
-                .announce,
+            repo.observe(5, FETCH, FAILED, false).announce,
             "a new failure after a success is news"
         );
     }
@@ -478,19 +435,19 @@ mod tests {
     fn refused_credentials_stop_the_automatic_fetch_until_something_works() {
         let mut repo = RepoNetworkState::default();
         repo.begin_auto_fetch();
-        repo.observe(1, FETCH, RUNNING, None);
-        repo.observe(1, FETCH, FAILED, Some("fatal: Authentication failed"));
+        repo.observe(1, FETCH, RUNNING, false);
+        repo.observe(1, FETCH, FAILED, true);
         assert!(repo.credentials_rejected());
 
         repo.credentials_changed();
         assert!(!repo.credentials_rejected());
 
         repo.begin_auto_fetch();
-        repo.observe(2, FETCH, RUNNING, None);
-        repo.observe(2, FETCH, FAILED, Some("fatal: Authentication failed"));
+        repo.observe(2, FETCH, RUNNING, false);
+        repo.observe(2, FETCH, FAILED, true);
         assert!(repo.credentials_rejected());
-        repo.observe(3, GitOperationKind::Pull, RUNNING, None);
-        repo.observe(3, GitOperationKind::Pull, DONE, None);
+        repo.observe(3, GitOperationKind::Pull, RUNNING, false);
+        repo.observe(3, GitOperationKind::Pull, DONE, false);
         assert!(
             !repo.credentials_rejected(),
             "a manual pull that worked clears it"
@@ -501,17 +458,17 @@ mod tests {
     fn a_fetch_that_fails_before_starting_still_counts_as_automatic() {
         let mut repo = RepoNetworkState::default();
         repo.begin_auto_fetch();
-        assert!(repo.observe(9, FETCH, FAILED, Some("no remote")).announce);
+        assert!(repo.observe(9, FETCH, FAILED, false).announce);
         repo.begin_auto_fetch();
-        assert!(!repo.observe(10, FETCH, FAILED, Some("no remote")).announce);
+        assert!(!repo.observe(10, FETCH, FAILED, false).announce);
     }
 
     #[test]
     fn the_users_failures_are_always_announced() {
         let mut repo = RepoNetworkState::default();
-        repo.observe(1, FETCH, RUNNING, None);
-        assert!(repo.observe(1, FETCH, FAILED, Some("boom")).announce);
-        repo.observe(2, FETCH, RUNNING, None);
-        assert!(repo.observe(2, FETCH, FAILED, Some("boom")).announce);
+        repo.observe(1, FETCH, RUNNING, false);
+        assert!(repo.observe(1, FETCH, FAILED, false).announce);
+        repo.observe(2, FETCH, RUNNING, false);
+        assert!(repo.observe(2, FETCH, FAILED, false).announce);
     }
 }

@@ -8,13 +8,13 @@
 use std::collections::HashSet;
 
 use gpui::SharedString;
-use rgitui_git::{DiffLine, FileDiff};
+use rgitui_git::FileDiff;
 
 use crate::styled::{continuation_pieces, FullLine, LineKey, StyledLine};
 use crate::{DisplayRow, SideBySideLineKind, SideBySideRow, ThreeWayRow};
 
 /// The whole text of a cut-short line: from `diff` for a diff line, as the
-/// line's trimmed text the row was cut from, or the text the row kept.
+/// line's text without its terminator, or the text the row kept.
 pub(crate) fn full_line_text<'a>(
     diff: Option<&'a FileDiff>,
     full: &'a FullLine,
@@ -22,11 +22,7 @@ pub(crate) fn full_line_text<'a>(
     match full {
         FullLine::Diff { hunk, line } => {
             let line = diff?.hunks.get(*hunk as usize)?.lines.get(*line as usize)?;
-            match line {
-                DiffLine::Context(text) | DiffLine::Addition(text) | DiffLine::Deletion(text) => {
-                    Some(text.trim_end())
-                }
-            }
+            line.raw().map(|_| line.content())
         }
         FullLine::Text { text, .. } => Some(text.as_ref()),
     }
@@ -158,6 +154,7 @@ mod tests {
     use super::*;
     use crate::styled::{clip, Clipped, CHUNK_BYTES, MAX_LINE_BYTES};
     use crate::DisplayLineKind;
+    use rgitui_git::DiffLine;
     use std::sync::Arc;
 
     fn cut(line: &str, id: u32) -> StyledLine {
@@ -172,6 +169,7 @@ mod tests {
                     text: line.to_string().into(),
                 },
             })),
+            eol: None,
         }
     }
 
@@ -212,6 +210,7 @@ mod tests {
         let text = format!("{}\n", "q".repeat(MAX_LINE_BYTES * 2));
         let diff = FileDiff {
             path: "a.min.js".into(),
+            old_path: None,
             hunks: vec![rgitui_git::DiffHunk {
                 old_start: 1,
                 old_lines: 0,
@@ -223,6 +222,7 @@ mod tests {
             additions: 1,
             deletions: 0,
             kind: rgitui_git::FileChangeKind::Modified,
+            against_first_parent: false,
         };
         let full = FullLine::Diff { hunk: 0, line: 0 };
         assert_eq!(full_line_text(Some(&diff), &full), Some(text.trim_end()));

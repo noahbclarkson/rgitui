@@ -369,6 +369,7 @@ mod tests {
         // filter the focused list instead of searching the commit graph.
         let mut expected = vec![
             ("escape", "blame::BlameShowDiff", "menu::Cancel"),
+            ("escape", "diff::DiffClearSelection", "menu::Cancel"),
             ("escape", "graph::GraphCancel", "menu::Cancel"),
             ("escape", "history::HistoryShowDiff", "menu::Cancel"),
             ("/", "detail::FileSearch", "rgitui::Search"),

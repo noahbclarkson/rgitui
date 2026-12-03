@@ -89,14 +89,16 @@ impl StyledRow for DisplayRow {
                 context_name,
                 ..
             } => header.heap_size(census) + context_name.heap_size(census),
-            DisplayRow::Line { .. } => 0,
+            DisplayRow::Line { .. } | DisplayRow::NoNewline { .. } => 0,
             DisplayRow::Continuation { text, .. } => text.heap_size(census),
         }
     }
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
         match self {
-            DisplayRow::HunkHeader { .. } | DisplayRow::Continuation { .. } => [None, None, None],
+            DisplayRow::HunkHeader { .. }
+            | DisplayRow::Continuation { .. }
+            | DisplayRow::NoNewline { .. } => [None, None, None],
             DisplayRow::Line { styled, .. } => [Some(styled), None, None],
         }
     }
@@ -110,7 +112,7 @@ impl StyledRow for SideBySideRow {
                 context_name,
                 ..
             } => header.heap_size(census) + context_name.heap_size(census),
-            SideBySideRow::Pair { .. } => 0,
+            SideBySideRow::Pair { .. } | SideBySideRow::NoNewline { .. } => 0,
             SideBySideRow::Continuation { left, right, .. } => {
                 left.heap_size(census) + right.heap_size(census)
             }
@@ -119,9 +121,9 @@ impl StyledRow for SideBySideRow {
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
         match self {
-            SideBySideRow::HunkHeader { .. } | SideBySideRow::Continuation { .. } => {
-                [None, None, None]
-            }
+            SideBySideRow::HunkHeader { .. }
+            | SideBySideRow::Continuation { .. }
+            | SideBySideRow::NoNewline { .. } => [None, None, None],
             SideBySideRow::Pair {
                 left_styled,
                 right_styled,
@@ -559,6 +561,7 @@ mod tests {
             text: text.clone(),
             spans: PaletteBuilder::default().spans(&[(0..2, HighlightStyle::default())]),
             clip: None,
+            eol: None,
         }
     }
 
@@ -587,6 +590,7 @@ mod tests {
     fn file_diff() -> FileDiff {
         FileDiff {
             path: std::path::PathBuf::from("src/main.rs"),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: 1,
@@ -598,6 +602,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 

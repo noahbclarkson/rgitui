@@ -1,10 +1,9 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::{key, t};
-use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
-use crate::dialog_frame::{context_line, field, field_note, Dialog};
+use crate::dialog_frame::{field, field_note, Dialog};
 use crate::ref_name::{self, NameProblem, RefKind};
 use crate::CommandId;
 
@@ -154,15 +153,10 @@ impl Render for BranchDialog {
             .icon(IconName::GitBranch)
             .child(
                 field(t!("branch_dialog.name"), self.editor.clone()).child(field_note(
-                    None,
+                    Some(t!("branch_dialog.based_on_ref", base = self.base_ref)),
                     self.error.as_ref().map(NameProblem::message),
                 )),
             )
-            .child(context_line(
-                t!("branch_dialog.based_on"),
-                IconName::GitCommit,
-                self.base_ref.clone(),
-            ))
             .button(
                 Button::new("cancel-branch", t!("common.cancel"))
                     .size(ButtonSize::Default)
@@ -172,11 +166,9 @@ impl Render for BranchDialog {
                     })),
             )
             .button(
-                Button::new("create-branch", t!("branch_dialog.title"))
-                    .icon(IconName::GitBranch)
+                Button::new("create-branch", t!("common.create"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_create)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_create(cx);

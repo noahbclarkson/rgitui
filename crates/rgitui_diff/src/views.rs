@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, ScrollStrategy, SharedString};
+use gpui::{AnyElement, ClickEvent, Context, ScrollStrategy, SharedString, Window};
 use rgitui_git::{FileVersion, FileVersions};
 use rgitui_i18n::t;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, EmptyState, Spinner};
@@ -142,7 +142,9 @@ pub(crate) fn split_row_for_line(rows: &[SideBySideRow], line: usize) -> Option<
 pub(crate) fn line_of_unified_row(rows: &[DisplayRow], row: usize) -> Option<usize> {
     rows.get(row..)?.iter().find_map(|row| match row {
         DisplayRow::Line { new_num, .. } => *new_num,
-        DisplayRow::HunkHeader { .. } | DisplayRow::Continuation { .. } => None,
+        DisplayRow::HunkHeader { .. }
+        | DisplayRow::Continuation { .. }
+        | DisplayRow::NoNewline { .. } => None,
     })
 }
 
@@ -150,7 +152,9 @@ pub(crate) fn line_of_unified_row(rows: &[DisplayRow], row: usize) -> Option<usi
 pub(crate) fn line_of_split_row(rows: &[SideBySideRow], row: usize) -> Option<usize> {
     rows.get(row..)?.iter().find_map(|row| match row {
         SideBySideRow::Pair { right_num, .. } => *right_num,
-        SideBySideRow::HunkHeader { .. } | SideBySideRow::Continuation { .. } => None,
+        SideBySideRow::HunkHeader { .. }
+        | SideBySideRow::Continuation { .. }
+        | SideBySideRow::NoNewline { .. } => None,
     })
 }
 
@@ -259,6 +263,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.highlighted_row = None;
         self.pending_scroll_top = None;
         self.pending_file_anchor = None;
@@ -671,7 +677,11 @@ impl DiffViewer {
 
     /// The whole-file view: the header, then the rows or the reason there are
     /// none.
-    pub(crate) fn render_file_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_file_view(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let status = self.file_status(cx);
         let mut container = self.render_container(cx);
         if let Some(header) = self.render_file_header(status.is_none(), cx) {
@@ -679,13 +689,16 @@ impl DiffViewer {
         }
         let body = match status {
             Some(status) => status,
-            None => self.render_file_rows(cx),
+            None => self.render_file_rows(window, cx),
         };
         container = container.child(body);
         if let Some(backdrop) = self.render_file_menu_backdrop(cx) {
             container = container.child(backdrop);
         }
         if let Some(menu) = self.render_file_menu(cx) {
+            container = container.child(menu);
+        }
+        if let Some(menu) = self.render_context_menu(cx) {
             container = container.child(menu);
         }
         container.into_any_element()

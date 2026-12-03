@@ -5,7 +5,7 @@ use gpui::{
     div, px, App, ClickEvent, CursorStyle, ElementId, FocusHandle, KeyDownEvent, SharedString,
     Window,
 };
-use rgitui_theme::ActiveTheme;
+use rgitui_theme::{ActiveTheme, Radius};
 
 use crate::{Icon, IconName, IconSize, Label, LabelSize};
 
@@ -108,7 +108,7 @@ impl RenderOnce for Checkbox {
             .justify_center()
             .w(px(16.))
             .h(px(16.))
-            .rounded(px(3.))
+            .rounded(Radius::SMALL)
             .bg(bg)
             .border_1()
             .border_color(border);
@@ -129,7 +129,7 @@ impl RenderOnce for Checkbox {
                 .gap_2()
                 .px(px(6.))
                 .py(px(4.))
-                .rounded_sm()
+                .rounded(Radius::MEDIUM)
                 // Transparent until keyboard focus arrives, so the focus ring
                 // does not move the row.
                 .border_1()

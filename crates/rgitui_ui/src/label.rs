@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{div, App, SharedString, Window};
+use gpui::{div, rems, App, FontWeight, Rems, SharedString, Window};
 use rgitui_theme::Color;
 
 /// Label sizes.
@@ -12,12 +12,46 @@ pub enum LabelSize {
     Large,
 }
 
+/// What a piece of text is, which decides its size and weight. Prefer a role
+/// to a raw [`LabelSize`]: the roles are the app's type scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelRole {
+    /// Metadata, hints, counts, column headers: 12px.
+    Caption,
+    /// Text that is read: list rows, field values, messages: 14px.
+    Body,
+    /// The name of a dialog, card or section: 15px semibold.
+    Title,
+    /// The top of a page, such as a settings page: 18px semibold.
+    Heading,
+}
+
+impl LabelRole {
+    /// Text size in rems, which scale with the UI font size setting.
+    pub fn size(self) -> Rems {
+        match self {
+            LabelRole::Caption => rems(0.75),
+            LabelRole::Body => rems(0.875),
+            LabelRole::Title => rems(0.9375),
+            LabelRole::Heading => rems(1.125),
+        }
+    }
+
+    pub fn weight(self) -> FontWeight {
+        match self {
+            LabelRole::Caption | LabelRole::Body => FontWeight::NORMAL,
+            LabelRole::Title | LabelRole::Heading => FontWeight::SEMIBOLD,
+        }
+    }
+}
+
 /// A text label with semantic color and size support.
 #[derive(IntoElement)]
 pub struct Label {
     text: SharedString,
     color: Color,
     size: LabelSize,
+    role: Option<LabelRole>,
     weight: Option<gpui::FontWeight>,
     strikethrough: bool,
     italic: bool,
@@ -32,6 +66,7 @@ impl Label {
             text: text.into(),
             color: Color::Default,
             size: LabelSize::Default,
+            role: None,
             weight: None,
             strikethrough: false,
             italic: false,
@@ -49,6 +84,33 @@ impl Label {
     pub fn size(mut self, size: LabelSize) -> Self {
         self.size = size;
         self
+    }
+
+    /// Size and weight the label for what it is. An explicit
+    /// [`Label::weight`] still wins over the role's weight.
+    pub fn role(mut self, role: LabelRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Shorthand for [`LabelRole::Caption`].
+    pub fn caption(self) -> Self {
+        self.role(LabelRole::Caption)
+    }
+
+    /// Shorthand for [`LabelRole::Body`].
+    pub fn body(self) -> Self {
+        self.role(LabelRole::Body)
+    }
+
+    /// Shorthand for [`LabelRole::Title`].
+    pub fn title(self) -> Self {
+        self.role(LabelRole::Title)
+    }
+
+    /// Shorthand for [`LabelRole::Heading`].
+    pub fn heading(self) -> Self {
+        self.role(LabelRole::Heading)
     }
 
     pub fn weight(mut self, weight: gpui::FontWeight) -> Self {
@@ -95,14 +157,15 @@ impl RenderOnce for Label {
 
         let mut el = div().text_color(text_color);
 
-        el = match self.size {
-            LabelSize::XSmall => el.text_xs(),
-            LabelSize::Small => el.text_sm(),
-            LabelSize::Default => el,
-            LabelSize::Large => el.text_lg(),
+        el = match (self.role, self.size) {
+            (Some(role), _) => el.text_size(role.size()),
+            (None, LabelSize::XSmall) => el.text_xs(),
+            (None, LabelSize::Small) => el.text_sm(),
+            (None, LabelSize::Default) => el,
+            (None, LabelSize::Large) => el.text_lg(),
         };
 
-        if let Some(weight) = self.weight {
+        if let Some(weight) = self.weight.or(self.role.map(LabelRole::weight)) {
             el = el.font_weight(weight);
         }
 
@@ -131,5 +194,29 @@ impl RenderOnce for Label {
         }
 
         el.child(self.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::px;
+
+    #[test]
+    fn roles_form_a_rising_scale_with_semibold_titles() {
+        let rem = px(16.);
+        let sizes: Vec<_> = [
+            LabelRole::Caption,
+            LabelRole::Body,
+            LabelRole::Title,
+            LabelRole::Heading,
+        ]
+        .map(|role| role.size().to_pixels(rem))
+        .to_vec();
+        assert!(sizes.windows(2).all(|pair| pair[0] < pair[1]), "{sizes:?}");
+        assert_eq!(sizes[0], px(12.));
+        assert_eq!(sizes[1], px(14.));
+        assert_eq!(LabelRole::Title.weight(), FontWeight::SEMIBOLD);
+        assert_eq!(LabelRole::Body.weight(), FontWeight::NORMAL);
     }
 }

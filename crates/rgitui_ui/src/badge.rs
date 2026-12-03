@@ -112,8 +112,12 @@ impl RenderOnce for Badge {
             .h_flex()
             .gap(px(2.))
             .px(if self.compact { px(4.) } else { px(6.) })
-            .h(if self.compact { px(18.) } else { px(20.) })
-            .rounded_sm()
+            .h(rgitui_theme::rems_from_px(if self.compact {
+                18.
+            } else {
+                20.
+            }))
+            .rounded_small()
             .bg(bg)
             .overflow_x_hidden()
             .when_some(self.icon, |chip, icon| {

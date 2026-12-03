@@ -97,7 +97,9 @@ impl RenderOnce for ContextMenu {
         let colors = cx.colors();
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
-        let separator = colors.border_variant;
+        // Dividers in a popover use the full border colour: the variant is
+        // tuned for panels and can match the popover's own surface.
+        let separator = colors.border;
 
         // Rows sit inset 4px inside the menu's edge, Zed-style, so their
         // rounded hover background never touches the menu border.
@@ -121,7 +123,7 @@ impl RenderOnce for ContextMenu {
                 .h_7()
                 .px_2()
                 .gap_3()
-                .rounded_sm();
+                .rounded_medium();
 
             if disabled {
                 row = row.cursor_not_allowed();

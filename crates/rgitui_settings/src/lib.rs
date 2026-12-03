@@ -246,6 +246,27 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default)]
     pub ui_font: String,
+    /// Family for code, hashes and paths; empty for the bundled default.
+    #[serde(default)]
+    pub code_font: String,
+    /// Size of code text in pixels.
+    #[serde(default = "default_code_font_size")]
+    pub code_font_size: u32,
+    /// Let the code font join character sequences such as `->` or `##` into
+    /// ligatures.
+    #[serde(default)]
+    pub code_font_ligatures: bool,
+    /// Theme used in the Light appearance, and by Auto while the system is
+    /// light; empty for the default light theme.
+    #[serde(default)]
+    pub light_theme: String,
+    /// Theme used in the Dark appearance, and by Auto while the system is
+    /// dark; empty for the default dark theme.
+    #[serde(default)]
+    pub dark_theme: String,
+    /// Accent colour as `#rrggbb` replacing the theme's own; empty to keep it.
+    #[serde(default)]
+    pub accent_color: String,
     #[serde(default)]
     pub ai: AiSettings,
     #[serde(default)]
@@ -325,6 +346,10 @@ pub struct AppSettings {
     /// on next open if the saved origin still falls within a connected display.
     #[serde(default)]
     pub settings_window_bounds: Option<SavedWindowBounds>,
+    /// Where the main window was and whether it was maximised when the app
+    /// last ran, so the next launch opens it the same way.
+    #[serde(default)]
+    pub main_window: Option<SavedMainWindow>,
     /// The Settings page last shown (`appearance`, `ai`, `auth`, `general`),
     /// so the window reopens where the user left it.
     #[serde(default)]
@@ -339,6 +364,20 @@ pub struct SavedWindowBounds {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// The main window's placement: its bounds when not maximised (the size it
+/// restores to when it is), whether it was maximised, and the display it was
+/// on.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedMainWindow {
+    pub bounds: SavedWindowBounds,
+    #[serde(default)]
+    pub maximized: bool,
+    /// The platform's identifier for the display, which only means something
+    /// while that display stays connected.
+    #[serde(default)]
+    pub display_id: Option<u64>,
 }
 
 /// Current settings version. Increment when making breaking changes.
@@ -365,6 +404,10 @@ fn default_appearance_mode() -> AppearanceMode {
 
 fn default_font_size() -> u32 {
     14
+}
+
+fn default_code_font_size() -> u32 {
+    12
 }
 
 fn default_show_line_numbers_in_diff() -> bool {
@@ -416,6 +459,25 @@ pub struct StoredWorkspace {
     pub created_at: DateTime<Utc>,
     #[serde(default = "utc_now")]
     pub last_opened_at: DateTime<Utc>,
+    /// Pinned workspaces are listed first and never pruned.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Whether the user chose the name. A name derived from the repositories
+    /// follows them as they change; a chosen one is kept.
+    #[serde(default)]
+    pub named_by_user: bool,
+}
+
+/// The view shown in the right column above the commit panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPanelTab {
+    #[default]
+    Details,
+    Issues,
+    PullRequests,
+    BranchHealth,
+    Stashes,
 }
 
 /// Persisted layout dimensions.
@@ -433,6 +495,18 @@ pub struct LayoutSettings {
     /// panel. Files written before the option existed load with it off.
     #[serde(default)]
     pub graph_hidden: bool,
+    /// Whether the left sidebar is hidden.
+    #[serde(default)]
+    pub sidebar_hidden: bool,
+    /// Whether the right column (details, issues, the commit panel) is hidden.
+    #[serde(default)]
+    pub right_panel_hidden: bool,
+    /// The view the right column shows.
+    #[serde(default)]
+    pub right_panel_tab: RightPanelTab,
+    /// The sidebar sections left open, by id, or `None` for the defaults.
+    #[serde(default)]
+    pub sidebar_sections: Option<Vec<String>>,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -456,6 +530,10 @@ impl Default for LayoutSettings {
             diff_viewer_height: default_diff_viewer_height(),
             commit_input_height: default_commit_input_height(),
             graph_hidden: false,
+            sidebar_hidden: false,
+            right_panel_hidden: false,
+            right_panel_tab: RightPanelTab::default(),
+            sidebar_sections: None,
         }
     }
 }
@@ -463,6 +541,10 @@ impl Default for LayoutSettings {
 fn default_max_recent() -> usize {
     20
 }
+
+/// How many workspaces named after their repositories are kept. Every new set
+/// of open repositories saves one, so without a limit the list only grows.
+const MAX_AUTO_NAMED_WORKSPACES: usize = 20;
 
 /// The AI providers rgitui can talk to.
 ///
@@ -482,6 +564,9 @@ pub enum AiProvider {
     DeepSeek,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    /// Any OpenAI-compatible server the user runs or chooses: Ollama, LM
+    /// Studio, a llama.cpp server, a self-hosted gateway.
+    Local,
 }
 
 impl AiProvider {
@@ -492,6 +577,7 @@ impl AiProvider {
         AiProvider::Anthropic,
         AiProvider::DeepSeek,
         AiProvider::OpenRouter,
+        AiProvider::Local,
     ];
 
     /// The stable id used in `settings.json`, keychain accounts and catalogue
@@ -503,6 +589,7 @@ impl AiProvider {
             AiProvider::Anthropic => "anthropic",
             AiProvider::DeepSeek => "deepseek",
             AiProvider::OpenRouter => "openrouter",
+            AiProvider::Local => "local",
         }
     }
 
@@ -513,6 +600,7 @@ impl AiProvider {
             AiProvider::Anthropic => "Anthropic",
             AiProvider::DeepSeek => "DeepSeek",
             AiProvider::OpenRouter => "OpenRouter",
+            AiProvider::Local => "Local / custom endpoint",
         }
     }
 
@@ -536,22 +624,25 @@ impl AiProvider {
             AiProvider::Anthropic => "claude-haiku-4-5",
             AiProvider::DeepSeek => "deepseek-v4-flash",
             AiProvider::OpenRouter => "google/gemini-3.1-flash-lite",
+            AiProvider::Local => "llama3.2",
         }
     }
 
-    /// Where the user creates an API key for this provider.
-    pub fn key_url(self) -> &'static str {
+    /// Where the user creates an API key for this provider, or `None` when
+    /// the provider has no account to create one in.
+    pub fn key_url(self) -> Option<&'static str> {
         match self {
-            AiProvider::Gemini => "https://aistudio.google.com/apikey",
-            AiProvider::OpenAi => "https://platform.openai.com/api-keys",
-            AiProvider::Anthropic => "https://console.anthropic.com/settings/keys",
-            AiProvider::DeepSeek => "https://platform.deepseek.com/api_keys",
-            AiProvider::OpenRouter => "https://openrouter.ai/keys",
+            AiProvider::Gemini => Some("https://aistudio.google.com/apikey"),
+            AiProvider::OpenAi => Some("https://platform.openai.com/api-keys"),
+            AiProvider::Anthropic => Some("https://console.anthropic.com/settings/keys"),
+            AiProvider::DeepSeek => Some("https://platform.deepseek.com/api_keys"),
+            AiProvider::OpenRouter => Some("https://openrouter.ai/keys"),
+            AiProvider::Local => None,
         }
     }
 
     /// The host requests reach by default. Shown when warning about a
-    /// `base_url_override` so the user sees what they are replacing.
+    /// custom base URL so the user sees what they are replacing.
     pub fn default_host(self) -> &'static str {
         match self {
             AiProvider::Gemini => "generativelanguage.googleapis.com",
@@ -559,16 +650,123 @@ impl AiProvider {
             AiProvider::Anthropic => "api.anthropic.com",
             AiProvider::DeepSeek => "api.deepseek.com",
             AiProvider::OpenRouter => "openrouter.ai",
+            AiProvider::Local => "localhost:11434",
         }
     }
 
     /// Whether this provider speaks the OpenAI `/chat/completions` shape.
-    /// Only these honour `base_url_override`.
+    /// Only these honour a custom base URL.
     pub fn is_openai_compatible(self) -> bool {
         matches!(
             self,
-            AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter
+            AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter | AiProvider::Local
         )
+    }
+}
+
+/// Where one provider's requests go, when that is not its built-in host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiEndpoint {
+    /// Empty means the provider's built-in URL. The default is deliberately
+    /// not stored, so it cannot freeze at whatever shipped.
+    #[serde(default)]
+    pub base_url: String,
+    /// Allow plain `http://` to a private-network address (RFC 1918 or a
+    /// `.local` host). Loopback never needs it; a public host never gets it.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+/// Emoji in generated commit subjects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitEmoji {
+    #[default]
+    None,
+    /// One gitmoji at the start of the subject.
+    Gitmoji,
+}
+
+/// How much body a generated commit message carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitBody {
+    None,
+    Short,
+    #[default]
+    Detailed,
+}
+
+/// Whether a Conventional Commits subject names a scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitScope {
+    #[default]
+    Auto,
+    Never,
+}
+
+/// How generated commit messages are written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiMessageOptions {
+    /// A language name such as "German"; empty means match the repository's
+    /// recent commits.
+    pub language: String,
+    pub emoji: CommitEmoji,
+    pub body: CommitBody,
+    /// 50 or 72 characters.
+    pub subject_limit: usize,
+    pub scope: CommitScope,
+    /// Appended last to the prompt, so it can override anything before it.
+    pub custom_instructions: String,
+    /// How many recent commit subjects to show the model as the style to
+    /// match, 0 to 20.
+    pub style_examples: usize,
+    pub temperature: f32,
+    pub max_output_tokens: u32,
+}
+
+impl AiMessageOptions {
+    pub const SUBJECT_LIMITS: [usize; 2] = [50, 72];
+    pub const MAX_STYLE_EXAMPLES: usize = 20;
+    pub const MAX_OUTPUT_TOKENS: u32 = 32_768;
+    pub const MIN_OUTPUT_TOKENS: u32 = 256;
+
+    /// The options with every value brought inside its range, so a
+    /// hand-edited file cannot send a request the provider rejects.
+    pub fn sanitized(&self) -> Self {
+        let mut options = self.clone();
+        if !Self::SUBJECT_LIMITS.contains(&options.subject_limit) {
+            options.subject_limit = 72;
+        }
+        options.style_examples = options.style_examples.min(Self::MAX_STYLE_EXAMPLES);
+        options.temperature = if options.temperature.is_finite() {
+            options.temperature.clamp(0.0, 2.0)
+        } else {
+            0.3
+        };
+        options.max_output_tokens = options
+            .max_output_tokens
+            .clamp(Self::MIN_OUTPUT_TOKENS, Self::MAX_OUTPUT_TOKENS);
+        options.language = options.language.trim().to_string();
+        options
+    }
+}
+
+impl Default for AiMessageOptions {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            emoji: CommitEmoji::None,
+            body: CommitBody::Detailed,
+            subject_limit: 72,
+            scope: CommitScope::Auto,
+            custom_instructions: String::new(),
+            style_examples: 10,
+            temperature: 0.3,
+            max_output_tokens: 4096,
+        }
     }
 }
 
@@ -612,12 +810,22 @@ pub struct AiSettings {
     /// choice per provider instead of resetting it on every provider switch.
     #[serde(default)]
     pub models_by_provider: BTreeMap<String, String>,
-    /// Override endpoint for OpenAI-compatible providers (LiteLLM, Ollama's
-    /// `/v1`, self-hosted gateways). Empty means use the built-in URL — the
-    /// default is deliberately not stored here so it cannot freeze at whatever
-    /// shipped.
+    /// The single override every OpenAI-compatible provider used to share.
+    /// Read from old files only; [`AiSettings::adopt_legacy_base_url`] moves
+    /// it to the active provider's entry in `endpoints`.
+    #[serde(rename = "base_url_override", default, skip_serializing)]
+    pub legacy_base_url_override: String,
+    /// Per-provider endpoint, keyed by provider id. Only OpenAI-compatible
+    /// providers honour one.
     #[serde(default)]
-    pub base_url_override: String,
+    pub endpoints: BTreeMap<String, AiEndpoint>,
+    /// Unix seconds at which a key was last verified against its endpoint,
+    /// keyed by [`AiSettings::verification_key`]. A stored key is only "key
+    /// saved" until a test or a successful request proves it.
+    #[serde(default)]
+    pub verified_at: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub message: AiMessageOptions,
     /// Send `HTTP-Referer`/`X-Title` to OpenRouter for leaderboard attribution.
     #[serde(default = "default_openrouter_attribution")]
     pub openrouter_attribution: bool,
@@ -632,6 +840,72 @@ pub struct AiSettings {
 }
 
 impl AiSettings {
+    /// Where `provider`'s requests go. A provider that is not OpenAI
+    /// compatible always gets the empty endpoint, whatever the file says.
+    pub fn endpoint_for(&self, provider: AiProvider) -> AiEndpoint {
+        if !provider.is_openai_compatible() {
+            return AiEndpoint::default();
+        }
+        self.endpoints
+            .get(provider.id())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_endpoint_for(&mut self, provider: AiProvider, endpoint: AiEndpoint) {
+        if endpoint == AiEndpoint::default() {
+            self.endpoints.remove(provider.id());
+        } else {
+            self.endpoints.insert(provider.id().to_string(), endpoint);
+        }
+    }
+
+    /// Move the old shared override onto the provider that was active when
+    /// it was written, which is the one it was set up for. Returns whether
+    /// anything moved.
+    pub fn adopt_legacy_base_url(&mut self) -> bool {
+        let legacy = std::mem::take(&mut self.legacy_base_url_override);
+        let legacy = legacy.trim();
+        if legacy.is_empty() {
+            return false;
+        }
+        let provider = self.provider;
+        if provider.is_openai_compatible() && self.endpoint_for(provider).base_url.is_empty() {
+            let mut endpoint = self.endpoint_for(provider);
+            endpoint.base_url = legacy.to_string();
+            self.set_endpoint_for(provider, endpoint);
+        }
+        true
+    }
+
+    /// What a verification of `provider` vouches for: the provider and the
+    /// endpoint it was made against.
+    pub fn verification_key(&self, provider: AiProvider) -> String {
+        format!(
+            "{}|{}",
+            provider.id(),
+            self.endpoint_for(provider).base_url.trim()
+        )
+    }
+
+    /// When `provider`'s key was last verified against its current endpoint.
+    pub fn verified_at_for(&self, provider: AiProvider) -> Option<i64> {
+        self.verified_at
+            .get(&self.verification_key(provider))
+            .copied()
+    }
+
+    pub fn mark_verified(&mut self, provider: AiProvider, unix_seconds: i64) {
+        let key = self.verification_key(provider);
+        self.verified_at.insert(key, unix_seconds);
+    }
+
+    /// Forget every verification of `provider`, for any endpoint.
+    pub fn clear_verified(&mut self, provider: AiProvider) {
+        let prefix = format!("{}|", provider.id());
+        self.verified_at.retain(|key, _| !key.starts_with(&prefix));
+    }
+
     /// The model pinned for `provider`, falling back to that provider's GA
     /// default. Never returns another provider's model.
     pub fn model_for(&self, provider: AiProvider) -> String {
@@ -723,21 +997,111 @@ fn default_commit_style() -> String {
     "conventional".into()
 }
 
+/// How rgitui signs the commits it creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningMode {
+    /// Never sign, whatever git's config says.
+    Off,
+    /// Sign exactly when git would: `commit.gpgsign`, in the format
+    /// `gpg.format` names, with `user.signingkey`.
+    #[default]
+    FollowGitConfig,
+    /// Always sign with GPG (OpenPGP).
+    Gpg,
+    /// Always sign with an SSH key.
+    Ssh,
+}
+
+impl SigningMode {
+    pub const ALL: &'static [SigningMode] = &[
+        SigningMode::Off,
+        SigningMode::FollowGitConfig,
+        SigningMode::Gpg,
+        SigningMode::Ssh,
+    ];
+}
+
 /// Git authentication and signing settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitSettings {
     #[serde(rename = "https_token", default, skip_serializing)]
     pub legacy_https_token: Option<String>,
+    /// A token saved before tokens belonged to an account. It names no host,
+    /// so it is never sent anywhere; the Accounts page offers to move it to
+    /// an account or delete it.
     #[serde(default)]
     pub has_https_token: bool,
     #[serde(default)]
     pub ssh_key_path: Option<String>,
+    /// The key to sign with, overriding `user.signingkey`: a GPG key id, or an
+    /// SSH key's path. Empty means git's own.
+    #[serde(default, alias = "gpg_key_id")]
+    pub signing_key: Option<String>,
+    /// The pre-0.7 "Sign Commits" switch, read only to choose the signing mode
+    /// for a settings file written before there was one.
+    #[serde(rename = "sign_commits", default, skip_serializing)]
+    pub legacy_sign_commits: bool,
+    /// `None` in a settings file older than the signing mode; see
+    /// [`GitSettings::signing_mode`].
+    #[serde(default, rename = "signing_mode")]
+    pub stored_signing_mode: Option<SigningMode>,
+    /// Commits skip the `pre-commit` and `commit-msg` hooks unless the commit
+    /// panel says otherwise, as `git commit --no-verify` does.
     #[serde(default)]
-    pub gpg_key_id: Option<String>,
-    #[serde(default)]
-    pub sign_commits: bool,
+    pub skip_commit_hooks: bool,
     #[serde(default = "default_git_providers")]
     pub providers: Vec<GitProviderSettings>,
+}
+
+impl GitSettings {
+    /// The signing mode in effect. A file from before there was a mode keeps
+    /// signing if its "Sign Commits" switch was on, and otherwise follows
+    /// git's config.
+    pub fn signing_mode(&self) -> SigningMode {
+        self.stored_signing_mode
+            .unwrap_or(if self.legacy_sign_commits {
+                SigningMode::Gpg
+            } else {
+                SigningMode::FollowGitConfig
+            })
+    }
+}
+
+/// What kind of credential an account's token is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Issued to rgitui by the browser sign-in.
+    OAuth,
+    /// A classic personal access token, scoped by `X-OAuth-Scopes`.
+    ClassicPat,
+    /// A fine-grained personal access token, scoped per repository.
+    FineGrainedPat,
+    /// A token from a forge that does not say what it is.
+    Other,
+}
+
+/// What the forge said about an account's token the last time it was
+/// checked. The token itself stays in the keychain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedAccount {
+    pub login: String,
+    /// The forge's numeric user id, which GitHub's noreply address carries.
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    pub token_kind: TokenKind,
+    /// The OAuth scopes the token carries, or `None` when the forge does not
+    /// report them (fine-grained tokens are scoped per repository instead).
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    pub verified_at: DateTime<Utc>,
 }
 
 /// A provider-specific HTTPS auth entry.
@@ -756,6 +1120,9 @@ pub struct GitProviderSettings {
     pub has_token: bool,
     #[serde(default)]
     pub use_for_https: bool,
+    /// Who the token belongs to, as the forge last confirmed.
+    #[serde(default)]
+    pub verified: Option<VerifiedAccount>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -768,10 +1135,10 @@ pub struct AuthRuntimeState {
 
 #[derive(Debug, Clone, Default)]
 pub struct GitAuthRuntime {
-    pub default_https_token: Option<String>,
     pub ssh_key_path: Option<PathBuf>,
-    pub gpg_key_id: Option<String>,
-    pub sign_commits: bool,
+    pub signing_mode: SigningMode,
+    pub signing_key: Option<String>,
+    pub skip_commit_hooks: bool,
     pub providers: Vec<GitProviderRuntime>,
 }
 
@@ -782,6 +1149,9 @@ pub struct GitProviderRuntime {
     pub display_name: String,
     pub host: String,
     pub username: String,
+    /// The account's login as last verified, so a remote URL naming a user
+    /// (`https://alice@github.com/...`) picks that user's account.
+    pub login: Option<String>,
     pub token: Option<String>,
     pub use_for_https: bool,
 }
@@ -792,8 +1162,10 @@ impl Default for GitSettings {
             legacy_https_token: None,
             has_https_token: false,
             ssh_key_path: None,
-            gpg_key_id: None,
-            sign_commits: false,
+            signing_key: None,
+            legacy_sign_commits: false,
+            stored_signing_mode: None,
+            skip_commit_hooks: false,
             providers: default_git_providers(),
         }
     }
@@ -808,7 +1180,10 @@ impl Default for AiSettings {
             has_api_key_for: BTreeMap::new(),
             model: default_ai_model(),
             models_by_provider: BTreeMap::new(),
-            base_url_override: String::new(),
+            legacy_base_url_override: String::new(),
+            endpoints: BTreeMap::new(),
+            verified_at: BTreeMap::new(),
+            message: AiMessageOptions::default(),
             openrouter_attribution: default_openrouter_attribution(),
             commit_style: default_commit_style(),
             enabled: true,
@@ -825,6 +1200,12 @@ impl Default for AppSettings {
             theme: default_theme(),
             language: default_language(),
             ui_font: String::new(),
+            code_font: String::new(),
+            code_font_size: default_code_font_size(),
+            code_font_ligatures: false,
+            light_theme: String::new(),
+            dark_theme: String::new(),
+            accent_color: String::new(),
             ai: AiSettings::default(),
             git: GitSettings::default(),
             recent_repos: Vec::new(),
@@ -858,6 +1239,7 @@ impl Default for AppSettings {
             show_change_line_stats: false,
             reduce_motion: false,
             settings_window_bounds: None,
+            main_window: None,
             settings_window_page: None,
         }
     }
@@ -897,6 +1279,17 @@ impl SettingsState {
     /// invoking [`SettingsState::save`] afterwards if write-through is desired.
     pub fn set_settings_window_bounds(&mut self, bounds: Option<SavedWindowBounds>) {
         self.settings.settings_window_bounds = bounds;
+    }
+
+    /// The main window's placement when the app last ran.
+    pub fn main_window(&self) -> Option<SavedMainWindow> {
+        self.settings.main_window
+    }
+
+    /// Records the main window's placement in memory; it reaches disk with the
+    /// next save, at the latest when the app quits.
+    pub fn set_main_window(&mut self, placement: SavedMainWindow) {
+        self.settings.main_window = Some(placement);
     }
 
     /// Persist the current settings to disk.
@@ -963,6 +1356,23 @@ impl SettingsState {
             .truncate(self.settings.max_recent_repos);
     }
 
+    /// Drops `path` from the recent repositories.
+    pub fn remove_recent_repo(&mut self, path: &Path) -> bool {
+        let before = self.settings.recent_repos.len();
+        self.settings.recent_repos.retain(|p| p != path);
+        self.settings.recent_repos.len() != before
+    }
+
+    /// Puts `replacement` where `old` was in the recent repositories, for a
+    /// repository that moved on disk.
+    pub fn replace_recent_repo(&mut self, old: &Path, replacement: PathBuf) {
+        self.settings.recent_repos.retain(|p| p != &replacement);
+        match self.settings.recent_repos.iter().position(|p| p == old) {
+            Some(index) => self.settings.recent_repos[index] = replacement,
+            None => self.settings.recent_repos.insert(0, replacement),
+        }
+    }
+
     pub fn recent_workspaces(&self, limit: usize) -> Vec<StoredWorkspace> {
         let mut workspaces = self.settings.workspaces.clone();
         workspaces.sort_by_key(|w| std::cmp::Reverse(w.last_opened_at));
@@ -970,6 +1380,113 @@ impl SettingsState {
             workspaces.truncate(limit);
         }
         workspaces
+    }
+
+    /// Every saved workspace in the order they are listed: pinned first, then
+    /// the most recently opened.
+    pub fn listed_workspaces(&self) -> Vec<StoredWorkspace> {
+        let mut workspaces = self.settings.workspaces.clone();
+        workspaces.sort_by_key(|w| (!w.pinned, std::cmp::Reverse(w.last_opened_at)));
+        workspaces
+    }
+
+    /// The workspace "Restore Last" reopens: the active one, or else the one
+    /// opened most recently.
+    pub fn most_recent_workspace(&self) -> Option<&StoredWorkspace> {
+        self.active_workspace().or_else(|| {
+            self.settings
+                .workspaces
+                .iter()
+                .filter(|workspace| !workspace.repos.is_empty())
+                .max_by_key(|workspace| workspace.last_opened_at)
+        })
+    }
+
+    /// Gives workspace `id` the name `name`, which from then on stays as set.
+    /// A blank name is refused.
+    pub fn rename_workspace(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        match self.workspace_mut(id) {
+            Some(workspace) => {
+                workspace.name = name.to_string();
+                workspace.named_by_user = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes workspace `id`. Deleting the active workspace leaves none active.
+    pub fn delete_workspace(&mut self, id: &str) -> bool {
+        let before = self.settings.workspaces.len();
+        self.settings
+            .workspaces
+            .retain(|workspace| workspace.id != id);
+        if self.settings.active_workspace_id.as_deref() == Some(id) {
+            self.clear_active_workspace();
+        }
+        self.settings.workspaces.len() != before
+    }
+
+    /// Copies workspace `id` under the name `name`, returning the copy's id.
+    /// The copy is not pinned and keeps its name.
+    pub fn duplicate_workspace(&mut self, id: &str, name: &str) -> Option<String> {
+        let source = self.workspace(id)?.clone();
+        let now = Utc::now();
+        let copy = StoredWorkspace {
+            id: Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+            pinned: false,
+            named_by_user: true,
+            created_at: now,
+            last_opened_at: now,
+            ..source
+        };
+        let copy_id = copy.id.clone();
+        self.settings.workspaces.push(copy);
+        Some(copy_id)
+    }
+
+    pub fn set_workspace_pinned(&mut self, id: &str, pinned: bool) -> bool {
+        match self.workspace_mut(id) {
+            Some(workspace) => {
+                workspace.pinned = pinned;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Creates an empty workspace named `name`, makes it the active one and
+    /// returns its id. Repositories opened from here on are saved to it.
+    pub fn create_workspace(&mut self, name: &str, layout: LayoutSettings) -> String {
+        let now = Utc::now();
+        let workspace = StoredWorkspace {
+            id: Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+            repos: Vec::new(),
+            active_repo_index: 0,
+            layout,
+            created_at: now,
+            last_opened_at: now,
+            pinned: false,
+            named_by_user: true,
+        };
+        let id = workspace.id.clone();
+        self.settings.workspaces.push(workspace);
+        self.settings.active_workspace_id = Some(id.clone());
+        self.settings.last_workspace.clear();
+        id
+    }
+
+    fn workspace_mut(&mut self, id: &str) -> Option<&mut StoredWorkspace> {
+        self.settings
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
     }
 
     pub fn active_workspace(&self) -> Option<&StoredWorkspace> {
@@ -1053,6 +1570,9 @@ impl SettingsState {
         let active_repo_index = active_repo_index.min(repos.len().saturating_sub(1));
         let id = if let Some(index) = existing_index {
             let workspace = &mut self.settings.workspaces[index];
+            if !workspace.named_by_user {
+                workspace.name = workspace_name_from_repos(&repos);
+            }
             workspace.repos = repos.clone();
             workspace.active_repo_index = active_repo_index;
             workspace.layout = layout.clone();
@@ -1067,6 +1587,8 @@ impl SettingsState {
                 layout,
                 created_at: now,
                 last_opened_at: now,
+                pinned: false,
+                named_by_user: false,
             };
             let id = workspace.id.clone();
             self.settings.workspaces.push(workspace);
@@ -1075,7 +1597,38 @@ impl SettingsState {
 
         self.settings.active_workspace_id = Some(id.clone());
         self.settings.last_workspace = repos;
+        self.prune_workspaces(MAX_AUTO_NAMED_WORKSPACES);
         Some(id)
+    }
+
+    /// Forgets the oldest workspaces that were named after their repositories
+    /// and never pinned, beyond the `keep` most recent. Named, pinned and the
+    /// active workspace are never removed.
+    pub fn prune_workspaces(&mut self, keep: usize) {
+        let active = self.settings.active_workspace_id.clone();
+        let auto_named = |w: &StoredWorkspace| !w.pinned && !w.named_by_user;
+        // An auto-named active workspace is one of the `keep`, kept first.
+        let active_is_auto_named = self.active_workspace().is_some_and(auto_named);
+        let keep = keep.saturating_sub(usize::from(active_is_auto_named));
+        let mut prunable: Vec<(DateTime<Utc>, String)> = self
+            .settings
+            .workspaces
+            .iter()
+            .filter(|w| auto_named(w) && Some(&w.id) != active.as_ref())
+            .map(|w| (w.last_opened_at, w.id.clone()))
+            .collect();
+        if prunable.len() <= keep {
+            return;
+        }
+        prunable.sort_by_key(|(opened, _)| std::cmp::Reverse(*opened));
+        let dropped: HashSet<String> = prunable
+            .split_off(keep)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        self.settings
+            .workspaces
+            .retain(|workspace| !dropped.contains(&workspace.id));
     }
 
     pub fn activate_workspace(&mut self, workspace_id: &str) -> bool {
@@ -1108,6 +1661,8 @@ impl SettingsState {
                 layout: self.settings.layout.clone(),
                 created_at: now,
                 last_opened_at: now,
+                pinned: false,
+                named_by_user: false,
             };
             self.settings.active_workspace_id = Some(workspace.id.clone());
             self.settings.workspaces.push(workspace);
@@ -1132,7 +1687,7 @@ impl SettingsState {
 
     /// Run version-based migrations. Returns true if any migration was applied.
     pub fn migrate_settings(&mut self) -> bool {
-        let mut migrated = false;
+        let mut migrated = self.settings.ai.adopt_legacy_base_url();
         let original_version = self.settings.version;
 
         // Migration 0 -> 1: Settings without version field (serde default)
@@ -1208,8 +1763,10 @@ impl SettingsState {
         self.settings.ai.has_key_for(provider)
     }
 
-    pub fn git_https_token(&self) -> Option<String> {
-        current_auth_runtime().git.default_https_token
+    /// The token saved without a host (see [`GitSettings::has_https_token`]),
+    /// for the Accounts page to move to an account. Never sent to a remote.
+    pub fn unscoped_https_token(&self) -> Option<String> {
+        resolve_git_https_token(&self.settings.git, &self.secrets)
     }
 
     pub fn provider_token(&self, provider_id: &str) -> Option<String> {
@@ -1880,10 +2437,14 @@ fn build_auth_runtime(settings: &AppSettings, secrets: &SecretCache) -> AuthRunt
     AuthRuntimeState {
         ai_api_keys: resolve_ai_api_keys(&settings.ai, secrets),
         git: GitAuthRuntime {
-            default_https_token: resolve_git_https_token(&settings.git, secrets),
             ssh_key_path: settings.git.ssh_key_path.as_ref().map(PathBuf::from),
-            gpg_key_id: settings.git.gpg_key_id.clone(),
-            sign_commits: settings.git.sign_commits,
+            signing_mode: settings.git.signing_mode(),
+            signing_key: settings
+                .git
+                .signing_key
+                .clone()
+                .filter(|key| !key.trim().is_empty()),
+            skip_commit_hooks: settings.git.skip_commit_hooks,
             providers: settings
                 .git
                 .providers
@@ -1894,6 +2455,10 @@ fn build_auth_runtime(settings: &AppSettings, secrets: &SecretCache) -> AuthRunt
                     display_name: provider.display_name.clone(),
                     host: provider.host.clone(),
                     username: provider.username.clone(),
+                    login: provider
+                        .verified
+                        .as_ref()
+                        .map(|account| account.login.clone()),
                     token: resolve_provider_token(provider, secrets),
                     use_for_https: provider.use_for_https,
                 })
@@ -2030,6 +2595,7 @@ mod tests {
             legacy_token: None,
             has_token,
             use_for_https: true,
+            verified: None,
         }
     }
 
@@ -2075,7 +2641,7 @@ mod tests {
         let runtime = build_auth_runtime(&settings, &cache);
 
         assert_eq!(
-            runtime.git.default_https_token.as_deref(),
+            resolve_git_https_token(&settings.git, &cache).as_deref(),
             Some("https-token")
         );
         assert_eq!(runtime.git.ssh_key_path, Some(PathBuf::from("/keys/id")));
@@ -2096,12 +2662,67 @@ mod tests {
     }
 
     #[test]
-    fn auth_runtime_falls_back_to_legacy_values() {
+    fn the_unscoped_token_falls_back_to_the_legacy_value() {
         let mut settings = AppSettings::default();
         settings.git.has_https_token = true;
         settings.git.legacy_https_token = Some("legacy".to_string());
-        let runtime = build_auth_runtime(&settings, &SecretCache::default());
-        assert_eq!(runtime.git.default_https_token.as_deref(), Some("legacy"));
+        assert_eq!(
+            resolve_git_https_token(&settings.git, &SecretCache::default()).as_deref(),
+            Some("legacy")
+        );
+    }
+
+    #[test]
+    fn a_settings_file_from_before_the_signing_mode_keeps_its_choice() {
+        let signing = |json: &str| {
+            serde_json::from_str::<GitSettings>(json)
+                .unwrap()
+                .signing_mode()
+        };
+        assert_eq!(
+            signing(r#"{"sign_commits": true, "gpg_key_id": "ABCD"}"#),
+            SigningMode::Gpg
+        );
+        assert_eq!(
+            signing(r#"{"sign_commits": false}"#),
+            SigningMode::FollowGitConfig
+        );
+        assert_eq!(
+            signing(r#"{"sign_commits": true, "signing_mode": "off"}"#),
+            SigningMode::Off
+        );
+
+        let old: GitSettings = serde_json::from_str(r#"{"gpg_key_id": "ABCD"}"#).unwrap();
+        assert_eq!(old.signing_key.as_deref(), Some("ABCD"));
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(saved["signing_key"], "ABCD");
+        assert!(saved.get("sign_commits").is_none());
+    }
+
+    #[test]
+    fn the_runtime_carries_the_signing_choice_and_verified_login() {
+        let mut settings = AppSettings::default();
+        settings.git.stored_signing_mode = Some(SigningMode::Ssh);
+        settings.git.signing_key = Some("  ".to_string());
+        settings.git.skip_commit_hooks = true;
+        let mut account = provider("forge", true);
+        account.verified = Some(VerifiedAccount {
+            login: "octocat".to_string(),
+            user_id: Some(583231),
+            name: None,
+            avatar_url: None,
+            token_kind: TokenKind::OAuth,
+            scopes: Some(vec!["repo".to_string()]),
+            expires_at: None,
+            verified_at: Utc::now(),
+        });
+        settings.git.providers = vec![account];
+
+        let runtime = build_auth_runtime(&settings, &SecretCache::default()).git;
+        assert_eq!(runtime.signing_mode, SigningMode::Ssh);
+        assert_eq!(runtime.signing_key, None, "a blank key means git's own");
+        assert!(runtime.skip_commit_hooks);
+        assert_eq!(runtime.providers[0].login.as_deref(), Some("octocat"));
     }
 
     #[test]
@@ -2231,7 +2852,9 @@ mod tests {
 
         for provider in AiProvider::ALL {
             assert!(!provider.default_model().is_empty());
-            assert!(provider.key_url().starts_with("https://"));
+            assert!(provider
+                .key_url()
+                .is_none_or(|url| url.starts_with("https://")));
             assert!(!provider.display_name().is_empty());
             assert_eq!(AiProvider::from_id(provider.id()), Some(*provider));
         }
@@ -2268,8 +2891,89 @@ mod tests {
         assert!(AiProvider::OpenAi.is_openai_compatible());
         assert!(AiProvider::DeepSeek.is_openai_compatible());
         assert!(AiProvider::OpenRouter.is_openai_compatible());
+        assert!(AiProvider::Local.is_openai_compatible());
         assert!(!AiProvider::Gemini.is_openai_compatible());
         assert!(!AiProvider::Anthropic.is_openai_compatible());
+    }
+
+    // ── per-provider endpoints ────────────────────────────────────
+
+    /// One shared override redirected OpenAI, DeepSeek and OpenRouter at
+    /// once. It belongs to the provider that was active when it was set.
+    #[test]
+    fn the_old_shared_base_url_moves_to_the_active_provider_only() {
+        let json = r#"{ "ai": { "provider": "deepseek", "base_url_override": "http://localhost:11434/v1" } }"#;
+        let mut settings: AppSettings = serde_json::from_str(json).unwrap();
+        assert!(settings.ai.adopt_legacy_base_url());
+        assert_eq!(
+            settings.ai.endpoint_for(AiProvider::DeepSeek).base_url,
+            "http://localhost:11434/v1"
+        );
+        assert!(settings
+            .ai
+            .endpoint_for(AiProvider::OpenAi)
+            .base_url
+            .is_empty());
+        assert!(settings
+            .ai
+            .endpoint_for(AiProvider::OpenRouter)
+            .base_url
+            .is_empty());
+        assert!(!settings.ai.adopt_legacy_base_url(), "runs once");
+
+        let written = serde_json::to_string(&settings).unwrap();
+        assert!(!written.contains("base_url_override"));
+    }
+
+    #[test]
+    fn an_endpoint_set_on_a_provider_that_cannot_honour_it_is_ignored() {
+        let mut ai = AiSettings::default();
+        ai.endpoints.insert(
+            AiProvider::Gemini.id().into(),
+            AiEndpoint {
+                base_url: "https://gw.example.com/v1".into(),
+                allow_insecure_http: false,
+            },
+        );
+        assert_eq!(ai.endpoint_for(AiProvider::Gemini), AiEndpoint::default());
+    }
+
+    #[test]
+    fn a_verification_vouches_only_for_the_endpoint_it_was_made_against() {
+        let mut ai = AiSettings::default();
+        ai.mark_verified(AiProvider::OpenAi, 100);
+        assert_eq!(ai.verified_at_for(AiProvider::OpenAi), Some(100));
+        ai.set_endpoint_for(
+            AiProvider::OpenAi,
+            AiEndpoint {
+                base_url: "https://gw.example.com/v1".into(),
+                allow_insecure_http: false,
+            },
+        );
+        assert_eq!(ai.verified_at_for(AiProvider::OpenAi), None);
+        ai.clear_verified(AiProvider::OpenAi);
+        assert!(ai.verified_at.is_empty());
+    }
+
+    #[test]
+    fn message_options_out_of_range_are_brought_back_inside_it() {
+        let options = AiMessageOptions {
+            subject_limit: 64,
+            style_examples: 99,
+            temperature: f32::NAN,
+            max_output_tokens: 1,
+            language: "  German ".into(),
+            ..AiMessageOptions::default()
+        }
+        .sanitized();
+        assert_eq!(options.subject_limit, 72);
+        assert_eq!(options.style_examples, AiMessageOptions::MAX_STYLE_EXAMPLES);
+        assert_eq!(options.temperature, 0.3);
+        assert_eq!(
+            options.max_output_tokens,
+            AiMessageOptions::MIN_OUTPUT_TOKENS
+        );
+        assert_eq!(options.language, "German");
     }
 
     // ── AiSettings model memory ───────────────────────────────────
@@ -2328,7 +3032,8 @@ mod tests {
         assert_eq!(settings.ai.model, "gpt-5.4");
         assert!(settings.ai.has_api_key_for.is_empty());
         assert!(settings.ai.models_by_provider.is_empty());
-        assert!(settings.ai.base_url_override.is_empty());
+        assert!(settings.ai.endpoints.is_empty());
+        assert_eq!(settings.ai.message, AiMessageOptions::default());
         assert!(settings.ai.openrouter_attribution);
     }
 
@@ -2496,15 +3201,7 @@ mod tests {
     #[test]
     fn set_layout_without_a_workspace_updates_only_the_default() {
         let mut state = test_settings_state();
-        state.settings.workspaces = vec![StoredWorkspace {
-            id: "other".into(),
-            name: "Other".into(),
-            repos: vec![PathBuf::from("/tmp/other")],
-            active_repo_index: 0,
-            layout: LayoutSettings::default(),
-            created_at: Utc::now(),
-            last_opened_at: Utc::now(),
-        }];
+        state.settings.workspaces = vec![stored_workspace("other", "/tmp/other", Utc::now())];
         let resized = LayoutSettings {
             sidebar_width: 300.0,
             ..LayoutSettings::default()
@@ -2524,30 +3221,267 @@ mod tests {
         let mut state = test_settings_state();
         let now = Utc::now();
         state.settings.workspaces = vec![
-            StoredWorkspace {
-                id: "older".into(),
-                name: "Older".into(),
-                repos: vec![PathBuf::from("/tmp/older")],
-                active_repo_index: 0,
-                layout: LayoutSettings::default(),
-                created_at: now,
-                last_opened_at: now,
-            },
-            StoredWorkspace {
-                id: "newer".into(),
-                name: "Newer".into(),
-                repos: vec![PathBuf::from("/tmp/newer")],
-                active_repo_index: 0,
-                layout: LayoutSettings::default(),
-                created_at: now,
-                last_opened_at: now + chrono::TimeDelta::seconds(10),
-            },
+            stored_workspace("older", "/tmp/older", now),
+            stored_workspace("newer", "/tmp/newer", now + chrono::TimeDelta::seconds(10)),
         ];
 
         let recent = state.recent_workspaces(10);
 
         assert_eq!(recent[0].id, "newer");
         assert_eq!(recent[1].id, "older");
+    }
+
+    /// A workspace with one repository, named after it, opened at `opened`.
+    fn stored_workspace(id: &str, repo: &str, opened: DateTime<Utc>) -> StoredWorkspace {
+        let repos = vec![PathBuf::from(repo)];
+        StoredWorkspace {
+            id: id.into(),
+            name: workspace_name_from_repos(&repos),
+            repos,
+            active_repo_index: 0,
+            layout: LayoutSettings::default(),
+            created_at: opened,
+            last_opened_at: opened,
+            pinned: false,
+            named_by_user: false,
+        }
+    }
+
+    fn workspace_ids(state: &SettingsState) -> Vec<String> {
+        state
+            .listed_workspaces()
+            .into_iter()
+            .map(|workspace| workspace.id)
+            .collect()
+    }
+
+    /// Every route to the home screen used to clear the active workspace, so
+    /// "Restore Last" found nothing to restore.
+    #[test]
+    fn restore_last_falls_back_to_the_most_recently_opened_workspace() {
+        let mut state = test_settings_state();
+        let now = Utc::now();
+        state.settings.workspaces = vec![
+            stored_workspace("old", "/tmp/old", now),
+            stored_workspace("new", "/tmp/new", now + chrono::TimeDelta::seconds(5)),
+        ];
+        state.clear_active_workspace();
+        assert_eq!(
+            state.most_recent_workspace().map(|w| w.id.as_str()),
+            Some("new")
+        );
+
+        state.settings.active_workspace_id = Some("old".into());
+        assert_eq!(
+            state.most_recent_workspace().map(|w| w.id.as_str()),
+            Some("old")
+        );
+    }
+
+    #[test]
+    fn an_empty_workspace_is_not_offered_for_restore() {
+        let mut state = test_settings_state();
+        state.create_workspace("Scratch", LayoutSettings::default());
+        state.clear_active_workspace();
+        assert!(state.most_recent_workspace().is_none());
+    }
+
+    #[test]
+    fn a_renamed_workspace_keeps_its_name_when_its_repositories_change() {
+        let mut state = test_settings_state();
+        let id = state
+            .save_workspace_snapshot(
+                None,
+                vec![PathBuf::from("/tmp/alpha")],
+                0,
+                LayoutSettings::default(),
+            )
+            .expect("a workspace with a repository is saved");
+        assert!(state.rename_workspace(&id, "  Client work  "));
+        state.save_workspace_snapshot(
+            Some(&id),
+            vec![PathBuf::from("/tmp/alpha"), PathBuf::from("/tmp/beta")],
+            0,
+            LayoutSettings::default(),
+        );
+        let workspace = state.workspace(&id).expect("still saved");
+        assert_eq!(workspace.name, "Client work");
+        assert!(workspace.named_by_user);
+    }
+
+    #[test]
+    fn an_auto_named_workspace_follows_its_repositories() {
+        let mut state = test_settings_state();
+        let id = state
+            .save_workspace_snapshot(
+                None,
+                vec![PathBuf::from("/tmp/alpha")],
+                0,
+                LayoutSettings::default(),
+            )
+            .expect("a workspace with a repository is saved");
+        state.save_workspace_snapshot(
+            Some(&id),
+            vec![PathBuf::from("/tmp/alpha"), PathBuf::from("/tmp/beta")],
+            0,
+            LayoutSettings::default(),
+        );
+        assert_eq!(
+            state.workspace(&id).map(|w| w.name.as_str()),
+            Some("alpha + beta")
+        );
+    }
+
+    #[test]
+    fn a_blank_name_is_refused() {
+        let mut state = test_settings_state();
+        state.settings.workspaces = vec![stored_workspace("w", "/tmp/w", Utc::now())];
+        assert!(!state.rename_workspace("w", "   "));
+        assert!(!state.rename_workspace("missing", "Name"));
+        assert_eq!(state.workspace("w").map(|w| w.name.as_str()), Some("w"));
+    }
+
+    #[test]
+    fn deleting_the_active_workspace_leaves_none_active() {
+        let mut state = test_settings_state();
+        state.settings.workspaces = vec![stored_workspace("w", "/tmp/w", Utc::now())];
+        state.settings.active_workspace_id = Some("w".into());
+        assert!(state.delete_workspace("w"));
+        assert!(state.settings.workspaces.is_empty());
+        assert!(state.settings.active_workspace_id.is_none());
+        assert!(!state.delete_workspace("w"));
+    }
+
+    #[test]
+    fn a_duplicate_is_a_named_unpinned_copy() {
+        let mut state = test_settings_state();
+        let mut source = stored_workspace("w", "/tmp/w", Utc::now());
+        source.pinned = true;
+        source.layout.sidebar_width = 333.0;
+        state.settings.workspaces = vec![source];
+        let copy_id = state
+            .duplicate_workspace("w", "w copy")
+            .expect("the source exists");
+        let copy = state.workspace(&copy_id).expect("the copy is saved");
+        assert_ne!(copy_id, "w");
+        assert_eq!(copy.name, "w copy");
+        assert_eq!(copy.repos, vec![PathBuf::from("/tmp/w")]);
+        assert_eq!(copy.layout.sidebar_width, 333.0);
+        assert!(!copy.pinned);
+        assert!(copy.named_by_user);
+        assert!(state.duplicate_workspace("missing", "x").is_none());
+    }
+
+    #[test]
+    fn pinned_workspaces_are_listed_first() {
+        let mut state = test_settings_state();
+        let now = Utc::now();
+        state.settings.workspaces = vec![
+            stored_workspace("a", "/tmp/a", now),
+            stored_workspace("b", "/tmp/b", now + chrono::TimeDelta::seconds(5)),
+            stored_workspace("c", "/tmp/c", now + chrono::TimeDelta::seconds(10)),
+        ];
+        assert_eq!(workspace_ids(&state), ["c", "b", "a"]);
+        assert!(state.set_workspace_pinned("a", true));
+        assert_eq!(workspace_ids(&state), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_new_workspace_is_empty_named_and_active() {
+        let mut state = test_settings_state();
+        let id = state.create_workspace("Scratch", LayoutSettings::default());
+        let workspace = state.workspace(&id).expect("saved");
+        assert!(workspace.repos.is_empty());
+        assert!(workspace.named_by_user);
+        assert_eq!(
+            state.settings.active_workspace_id.as_deref(),
+            Some(id.as_str())
+        );
+
+        // Opening a repository fills it rather than starting another.
+        let saved = state.save_workspace_snapshot(
+            Some(&id),
+            vec![PathBuf::from("/tmp/repo")],
+            0,
+            LayoutSettings::default(),
+        );
+        assert_eq!(saved.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            state.workspace(&id).map(|w| w.name.as_str()),
+            Some("Scratch")
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_named_pinned_and_active_workspaces() {
+        let mut state = test_settings_state();
+        let now = Utc::now();
+        let mut workspaces: Vec<StoredWorkspace> = (0..6)
+            .map(|i| {
+                stored_workspace(
+                    &format!("auto{i}"),
+                    &format!("/tmp/{i}"),
+                    now + chrono::TimeDelta::seconds(i),
+                )
+            })
+            .collect();
+        workspaces[0].pinned = true;
+        workspaces[1].named_by_user = true;
+        state.settings.workspaces = workspaces;
+        state.settings.active_workspace_id = Some("auto2".into());
+
+        state.prune_workspaces(2);
+
+        let mut kept: Vec<String> = state
+            .settings
+            .workspaces
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+        kept.sort();
+        // Two auto-named ones, the active one first and then the newest, plus
+        // every pinned or named one.
+        assert_eq!(kept, ["auto0", "auto1", "auto2", "auto5"]);
+    }
+
+    #[test]
+    fn saving_many_repository_sets_stops_the_list_growing() {
+        let mut state = test_settings_state();
+        for i in 0..(MAX_AUTO_NAMED_WORKSPACES + 5) {
+            state.clear_active_workspace();
+            state.save_workspace_snapshot(
+                None,
+                vec![PathBuf::from(format!("/tmp/repo{i}"))],
+                0,
+                LayoutSettings::default(),
+            );
+        }
+        assert_eq!(state.settings.workspaces.len(), MAX_AUTO_NAMED_WORKSPACES);
+    }
+
+    #[test]
+    fn workspaces_saved_before_pinning_existed_load_unpinned_and_auto_named() {
+        let json = r#"{"id":"x","name":"x","repos":["/tmp/x"]}"#;
+        let workspace: StoredWorkspace = serde_json::from_str(json).expect("parses");
+        assert!(!workspace.pinned);
+        assert!(!workspace.named_by_user);
+        assert_eq!(workspace.layout.right_panel_tab, RightPanelTab::Details);
+        assert!(!workspace.layout.sidebar_hidden);
+        assert!(workspace.layout.sidebar_sections.is_none());
+    }
+
+    #[test]
+    fn removing_and_replacing_recent_repositories() {
+        let mut state = test_settings_state();
+        state.add_recent_repo(PathBuf::from("/tmp/a"));
+        state.add_recent_repo(PathBuf::from("/tmp/b"));
+        assert!(state.remove_recent_repo(Path::new("/tmp/a")));
+        assert!(!state.remove_recent_repo(Path::new("/tmp/a")));
+        state.replace_recent_repo(Path::new("/tmp/b"), PathBuf::from("/tmp/moved"));
+        assert_eq!(
+            state.settings.recent_repos,
+            vec![PathBuf::from("/tmp/moved")]
+        );
     }
 
     #[test]

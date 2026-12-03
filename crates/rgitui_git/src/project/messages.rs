@@ -23,9 +23,18 @@ pub(crate) fn error_message(error: &anyhow::Error) -> Message {
     let text = error.to_string();
     error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<MessageError>())
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<MessageError>()
+                .map(|message| &message.0)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<super::failure::FailureError>()
+                        .map(|failure| &failure.message)
+                })
+        })
         .filter(|message| message.to_string() == text)
-        .map(|message| message.0.clone())
+        .cloned()
         .unwrap_or_else(|| Message::verbatim(text))
 }
 

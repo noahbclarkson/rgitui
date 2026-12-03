@@ -15,7 +15,10 @@
 use anyhow::{Context as _, Result};
 use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, Response};
+use rgitui_i18n::msg;
 use std::time::Duration;
+
+use crate::failure::{fail, AiFailure, FailureKind};
 
 /// Deadline for a generation request, including its response body. Tool-
 /// calling generations issue several of these in sequence, so this is a
@@ -41,13 +44,12 @@ pub(crate) async fn read_response_body(response: &mut Response<AsyncBody>) -> Re
         .take(MAX_RESPONSE_BYTES as u64 + 1)
         .read_to_end(&mut body)
         .await
-        .context("Failed to read the response body")?;
+        .with_context(|| AiFailure::new(FailureKind::Unreachable, msg!("ai.error.read_body")))?;
     if body.len() > MAX_RESPONSE_BYTES {
-        anyhow::bail!(
-            "The response was larger than {} MB and was refused. If you set a custom \
-             base URL, check that it points at an OpenAI-compatible API.",
-            MAX_RESPONSE_BYTES / (1024 * 1024)
-        );
+        return Err(fail(msg!(
+            "ai.error.too_large",
+            megabytes = MAX_RESPONSE_BYTES / (1024 * 1024)
+        )));
     }
     Ok(body)
 }

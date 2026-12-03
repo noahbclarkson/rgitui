@@ -27,6 +27,8 @@ cap-std.workspace = true
 cap-fs-ext.workspace = true
 rgitui_perf = { workspace = true, optional = true }
 rgitui_i18n.workspace = true
+sha2 = "0.11.3"
+base64 = "0.23.1"
 
 [dev-dependencies]
 rgitui_test_support.workspace = true

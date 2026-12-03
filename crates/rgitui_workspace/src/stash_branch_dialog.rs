@@ -6,7 +6,6 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::{key, t};
-use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
 use crate::dialog_frame::{context_line, field, field_note, Dialog};
@@ -174,11 +173,9 @@ impl Render for StashBranchDialog {
                     })),
             )
             .button(
-                Button::new("create-stash-branch", t!("branch_dialog.title"))
-                    .icon(IconName::GitBranch)
+                Button::new("create-stash-branch", t!("common.create"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_create)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_create(cx);

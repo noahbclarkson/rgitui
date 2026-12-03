@@ -7,6 +7,8 @@ use anyhow::Result;
 use rgitui_git::git_command;
 use std::path::{Path, PathBuf};
 
+use crate::diff_filter::{render_files, split_unified_diff};
+
 /// Maximum number of commits to return for history tools.
 const MAX_COMMITS: usize = 10;
 
@@ -763,19 +765,25 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
         return Ok(format!("No {} changes", kind));
     }
 
-    // Truncate if too large
-    if stdout.len() > MAX_DIFF_SIZE {
-        let truncated = safe_truncate(&stdout, MAX_DIFF_SIZE);
-        let last_newline = truncated.rfind('\n').unwrap_or(truncated.len());
-        return Ok(format!(
-            "{}\n\n[diff truncated -- showing {}/{} bytes]",
-            &truncated[..last_newline],
-            last_newline,
-            stdout.len()
-        ));
-    }
+    Ok(filter_diff_output(repo_path, &stdout))
+}
 
-    Ok(stdout.into_owned())
+/// Pass `git diff`/`git show` output through the rule set the prompt uses:
+/// credentials withheld, lockfiles and generated files summarised, and the
+/// size budget shared between files. Without this the tool handed over the
+/// very content the prompt had just kept back.
+fn filter_diff_output(repo_path: &Path, output: &str) -> String {
+    let (preamble, mut files) = split_unified_diff(output);
+    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+    let generated = rgitui_git::linguist_generated_paths(repo_path, &paths);
+    for file in &mut files {
+        file.generated = generated.contains(&file.path);
+    }
+    let preamble = safe_truncate(&preamble, MAX_DIFF_SIZE / 4);
+    format!(
+        "{preamble}{}",
+        render_files(&files, MAX_DIFF_SIZE.saturating_sub(preamble.len()))
+    )
 }
 
 /// Get list of branches.
@@ -1109,6 +1117,33 @@ mod tests {
         assert!(error.contains("Refused"));
         // The refusal must not itself leak the content it refused to read.
         assert!(!error.contains("postgres://"));
+    }
+
+    /// The prompt withholds a staged secret; asking the tool for the staged
+    /// diff must not hand it over instead.
+    #[test]
+    fn the_diff_tool_withholds_what_the_prompt_withholds() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            assert!(git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git")
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "checksum = \"abc\"\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "-f", ".env", "Cargo.lock", "main.rs"]);
+
+        let output = execute_get_diff(dir.path(), "staged", "").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(!output.contains("checksum"), "{output}");
+        assert!(output.contains("[.env: 1 lines changed, content withheld]"));
+        assert!(output.contains("+fn main() {}"));
     }
 
     #[test]

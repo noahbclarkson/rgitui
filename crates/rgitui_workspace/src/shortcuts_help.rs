@@ -21,14 +21,14 @@ use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
-    MouseButton, Render, SharedString, Window,
+    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, MouseButton,
+    Render, SharedString, Window,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize,
-    KeyBinding, Label, LabelSize, MotionExt, TextInput, TextInputEvent, Tooltip,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName,
+    IconSize, KeyBinding, Label, LabelSize, OverlayPlacement, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap::{self, CommandBindings, CommandGroup, KeymapSummary, NoteSeverity};
@@ -167,7 +167,7 @@ impl ShortcutsHelp {
             .min_h(px(26.))
             .px_1p5()
             .gap_2()
-            .rounded(px(4.))
+            .rounded_small()
             .hover(move |style| style.bg(hover_bg))
             .tooltip(Tooltip::text(SharedString::from(id.description())))
             .child(
@@ -369,6 +369,13 @@ fn panel_command_title(id: CommandId) -> Option<&'static str> {
         RevertFile => "Revert File",
         CopyDiffSelection => "Copy Lines",
         SelectAllDiffLines => "Select All Lines",
+        DiffClearSelection => "Clear Selection",
+        DiffExtendSelectionLeft => "Select Left",
+        DiffExtendSelectionRight => "Select Right",
+        DiffExtendSelectionUp => "Select Up",
+        DiffExtendSelectionDown => "Select Down",
+        DiffExtendSelectionWordLeft => "Select Word Left",
+        DiffExtendSelectionWordRight => "Select Word Right",
         ConflictUseCurrent => "Use Current",
         ConflictUseIncoming => "Use Incoming",
         ConflictUseBoth => "Use Both, Current First",
@@ -554,24 +561,18 @@ impl Render for ShortcutsHelp {
             .py_2p5()
             .gap_3()
             .border_b_1()
-            .border_color(colors.border_variant)
+            .border_color(colors.border)
             .child(
                 div()
                     .v_flex()
                     .flex_none()
-                    .child(
-                        Label::new(t!("common.keyboard_shortcuts"))
-                            .size(LabelSize::Default)
-                            .weight(FontWeight::MEDIUM),
-                    )
+                    .child(Label::new(t!("common.keyboard_shortcuts")).title())
                     .when_some(subtitle, |title, subtitle| {
-                        title.child(Label::new(subtitle).size(LabelSize::XSmall).color(
-                            if has_problems {
-                                Color::Warning
-                            } else {
-                                Color::Muted
-                            },
-                        ))
+                        title.child(Label::new(subtitle).caption().color(if has_problems {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        }))
                     }),
             )
             .child(
@@ -612,7 +613,7 @@ impl Render for ShortcutsHelp {
             .px_4()
             .justify_between()
             .border_t_1()
-            .border_color(colors.border_variant)
+            .border_color(colors.border)
             .child(
                 Label::new(t!("shortcuts.close_hint"))
                     .size(LabelSize::XSmall)
@@ -629,40 +630,23 @@ impl Render for ShortcutsHelp {
                 },
             );
 
-        let modal = div()
-            .id("shortcuts-help-container")
+        let modal = overlay_card("shortcuts-help-container", cx)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(el, "ShortcutsHelp", &["Menu"], cx, Self::dispatch_command)
             })
-            .v_flex()
             .w(modal_width)
             .h(modal_height)
-            .elevation_3(cx)
-            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(body)
-            .child(footer)
-            // The same entrance as every dialog (`rgitui_ui::Modal`).
-            .enter_from("shortcuts-help-entrance", EnterFrom::Below);
+            .child(footer);
 
-        div()
-            .id("shortcuts-help-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(crate::dialog_frame::backdrop(colors.background))
+        overlay("shortcuts-help-backdrop", OverlayPlacement::Center, modal)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.dismiss(cx)),
             )
-            .child(modal)
             .into_any_element()
     }
 }

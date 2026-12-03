@@ -1,3 +1,4 @@
+mod accounts;
 pub mod app;
 mod avatar_image_cache;
 pub(crate) mod avatar_resolver;
@@ -50,6 +51,9 @@ mod toast;
 mod toolbar;
 mod ui_font;
 mod workspace;
+mod workspace_dialog;
+mod workspace_home;
+mod workspace_switcher;
 pub(crate) mod worktree_dialog;
 
 pub use avatar_resolver::init_avatars;
@@ -94,4 +98,7 @@ pub use title_bar::*;
 pub use toast::*;
 pub use toolbar::*;
 pub use workspace::*;
+pub use workspace_dialog::*;
+pub use workspace_home::*;
+pub use workspace_switcher::*;
 pub use worktree_dialog::*;

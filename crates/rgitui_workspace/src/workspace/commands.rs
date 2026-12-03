@@ -1,9 +1,9 @@
 use gpui::{BorrowAppContext, Context, Window};
 
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
+use rgitui_diff::{CopyKind, SelectionStep};
 use rgitui_git::PullLocalChanges;
 
-use super::layout::{MAX_DETAIL_PANEL_WIDTH, MIN_DETAIL_PANEL_WIDTH};
 use super::{
     BottomPanelMode, FocusedPanel, ProjectTab, RightPanelMode, ViewCacheEntry, ViewCacheKey,
     ViewCaches, Workspace,
@@ -245,6 +245,32 @@ impl Workspace {
             CommandId::RevertFile => diff.revert_file(cx),
             CommandId::CopyDiffSelection => diff.copy_selection(cx),
             CommandId::SelectAllDiffLines => diff.select_all_lines(cx),
+            CommandId::DiffClearSelection => {
+                // Nothing selected: Escape goes on to leave focus mode or home.
+                if !diff.clear_selection(cx) {
+                    cx.propagate();
+                }
+            }
+            CommandId::DiffExtendSelectionLeft => {
+                diff.extend_text_selection(SelectionStep::Left, cx)
+            }
+            CommandId::DiffExtendSelectionRight => {
+                diff.extend_text_selection(SelectionStep::Right, cx)
+            }
+            CommandId::DiffExtendSelectionUp => diff.extend_text_selection(SelectionStep::Up, cx),
+            CommandId::DiffExtendSelectionDown => {
+                diff.extend_text_selection(SelectionStep::Down, cx)
+            }
+            CommandId::DiffExtendSelectionWordLeft => {
+                diff.extend_text_selection(SelectionStep::WordLeft, cx)
+            }
+            CommandId::DiffExtendSelectionWordRight => {
+                diff.extend_text_selection(SelectionStep::WordRight, cx)
+            }
+            CommandId::CopyDiffAsPatch => diff.copy_as(CopyKind::Patch, cx),
+            CommandId::CopyDiffNewLines => diff.copy_as(CopyKind::NewLines, cx),
+            CommandId::CopyDiffOldLines => diff.copy_as(CopyKind::OldLines, cx),
+            CommandId::CopyDiffWithLineNumbers => diff.copy_as(CopyKind::WithLineNumbers, cx),
             CommandId::ConflictUseCurrent => diff.use_current_for_conflict(cx),
             CommandId::ConflictUseIncoming => diff.use_incoming_for_conflict(cx),
             CommandId::ConflictUseBoth => diff.use_both_for_conflict(false, cx),
@@ -266,7 +292,7 @@ impl Workspace {
             return;
         };
         let graph = tab.graph.clone();
-        let revealing = self.layout.graph_hidden;
+        let revealing = self.layout.visibility.graph_hidden;
         self.set_graph_hidden(false, cx);
         graph.update(cx, |graph, cx| {
             if revealing {
@@ -279,8 +305,8 @@ impl Workspace {
 
     /// Widens (positive `delta`) or narrows the right-hand detail panel.
     fn resize_detail_panel(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.layout.detail_panel_width = (self.layout.detail_panel_width + delta)
-            .clamp(MIN_DETAIL_PANEL_WIDTH, MAX_DETAIL_PANEL_WIDTH);
+        self.layout.detail_panel_width =
+            self.clamp_detail_panel_width(self.layout.detail_panel_width + delta);
         self.schedule_layout_save(cx);
         cx.notify();
     }
@@ -303,12 +329,14 @@ impl Workspace {
     /// `Render for Workspace`): that is the one place every caller, the command
     /// palette included, reaches with a `Window`.
     pub(super) fn set_graph_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.layout.graph_hidden == hidden {
+        if self.layout.visibility.graph_hidden == hidden {
             return;
         }
-        self.layout.graph_hidden = hidden;
-        self.schedule_layout_save(cx);
-        cx.notify();
+        let visibility = super::PanelVisibility {
+            graph_hidden: hidden,
+            ..self.layout.visibility
+        };
+        self.set_panel_visibility(visibility, cx);
     }
 
     /// Shows or hides the per-file line counts in every tab's Staged and
@@ -405,9 +433,7 @@ impl Workspace {
             CommandId::OpenKeymap => {
                 self.open_keymap_file(cx);
             }
-            CommandId::WorkspaceHome => {
-                self.go_home(cx);
-            }
+            CommandId::WorkspaceHome => self.toggle_home(cx),
             CommandId::Quit => crate::app::quit(cx),
             CommandId::RestoreLastWorkspace => {
                 self.restore_last_workspace(cx);
@@ -480,7 +506,27 @@ impl Workspace {
             CommandId::GrowDetailPanel => self.resize_detail_panel(DETAIL_PANEL_STEP, cx),
             CommandId::ShrinkDiffViewer => self.resize_diff_viewer(-DIFF_VIEWER_STEP, cx),
             CommandId::GrowDiffViewer => self.resize_diff_viewer(DIFF_VIEWER_STEP, cx),
-            CommandId::ToggleGraph => self.set_graph_hidden(!self.layout.graph_hidden, cx),
+            CommandId::ToggleGraph => {
+                self.set_graph_hidden(!self.layout.visibility.graph_hidden, cx)
+            }
+            CommandId::ToggleSidebar => self.toggle_sidebar(cx),
+            CommandId::ToggleRightPanel => self.toggle_right_panel(cx),
+            CommandId::ToggleFocusMode => self.toggle_focus_mode(cx),
+            CommandId::SwitchWorkspace => self.toggle_workspace_switcher(cx),
+            CommandId::NewWorkspace => self.prompt_new_workspace(cx),
+            CommandId::RenameWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| {
+                    this.prompt_rename_workspace(&id, cx)
+                });
+            }
+            CommandId::DeleteWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| {
+                    this.prompt_delete_workspace(&id, cx)
+                });
+            }
+            CommandId::DuplicateWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| this.duplicate_workspace(&id, cx));
+            }
             // Toggling the palette needs a `Window`, so it is handled in
             // `dispatch_command`. It is `[hidden]`, so the palette never
             // dispatches it to itself. The panel-focus commands likewise need a
@@ -513,6 +559,21 @@ impl Workspace {
                 tab.project.update(cx, |proj, cx| {
                     proj.fetch_default_at(&worktree_path, cx).detach();
                 });
+            }
+            // From the palette, which holds focus while it is open, so the
+            // diff viewer's own bindings cannot take these.
+            CommandId::CopyDiffAsPatch
+            | CommandId::CopyDiffNewLines
+            | CommandId::CopyDiffOldLines
+            | CommandId::CopyDiffWithLineNumbers => {
+                let kind = match cmd {
+                    CommandId::CopyDiffAsPatch => CopyKind::Patch,
+                    CommandId::CopyDiffNewLines => CopyKind::NewLines,
+                    CommandId::CopyDiffOldLines => CopyKind::OldLines,
+                    _ => CopyKind::WithLineNumbers,
+                };
+                tab.diff_viewer
+                    .update(cx, |diff, cx| diff.copy_as(kind, cx));
             }
             CommandId::Pull => {
                 let local_changes = Self::pull_local_changes_setting(cx);
@@ -608,7 +669,7 @@ impl Workspace {
             CommandId::Search => {
                 // As in `toggle_graph_search`: a hidden graph comes back with
                 // its search open, never closed.
-                let revealing = self.layout.graph_hidden;
+                let revealing = self.layout.visibility.graph_hidden;
                 self.set_graph_hidden(false, cx);
                 if !(revealing && tab.graph.read(cx).is_search_visible()) {
                     tab.graph.update(cx, |g, cx| {
@@ -925,7 +986,15 @@ impl Workspace {
             | CommandId::GrowDetailPanel
             | CommandId::ShrinkDiffViewer
             | CommandId::GrowDiffViewer
-            | CommandId::ToggleGraph => {}
+            | CommandId::ToggleGraph
+            | CommandId::ToggleSidebar
+            | CommandId::ToggleRightPanel
+            | CommandId::ToggleFocusMode
+            | CommandId::SwitchWorkspace
+            | CommandId::NewWorkspace
+            | CommandId::RenameWorkspace
+            | CommandId::DeleteWorkspace
+            | CommandId::DuplicateWorkspace => {}
             // View-owned commands. Each is handled by the panel, overlay or
             // dialog whose key context scopes it — the shared `menu` commands on
             // whichever element holds the selection, the `graph` and `diff` ones
@@ -972,6 +1041,13 @@ impl Workspace {
             | CommandId::RevertFile
             | CommandId::CopyDiffSelection
             | CommandId::SelectAllDiffLines
+            | CommandId::DiffClearSelection
+            | CommandId::DiffExtendSelectionLeft
+            | CommandId::DiffExtendSelectionRight
+            | CommandId::DiffExtendSelectionUp
+            | CommandId::DiffExtendSelectionDown
+            | CommandId::DiffExtendSelectionWordLeft
+            | CommandId::DiffExtendSelectionWordRight
             | CommandId::ConflictUseCurrent
             | CommandId::ConflictUseIncoming
             | CommandId::ConflictUseBoth

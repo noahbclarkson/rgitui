@@ -10,18 +10,89 @@ use crate::{
 use super::focus::{DrawnPanels, OverlayFocus};
 use super::{ActiveOperation, OperationOutput};
 
+/// Which of the panels around the diff are hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PanelVisibility {
+    pub sidebar_hidden: bool,
+    pub right_panel_hidden: bool,
+    /// Whether the commit graph is hidden so the bottom panel fills the center
+    /// column.
+    pub graph_hidden: bool,
+}
+
+impl PanelVisibility {
+    /// Everything but the diff hidden: what focus mode shows.
+    pub const FOCUSED: Self = Self {
+        sidebar_hidden: true,
+        right_panel_hidden: true,
+        graph_hidden: true,
+    };
+}
+
 /// Layout dimensions for resizable panels.
 pub(crate) struct LayoutState {
     pub sidebar_width: f32,
     pub detail_panel_width: f32,
     pub diff_viewer_height: f32,
     pub commit_input_height: f32,
-    /// Whether the commit graph is hidden so the bottom panel fills the center
-    /// column. `diff_viewer_height` is kept while hidden, so showing the graph
-    /// again restores the split the user had.
-    pub graph_hidden: bool,
+    /// The panels hidden right now. Sizes are kept while a panel is hidden,
+    /// so showing it again restores the split the user had.
+    pub visibility: PanelVisibility,
+    /// What focus mode replaced, while it is on; leaving it puts exactly this
+    /// back.
+    pub focus_mode_restore: Option<PanelVisibility>,
+    /// The view the right column opens on for each new tab.
+    pub right_panel_tab: rgitui_settings::RightPanelTab,
+    /// The sidebar sections new tabs open with, by id; `None` for the defaults.
+    pub sidebar_sections: Option<Vec<String>>,
     pub content_bounds: Bounds<Pixels>,
     pub right_panel_bounds: Bounds<Pixels>,
+    /// Where the right column's tab strip is scrolled, when it is too narrow
+    /// for every tab.
+    pub right_tab_scroll: gpui::ScrollHandle,
+}
+
+impl LayoutState {
+    /// The panel visibility a saved layout records: focus mode is a passing
+    /// state, so what it hid is saved as it was before.
+    pub fn persisted_visibility(&self) -> PanelVisibility {
+        self.focus_mode_restore.unwrap_or(self.visibility)
+    }
+
+    /// Takes on a saved layout. Widths are only floored here; how much of the
+    /// window a side panel may take is decided when it is drawn.
+    pub fn apply(&mut self, layout: &rgitui_settings::LayoutSettings) {
+        self.sidebar_width = layout.sidebar_width.max(super::MIN_SIDEBAR_WIDTH);
+        self.detail_panel_width = layout
+            .detail_panel_width
+            .max(super::layout::MIN_DETAIL_PANEL_WIDTH);
+        self.diff_viewer_height = layout.diff_viewer_height;
+        self.commit_input_height = layout.commit_input_height.max(300.0);
+        self.visibility = PanelVisibility {
+            sidebar_hidden: layout.sidebar_hidden,
+            right_panel_hidden: layout.right_panel_hidden,
+            graph_hidden: layout.graph_hidden,
+        };
+        self.focus_mode_restore = None;
+        self.right_panel_tab = layout.right_panel_tab;
+        self.sidebar_sections = layout.sidebar_sections.clone();
+    }
+
+    /// The layout as saved settings record it.
+    pub fn to_settings(&self) -> rgitui_settings::LayoutSettings {
+        let visibility = self.persisted_visibility();
+        rgitui_settings::LayoutSettings {
+            sidebar_width: self.sidebar_width,
+            detail_panel_width: self.detail_panel_width,
+            diff_viewer_height: self.diff_viewer_height,
+            commit_input_height: self.commit_input_height,
+            graph_hidden: visibility.graph_hidden,
+            sidebar_hidden: visibility.sidebar_hidden,
+            right_panel_hidden: visibility.right_panel_hidden,
+            right_panel_tab: self.right_panel_tab,
+            sidebar_sections: self.sidebar_sections.clone(),
+        }
+    }
 }
 
 /// Modal dialog entities.
@@ -35,6 +106,7 @@ pub(crate) struct DialogState {
     pub stash_branch_dialog: Entity<StashBranchDialog>,
     pub create_pr_dialog: Entity<CreatePrDialog>,
     pub repo_clone_dialog: Entity<RepoCloneDialog>,
+    pub workspace_dialog: Entity<crate::WorkspaceDialog>,
 }
 
 /// Overlay entities (command palette, settings, etc).
@@ -44,6 +116,7 @@ pub(crate) struct OverlayState {
     pub repo_opener: Entity<RepoOpener>,
     pub shortcuts_help: Entity<ShortcutsHelp>,
     pub theme_editor: Entity<ThemeEditorDialog>,
+    pub workspace_switcher: Entity<crate::WorkspaceSwitcher>,
 }
 
 /// The commit panel one AI generation belongs to, captured when the request is
@@ -62,6 +135,9 @@ pub(crate) struct AiGenerationTarget {
 pub(crate) struct OperationState {
     pub active_git_operation: Option<GitOperationUpdate>,
     pub last_failed_git_operation: Option<GitOperationUpdate>,
+    /// An operation refused for its credentials whose banner sent the user
+    /// to sign in; it is retried once an account for that host connects.
+    pub auth_retry: Option<GitOperationUpdate>,
     pub active_operations: Vec<ActiveOperation>,
     pub last_operation_output: Option<OperationOutput>,
     /// The panel the in-flight AI generation writes to. The generator refuses

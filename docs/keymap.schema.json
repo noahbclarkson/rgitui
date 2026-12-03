@@ -214,11 +214,43 @@
         },
         {
           "const": "rgitui::WorkspaceHome",
-          "description": "Close every tab and return to the workspace home screen. Command id: `workspace_home`."
+          "description": "Show the workspace home screen, or go back to the open tabs. Command id: `workspace_home`."
         },
         {
           "const": "rgitui::RestoreLastWorkspace",
           "description": "Reopen the most recently saved workspace. Command id: `restore_last_workspace`."
+        },
+        {
+          "const": "rgitui::SwitchWorkspace",
+          "description": "Switch to another workspace or a recent repository. Command id: `switch_workspace`."
+        },
+        {
+          "const": "rgitui::NewWorkspace",
+          "description": "Start a new, empty workspace. Command id: `new_workspace`."
+        },
+        {
+          "const": "rgitui::RenameWorkspace",
+          "description": "Rename the open workspace. Command id: `rename_workspace`."
+        },
+        {
+          "const": "rgitui::DeleteWorkspace",
+          "description": "Delete the open workspace. Command id: `delete_workspace`."
+        },
+        {
+          "const": "rgitui::DuplicateWorkspace",
+          "description": "Copy the open workspace under a new name. Command id: `duplicate_workspace`."
+        },
+        {
+          "const": "rgitui::ToggleSidebar",
+          "description": "Show or hide the sidebar. Command id: `toggle_sidebar`."
+        },
+        {
+          "const": "rgitui::ToggleRightPanel",
+          "description": "Show or hide the right column: details, issues and the commit panel. Command id: `toggle_right_panel`."
+        },
+        {
+          "const": "rgitui::ToggleFocusMode",
+          "description": "Hide everything but the diff, or bring back what was hidden. Command id: `toggle_focus_mode`."
         },
         {
           "const": "rgitui::Shortcuts",
@@ -523,6 +555,50 @@
         {
           "const": "diff::SelectAllDiffLines",
           "description": "Select every line in the diff. Command id: `select_all_diff_lines`."
+        },
+        {
+          "const": "diff::DiffClearSelection",
+          "description": "Clear the diff's text selection, then its selected rows. Command id: `diff_clear_selection`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionLeft",
+          "description": "Extend the diff's text selection one character to the left. Command id: `diff_extend_selection_left`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionRight",
+          "description": "Extend the diff's text selection one character to the right. Command id: `diff_extend_selection_right`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionUp",
+          "description": "Extend the diff's text selection one line up. Command id: `diff_extend_selection_up`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionDown",
+          "description": "Extend the diff's text selection one line down. Command id: `diff_extend_selection_down`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionWordLeft",
+          "description": "Extend the diff's text selection to the start of the word on the left. Command id: `diff_extend_selection_word_left`."
+        },
+        {
+          "const": "diff::DiffExtendSelectionWordRight",
+          "description": "Extend the diff's text selection to the end of the word on the right. Command id: `diff_extend_selection_word_right`."
+        },
+        {
+          "const": "diff::CopyDiffAsPatch",
+          "description": "Copy the selected diff lines as a patch that `git apply` accepts. Command id: `copy_diff_as_patch`."
+        },
+        {
+          "const": "diff::CopyDiffNewLines",
+          "description": "Copy only the new side of the selected diff lines. Command id: `copy_diff_new_lines`."
+        },
+        {
+          "const": "diff::CopyDiffOldLines",
+          "description": "Copy only the old side of the selected diff lines. Command id: `copy_diff_old_lines`."
+        },
+        {
+          "const": "diff::CopyDiffWithLineNumbers",
+          "description": "Copy the selected diff lines with their line numbers. Command id: `copy_diff_with_line_numbers`."
         },
         {
           "const": "diff::ConflictUseCurrent",

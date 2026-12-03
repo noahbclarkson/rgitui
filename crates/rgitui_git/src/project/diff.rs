@@ -403,6 +403,55 @@ pub(crate) fn generate_line_patch_for_repo(
     Ok(patch_text)
 }
 
+/// Pair the deletions and additions of `diff` that are one file moved or
+/// copied, so a rename reads as one change with its old path rather than as a
+/// file deleted and another added.
+pub(crate) fn detect_renames(diff: &mut git2::Diff) -> Result<()> {
+    let mut options = git2::DiffFindOptions::new();
+    options.renames(true).copies(true);
+    diff.find_similar(Some(&mut options))?;
+    Ok(())
+}
+
+/// The tree of `commit`'s first parent, and whether it has more than one: a
+/// merge is shown as what it changed on the branch it was merged into.
+fn first_parent_tree<'repo>(
+    commit: &git2::Commit<'repo>,
+) -> Result<(Option<git2::Tree<'repo>>, bool)> {
+    let tree = if commit.parent_count() > 0 {
+        Some(commit.parent(0)?.tree()?)
+    } else {
+        None
+    };
+    Ok((tree, commit.parent_count() > 1))
+}
+
+/// The diff of `commit` against its first parent, renames and copies found.
+/// A merge's files say they were diffed against the first parent only.
+fn commit_against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<CommitDiff> {
+    let (mut result, merge) = against_first_parent(repo, commit)?;
+    if merge {
+        for file in &mut result.files {
+            std::sync::Arc::make_mut(file).against_first_parent = true;
+        }
+    }
+    Ok(result)
+}
+
+/// The diff of a stash entry. Its commit is a merge of `HEAD` and the index,
+/// so the first parent is exactly what the stash holds and carries no note.
+fn stash_against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<CommitDiff> {
+    Ok(against_first_parent(repo, commit)?.0)
+}
+
+fn against_first_parent(repo: &Repository, commit: &git2::Commit) -> Result<(CommitDiff, bool)> {
+    let tree = commit.tree()?;
+    let (parent_tree, merge) = first_parent_tree(commit)?;
+    let mut diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    detect_renames(&mut diff)?;
+    Ok((parse_multi_file_diff(&diff)?, merge))
+}
+
 /// Parse a git2::Diff into a CommitDiff using structured Patch iteration.
 /// Cross-commit parallelism is handled by the caller; this function processes
 /// a single diff sequentially to avoid serialize/re-parse overhead.
@@ -435,6 +484,7 @@ fn parse_single_patch(patch: &mut git2::Patch) -> Result<FileDiff> {
         .unwrap_or(Path::new(""))
         .to_path_buf();
     let kind = delta_to_file_change_kind(patch.delta().status());
+    let old_path = moved_from(&patch.delta());
     let (_, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
 
     let mut hunks: Vec<DiffHunk> = Vec::new();
@@ -465,13 +515,8 @@ fn parse_single_patch(patch: &mut git2::Patch) -> Result<FileDiff> {
         }
 
         if let Some(ref mut hunk) = current_hunk {
-            // delta is the same for all lines in a patch-level print
-            let content = String::from_utf8_lossy(line.content()).to_string();
-            match line.origin() {
-                '+' => hunk.lines.push(DiffLine::Addition(content)),
-                '-' => hunk.lines.push(DiffLine::Deletion(content)),
-                ' ' => hunk.lines.push(DiffLine::Context(content)),
-                _ => {}
+            if let Some(line) = diff_line(&line) {
+                hunk.lines.push(line);
             }
         }
 
@@ -484,20 +529,48 @@ fn parse_single_patch(patch: &mut git2::Patch) -> Result<FileDiff> {
 
     Ok(FileDiff {
         path,
+        old_path,
         hunks,
         additions,
         deletions,
         kind,
+        against_first_parent: false,
     })
+}
+
+/// A line of a patch as the viewer keeps it: its text whole, terminator
+/// included, or git's note that the line before has no newline. Hunk headers
+/// and file headers are not lines.
+fn diff_line(line: &git2::DiffLine) -> Option<DiffLine> {
+    let content = || String::from_utf8_lossy(line.content()).into_owned();
+    match line.origin() {
+        '+' => Some(DiffLine::Addition(content())),
+        '-' => Some(DiffLine::Deletion(content())),
+        ' ' => Some(DiffLine::Context(content())),
+        // Context, added and deleted end-of-file notes: each follows the line
+        // that has no newline.
+        '=' | '>' | '<' => Some(DiffLine::NoNewline),
+        _ => None,
+    }
+}
+
+/// Where a renamed or copied file came from.
+fn moved_from(delta: &git2::DiffDelta) -> Option<std::path::PathBuf> {
+    if !matches!(delta.status(), git2::Delta::Renamed | git2::Delta::Copied) {
+        return None;
+    }
+    let old = delta.old_file().path()?;
+    (Some(old) != delta.new_file().path()).then(|| old.to_path_buf())
 }
 
 pub(crate) fn delta_to_file_change_kind(delta: git2::Delta) -> FileChangeKind {
     match delta {
         git2::Delta::Added | git2::Delta::Untracked => FileChangeKind::Added,
         git2::Delta::Deleted => FileChangeKind::Deleted,
-        git2::Delta::Modified | git2::Delta::Typechange => FileChangeKind::Modified,
+        git2::Delta::Modified => FileChangeKind::Modified,
+        git2::Delta::Typechange => FileChangeKind::TypeChange,
         git2::Delta::Renamed => FileChangeKind::Renamed,
-        git2::Delta::Copied => FileChangeKind::Modified,
+        git2::Delta::Copied => FileChangeKind::Copied,
         _ => FileChangeKind::Modified,
     }
 }
@@ -506,53 +579,48 @@ pub(crate) fn delta_to_file_change_kind(delta: git2::Delta) -> FileChangeKind {
 pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff> {
     let mut file_diff = FileDiff {
         path: path.to_path_buf(),
+        old_path: None,
         hunks: Vec::new(),
         additions: 0,
         deletions: 0,
         kind: FileChangeKind::Modified,
+        against_first_parent: false,
     };
 
     diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
         file_diff.kind = delta_to_file_change_kind(delta.status());
-        if let Some(hunk) = hunk {
-            let header = String::from_utf8_lossy(hunk.header()).to_string();
-            let expected_start = hunk.new_start();
-            let needs_new = file_diff
-                .hunks
-                .last()
-                .is_none_or(|h| h.new_start != expected_start || h.header != header);
-            if needs_new {
-                file_diff.hunks.push(DiffHunk {
-                    old_start: hunk.old_start(),
-                    old_lines: hunk.old_lines(),
-                    new_start: hunk.new_start(),
-                    new_lines: hunk.new_lines(),
-                    header,
-                    lines: Vec::new(),
-                });
-            }
+        file_diff.old_path = moved_from(&delta);
+        // Lines before the first hunk are the file's header.
+        let Some(hunk) = hunk else {
+            return true;
+        };
+        let header = String::from_utf8_lossy(hunk.header()).to_string();
+        let expected_start = hunk.new_start();
+        let needs_new = file_diff
+            .hunks
+            .last()
+            .is_none_or(|h| h.new_start != expected_start || h.header != header);
+        if needs_new {
+            file_diff.hunks.push(DiffHunk {
+                old_start: hunk.old_start(),
+                old_lines: hunk.old_lines(),
+                new_start: hunk.new_start(),
+                new_lines: hunk.new_lines(),
+                header,
+                lines: Vec::new(),
+            });
         }
 
-        let content = String::from_utf8_lossy(line.content()).to_string();
-        match line.origin() {
-            '+' => {
-                if let Some(h) = file_diff.hunks.last_mut() {
-                    h.lines.push(DiffLine::Addition(content));
-                }
-                file_diff.additions += 1;
-            }
-            '-' => {
-                if let Some(h) = file_diff.hunks.last_mut() {
-                    h.lines.push(DiffLine::Deletion(content));
-                }
-                file_diff.deletions += 1;
-            }
-            ' ' => {
-                if let Some(h) = file_diff.hunks.last_mut() {
-                    h.lines.push(DiffLine::Context(content));
-                }
-            }
-            _ => {}
+        let Some(diff_line) = diff_line(&line) else {
+            return true;
+        };
+        match diff_line {
+            DiffLine::Addition(_) => file_diff.additions += 1,
+            DiffLine::Deletion(_) => file_diff.deletions += 1,
+            DiffLine::Context(_) | DiffLine::NoNewline => {}
+        }
+        if let Some(h) = file_diff.hunks.last_mut() {
+            h.lines.push(diff_line);
         }
 
         true
@@ -589,14 +657,7 @@ pub fn compute_commit_diff(repo_path: &Path, oid: git2::Oid) -> Result<CommitDif
     );
     let repo = Repository::open(repo_path)?;
     let commit = repo.find_commit(oid)?;
-    let tree = commit.tree()?;
-    let parent_tree = if commit.parent_count() > 0 {
-        Some(commit.parent(0)?.tree()?)
-    } else {
-        None
-    };
-    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
-    let result = parse_multi_file_diff(&diff);
+    let result = commit_against_first_parent(&repo, &commit);
     if let Ok(ref d) = result {
         log::debug!(
             "compute_commit_diff complete in {:?}: {} files",
@@ -620,7 +681,8 @@ pub fn compute_stash_diff(repo_path: &Path, index: usize) -> Result<CommitDiff> 
     })?;
     let stash_oid =
         stash_oid.ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
-    compute_commit_diff(repo_path, stash_oid)
+    let commit = repo.find_commit(stash_oid)?;
+    stash_against_first_parent(&repo, &commit)
 }
 
 pub fn compute_staged_diff_text(repo_path: &Path) -> Result<String> {
@@ -674,16 +736,7 @@ impl GitProject {
     pub fn diff_commit(&self, oid: git2::Oid) -> Result<CommitDiff> {
         let repo = self.open_repo()?;
         let commit = repo.find_commit(oid)?;
-        let tree = commit.tree()?;
-
-        let parent_tree = if commit.parent_count() > 0 {
-            Some(commit.parent(0)?.tree()?)
-        } else {
-            None
-        };
-
-        let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
-        parse_multi_file_diff(&diff)
+        commit_against_first_parent(&repo, &commit)
     }
 
     /// Get the diff for a stash entry at the given index.
@@ -701,16 +754,7 @@ impl GitProject {
             .ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
 
         let commit = repo.find_commit(oid)?;
-        let tree = commit.tree()?;
-
-        let parent_tree = if commit.parent_count() > 0 {
-            Some(commit.parent(0)?.tree()?)
-        } else {
-            None
-        };
-
-        let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
-        parse_multi_file_diff(&diff)
+        stash_against_first_parent(&repo, &commit)
     }
 
     /// Stage a specific hunk in the given worktree.
@@ -1109,10 +1153,10 @@ mod tests {
     }
 
     #[test]
-    fn delta_typechange_maps_to_modified() {
+    fn delta_typechange_keeps_its_kind() {
         assert!(matches!(
             delta_to_file_change_kind(git2::Delta::Typechange),
-            FileChangeKind::Modified
+            FileChangeKind::TypeChange
         ));
     }
 
@@ -1125,10 +1169,10 @@ mod tests {
     }
 
     #[test]
-    fn delta_copied_maps_to_modified() {
+    fn delta_copied_keeps_its_kind() {
         assert!(matches!(
             delta_to_file_change_kind(git2::Delta::Copied),
-            FileChangeKind::Modified
+            FileChangeKind::Copied
         ));
     }
 
@@ -1998,6 +2042,83 @@ mod diff_integration_tests {
         // Root commit: diff against empty tree → f.txt is added
         assert_eq!(diff.files.len(), 1);
         assert!(matches!(diff.files[0].kind, FileChangeKind::Added));
+    }
+
+    #[test]
+    fn a_renamed_file_is_one_change_with_its_old_path() {
+        let fixture = TempRepo::init();
+        let body = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+        fixture.commit_file("old_name.txt", body, "add");
+        std::fs::remove_file(fixture.path().join("old_name.txt")).unwrap();
+        fixture.write_file("new_name.txt", body);
+        let mut index = fixture.repo().index().unwrap();
+        index.remove_path(Path::new("old_name.txt")).unwrap();
+        index.add_path(Path::new("new_name.txt")).unwrap();
+        index.write().unwrap();
+        let oid = fixture.commit("rename");
+
+        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        assert_eq!(diff.files.len(), 1, "a rename is one file, not two");
+        let file = &diff.files[0];
+        assert_eq!(file.kind, FileChangeKind::Renamed);
+        assert_eq!(file.path, Path::new("new_name.txt"));
+        assert_eq!(file.old_path.as_deref(), Some(Path::new("old_name.txt")));
+        assert!(!file.against_first_parent);
+    }
+
+    #[test]
+    fn a_merge_commit_says_it_is_diffed_against_its_first_parent() {
+        let fixture = TempRepo::init();
+        let base = fixture.commit_file("a.txt", "base\n", "base");
+        let side = fixture.commit_file("b.txt", "side\n", "side");
+        let base_tree = fixture.repo().find_commit(base).unwrap().tree_id();
+        let main = fixture.commit_tree(None, "main", base_tree, &[base]);
+        let merged_tree = fixture.repo().find_commit(side).unwrap().tree_id();
+        let merge = fixture.commit_tree(None, "merge", merged_tree, &[main, side]);
+
+        let diff = compute_commit_diff(fixture.path(), merge).unwrap();
+        assert!(!diff.files.is_empty());
+        assert!(diff.files.iter().all(|file| file.against_first_parent));
+        let ordinary = compute_commit_diff(fixture.path(), side).unwrap();
+        assert!(ordinary.files.iter().all(|file| !file.against_first_parent));
+    }
+
+    #[test]
+    fn a_missing_final_newline_is_kept_as_a_marker_after_its_line() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("f.txt", "a\nb\n", "with newline");
+        let oid = fixture.commit_file("f.txt", "a\nb", "without newline");
+
+        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let lines = &diff.files[0].hunks[0].lines;
+        let marker = lines
+            .iter()
+            .position(|line| *line == DiffLine::NoNewline)
+            .expect("the change carries git's no-newline note");
+        assert_eq!(lines[marker - 1], DiffLine::Addition("b".to_string()));
+        assert_eq!(lines[marker - 1].ending(), LineEnding::None);
+    }
+
+    #[test]
+    fn trailing_whitespace_and_line_endings_survive_into_the_lines() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("f.txt", "keep  \nflip\r\n", "before");
+        let oid = fixture.commit_file("f.txt", "keep\nflip\n", "after");
+
+        let diff = compute_commit_diff(fixture.path(), oid).unwrap();
+        let lines = &diff.files[0].hunks[0].lines;
+        let deleted: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|line| matches!(line, DiffLine::Deletion(_)))
+            .collect();
+        assert_eq!(deleted[0].content(), "keep  ");
+        assert_eq!(deleted[1].content(), "flip");
+        assert_eq!(deleted[1].ending(), LineEnding::CrLf);
+        let added: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|line| matches!(line, DiffLine::Addition(_)))
+            .collect();
+        assert_eq!(added[1].ending(), LineEnding::Lf);
     }
 
     // ── compute_file_diff (unstaged) ─────────────────────────────

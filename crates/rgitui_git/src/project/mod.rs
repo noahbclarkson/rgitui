@@ -7,15 +7,20 @@ mod blame;
 mod census;
 mod content;
 mod diff;
+mod failure;
 mod file_history;
 mod history_cache;
+mod hooks;
+mod identity;
 mod local_ops;
 mod messages;
 mod network;
+mod prompt_diff;
 mod rebase;
 mod reflog;
 mod refresh;
 mod search;
+mod signing;
 mod submodule;
 mod watcher;
 mod worktree_patch;
@@ -142,11 +147,26 @@ pub use diff::{
     compute_commit_diff, compute_file_diff, compute_staged_diff_text, compute_stash_diff,
     compute_three_way_conflict_diff,
 };
+pub use failure::{AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
 pub use file_history::{compute_file_history, compute_file_history_at};
+pub use identity::{
+    credential_helpers, default_ssh_dir, default_ssh_identity, github_noreply_email,
+    list_ssh_public_keys, read_identity, write_global_identity, write_repository_identity,
+    GlobalConfig, Identity, IdentityInfo, SshPublicKey,
+};
+pub use local_ops::CommitOptions;
+pub use prompt_diff::{
+    compute_prompt_diff, compute_range_prompt, linguist_generated_paths, recent_commit_subjects,
+    PromptDiffBase, PromptFileDiff, RangePrompt,
+};
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub use refresh::gather_refresh_data;
 pub use refresh::{enrich_commit_info, extract_co_authors};
 pub use search::git_grep;
+pub use signing::{
+    expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
+    GpgSecretKey, SignPlan, SignatureFormat,
+};
 pub use submodule::{
     compute_submodules, submodule_init, submodule_init_all, submodule_update, submodule_update_all,
     SubmoduleInfo,
@@ -589,6 +609,7 @@ impl GitProject {
             worktree_path: None,
             retryable: false,
             pull: None,
+            failure: None,
         }));
         cx.notify();
         id
@@ -641,6 +662,7 @@ impl GitProject {
             worktree_path: self.operation_worktree(id),
             retryable: false,
             pull: None,
+            failure: None,
         }));
     }
 
@@ -664,6 +686,34 @@ impl GitProject {
             worktree_path: self.operation_worktree(id),
             retryable: names.2,
             pull: None,
+            failure: None,
+        }));
+    }
+
+    /// [`Self::fail_op`] for an operation that ended in `error`: its text is
+    /// the details, and its typed cause, if any, goes with the update so the
+    /// workspace can offer a way forward.
+    pub(crate) fn fail_op_with_error(
+        &self,
+        id: u64,
+        kind: GitOperationKind,
+        summary: Message,
+        error: &anyhow::Error,
+        names: (Option<String>, Option<String>, bool),
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(GitProjectEvent::OperationUpdated(GitOperationUpdate {
+            id,
+            kind,
+            state: GitOperationState::Failed,
+            summary,
+            details: Some(error_message(error)),
+            remote_name: names.0,
+            branch_name: names.1,
+            worktree_path: self.operation_worktree(id),
+            retryable: names.2,
+            pull: None,
+            failure: failure::failure_of(error),
         }));
     }
 
