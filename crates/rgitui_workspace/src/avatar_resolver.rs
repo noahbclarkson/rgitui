@@ -9,6 +9,11 @@ use gpui::{App, AsyncApp, ImgResourceLoader, Resource, SharedUri};
 use http_client::HttpClient;
 use rgitui_ui::AvatarCache;
 
+use crate::github_view::small_avatar_url;
+
+/// Pixel size avatars are requested at: twice the largest size one is drawn.
+const AVATAR_SIZE: u32 = 48;
+
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long the persistence collector waits for additional resolved entries
@@ -17,27 +22,30 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// per entry.
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Resolve avatar URLs for a batch of (name, email) pairs.
+/// Resolve avatar URLs for a batch of author emails.
 ///
 /// Spawns background tasks that try multiple sources and updates the
 /// global `AvatarCache`. Views re-render automatically via `cx.refresh()`.
+///
+/// An author is looked up by email address only. A name is not an identity:
+/// the first GitHub account that happens to share one belongs to a stranger.
 ///
 /// Resolved entries are funnelled through a single channel to one collector
 /// task, which debounces and persists the batch on the background executor.
 /// This avoids spawning a raw OS thread per entry and serialises disk writes
 /// into a single writer, eliminating the lost-update race that occurred when
 /// many threads rewrote the cache file concurrently.
-pub fn resolve_avatars(authors: Vec<(String, String)>, cx: &mut App) {
+pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
     if !cx.has_global::<AvatarCache>() {
         cx.set_global(AvatarCache::new());
     }
 
-    let (to_fetch, known_urls): (Vec<(String, String)>, Vec<String>) = {
+    let (to_fetch, known_urls): (Vec<String>, Vec<String>) = {
         let cache = cx.global_mut::<AvatarCache>();
         let mut known_urls = Vec::new();
-        let to_fetch = authors
+        let to_fetch = emails
             .into_iter()
-            .filter(|(_name, email)| {
+            .filter(|email| {
                 if cache.needs_fetch(email) {
                     cache.mark_pending(email);
                     true
@@ -70,11 +78,11 @@ pub fn resolve_avatars(authors: Vec<(String, String)>, cx: &mut App) {
     let (persist_tx, persist_rx) = smol::channel::unbounded::<(String, String)>();
     spawn_persist_collector(persist_rx, cx);
 
-    for (name, email) in to_fetch {
+    for email in to_fetch {
         let http = http.clone();
         let persist_tx = persist_tx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
-            let result = resolve_single(&name, &email, &http).await;
+            let result = resolve_single(&email, &http).await;
             cx.update(|cx: &mut App| {
                 if cx.has_global::<AvatarCache>() {
                     let cache = cx.global_mut::<AvatarCache>();
@@ -147,85 +155,40 @@ type CheckFuture = Pin<Box<dyn futures::Future<Output = Option<String>> + Send>>
 
 /// Try to resolve an avatar URL for a single author.
 ///
-/// Uses a two-batch concurrent strategy:
-/// - Batch 1 (cheap URL checks): noreply parse, name-as-username, local-part, gravatar
-/// - Batch 2 (API calls): GitHub API search by email, GitHub API search by name
+/// Every source identifies the author by the email address on the commit:
+/// - a GitHub no-reply address, which names the account outright;
+/// - Gravatar, where the address's owner registered the picture;
+/// - GitHub's own attribution of commits made with that address, which is the
+///   account github.com shows beside them.
 ///
-/// Within each batch, checks run concurrently. The first successful result wins.
-/// Each individual check has a timeout to avoid hanging on slow endpoints.
-async fn resolve_single(name: &str, email: &str, http: &Arc<dyn HttpClient>) -> Option<String> {
-    // Batch 1: Cheap URL existence checks (run concurrently)
-    let mut batch1: Vec<CheckFuture> = Vec::new();
-
-    if let Some(github_url) = parse_github_noreply(email) {
-        let http = http.clone();
-        batch1.push(Box::pin(async move {
-            if check_url_with_timeout(&http, &github_url).await {
-                Some(github_url)
-            } else {
-                None
-            }
-        }));
+/// The first two cost one image request each and run together. The commit
+/// search is rate limited far more tightly, so it runs only when both miss.
+/// Each check has a timeout to avoid hanging on a slow endpoint.
+async fn resolve_single(email: &str, http: &Arc<dyn HttpClient>) -> Option<String> {
+    let email = email.trim();
+    if email.is_empty() {
+        return None;
     }
 
+    let mut direct: Vec<CheckFuture> = Vec::new();
+    for url in github_noreply_avatar(email)
+        .into_iter()
+        .chain([gravatar_url(email, AVATAR_SIZE)])
     {
-        let gravatar = gravatar_url(email, 48);
         let http = http.clone();
-        batch1.push(Box::pin(async move {
-            if check_url_with_timeout(&http, &gravatar).await {
-                Some(gravatar)
-            } else {
-                None
-            }
+        direct.push(Box::pin(async move {
+            check_url_with_timeout(&http, &url).await.then_some(url)
         }));
     }
-
-    if let Some(url) = first_successful(batch1).await {
+    if let Some(url) = first_successful(direct).await {
         return Some(url);
     }
 
-    // Batch 2: GitHub API searches (heavier, run concurrently)
-    let mut batch2: Vec<CheckFuture> = Vec::new();
-
-    {
-        let http = http.clone();
-        let email_owned = email.to_string();
-        batch2.push(Box::pin(async move {
-            with_timeout(async {
-                if let Some(url) = github_api_search(&http, &email_owned).await {
-                    if check_url_exists(&http, &url).await {
-                        return Some(url);
-                    }
-                }
-                None
-            })
-            .await
-        }));
-    }
-
-    if !name.is_empty() && name.contains(' ') {
-        let http = http.clone();
-        let name_owned = name.to_string();
-        batch2.push(Box::pin(async move {
-            with_timeout(async {
-                if let Some(url) = github_api_search_by_name(&http, &name_owned).await {
-                    if check_url_exists(&http, &url).await {
-                        return Some(url);
-                    }
-                }
-                None
-            })
-            .await
-        }));
-    }
-
-    if !batch2.is_empty() {
-        if let Some(url) = first_successful(batch2).await {
-            return Some(url);
-        }
-    }
-
-    None
+    with_timeout(async {
+        let url = github_commit_author_avatar(http, email).await?;
+        check_url_exists(http, &url).await.then_some(url)
+    })
+    .await
 }
 
 /// Run all futures concurrently and return the first `Some` result.
@@ -272,27 +235,32 @@ async fn check_url_with_timeout(http: &Arc<dyn HttpClient>, url: &str) -> bool {
     }
 }
 
-/// Parse GitHub noreply email format: {id}+{username}@users.noreply.github.com
-/// Uses https://github.com/{username}.png which redirects to the actual avatar.
-fn parse_github_noreply(email: &str) -> Option<String> {
-    let email_lower = email.to_lowercase();
-    if !email_lower.ends_with("@users.noreply.github.com") {
-        return None;
-    }
-
-    let local = email_lower.strip_suffix("@users.noreply.github.com")?;
-
-    let username = if let Some((_id, username)) = local.split_once('+') {
-        username
-    } else {
-        local
+/// The avatar of the account a GitHub no-reply address belongs to.
+///
+/// `{id}+{username}@users.noreply.github.com` carries the account's numeric
+/// id, which is used in preference to the username: a username can be given
+/// up and taken by someone else, an id cannot. The older
+/// `{username}@users.noreply.github.com` has only the username, and
+/// `https://github.com/{username}.png` redirects to that account's avatar.
+fn github_noreply_avatar(email: &str) -> Option<String> {
+    let email = email.to_lowercase();
+    let local = email.strip_suffix("@users.noreply.github.com")?;
+    let (id, username) = match local.split_once('+') {
+        Some((id, username)) => (Some(id), username),
+        None => (None, local),
     };
 
-    if username.is_empty() {
-        return None;
+    if let Some(id) = id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(format!(
+            "https://avatars.githubusercontent.com/u/{id}?s={AVATAR_SIZE}"
+        ));
     }
 
-    Some(format!("https://github.com/{}.png?size=48", username))
+    let is_username = !username.is_empty()
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    is_username.then(|| format!("https://github.com/{username}.png?size={AVATAR_SIZE}"))
 }
 
 /// Check if a URL returns 200 OK (HEAD-like: we read minimal data).
@@ -303,75 +271,53 @@ async fn check_url_exists(http: &Arc<dyn HttpClient>, url: &str) -> bool {
     }
 }
 
-/// Search GitHub API for a user by email and return their avatar_url.
-async fn github_api_search(http: &Arc<dyn HttpClient>, email: &str) -> Option<String> {
+/// Asks GitHub which account it attributes commits made with `email` to, and
+/// returns that account's avatar.
+///
+/// GitHub links a commit to an account through the addresses the account's
+/// owner has added to it, public or not, so this is the same person
+/// github.com shows beside the commit. Searching *users* by email or by name
+/// is not: it matches whatever anyone typed into their public profile, and a
+/// full name is shared by many people.
+async fn github_commit_author_avatar(http: &Arc<dyn HttpClient>, email: &str) -> Option<String> {
     let url = format!(
-        "https://api.github.com/search/users?q={}+in:email&per_page=1",
-        email
+        "https://api.github.com/search/commits?q=author-email:{}&per_page=5",
+        urlencoding::encode(email)
     );
 
     let request = http_client::http::Request::builder()
         .uri(&url)
-        .header("Accept", "application/vnd.github.v3+json")
+        .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "rgitui")
         .body(Default::default())
         .ok()?;
 
     let response = http.send(request).await.ok()?;
-
     if !response.status().is_success() {
         return None;
     }
 
     let mut body = String::new();
-    let mut reader = response.into_body();
-    reader.read_to_string(&mut body).await.ok()?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let items = json.get("items")?.as_array()?;
-    let first = items.first()?;
-
-    if let Some(login) = first.get("login").and_then(|v| v.as_str()) {
-        return Some(format!("https://github.com/{}.png?size=48", login));
-    }
-
-    let avatar_url = first.get("avatar_url")?.as_str()?;
-    Some(format!("{}?s=48", avatar_url))
+    response.into_body().read_to_string(&mut body).await.ok()?;
+    commit_author_avatar(&body, email)
 }
 
-async fn github_api_search_by_name(http: &Arc<dyn HttpClient>, name: &str) -> Option<String> {
-    let encoded_name = name.replace(' ', "+");
-    let url = format!(
-        "https://api.github.com/search/users?q={}+in:fullname&per_page=1",
-        encoded_name
-    );
-
-    let request = http_client::http::Request::builder()
-        .uri(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "rgitui")
-        .body(Default::default())
-        .ok()?;
-
-    let response = http.send(request).await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-
-    let mut body = String::new();
-    let mut reader = response.into_body();
-    reader.read_to_string(&mut body).await.ok()?;
-
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let items = json.get("items")?.as_array()?;
-    let first = items.first()?;
-
-    if let Some(login) = first.get("login").and_then(|v| v.as_str()) {
-        return Some(format!("https://github.com/{}.png?size=48", login));
-    }
-
-    let avatar_url = first.get("avatar_url")?.as_str()?;
-    Some(format!("{}?s=48", avatar_url))
+/// Reads the avatar of the account behind `email` out of a commit search
+/// response.
+///
+/// Only a commit authored with exactly that address counts, and only when
+/// GitHub has linked it to an account: a commit by an address nobody has
+/// claimed has no `author`, and the author is then left without a picture.
+fn commit_author_avatar(body: &str, email: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    json.get("items")?.as_array()?.iter().find_map(|item| {
+        let committed_as = item.pointer("/commit/author/email")?.as_str()?;
+        if !committed_as.eq_ignore_ascii_case(email) {
+            return None;
+        }
+        let avatar = item.pointer("/author/avatar_url")?.as_str()?;
+        Some(small_avatar_url(avatar))
+    })
 }
 
 fn gravatar_url(email: &str, size: u32) -> String {
@@ -387,51 +333,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_github_noreply_with_username() {
-        // Format: {id}+{username}@users.noreply.github.com
-        let result = parse_github_noreply("12345+defunkt@users.noreply.github.com");
+    fn a_noreply_address_with_an_id_resolves_by_id() {
         assert_eq!(
-            result,
+            github_noreply_avatar("12345+defunkt@users.noreply.github.com"),
+            Some("https://avatars.githubusercontent.com/u/12345?s=48".to_string())
+        );
+        assert_eq!(
+            github_noreply_avatar("41898282+github-actions[bot]@Users.NoReply.GitHub.com"),
+            Some("https://avatars.githubusercontent.com/u/41898282?s=48".to_string())
+        );
+    }
+
+    #[test]
+    fn an_old_noreply_address_resolves_by_username() {
+        assert_eq!(
+            github_noreply_avatar("Defunkt@users.noreply.github.com"),
+            Some("https://github.com/defunkt.png?size=48".to_string())
+        );
+        assert_eq!(
+            github_noreply_avatar("not-a-number+defunkt@users.noreply.github.com"),
             Some("https://github.com/defunkt.png?size=48".to_string())
         );
     }
 
     #[test]
-    fn test_parse_github_noreply_id_only() {
-        // Format: {id}@users.noreply.github.com (no +username)
-        let result = parse_github_noreply("12345@users.noreply.github.com");
+    fn only_a_github_username_is_put_in_a_url() {
+        for email in [
+            "@users.noreply.github.com",
+            "12x+@users.noreply.github.com",
+            "some/path@users.noreply.github.com",
+            "name?tab=repositories@users.noreply.github.com",
+            "dependabot[bot]@users.noreply.github.com",
+        ] {
+            assert_eq!(github_noreply_avatar(email), None, "{email}");
+        }
+    }
+
+    #[test]
+    fn other_addresses_are_not_noreply_addresses() {
+        assert_eq!(github_noreply_avatar("user@example.com"), None);
+        assert_eq!(github_noreply_avatar("user@github.com"), None);
+    }
+
+    fn commit_search(items: serde_json::Value) -> String {
+        serde_json::json!({ "total_count": 1, "items": items }).to_string()
+    }
+
+    #[test]
+    fn the_account_github_attributes_the_commit_to_supplies_the_avatar() {
+        let body = commit_search(serde_json::json!([{
+            "commit": {"author": {"name": "Ada", "email": "Ada@Example.com"}},
+            "author": {
+                "login": "ada",
+                "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"
+            }
+        }]));
         assert_eq!(
-            result,
-            Some("https://github.com/12345.png?size=48".to_string())
+            commit_author_avatar(&body, "ada@example.com"),
+            Some("https://avatars.githubusercontent.com/u/1?v=4&s=48".to_string())
         );
     }
 
     #[test]
-    fn test_parse_github_noreply_case_insensitive() {
-        let result = parse_github_noreply("12345+Defunkt@users.noreply.github.com");
+    fn a_commit_github_links_to_no_account_gives_no_avatar() {
+        let body = commit_search(serde_json::json!([{
+            "commit": {"author": {"name": "Ada", "email": "ada@example.com"}},
+            "author": null
+        }]));
+        assert_eq!(commit_author_avatar(&body, "ada@example.com"), None);
+    }
+
+    #[test]
+    fn a_commit_by_another_address_is_not_the_author() {
+        let body = commit_search(serde_json::json!([
+            {
+                "commit": {"author": {"name": "Ada", "email": "ada@example.org"}},
+                "author": {"avatar_url": "https://avatars.githubusercontent.com/u/2?v=4"}
+            },
+            {
+                "commit": {"author": {"name": "Ada", "email": "ada@example.com"}},
+                "author": {"avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"}
+            }
+        ]));
         assert_eq!(
-            result,
-            Some("https://github.com/defunkt.png?size=48".to_string())
+            commit_author_avatar(&body, "ada@example.com"),
+            Some("https://avatars.githubusercontent.com/u/1?v=4&s=48".to_string())
         );
+        assert_eq!(commit_author_avatar(&body, "ada@example.net"), None);
     }
 
     #[test]
-    fn test_parse_github_noreply_regular_email_returns_none() {
-        let result = parse_github_noreply("user@example.com");
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_parse_github_noreply_empty_username_returns_none() {
-        let result = parse_github_noreply("@users.noreply.github.com");
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_parse_github_noreply_github_com_email_returns_none() {
-        // Actual GitHub email, not noreply
-        let result = parse_github_noreply("user@github.com");
-        assert_eq!(result, None);
+    fn a_response_that_is_not_a_search_result_gives_no_avatar() {
+        assert_eq!(commit_author_avatar("", "ada@example.com"), None);
+        assert_eq!(
+            commit_author_avatar(
+                r#"{"message": "API rate limit exceeded"}"#,
+                "ada@example.com"
+            ),
+            None
+        );
+        assert_eq!(
+            commit_author_avatar(&commit_search(serde_json::json!([])), "a@b.c"),
+            None
+        );
     }
 
     #[test]

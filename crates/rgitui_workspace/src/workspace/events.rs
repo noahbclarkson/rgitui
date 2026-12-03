@@ -1082,10 +1082,10 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                     // discover a handful of distinct authors.
                     let mut seen: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();
-                    let authors: Vec<(String, String)> = commits
+                    let authors: Vec<String> = commits
                         .iter()
                         .filter(|c| seen.insert(c.author.email.as_str()))
-                        .map(|c| (c.author.name.clone(), c.author.email.clone()))
+                        .map(|c| c.author.email.clone())
                         .collect();
                     (
                         commits, has_more, branches, tags, remotes, stashes, worktrees, authors,

@@ -149,10 +149,10 @@ impl Workspace {
                 let worktrees = proj.worktrees().to_vec();
                 let staged_count = init_status.staged.len();
                 let mut seen = std::collections::HashSet::new();
-                let authors: Vec<(String, String)> = commits
+                let authors: Vec<String> = commits
                     .iter()
-                    .filter(|c| seen.insert(c.author.email.clone()))
-                    .map(|c| (c.author.name.clone(), c.author.email.clone()))
+                    .filter(|c| seen.insert(c.author.email.as_str()))
+                    .map(|c| c.author.email.clone())
                     .collect();
                 (
                     commits,
