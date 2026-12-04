@@ -589,6 +589,7 @@ english_messages! {
     "git.error.branch_not_found" => "Branch '{branch}' not found as a local or remote branch. Try fetching to update remote refs.",
     "git.error.clean_worktree_required" => "{operation} requires a clean working tree. Commit, stash, or discard your changes to tracked files first.",
     "git.error.head_detached" => "HEAD is detached. Switch to a branch before running this operation.",
+    "git.error.head_moved" => "The branch moved while this commit was being made, so the commit was not added to it. Nothing was lost: your changes are still staged. Commit again to build on the new tip.",
     "git.error.identity_missing" => "Git does not know who you are: user.name and user.email are not set. Set them under Settings > Accounts > Identity.",
     "git.error.invalid_remote_branch" => "Invalid remote branch name '{branch}'. Expected 'remote/branch' format.",
     "git.error.local_branch_exists" => "A local branch named '{branch}' already exists. Please delete or rename it first.",

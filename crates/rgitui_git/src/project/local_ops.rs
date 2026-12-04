@@ -57,6 +57,7 @@ fn finish_merge_commit(repo: &Repository) -> Result<String> {
     };
     let message = hooks.run_message_hooks(&plan, &message)?;
 
+    let replaces = head_commit.id();
     let mut parents = vec![head_commit];
     let contents = std::fs::read_to_string(&merge_head_path)?;
     for line in contents.lines() {
@@ -77,6 +78,7 @@ fn finish_merge_commit(repo: &Repository) -> Result<String> {
             message: &message,
             tree: &tree,
             parents: &parent_refs,
+            replaces: Some(replaces),
             reflog: format!("commit (merge): {summary}"),
         },
         &runtime,
@@ -179,12 +181,22 @@ struct NewCommit<'a> {
     message: &'a str,
     tree: &'a git2::Tree<'a>,
     parents: &'a [&'a git2::Commit<'a>],
+    /// The commit HEAD was at when `parents` were chosen, which this one
+    /// takes the place of as the tip: its first parent, or the commit being
+    /// amended. `None` on a branch with no commits yet.
+    replaces: Option<git2::Oid>,
     /// The reflog entry for moving HEAD, in git's words.
     reflog: String,
 }
 
 /// Write `commit`, signed when the settings and git config say to sign, and
 /// move HEAD — the branch it points at, or HEAD itself when detached — to it.
+///
+/// HEAD moves only if it is still at `commit.replaces`. Hooks and signing run
+/// between choosing the parents and here, and signing can wait on a
+/// passphrase for as long as it takes to type one; a commit or checkout made
+/// meanwhile — in a terminal, by an agent — would otherwise have its tip
+/// replaced by a commit built on the history before it.
 ///
 /// Every commit rgitui creates goes through here, so ordinary commits,
 /// amends and merge commits are signed alike.
@@ -216,13 +228,24 @@ fn write_commit(
     };
 
     let head = repo.find_reference("HEAD")?;
-    match head.symbolic_target()? {
-        Some(branch) => {
-            repo.reference(branch, oid, true, &commit.reflog)?;
+    let tip = head.symbolic_target()?.unwrap_or("HEAD");
+    let moved = match commit.replaces {
+        Some(replaces) => repo.reference_matching(tip, oid, true, replaces, &commit.reflog),
+        // Nothing to compare with: the branch must still not exist.
+        None => repo.reference(tip, oid, false, &commit.reflog),
+    };
+    match moved {
+        Ok(_) => Ok(oid),
+        Err(cause)
+            if matches!(
+                cause.code(),
+                git2::ErrorCode::Modified | git2::ErrorCode::Exists | git2::ErrorCode::NotFound
+            ) =>
+        {
+            Err(error(msg!("git.error.head_moved")))
         }
-        None => repo.set_head_detached(oid)?,
+        Err(cause) => Err(cause.into()),
     }
-    Ok(oid)
 }
 
 /// Commit what is staged in `worktree_path` as `git commit -m` would: hooks
@@ -299,6 +322,7 @@ pub(super) fn commit_in_worktree(
         .ok()
         .map(|head| head.peel_to_commit())
         .transpose()?;
+    let replaces = head.as_ref().map(|head| head.id());
     let (author, parents, reflog) = if options.amend {
         let head = head.ok_or_else(|| error(msg!("git.error.nothing_to_amend")))?;
         let author: git2::Signature<'static> = head.author().to_owned();
@@ -331,6 +355,7 @@ pub(super) fn commit_in_worktree(
             message: &message,
             tree: &tree,
             parents: &parent_refs,
+            replaces,
             reflog,
         },
         runtime,
@@ -2882,6 +2907,7 @@ impl GitProject {
                                         message: &message,
                                         tree: &tree,
                                         parents: &[&head_commit, &merge_commit],
+                                        replaces: Some(head_commit.id()),
                                         reflog: format!("merge {task_branch_name}: Merge made"),
                                     },
                                     &runtime,
@@ -8585,6 +8611,97 @@ mod commit_tests {
         assert_eq!(amended.message().unwrap(), "reworded");
         assert_eq!(amended.author().when().seconds(), author_time);
         assert_eq!(amended.parent_ids().collect::<Vec<_>>(), parents);
+    }
+
+    /// Writes a commit on top of `parent` the way every commit is written,
+    /// expecting HEAD to still be at `replaces`.
+    fn write_on(
+        repo: &Repository,
+        parent: Option<git2::Oid>,
+        replaces: Option<git2::Oid>,
+        message: &str,
+    ) -> Result<git2::Oid> {
+        let sig = git2::Signature::now("Ada", "ada@example.com").unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap())?;
+        let parents: Vec<git2::Commit> = parent
+            .map(|oid| repo.find_commit(oid).unwrap())
+            .into_iter()
+            .collect();
+        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+        write_commit(
+            repo,
+            &NewCommit {
+                author: &sig,
+                committer: &sig,
+                message,
+                tree: &tree,
+                parents: &parent_refs,
+                replaces,
+                reflog: format!("commit: {message}"),
+            },
+            &unsigned(),
+        )
+    }
+
+    /// The commit was built on the tip as it was read. If something else
+    /// moved the branch before the commit could be attached — a commit from
+    /// a terminal while a hook or a signing prompt was waiting — attaching it
+    /// anyway would drop that work from the branch.
+    #[test]
+    fn a_commit_is_refused_when_head_moved_under_it() {
+        let repo = TempRepo::init();
+        let first = repo.commit_file("a.txt", "a\n", "first");
+        let git = Repository::open(repo.path()).unwrap();
+
+        // Someone else commits after the parents were chosen.
+        let theirs = repo.commit_file("b.txt", "b\n", "theirs");
+        let error = write_on(&git, Some(first), Some(first), "mine").unwrap_err();
+        assert_eq!(error_message(&error), msg!("git.error.head_moved"));
+        assert_eq!(repo.head_oid(), theirs, "their commit is still the tip");
+
+        // Built on the tip as it is, the commit lands.
+        let mine = write_on(&git, Some(theirs), Some(theirs), "mine").unwrap();
+        assert_eq!(repo.head_oid(), mine);
+        assert!(
+            git.head().unwrap().is_branch(),
+            "HEAD is still on its branch"
+        );
+    }
+
+    #[test]
+    fn a_first_commit_is_refused_when_the_branch_was_born_meanwhile() {
+        let repo = TempRepo::init();
+        let git = Repository::open(repo.path()).unwrap();
+        let born = write_on(&git, None, None, "first").unwrap();
+        assert_eq!(repo.head_oid(), born);
+
+        // A second "first commit", built while the branch had none.
+        let error = write_on(&git, None, None, "also first").unwrap_err();
+        assert_eq!(error_message(&error), msg!("git.error.head_moved"));
+        assert_eq!(repo.head_oid(), born);
+    }
+
+    #[test]
+    fn a_detached_head_moves_to_its_commit_and_stays_detached() {
+        let repo = TempRepo::init();
+        let first = repo.commit_file("a.txt", "a\n", "first");
+        let git = Repository::open(repo.path()).unwrap();
+        let branch = git.head().unwrap().name().unwrap().to_string();
+        git.set_head_detached(first).unwrap();
+
+        let second = write_on(&git, Some(first), Some(first), "second").unwrap();
+        assert!(git.head_detached().unwrap());
+        assert_eq!(git.head().unwrap().target(), Some(second));
+        assert_eq!(
+            git.refname_to_id(&branch).unwrap(),
+            first,
+            "the branch it left is where it was"
+        );
+
+        // And is held to the same rule: a stale tip is refused.
+        let error = write_on(&git, Some(first), Some(first), "stale").unwrap_err();
+        assert_eq!(error_message(&error), msg!("git.error.head_moved"));
+        assert_eq!(git.head().unwrap().target(), Some(second));
     }
 
     #[test]

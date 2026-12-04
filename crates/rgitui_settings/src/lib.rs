@@ -1258,7 +1258,9 @@ pub struct GitSettings {
     #[serde(default, alias = "gpg_key_id")]
     pub signing_key: Option<String>,
     /// The pre-0.7 "Sign Commits" switch, read only to choose the signing mode
-    /// for a settings file written before there was one.
+    /// for a settings file written before there was one. It is not written
+    /// back, so [`GitSettings::adopt_legacy_signing`] has to record what it
+    /// stood for before the file is next saved.
     #[serde(rename = "sign_commits", default, skip_serializing)]
     pub legacy_sign_commits: bool,
     /// `None` in a settings file older than the signing mode; see
@@ -1284,6 +1286,23 @@ impl GitSettings {
             } else {
                 SigningMode::FollowGitConfig
             })
+    }
+
+    /// Record the mode a pre-0.7 "Sign Commits" switch stands for as the
+    /// stored mode. Returns whether there was one to record.
+    ///
+    /// The switch is dropped when the file is saved, which happens on every
+    /// launch. Left as it was read, the first save wrote neither the switch
+    /// nor a mode, and from the second launch on commits that had always been
+    /// signed followed git's config instead — unsigned, wherever
+    /// `commit.gpgsign` is not set.
+    pub fn adopt_legacy_signing(&mut self) -> bool {
+        let switched_on = std::mem::take(&mut self.legacy_sign_commits);
+        if !switched_on || self.stored_signing_mode.is_some() {
+            return false;
+        }
+        self.stored_signing_mode = Some(SigningMode::Gpg);
+        true
     }
 }
 
@@ -1931,6 +1950,7 @@ impl SettingsState {
     pub fn migrate_settings(&mut self) -> bool {
         let mut migrated = self.settings.ai.adopt_legacy_base_url();
         migrated |= self.settings.adopt_legacy_diff_settings();
+        migrated |= self.settings.git.adopt_legacy_signing();
         let original_version = self.settings.version;
 
         // Migration 0 -> 1: Settings without version field (serde default)
@@ -2940,6 +2960,39 @@ mod tests {
         let saved = serde_json::to_value(&old).unwrap();
         assert_eq!(saved["signing_key"], "ABCD");
         assert!(saved.get("sign_commits").is_none());
+    }
+
+    /// The old switch is not written back, so the mode it stood for has to be:
+    /// a file that signed its commits must still sign them after it has been
+    /// loaded, saved and loaded again, which is what two launches do.
+    #[test]
+    fn the_old_signing_switch_survives_being_saved_and_read_again() {
+        let relaunched = |json: &str| {
+            let mut state = test_settings_state();
+            state.settings = serde_json::from_str(json).expect("old settings parse");
+            state.migrate_settings();
+            let saved = serde_json::to_string(&state.settings).expect("serialize");
+            assert!(!saved.contains("sign_commits"), "the old key is dropped");
+            let mut state = test_settings_state();
+            state.settings = serde_json::from_str(&saved).expect("saved settings parse");
+            state.migrate_settings();
+            state.settings.git
+        };
+
+        let signed = relaunched(r#"{"git": {"sign_commits": true, "gpg_key_id": "ABCD"}}"#);
+        assert_eq!(signed.signing_mode(), SigningMode::Gpg);
+        assert_eq!(signed.stored_signing_mode, Some(SigningMode::Gpg));
+        assert_eq!(signed.signing_key.as_deref(), Some("ABCD"));
+
+        // A mode chosen since outranks the old switch, and stays chosen.
+        let chosen = relaunched(r#"{"git": {"sign_commits": true, "signing_mode": "ssh"}}"#);
+        assert_eq!(chosen.signing_mode(), SigningMode::Ssh);
+
+        // A file that never signed has nothing to carry over: it follows
+        // git's config, as a new installation does.
+        let unsigned = relaunched(r#"{"git": {"sign_commits": false}}"#);
+        assert_eq!(unsigned.signing_mode(), SigningMode::FollowGitConfig);
+        assert_eq!(unsigned.stored_signing_mode, None);
     }
 
     #[test]
