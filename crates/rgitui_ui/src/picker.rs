@@ -15,7 +15,7 @@ use gpui::{
     Stateful, UniformListScrollHandle, Window,
 };
 use rgitui_i18n::t;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius, StyledExt};
 
 use crate::{
     fuzzy_score, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label,
@@ -80,6 +80,33 @@ impl PickerChip {
         Self {
             id: id.into(),
             label: label.into(),
+        }
+    }
+}
+
+/// The words a picker uses for what it lists, as message keys translated when
+/// drawn. The default describes the model list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerText {
+    pub placeholder: &'static str,
+    /// Shown when there are no rows at all.
+    pub empty_none: &'static str,
+    /// Shown when the chosen chip holds nothing.
+    pub empty_filter: &'static str,
+    /// Shown when nothing matches the search; takes a `{query}` argument.
+    pub empty_query: &'static str,
+    /// Whether the search row offers a button to reload the rows.
+    pub refreshable: bool,
+}
+
+impl Default for PickerText {
+    fn default() -> Self {
+        Self {
+            placeholder: rgitui_i18n::key!("settings.ai.picker.placeholder"),
+            empty_none: rgitui_i18n::key!("settings.ai.picker.empty.none"),
+            empty_filter: rgitui_i18n::key!("settings.ai.picker.empty.filter"),
+            empty_query: rgitui_i18n::key!("settings.ai.picker.empty.query"),
+            refreshable: true,
         }
     }
 }
@@ -278,6 +305,7 @@ pub struct Picker {
     focus_handle: FocusHandle,
     footer_note: Option<SharedString>,
     status_note: Option<SharedString>,
+    text: PickerText,
 }
 
 impl EventEmitter<PickerEvent> for Picker {}
@@ -326,7 +354,17 @@ impl Picker {
             focus_handle: cx.focus_handle(),
             footer_note: None,
             status_note: None,
+            text: PickerText::default(),
         }
+    }
+
+    /// Words for a picker that lists something other than models.
+    pub fn set_text(&mut self, text: PickerText, cx: &mut Context<Self>) {
+        self.text = text;
+        self.query_editor.update(cx, |input, _| {
+            input.set_placeholder_message(text.placeholder)
+        });
+        cx.notify();
     }
 
     pub fn set_rows(&mut self, rows: Vec<PickerRow>, cx: &mut Context<Self>) {
@@ -486,11 +524,15 @@ fn row_contents(
     let mut badges = div().flex().flex_row().flex_shrink_0().gap(px(4.));
     for badge in &row.badges {
         badges = badges.child(
-            div().px(px(5.)).rounded(px(3.)).bg(badge_background).child(
-                Label::new(badge.clone())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            ),
+            div()
+                .px(px(5.))
+                .rounded(Radius::SMALL)
+                .bg(badge_background)
+                .child(
+                    Label::new(badge.clone())
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                ),
         );
     }
 
@@ -589,7 +631,7 @@ impl Render for Picker {
                     .gap(px(5.))
                     .h(px(24.))
                     .px(px(10.))
-                    .rounded(px(12.))
+                    .rounded(Radius::SMALL)
                     .cursor_pointer()
                     .bg(if is_active {
                         colors.element_selected
@@ -647,7 +689,7 @@ impl Render for Picker {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
-                                .h(px(ROW_HEIGHT))
+                                .h(rems_from_px(ROW_HEIGHT))
                                 .px(px(10.))
                                 .cursor_pointer()
                                 // The highlighted row keeps its background
@@ -678,7 +720,7 @@ impl Render for Picker {
                 }),
             )
             .track_scroll(&self.scroll_handle)
-            .h(px(visible_rows as f32 * ROW_HEIGHT))
+            .h(rems_from_px(visible_rows as f32 * ROW_HEIGHT))
             // GPUI gives a wheel event to every scroll container under the
             // pointer, so the page scrolled along with the list. The list's
             // own scrolling runs before this listener; stopping the event here
@@ -691,11 +733,11 @@ impl Render for Picker {
         } else {
             let query = self.query_editor.read(cx).text().trim().to_string();
             let message = if total == 0 {
-                t!("settings.ai.picker.empty.none")
+                rgitui_i18n::translate(self.text.empty_none)
             } else if query.is_empty() {
-                t!("settings.ai.picker.empty.filter")
+                rgitui_i18n::translate(self.text.empty_filter)
             } else {
-                t!("settings.ai.picker.empty.query", query = query)
+                rgitui_i18n::translate_args(self.text.empty_query, &[("query", query)])
             };
             div()
                 .flex()
@@ -749,16 +791,18 @@ impl Render for Picker {
                             .color(Color::Muted),
                     )
                     .child(div().flex_1().min_w_0().child(self.query_editor.clone()))
-                    .child(
-                        IconButton::new("picker-refresh", IconName::Refresh)
-                            .size(ButtonSize::Compact)
-                            .color(Color::Muted)
-                            .tooltip(t!("settings.ai.picker.refresh.tooltip"))
-                            .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                cx.emit(PickerEvent::RefreshRequested);
-                            })),
-                    ),
+                    .when(self.text.refreshable, |row| {
+                        row.child(
+                            IconButton::new("picker-refresh", IconName::Refresh)
+                                .size(ButtonSize::Compact)
+                                .color(Color::Muted)
+                                .tooltip(t!("settings.ai.picker.refresh.tooltip"))
+                                .on_click(cx.listener(|_this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(PickerEvent::RefreshRequested);
+                                })),
+                        )
+                    }),
             )
             .when(offered_chips.len() > 1, |el| el.child(chip_row))
             // A failed refresh shows a note; it never blanks the list, because

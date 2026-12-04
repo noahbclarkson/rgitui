@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    div, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
     ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
     Window,
 };
 use rgitui_git::SubmoduleInfo;
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Scrollbar, Tooltip,
 };
@@ -180,14 +180,14 @@ impl SubmoduleView {
         div()
             .h_flex()
             .w_full()
-            .h(px(34.))
+            .h(rems_from_px(34.))
             .px_3()
             .gap_2()
             .flex_shrink_0()
             .bg(colors.toolbar_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(Label::new(t!("submodules.title")).size(LabelSize::Small))
+            .child(Label::new(t!("submodules.title")).title())
             .child(div().flex_1())
             .when_some(count, |el, count| {
                 el.child(
@@ -214,7 +214,7 @@ impl SubmoduleView {
 }
 
 impl Render for SubmoduleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
 
         if self.submodules.is_empty() {
@@ -230,13 +230,13 @@ impl Render for SubmoduleView {
         let active_bg = colors.ghost_element_active;
         let highlight_bg = colors.ghost_element_selected;
 
-        let row_height = 28.0_f32;
+        let row_height = scaled_px(28.0, window.rem_size());
         let highlighted_row = self.highlighted_row;
 
         let list = uniform_list(
             "submodule-entries",
             count,
-            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let sub = &submodules[i];
@@ -276,7 +276,7 @@ impl Render for SubmoduleView {
                         div()
                             .id(ElementId::NamedInteger("submodule-entry".into(), i as u64))
                             .h_flex()
-                            .h(px(row_height))
+                            .h(row_height)
                             .w_full()
                             .px_3()
                             .gap_3()
@@ -294,7 +294,7 @@ impl Render for SubmoduleView {
                                     .ok();
                             })
                             .child(
-                                div().w(px(160.)).flex_shrink_0().min_w_0().child(
+                                div().w(rems_from_px(160.)).flex_shrink_0().min_w_0().child(
                                     Label::new(name_display).size(LabelSize::XSmall).truncate(),
                                 ),
                             )
@@ -307,7 +307,7 @@ impl Render for SubmoduleView {
                                 ),
                             )
                             .child(
-                                div().w(px(120.)).flex_shrink_0().min_w_0().child(
+                                div().w(rems_from_px(120.)).flex_shrink_0().min_w_0().child(
                                     Label::new(branch_display)
                                         .size(LabelSize::XSmall)
                                         .color(Color::Muted)
@@ -316,9 +316,9 @@ impl Render for SubmoduleView {
                             )
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(rems_from_px(64.))
                                     .flex_shrink_0()
-                                    .font_family("Lilex")
+                                    .code_font_family(cx)
                                     .text_xs()
                                     .child(
                                         Label::new(commit_display)
@@ -327,14 +327,14 @@ impl Render for SubmoduleView {
                                     ),
                             )
                             .child(
-                                div().w(px(112.)).flex_shrink_0().min_w_0().child(
+                                div().w(rems_from_px(112.)).flex_shrink_0().min_w_0().child(
                                     Label::new(state.label())
                                         .size(LabelSize::XSmall)
                                         .color(state.color())
                                         .truncate(),
                                 ),
                             )
-                            .child(div().w(px(88.)).flex_shrink_0().flex().justify_end().when_some(
+                            .child(div().w(rems_from_px(88.)).flex_shrink_0().flex().justify_end().when_some(
                                 action,
                                 |el, (label, event)| {
                                     el.child(

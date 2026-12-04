@@ -1,9 +1,17 @@
-use gpui::{BorrowAppContext, Context, Window};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use gpui::{BorrowAppContext, Context, Entity, Window};
+use rgitui_i18n::{msg, t, tp};
+
+use crate::ref_picker::{
+    local_branch_for, PickedRef, RefKind, RefPicker, RefPickerEvent, RefPickerMode, RefSource,
+};
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
+use rgitui_diff::{CopyKind, SelectionStep};
 use rgitui_git::PullLocalChanges;
+use rgitui_graph::GraphViewEvent;
 
-use super::layout::{MAX_DETAIL_PANEL_WIDTH, MIN_DETAIL_PANEL_WIDTH};
 use super::{
     BottomPanelMode, FocusedPanel, ProjectTab, RightPanelMode, ViewCacheEntry, ViewCacheKey,
     ViewCaches, Workspace,
@@ -43,10 +51,6 @@ impl Workspace {
                 self.overlays.shortcuts_help.update(cx, |help, cx| {
                     help.toggle(window, cx);
                 });
-            }
-            // Switching branches means focusing the sidebar's branch list.
-            CommandId::SwitchBranch => {
-                self.focus_panel(FocusedPanel::Sidebar, window, cx);
             }
             CommandId::FocusSidebar => self.focus_panel(FocusedPanel::Sidebar, window, cx),
             // Asking for the graph by name is asking to see it.
@@ -188,12 +192,7 @@ impl Workspace {
                 self.show_toast(rejection.message(), ToastKind::Warning, cx);
             }
             None => {
-                self.show_toast(
-                    "Could not resolve HEAD, so there is nothing to squash onto. Refresh and \
-                     try again.",
-                    ToastKind::Warning,
-                    cx,
-                );
+                self.show_toast(t!("workspace.squash.no_head"), ToastKind::Warning, cx);
             }
         }
     }
@@ -245,6 +244,35 @@ impl Workspace {
             CommandId::RevertFile => diff.revert_file(cx),
             CommandId::CopyDiffSelection => diff.copy_selection(cx),
             CommandId::SelectAllDiffLines => diff.select_all_lines(cx),
+            CommandId::DiffClearSelection => {
+                // Nothing selected: Escape goes on to leave focus mode or home.
+                if !diff.clear_selection(cx) {
+                    cx.propagate();
+                }
+            }
+            CommandId::DiffExtendSelectionLeft => {
+                diff.extend_text_selection(SelectionStep::Left, cx)
+            }
+            CommandId::DiffExtendSelectionRight => {
+                diff.extend_text_selection(SelectionStep::Right, cx)
+            }
+            CommandId::DiffExtendSelectionUp => diff.extend_text_selection(SelectionStep::Up, cx),
+            CommandId::DiffExtendSelectionDown => {
+                diff.extend_text_selection(SelectionStep::Down, cx)
+            }
+            CommandId::DiffExtendSelectionWordLeft => {
+                diff.extend_text_selection(SelectionStep::WordLeft, cx)
+            }
+            CommandId::DiffExtendSelectionWordRight => {
+                diff.extend_text_selection(SelectionStep::WordRight, cx)
+            }
+            CommandId::CopyDiffAsPatch => diff.copy_as(CopyKind::Patch, cx),
+            CommandId::CopyDiffNewLines => diff.copy_as(CopyKind::NewLines, cx),
+            CommandId::CopyDiffOldLines => diff.copy_as(CopyKind::OldLines, cx),
+            CommandId::CopyDiffWithLineNumbers => diff.copy_as(CopyKind::WithLineNumbers, cx),
+            CommandId::DiffViewOptions => diff.toggle_view_menu(cx),
+            CommandId::DiffToggleWrap => diff.toggle_wrap(cx),
+            CommandId::DiffToggleWhitespace => diff.toggle_whitespace(cx),
             CommandId::ConflictUseCurrent => diff.use_current_for_conflict(cx),
             CommandId::ConflictUseIncoming => diff.use_incoming_for_conflict(cx),
             CommandId::ConflictUseBoth => diff.use_both_for_conflict(false, cx),
@@ -266,7 +294,7 @@ impl Workspace {
             return;
         };
         let graph = tab.graph.clone();
-        let revealing = self.layout.graph_hidden;
+        let revealing = self.layout.visibility.graph_hidden;
         self.set_graph_hidden(false, cx);
         graph.update(cx, |graph, cx| {
             if revealing {
@@ -279,8 +307,8 @@ impl Workspace {
 
     /// Widens (positive `delta`) or narrows the right-hand detail panel.
     fn resize_detail_panel(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.layout.detail_panel_width = (self.layout.detail_panel_width + delta)
-            .clamp(MIN_DETAIL_PANEL_WIDTH, MAX_DETAIL_PANEL_WIDTH);
+        self.layout.detail_panel_width =
+            self.clamp_detail_panel_width(self.layout.detail_panel_width + delta);
         self.schedule_layout_save(cx);
         cx.notify();
     }
@@ -303,12 +331,14 @@ impl Workspace {
     /// `Render for Workspace`): that is the one place every caller, the command
     /// palette included, reaches with a `Window`.
     pub(super) fn set_graph_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.layout.graph_hidden == hidden {
+        if self.layout.visibility.graph_hidden == hidden {
             return;
         }
-        self.layout.graph_hidden = hidden;
-        self.schedule_layout_save(cx);
-        cx.notify();
+        let visibility = super::PanelVisibility {
+            graph_hidden: hidden,
+            ..self.layout.visibility
+        };
+        self.set_panel_visibility(visibility, cx);
     }
 
     /// Shows or hides the per-file line counts in every tab's Staged and
@@ -340,11 +370,7 @@ impl Workspace {
         };
         let project = tab.project.clone();
         let Some(branch) = project.read(cx).previous_branch().map(str::to_owned) else {
-            self.show_toast(
-                "There is no previous branch to switch back to. Check out a branch from the sidebar.",
-                ToastKind::Info,
-                cx,
-            );
+            self.show_toast(t!("workspace.previous_branch.none"), ToastKind::Info, cx);
             return;
         };
         project.update(cx, |proj, cx| proj.checkout_branch(&branch, cx).detach());
@@ -405,9 +431,7 @@ impl Workspace {
             CommandId::OpenKeymap => {
                 self.open_keymap_file(cx);
             }
-            CommandId::WorkspaceHome => {
-                self.go_home(cx);
-            }
+            CommandId::WorkspaceHome => self.toggle_home(cx),
             CommandId::Quit => crate::app::quit(cx),
             CommandId::RestoreLastWorkspace => {
                 self.restore_last_workspace(cx);
@@ -421,7 +445,7 @@ impl Workspace {
                     return;
                 }
                 self.show_toast(
-                    format!("Pushing to all {} repositories...", count),
+                    tp!("workspace.push_all.started", count),
                     ToastKind::Info,
                     cx,
                 );
@@ -438,7 +462,7 @@ impl Workspace {
                     return;
                 }
                 self.show_toast(
-                    format!("Pulling in all {} repositories...", count),
+                    tp!("workspace.pull_all.started", count),
                     ToastKind::Info,
                     cx,
                 );
@@ -480,7 +504,27 @@ impl Workspace {
             CommandId::GrowDetailPanel => self.resize_detail_panel(DETAIL_PANEL_STEP, cx),
             CommandId::ShrinkDiffViewer => self.resize_diff_viewer(-DIFF_VIEWER_STEP, cx),
             CommandId::GrowDiffViewer => self.resize_diff_viewer(DIFF_VIEWER_STEP, cx),
-            CommandId::ToggleGraph => self.set_graph_hidden(!self.layout.graph_hidden, cx),
+            CommandId::ToggleGraph => {
+                self.set_graph_hidden(!self.layout.visibility.graph_hidden, cx)
+            }
+            CommandId::ToggleSidebar => self.toggle_sidebar(cx),
+            CommandId::ToggleRightPanel => self.toggle_right_panel(cx),
+            CommandId::ToggleFocusMode => self.toggle_focus_mode(cx),
+            CommandId::SwitchWorkspace => self.toggle_workspace_switcher(cx),
+            CommandId::NewWorkspace => self.prompt_new_workspace(cx),
+            CommandId::RenameWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| {
+                    this.prompt_rename_workspace(&id, cx)
+                });
+            }
+            CommandId::DeleteWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| {
+                    this.prompt_delete_workspace(&id, cx)
+                });
+            }
+            CommandId::DuplicateWorkspace => {
+                self.with_current_workspace(cx, |this, id, cx| this.duplicate_workspace(&id, cx));
+            }
             // Toggling the palette needs a `Window`, so it is handled in
             // `dispatch_command`. It is `[hidden]`, so the palette never
             // dispatches it to itself. The panel-focus commands likewise need a
@@ -513,6 +557,35 @@ impl Workspace {
                 tab.project.update(cx, |proj, cx| {
                     proj.fetch_default_at(&worktree_path, cx).detach();
                 });
+            }
+            // From the palette, which holds focus while it is open, so the
+            // diff viewer's own bindings cannot take these.
+            CommandId::CopyDiffAsPatch
+            | CommandId::CopyDiffNewLines
+            | CommandId::CopyDiffOldLines
+            | CommandId::CopyDiffWithLineNumbers => {
+                let kind = match cmd {
+                    CommandId::CopyDiffAsPatch => CopyKind::Patch,
+                    CommandId::CopyDiffNewLines => CopyKind::NewLines,
+                    CommandId::CopyDiffOldLines => CopyKind::OldLines,
+                    _ => CopyKind::WithLineNumbers,
+                };
+                tab.diff_viewer
+                    .update(cx, |diff, cx| diff.copy_as(kind, cx));
+            }
+            CommandId::DiffViewOptions => {
+                if let Some(active) = self.tabs.get_mut(self.active_tab) {
+                    active.bottom_panel_mode = BottomPanelMode::Diff;
+                }
+                tab.diff_viewer
+                    .update(cx, |diff, cx| diff.toggle_view_menu(cx));
+            }
+            CommandId::DiffToggleWrap => {
+                tab.diff_viewer.update(cx, |diff, cx| diff.toggle_wrap(cx));
+            }
+            CommandId::DiffToggleWhitespace => {
+                tab.diff_viewer
+                    .update(cx, |diff, cx| diff.toggle_whitespace(cx));
             }
             CommandId::Pull => {
                 let local_changes = Self::pull_local_changes_setting(cx);
@@ -590,16 +663,7 @@ impl Workspace {
                     cx.emit(CommitPanelEvent::GenerateAiMessage);
                 });
             }
-            CommandId::MergeBranch => {
-                let head = tab
-                    .project
-                    .read(cx)
-                    .head_branch()
-                    .unwrap_or("HEAD")
-                    .to_string();
-                let msg = format!("Use the sidebar to merge a branch into '{}'", head);
-                self.show_toast(msg, ToastKind::Info, cx);
-            }
+            CommandId::MergeBranch => self.open_ref_picker(RefPickerMode::Merge, cx),
             CommandId::Refresh => {
                 tab.project.update(cx, |proj, cx| {
                     proj.refresh(cx).detach();
@@ -608,7 +672,7 @@ impl Workspace {
             CommandId::Search => {
                 // As in `toggle_graph_search`: a hidden graph comes back with
                 // its search open, never closed.
-                let revealing = self.layout.graph_hidden;
+                let revealing = self.layout.visibility.graph_hidden;
                 self.set_graph_hidden(false, cx);
                 if !(revealing && tab.graph.read(cx).is_search_visible()) {
                     tab.graph.update(cx, |g, cx| {
@@ -633,7 +697,7 @@ impl Workspace {
                         proj.stash_drop(0, cx).detach();
                     });
                 } else {
-                    self.show_toast("No stashes to drop", ToastKind::Warning, cx);
+                    self.show_toast(t!("workspace.stash.none_to_drop"), ToastKind::Warning, cx);
                 }
             }
             CommandId::StashApply => {
@@ -644,7 +708,7 @@ impl Workspace {
                         proj.stash_apply_at(0, &worktree_path, cx).detach();
                     });
                 } else {
-                    self.show_toast("No stashes to apply", ToastKind::Warning, cx);
+                    self.show_toast(t!("workspace.stash.none_to_apply"), ToastKind::Warning, cx);
                 }
             }
             CommandId::ForcePush => {
@@ -666,7 +730,11 @@ impl Workspace {
                 let worktree_path = self.effective_worktree_path(cx);
                 let state = tab.project.read(cx).repo_state_at(&worktree_path);
                 if state.is_clean() {
-                    self.show_toast("No operation in progress to abort", ToastKind::Warning, cx);
+                    self.show_toast(
+                        t!("palette.unavailable.in_progress"),
+                        ToastKind::Warning,
+                        cx,
+                    );
                 } else {
                     self.dialogs.confirm_dialog.update(cx, |cd, cx| {
                         cd.show_visible(ConfirmAction::AbortOperation(state), cx);
@@ -677,24 +745,24 @@ impl Workspace {
                 let worktree_path = self.effective_worktree_path(cx);
                 let state = tab.project.read(cx).repo_state_at(&worktree_path);
                 if state.is_clean() {
-                    self.show_toast("No operation in progress", ToastKind::Warning, cx);
+                    self.show_toast(
+                        t!("palette.unavailable.in_progress"),
+                        ToastKind::Warning,
+                        cx,
+                    );
                 } else if state.continue_subcommand().is_none() {
                     // Bisect is the only in-progress state git cannot continue:
                     // it advances by judging the checked-out commit instead.
                     self.show_toast(
-                        format!(
-                            "{} has no continue step -- mark this commit good or bad instead",
-                            state.label()
+                        t!(
+                            "workspace.continue.no_step",
+                            operation = state.label().translated()
                         ),
                         ToastKind::Warning,
                         cx,
                     );
                 } else if tab.project.read(cx).has_conflicts_at(&worktree_path) {
-                    self.show_toast(
-                        "Cannot continue -- resolve all conflicts first",
-                        ToastKind::Error,
-                        cx,
-                    );
+                    self.show_toast(t!("workspace.continue.conflicts"), ToastKind::Error, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.continue_operation_at(&worktree_path, cx).detach();
@@ -710,7 +778,7 @@ impl Workspace {
                         td.show_visible(oid, taken, cx);
                     });
                 } else {
-                    self.show_toast("No HEAD commit to tag", ToastKind::Error, cx);
+                    self.show_toast(t!("workspace.tag.no_head"), ToastKind::Error, cx);
                 }
             }
             CommandId::CreateWorktree => {
@@ -737,23 +805,14 @@ impl Workspace {
                         rd.show_visible(name, taken, cx);
                     });
                 } else {
-                    self.show_toast("No branch to rename (detached HEAD)", ToastKind::Error, cx);
+                    self.show_toast(t!("workspace.rename.detached"), ToastKind::Error, cx);
                 }
             }
-            CommandId::CherryPick | CommandId::RevertCommit | CommandId::DeleteBranch => {
-                let msg = format!("Use the sidebar context menu for '{}'", cmd.display_label());
-                self.show_toast(msg, ToastKind::Info, cx);
+            CommandId::CherryPick | CommandId::RevertCommit => {
+                self.act_on_selected_commit(cmd, tab, cx);
             }
-            CommandId::SwitchBranch => {
-                let hint = crate::keymap::shortcut(CommandId::FocusSidebar, cx)
-                    .map(|keystrokes| format!("Press {keystrokes} to "))
-                    .unwrap_or_else(|| "Use the sidebar to ".to_owned());
-                self.show_toast(
-                    format!("{hint}focus the sidebar for branch switching"),
-                    ToastKind::Info,
-                    cx,
-                );
-            }
+            CommandId::DeleteBranch => self.open_ref_picker(RefPickerMode::Delete, cx),
+            CommandId::SwitchBranch => self.open_ref_picker(RefPickerMode::Switch, cx),
             CommandId::SwitchToPreviousBranch => self.switch_to_previous_branch(cx),
             CommandId::Blame => {
                 self.toggle_blame_view(tab, cx);
@@ -764,6 +823,9 @@ impl Workspace {
             CommandId::Reflog => {
                 self.toggle_reflog_view(tab, cx);
             }
+            CommandId::WorktreesOverview => self.toggle_worktrees_overview(cx),
+            CommandId::ReviewChanges => self.review_checkout_in_view(cx),
+            CommandId::PruneWorktrees => self.prune_worktrees(cx),
             CommandId::Bisect => {
                 self.toggle_bisect_view(tab, cx);
             }
@@ -787,7 +849,7 @@ impl Workspace {
             CommandId::BisectStart => {
                 let state = tab.project.read(cx).repo_state();
                 if matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast("Bisect already in progress", ToastKind::Warning, cx);
+                    self.show_toast(t!("workspace.bisect.already"), ToastKind::Warning, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.bisect_start(cx).detach();
@@ -797,11 +859,7 @@ impl Workspace {
             CommandId::BisectGood => {
                 let state = tab.project.read(cx).repo_state();
                 if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(
-                        "No bisect in progress. Use 'Bisect Start' first.",
-                        ToastKind::Warning,
-                        cx,
-                    );
+                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.bisect_good(None, cx).detach();
@@ -811,11 +869,7 @@ impl Workspace {
             CommandId::BisectBad => {
                 let state = tab.project.read(cx).repo_state();
                 if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(
-                        "No bisect in progress. Use 'Bisect Start' first.",
-                        ToastKind::Warning,
-                        cx,
-                    );
+                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.bisect_bad(None, cx).detach();
@@ -825,7 +879,7 @@ impl Workspace {
             CommandId::BisectReset => {
                 let state = tab.project.read(cx).repo_state();
                 if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast("No bisect in progress to reset", ToastKind::Warning, cx);
+                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.bisect_reset(cx).detach();
@@ -835,11 +889,7 @@ impl Workspace {
             CommandId::BisectSkip => {
                 let state = tab.project.read(cx).repo_state();
                 if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(
-                        "No bisect in progress. Use 'Bisect Start' first.",
-                        ToastKind::Warning,
-                        cx,
-                    );
+                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.bisect_skip(None, cx).detach();
@@ -895,11 +945,7 @@ impl Workspace {
                 }
             }
             CommandId::StashBranch => {
-                self.show_toast(
-                    "Right-click a stash in the sidebar to create a branch",
-                    ToastKind::Info,
-                    cx,
-                );
+                self.show_toast(t!("workspace.stash_branch.hint"), ToastKind::Info, cx);
             }
             CommandId::Settings
             | CommandId::CreateBranch
@@ -925,7 +971,15 @@ impl Workspace {
             | CommandId::GrowDetailPanel
             | CommandId::ShrinkDiffViewer
             | CommandId::GrowDiffViewer
-            | CommandId::ToggleGraph => {}
+            | CommandId::ToggleGraph
+            | CommandId::ToggleSidebar
+            | CommandId::ToggleRightPanel
+            | CommandId::ToggleFocusMode
+            | CommandId::SwitchWorkspace
+            | CommandId::NewWorkspace
+            | CommandId::RenameWorkspace
+            | CommandId::DeleteWorkspace
+            | CommandId::DuplicateWorkspace => {}
             // View-owned commands. Each is handled by the panel, overlay or
             // dialog whose key context scopes it — the shared `menu` commands on
             // whichever element holds the selection, the `graph` and `diff` ones
@@ -972,6 +1026,13 @@ impl Workspace {
             | CommandId::RevertFile
             | CommandId::CopyDiffSelection
             | CommandId::SelectAllDiffLines
+            | CommandId::DiffClearSelection
+            | CommandId::DiffExtendSelectionLeft
+            | CommandId::DiffExtendSelectionRight
+            | CommandId::DiffExtendSelectionUp
+            | CommandId::DiffExtendSelectionDown
+            | CommandId::DiffExtendSelectionWordLeft
+            | CommandId::DiffExtendSelectionWordRight
             | CommandId::ConflictUseCurrent
             | CommandId::ConflictUseIncoming
             | CommandId::ConflictUseBoth
@@ -1019,11 +1080,7 @@ impl Workspace {
         }
 
         let Some(cache_key) = tab.current_view_cache_key(cx) else {
-            self.show_toast(
-                "No file selected. Select a file first to view blame.",
-                ToastKind::Info,
-                cx,
-            );
+            self.show_toast(t!("workspace.blame.no_file"), ToastKind::Info, cx);
             return;
         };
 
@@ -1049,23 +1106,17 @@ impl Workspace {
             .ok()
             .and_then(|mut cache| cache.get(&cache_key));
         match entry {
-            Some(ViewCacheEntry::Loading) => self.show_toast(
-                "Blame is still being prepared for this file.",
-                ToastKind::Info,
-                cx,
-            ),
+            Some(ViewCacheEntry::Loading) => {
+                self.show_toast(t!("workspace.blame.loading"), ToastKind::Info, cx)
+            }
             Some(ViewCacheEntry::Unavailable(reason)) => {
                 log::debug!("Blame unavailable for {}: {}", cache_key.file_path, reason);
-                self.show_toast(
-                    "Blame is unavailable because this file has no version in the selected commit.",
-                    ToastKind::Info,
-                    cx,
-                );
+                self.show_toast(t!("workspace.blame.unavailable"), ToastKind::Info, cx);
             }
             Some(ViewCacheEntry::Ready(_)) => {}
             None => {
                 Self::prefetch_blame_and_history(cache_key, tab.caches.clone(), cx);
-                self.show_toast("Preparing blame for this file...", ToastKind::Info, cx);
+                self.show_toast(t!("workspace.blame.preparing"), ToastKind::Info, cx);
             }
         }
     }
@@ -1080,11 +1131,7 @@ impl Workspace {
         }
 
         let Some(cache_key) = tab.current_view_cache_key(cx) else {
-            self.show_toast(
-                "No file selected. Select a file first to view history.",
-                ToastKind::Info,
-                cx,
-            );
+            self.show_toast(t!("workspace.history.no_file"), ToastKind::Info, cx);
             return;
         };
 
@@ -1111,7 +1158,7 @@ impl Workspace {
             .and_then(|mut cache| cache.get(&cache_key));
         match entry {
             Some(ViewCacheEntry::Loading) => {
-                self.show_toast("File history is still being prepared.", ToastKind::Info, cx)
+                self.show_toast(t!("workspace.history.loading"), ToastKind::Info, cx)
             }
             Some(ViewCacheEntry::Unavailable(reason)) => {
                 log::debug!(
@@ -1119,16 +1166,12 @@ impl Workspace {
                     cache_key.file_path,
                     reason
                 );
-                self.show_toast(
-                    "No committed history is available for this file.",
-                    ToastKind::Info,
-                    cx,
-                );
+                self.show_toast(t!("workspace.history.unavailable"), ToastKind::Info, cx);
             }
             Some(ViewCacheEntry::Ready(_)) => {}
             None => {
                 Self::prefetch_blame_and_history(cache_key, tab.caches.clone(), cx);
-                self.show_toast("Preparing file history...", ToastKind::Info, cx);
+                self.show_toast(t!("workspace.history.preparing"), ToastKind::Info, cx);
             }
         }
     }
@@ -1167,7 +1210,7 @@ impl Workspace {
                     cx.update(|cx| {
                         let _ = this.update(cx, |workspace, cx| {
                             workspace.show_toast(
-                                format!("Failed to compute reflog: {}", e),
+                                t!("workspace.reflog.failed", error = e),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1213,7 +1256,7 @@ impl Workspace {
                     cx.update(|cx| {
                         let _ = this.update(cx, |workspace, cx| {
                             workspace.show_toast(
-                                format!("Failed to compute submodules: {}", e),
+                                t!("workspace.submodules.failed", error = e),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1259,7 +1302,7 @@ impl Workspace {
                     cx.update(|cx| {
                         let _ = this.update(cx, |workspace, cx| {
                             workspace.show_toast(
-                                format!("Failed to load bisect log: {}", e),
+                                t!("workspace.bisect.log_failed", error = e),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1463,5 +1506,198 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// Branches and their pull requests.
+impl Workspace {
+    pub(super) fn subscribe_prs_panel(panel: &Entity<crate::PrsPanel>, cx: &mut Context<Self>) {
+        cx.subscribe(panel, |this, panel, event: &crate::PrsPanelEvent, cx| {
+            if let crate::PrsPanelEvent::BranchPullRequestsChanged = event {
+                let active = this
+                    .tabs
+                    .get(this.active_tab)
+                    .is_some_and(|tab| tab.prs_panel == panel);
+                if active {
+                    super::events::update_toolbar_for_active_worktree(this, cx);
+                }
+                // The branch rows show each open pull request's number.
+                if let Some(sidebar) = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.prs_panel == panel)
+                    .map(|tab| tab.sidebar.clone())
+                {
+                    let numbers = panel
+                        .read(cx)
+                        .branch_pull_requests()
+                        .iter()
+                        .map(|(branch, pr)| (branch.clone(), pr.number))
+                        .collect();
+                    sidebar.update(cx, |sidebar, cx| sidebar.set_pull_requests(numbers, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Each branch of the active repository that has an open pull request,
+    /// keyed by branch name.
+    ///
+    /// Read from the pull requests already loaded or stored, never by asking
+    /// GitHub, so it is empty until the pull request list has been loaded
+    /// once. A change arrives as [`crate::PrsPanelEvent::BranchPullRequestsChanged`]
+    /// from the tab's PR panel.
+    pub fn branch_pull_requests(
+        &self,
+        cx: &gpui::App,
+    ) -> Arc<HashMap<String, crate::BranchPullRequest>> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| tab.prs_panel.read(cx).branch_pull_requests())
+            .unwrap_or_default()
+    }
+
+    /// The open pull request of the branch checked out where the user is
+    /// looking: the inspected worktree's, or the repository's.
+    pub(super) fn active_branch_pull_request(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<crate::BranchPullRequest> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let project = tab.project.read(cx);
+        let branch = match &tab.inspecting_worktree {
+            Some(inspecting) => project
+                .worktree_at(&inspecting.path)
+                .and_then(|worktree| worktree.branch.clone()),
+            None => project.head_branch().map(String::from),
+        }?;
+        tab.prs_panel
+            .read(cx)
+            .pull_request_for_branch(&branch)
+            .cloned()
+    }
+
+    /// Shows pull request `number` in the active tab's pull request panel,
+    /// bringing the right column back if it was hidden.
+    pub(super) fn show_pull_request(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.layout.visibility.right_panel_hidden {
+            self.toggle_right_panel(cx);
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        tab.right_panel_mode = RightPanelMode::PullRequests;
+        let panel = tab.prs_panel.clone();
+        panel.update(cx, |panel, cx| panel.open_pull_request(number, cx));
+        cx.notify();
+    }
+}
+
+/// The commands that act on one ref or one commit.
+impl Workspace {
+    pub(super) fn subscribe_ref_picker(picker: &Entity<RefPicker>, cx: &mut Context<Self>) {
+        cx.subscribe(picker, |this, _, event: &RefPickerEvent, cx| match event {
+            RefPickerEvent::Picked { mode, picked } => this.run_picked_ref(*mode, picked, cx),
+        })
+        .detach();
+    }
+
+    /// Opens the ref picker on the active repository's branches and tags.
+    pub(super) fn open_ref_picker(&mut self, mode: RefPickerMode, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let branches = project.branches().to_vec();
+        let tags = project.tags().to_vec();
+        let head = project.head_branch().map(str::to_owned);
+        let tag_oids: HashSet<git2::Oid> = tags.iter().map(|tag| tag.oid).collect();
+        let tag_times: HashMap<git2::Oid, i64> = project
+            .recent_commits()
+            .iter()
+            .filter(|commit| tag_oids.contains(&commit.oid))
+            .map(|commit| (commit.oid, commit.time.timestamp()))
+            .collect();
+        let tag_time = |oid: git2::Oid| tag_times.get(&oid).copied();
+        let source = RefSource {
+            branches: &branches,
+            tags: &tags,
+            head: head.as_deref(),
+            tag_time: &tag_time,
+        };
+        self.overlays
+            .ref_picker
+            .update(cx, |picker, cx| picker.show(mode, &source, cx));
+    }
+
+    /// Does what the ref picker was opened for with the ref it returned.
+    fn run_picked_ref(&mut self, mode: RefPickerMode, picked: &PickedRef, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| tab.project.clone())
+        else {
+            return;
+        };
+        match mode {
+            RefPickerMode::Switch if picked.kind == RefKind::Tag => {
+                project.update(cx, |proj, cx| proj.checkout_tag(&picked.name, cx).detach());
+            }
+            RefPickerMode::Switch => {
+                // A remote branch with a local branch tracking it already is
+                // a switch to that branch, not a second one.
+                let target = local_branch_for(picked, project.read(cx).branches())
+                    .unwrap_or(picked.name.as_str())
+                    .to_owned();
+                project.update(cx, |proj, cx| proj.checkout_branch(&target, cx).detach());
+            }
+            RefPickerMode::Merge => {
+                project.update(cx, |proj, cx| proj.merge_branch(&picked.name, cx).detach());
+            }
+            RefPickerMode::Delete => self.confirm_branch_delete(picked.name.clone(), cx),
+        }
+    }
+
+    /// Asks to confirm deleting local branch `name`, warning when it holds
+    /// commits the current branch does not.
+    pub(super) fn confirm_branch_delete(&mut self, name: String, cx: &mut Context<Self>) {
+        let unmerged = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            tab.project
+                .read(cx)
+                .branches()
+                .iter()
+                .find(|branch| !branch.is_remote && branch.name == name)
+                .is_some_and(|branch| branch.is_merged_into_head == Some(false))
+        });
+        let warning = unmerged.then(|| msg!("confirm.warning.unmerged_branch", branch = &name));
+        self.dialogs.confirm_dialog.update(cx, |dialog, cx| {
+            dialog.show_with_warning(ConfirmAction::BranchDelete(name), warning, cx);
+        });
+    }
+
+    /// Cherry-picks or reverts the commit selected in the graph, through the
+    /// handler the graph's own menu uses, so both record the same undo.
+    fn act_on_selected_commit(&mut self, cmd: CommandId, tab: &ProjectTab, cx: &mut Context<Self>) {
+        let Some(oid) = tab
+            .graph
+            .read(cx)
+            .selected_commit()
+            .map(|commit| commit.oid)
+        else {
+            let message = if cmd == CommandId::CherryPick {
+                t!("workspace.cherry_pick.no_selection")
+            } else {
+                t!("workspace.revert.no_selection")
+            };
+            self.show_toast(message, ToastKind::Info, cx);
+            return;
+        };
+        let event = if cmd == CommandId::CherryPick {
+            GraphViewEvent::CherryPick(oid)
+        } else {
+            GraphViewEvent::RevertCommit(oid)
+        };
+        tab.graph.update(cx, |_, cx| cx.emit(event));
     }
 }

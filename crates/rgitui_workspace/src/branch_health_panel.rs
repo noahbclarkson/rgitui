@@ -391,10 +391,10 @@ impl BranchHealthPanel {
                         format!("bh-filter-{}", filter.label()).into(),
                     ))
                     .h_flex()
-                    .h(px(22.))
+                    .h(rgitui_theme::rems_from_px(22.))
                     .px_1p5()
                     .gap_1()
-                    .rounded_sm()
+                    .rounded_medium()
                     .cursor_pointer()
                     .when(active, |el| el.bg(selected_bg))
                     .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))

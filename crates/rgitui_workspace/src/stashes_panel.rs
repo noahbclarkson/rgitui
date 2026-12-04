@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, FocusHandle, Render, SharedString,
+    div, uniform_list, App, ClickEvent, Context, ElementId, FocusHandle, Render, SharedString,
     UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{GitProject, GitProjectEvent, StashEntry};
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Scrollbar};
 
 use crate::workspace::Workspace;
@@ -182,7 +182,7 @@ impl StashesPanel {
             .id("stashes-toolbar")
             .h_flex()
             .w_full()
-            .h(px(32.))
+            .h(rems_from_px(32.))
             .pl_3()
             .pr_1p5()
             .gap_1()
@@ -230,7 +230,7 @@ impl StashesPanel {
         uniform_list(
             "stashes-list",
             stashes.len(),
-            move |range: std::ops::Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: std::ops::Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let stash = &stashes[i];
@@ -261,7 +261,7 @@ impl StashesPanel {
                             .id(ElementId::NamedInteger("stash-item".into(), i as u64))
                             .h_flex()
                             .w_full()
-                            .h(px(48.))
+                            .h(rems_from_px(48.))
                             .pl_3()
                             .pr_1p5()
                             .gap_2()
@@ -275,10 +275,12 @@ impl StashesPanel {
                                     .gap_0p5()
                                     .child(Label::new(msg).size(LabelSize::Small).truncate())
                                     .child(
-                                        Label::new(meta)
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .truncate(),
+                                        div().min_w_0().code_font_family(cx).child(
+                                            Label::new(meta)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted)
+                                                .truncate(),
+                                        ),
                                     ),
                             )
                             .child(

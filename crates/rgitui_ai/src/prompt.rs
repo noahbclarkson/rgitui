@@ -1,11 +1,18 @@
 //! Prompt construction.
 //!
-//! The plain and tool-calling prompts used to duplicate the whole style match
-//! and the whole truncation block verbatim; they now differ only by the one
-//! paragraph that mentions tools.
+//! Every task shares the same parts — the rules for writing a message, the
+//! diff rendered through [`crate::diff_filter`], the optional project context
+//! and style examples — and differs only in its opening instruction and in
+//! what it is given to describe.
 
 use std::path::Path;
 
+use gpui::SharedString;
+use rgitui_git::PromptFileDiff;
+use rgitui_i18n::t;
+use rgitui_settings::{AiMessageOptions, CommitBody, CommitEmoji, CommitScope};
+
+use crate::diff_filter::{render_files, withhold_reason};
 use crate::tools::safe_truncate;
 
 /// Commit message style options.
@@ -40,11 +47,12 @@ impl CommitStyle {
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    /// The name shown wherever a style is chosen.
+    pub fn name(self) -> SharedString {
         match self {
-            CommitStyle::Conventional => "Conventional",
-            CommitStyle::Descriptive => "Descriptive",
-            CommitStyle::Brief => "Brief",
+            CommitStyle::Conventional => t!("ai.style.conventional"),
+            CommitStyle::Descriptive => t!("ai.style.descriptive"),
+            CommitStyle::Brief => t!("ai.style.brief"),
         }
     }
 
@@ -70,25 +78,30 @@ impl CommitStyle {
             .find(|style| style.id() == normalized)
     }
 
-    fn instruction(self) -> &'static str {
-        match self {
-            CommitStyle::Conventional => {
+    /// How the subject line is shaped.
+    fn subject_instruction(self, scope: CommitScope) -> &'static str {
+        match (self, scope) {
+            (CommitStyle::Conventional, CommitScope::Auto) => {
                 "Use the Conventional Commits format: <type>(<scope>): <description>\n\
                  Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore\n\
-                 Keep the first line under 72 characters.\n\
-                 Add a blank line then a detailed body that explains what changed and why.\n\
-                 List the key changes as bullet points if there are multiple distinct changes."
+                 Name a scope only when one area of the code is clearly the subject."
             }
-            CommitStyle::Descriptive => {
-                "Write a clear, descriptive commit message.\n\
-                 First line: imperative mood summary under 72 characters.\n\
-                 Add a blank line then a detailed body that explains what changed and why.\n\
-                 List the key changes as bullet points if there are multiple distinct changes."
+            (CommitStyle::Conventional, CommitScope::Never) => {
+                "Use the Conventional Commits format without a scope: <type>: <description>\n\
+                 Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore"
             }
-            CommitStyle::Brief => {
-                "Write a concise commit message in imperative mood.\n\
-                 Keep it to a single line under 72 characters."
+            (CommitStyle::Descriptive, _) => {
+                "Write a clear, descriptive subject line in imperative mood."
             }
+            (CommitStyle::Brief, _) => "Write a concise subject line in imperative mood.",
+        }
+    }
+
+    /// The brief style is one line by definition, whatever the body option.
+    fn body(self, body: CommitBody) -> CommitBody {
+        match self {
+            CommitStyle::Brief => CommitBody::None,
+            _ => body,
         }
     }
 }
@@ -103,33 +116,15 @@ impl std::str::FromStr for CommitStyle {
 
 /// Cap on the diff included in the prompt.
 ///
-/// Lowered from 200 KB (~50-60k tokens). In the tool loop the whole prompt is
-/// re-sent every iteration, so the old cap could cost tens of thousands of
-/// input tokens per round trip for one commit message.
+/// In the tool loop the whole prompt is re-sent every iteration, so a larger
+/// cap costs its size again on every round trip.
 pub(crate) const MAX_DIFF_BYTES: usize = 40_000;
-
-/// Truncate a diff at a line boundary, always leaving a marker so the model
-/// knows it is reasoning about a partial change set.
-pub(crate) fn truncate_diff(diff: &str, max_bytes: usize) -> String {
-    if diff.len() <= max_bytes {
-        return diff.to_string();
-    }
-    let truncated = safe_truncate(diff, max_bytes);
-    let cut = truncated.rfind('\n').unwrap_or(truncated.len());
-    format!(
-        "{}\n\n[diff truncated -- showing {}/{} bytes]",
-        &truncated[..cut],
-        cut,
-        diff.len()
-    )
-}
 
 /// Cap on the changed-file list included in the prompt.
 ///
-/// This was the one prompt input with no bound at all while the diff and the
-/// project context both had one. A `git add .` that swept in a vendored tree
-/// stages thousands of files, and one line each put the whole prompt past a
-/// model's context window before the diff was even reached.
+/// A `git add .` that swept in a vendored tree stages thousands of files, and
+/// one line each put the whole prompt past a model's context window before the
+/// diff was even reached.
 pub(crate) const MAX_SUMMARY_BYTES: usize = 8_000;
 
 /// Truncate the changed-file list at a line boundary, saying how many files
@@ -150,43 +145,253 @@ pub(crate) fn truncate_summary(summary: &str, max_bytes: usize) -> String {
     )
 }
 
-const TOOL_PARAGRAPH: &str ="You have access to tools to get more context about the repository. Use them if you need to:\n\
+/// One line per file: status, path and size, with a note on any file whose
+/// content the diff below leaves out.
+pub(crate) fn file_summary(files: &[PromptFileDiff]) -> String {
+    let lines: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let note = match withhold_reason(&file.path, file.generated) {
+                Some(_) => " (content not shown)",
+                None if file.binary => " (binary)",
+                None => "",
+            };
+            format!(
+                "{} {} (+{} -{}){}",
+                file.status, file.path, file.additions, file.deletions, note
+            )
+        })
+        .collect();
+    truncate_summary(&lines.join("\n"), MAX_SUMMARY_BYTES)
+}
+
+const TOOL_PARAGRAPH: &str = "You have access to tools to get more context about the repository. Use them if you need to:\n\
      - Understand what a changed file does (get_file_content)\n\
      - See the commit message style used in this project (get_recent_commits)\n\
      - Understand how a file has evolved (get_file_history)\n\n\
      Only use tools if the diff is unclear and you need more context. If the changes are self-explanatory, generate the commit message directly.\n\n";
 
-/// Build the prompt. `with_tools` adds the paragraph describing the tools and
-/// nothing else — everything else is shared, by construction.
-pub(crate) fn build_prompt(
-    diff: &str,
-    summary: &str,
-    commit_style: CommitStyle,
-    project_context: Option<&str>,
-    with_tools: bool,
-) -> String {
-    let style_instruction = commit_style.instruction();
-    let diff_text = truncate_diff(diff, MAX_DIFF_BYTES);
-    let summary = truncate_summary(summary, MAX_SUMMARY_BYTES);
-    let context_section = match project_context {
-        Some(context) => format!("Project Context:\n{context}\n\n"),
-        None => String::new(),
-    };
-    let tool_section = if with_tools { TOOL_PARAGRAPH } else { "" };
+/// Everything a prompt draws on besides the change itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PromptContext<'a> {
+    pub project_context: Option<&'a str>,
+    /// Recent commit subjects to match, newest first.
+    pub examples: &'a [String],
+    pub with_tools: bool,
+}
 
+/// The rules for writing one commit message under `options`. Pure, and the
+/// same text whether one message or three are asked for.
+pub(crate) fn commit_rules(
+    style: CommitStyle,
+    options: &AiMessageOptions,
+    has_examples: bool,
+) -> String {
+    let mut rules = vec![
+        style.subject_instruction(options.scope).to_string(),
+        format!(
+            "Keep the subject line under {} characters.",
+            options.subject_limit
+        ),
+    ];
+    if options.emoji == CommitEmoji::Gitmoji {
+        rules.push(
+            "Start the subject line with one gitmoji that fits the change, for example \
+             ✨ for a feature, 🐛 for a fix, ♻️ for a refactor or 📝 for documentation."
+                .to_string(),
+        );
+    }
+    rules.push(
+        match style.body(options.body) {
+            CommitBody::None => "Write the subject line only, with no body.",
+            CommitBody::Short => {
+                "Add a blank line, then one or two sentences on what changed and why."
+            }
+            CommitBody::Detailed => {
+                "Add a blank line then a detailed body that explains what changed and why.\n\
+                 List the key changes as bullet points if there are multiple distinct changes.\n\
+                 Wrap body lines at 72 characters."
+            }
+        }
+        .to_string(),
+    );
+    match options.language.trim() {
+        "" if has_examples => rules.push(
+            "Write in the same language as the recent commit subjects listed below.".to_string(),
+        ),
+        "" => {}
+        language => rules.push(format!("Write the message in {language}.")),
+    }
+    rules.join("\n")
+}
+
+/// The custom instructions block, which always comes last so it can refine
+/// anything before it.
+fn custom_section(options: &AiMessageOptions) -> String {
+    match options.custom_instructions.trim() {
+        "" => String::new(),
+        text => format!("\n\nAdditional instructions from the user:\n{text}"),
+    }
+}
+
+fn examples_section(examples: &[String]) -> String {
+    if examples.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = examples
+        .iter()
+        .map(|subject| format!("- {subject}"))
+        .collect();
     format!(
-        "You are a Git commit message generator. Generate ONLY the commit message, nothing else.\n\
-         No markdown formatting, no code blocks, no explanations.\n\n\
-         {style_instruction}\n\n\
-         {tool_section}\
-         {context_section}\
-         Files changed:\n{summary}\n\n\
-         Diff:\n{diff_text}"
+        "Recent commit subjects in this repository, newest first. Match their style, \
+         tone and conventions:\n{}\n\n",
+        list.join("\n")
     )
 }
 
+fn context_section(project_context: Option<&str>) -> String {
+    match project_context {
+        Some(context) => format!("Project Context:\n{context}\n\n"),
+        None => String::new(),
+    }
+}
+
+/// What a commit prompt describes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommitPrompt<'a> {
+    pub files: &'a [PromptFileDiff],
+    pub style: CommitStyle,
+    /// The message of the commit being amended, to be improved rather than
+    /// replaced from scratch.
+    pub existing_message: Option<&'a str>,
+    /// Ask for three alternatives instead of one message.
+    pub alternatives: bool,
+}
+
+/// The line that separates alternatives in a reply asking for three.
+pub(crate) const ALTERNATIVE_SEPARATOR: &str = "---";
+
+/// Build a commit-message prompt.
+pub(crate) fn build_commit_prompt(
+    prompt: CommitPrompt<'_>,
+    options: &AiMessageOptions,
+    context: PromptContext<'_>,
+) -> String {
+    let intro = if prompt.alternatives {
+        format!(
+            "You are a Git commit message generator. Write exactly three different commit \
+             messages for the same change, each complete and each following the rules below. \
+             Separate them with a line containing only {ALTERNATIVE_SEPARATOR}. No other text, \
+             no numbering, no code blocks."
+        )
+    } else {
+        "You are a Git commit message generator. Generate ONLY the commit message, nothing else.\n\
+         No markdown formatting, no code blocks, no explanations."
+            .to_string()
+    };
+    let rules = commit_rules(prompt.style, options, !context.examples.is_empty());
+    let tool_section = if context.with_tools {
+        TOOL_PARAGRAPH
+    } else {
+        ""
+    };
+    let existing = match prompt.existing_message.map(str::trim) {
+        Some(message) if !message.is_empty() => format!(
+            "This change amends an existing commit whose message is below. Improve that \
+             message so it describes the whole change, keeping whatever is still accurate:\n\
+             {message}\n\n"
+        ),
+        _ => String::new(),
+    };
+
+    format!(
+        "{intro}\n\n\
+         {rules}\n\n\
+         {tool_section}\
+         {context}\
+         {examples}\
+         {existing}\
+         Files changed:\n{summary}\n\n\
+         Diff:\n{diff}{custom}",
+        context = context_section(context.project_context),
+        examples = examples_section(context.examples),
+        summary = file_summary(prompt.files),
+        diff = render_files(prompt.files, MAX_DIFF_BYTES),
+        custom = custom_section(options),
+    )
+}
+
+/// Build a pull-request prompt from the branch's commits and its diff.
+pub(crate) fn build_pull_request_prompt(
+    base: &str,
+    head: &str,
+    commit_messages: &[String],
+    files: &[PromptFileDiff],
+    options: &AiMessageOptions,
+    context: PromptContext<'_>,
+) -> String {
+    let language = match options.language.trim() {
+        "" => "Write in the same language as the commit messages.".to_string(),
+        language => format!("Write in {language}."),
+    };
+    let commits = commit_messages
+        .iter()
+        .map(|message| format!("- {}", message.replace('\n', "\n  ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "You write GitHub pull request titles and descriptions. Reply with the title on the \
+         first line, then a blank line, then the description in GitHub Markdown: a short \
+         paragraph on what the pull request does and why, then a bulleted list of the notable \
+         changes. Keep the title under 72 characters. No other text, and no code fence around \
+         the reply.\n{language}\n\n\
+         {context}\
+         The pull request merges {head} into {base}.\n\n\
+         Commits, oldest first:\n{commits}\n\n\
+         Files changed:\n{summary}\n\n\
+         Diff:\n{diff}{custom}",
+        context = context_section(context.project_context),
+        summary = file_summary(files),
+        diff = render_files(files, MAX_DIFF_BYTES),
+        custom = custom_section(options),
+    )
+}
+
+/// A sample message showing what `options` produce in `style`, for the live
+/// example in Settings. Pure.
+pub fn example_message(style: CommitStyle, options: &AiMessageOptions) -> String {
+    let mut subject = match (style, options.scope) {
+        (CommitStyle::Conventional, CommitScope::Never) => {
+            "feat: add word-level intra-line highlighting".to_string()
+        }
+        _ => style.example().to_string(),
+    };
+    if options.emoji == CommitEmoji::Gitmoji {
+        subject = format!("✨ {subject}");
+    }
+    match style.body(options.body) {
+        CommitBody::None => subject,
+        CommitBody::Short => format!(
+            "{subject}\n\nShow which words changed inside each modified line, so small edits \
+             stand out."
+        ),
+        CommitBody::Detailed => format!(
+            "{subject}\n\nShow which words changed inside each modified line.\n\n\
+             - Compute word diffs for every changed line pair\n\
+             - Draw them over the syntax highlighting"
+        ),
+    }
+}
+
 pub(crate) const PROJECT_CONTEXT_FILES: &[&str] = &["README.md", "CLAUDE.md", "AGENTS.md"];
-pub(crate) const MAX_PROJECT_CONTEXT_BYTES: usize = 50_000;
+
+/// About 4k tokens at roughly four bytes a token, which is what Settings says
+/// the project context costs. It is sent again on every tool round.
+pub(crate) const MAX_PROJECT_CONTEXT_BYTES: usize = 16_000;
+
+// The Settings text promises about 4k tokens; raising the cap past that makes
+// it untrue, so the build refuses.
+const _: () = assert!(MAX_PROJECT_CONTEXT_BYTES / 4 <= 4_096);
 
 /// Appended to a context file that did not fit in the remaining budget, so
 /// the model is told the file is partial rather than reading a sentence that
@@ -278,6 +483,35 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn file(path: &str, patch: &str) -> PromptFileDiff {
+        PromptFileDiff {
+            path: path.to_string(),
+            status: 'M',
+            patch: patch.to_string(),
+            additions: 1,
+            deletions: 0,
+            generated: false,
+            binary: false,
+        }
+    }
+
+    fn no_context() -> PromptContext<'static> {
+        PromptContext {
+            project_context: None,
+            examples: &[],
+            with_tools: false,
+        }
+    }
+
+    fn commit(files: &[PromptFileDiff], style: CommitStyle) -> CommitPrompt<'_> {
+        CommitPrompt {
+            files,
+            style,
+            existing_message: None,
+            alternatives: false,
+        }
+    }
+
     // ── CommitStyle ───────────────────────────────────────────────
 
     #[test]
@@ -305,57 +539,216 @@ mod tests {
         assert_eq!("verbose".parse::<CommitStyle>(), Err(()));
     }
 
+    /// The pills used to show `conventional`; the names are what a person
+    /// reads.
     #[test]
-    fn every_style_has_a_distinct_instruction_and_example() {
-        let mut instructions: Vec<&str> =
-            CommitStyle::ALL.iter().map(|s| s.instruction()).collect();
-        instructions.sort_unstable();
-        instructions.dedup();
-        assert_eq!(instructions.len(), CommitStyle::ALL.len());
-
+    fn every_style_has_a_name_that_is_not_its_id() {
         for style in CommitStyle::ALL {
+            assert!(!style.name().is_empty());
+            assert_ne!(style.name().as_ref(), style.id());
             assert!(!style.example().is_empty());
-            assert!(!style.display_name().is_empty());
         }
     }
 
-    // ── truncation ────────────────────────────────────────────────
+    // ── rules from the options ────────────────────────────────────
 
     #[test]
-    fn a_diff_at_exactly_the_cap_is_not_truncated() {
-        let diff = "a".repeat(MAX_DIFF_BYTES);
-        let out = truncate_diff(&diff, MAX_DIFF_BYTES);
-        assert_eq!(out, diff);
-        assert!(!out.contains("truncated"));
+    fn every_style_gets_distinct_rules() {
+        let options = AiMessageOptions::default();
+        let mut rules: Vec<String> = CommitStyle::ALL
+            .iter()
+            .map(|style| commit_rules(*style, &options, false))
+            .collect();
+        rules.sort_unstable();
+        rules.dedup();
+        assert_eq!(rules.len(), CommitStyle::ALL.len());
     }
 
     #[test]
-    fn one_byte_over_the_cap_truncates_and_says_so() {
-        let diff = format!("{}\nx", "a".repeat(MAX_DIFF_BYTES));
-        let out = truncate_diff(&diff, MAX_DIFF_BYTES);
-        assert!(out.contains("[diff truncated"));
-        assert!(out.contains(&format!("/{} bytes]", diff.len())));
+    fn the_subject_limit_and_scope_options_reach_the_rules() {
+        let options = AiMessageOptions {
+            subject_limit: 50,
+            scope: CommitScope::Never,
+            ..AiMessageOptions::default()
+        };
+        let rules = commit_rules(CommitStyle::Conventional, &options, false);
+        assert!(rules.contains("under 50 characters"));
+        assert!(rules.contains("without a scope"));
     }
 
     #[test]
-    fn truncation_never_splits_a_multi_byte_character() {
-        // A 3-byte character straddling the cut point used to be the panic
-        // case for naive slicing.
-        let mut diff = "a".repeat(MAX_DIFF_BYTES - 1);
-        diff.push('☃');
-        diff.push_str("tail");
-        let out = truncate_diff(&diff, MAX_DIFF_BYTES);
-        assert!(out.is_char_boundary(out.len()));
+    fn gitmoji_and_body_length_change_the_rules() {
+        let options = AiMessageOptions {
+            emoji: CommitEmoji::Gitmoji,
+            body: CommitBody::Short,
+            ..AiMessageOptions::default()
+        };
+        let rules = commit_rules(CommitStyle::Descriptive, &options, false);
+        assert!(rules.contains("gitmoji"));
+        assert!(rules.contains("one or two sentences"));
+        // Brief is one line whatever the body option says.
+        assert!(commit_rules(CommitStyle::Brief, &options, false).contains("no body"));
     }
 
     #[test]
-    fn an_empty_diff_produces_an_empty_body_not_a_marker() {
-        assert_eq!(truncate_diff("", MAX_DIFF_BYTES), "");
+    fn a_chosen_language_is_named_and_auto_follows_the_examples() {
+        let german = AiMessageOptions {
+            language: "German".into(),
+            ..AiMessageOptions::default()
+        };
+        assert!(commit_rules(CommitStyle::Brief, &german, true).contains("in German"));
+        let auto = AiMessageOptions::default();
+        assert!(commit_rules(CommitStyle::Brief, &auto, true).contains("same language"));
+        assert!(!commit_rules(CommitStyle::Brief, &auto, false).contains("language"));
     }
 
-    /// The changed-file list was the one prompt input with no bound at all.
-    /// A `git add .` over a vendored tree stages thousands of files, and one
-    /// line each pushed the prompt past a model's context window on its own.
+    // ── prompts ───────────────────────────────────────────────────
+
+    #[test]
+    fn the_tool_prompt_differs_from_the_plain_one_only_by_the_tool_paragraph() {
+        let files = [file("a.rs", "+x\n")];
+        let options = AiMessageOptions::default();
+        let plain = build_commit_prompt(
+            commit(&files, CommitStyle::Conventional),
+            &options,
+            no_context(),
+        );
+        let with_tools = build_commit_prompt(
+            commit(&files, CommitStyle::Conventional),
+            &options,
+            PromptContext {
+                with_tools: true,
+                ..no_context()
+            },
+        );
+        assert_eq!(with_tools.replace(TOOL_PARAGRAPH, ""), plain);
+    }
+
+    #[test]
+    fn custom_instructions_come_last() {
+        let files = [file("a.rs", "+x\n")];
+        let options = AiMessageOptions {
+            custom_instructions: "Mention the ticket number.".into(),
+            ..AiMessageOptions::default()
+        };
+        let prompt =
+            build_commit_prompt(commit(&files, CommitStyle::Brief), &options, no_context());
+        assert!(prompt.trim_end().ends_with("Mention the ticket number."));
+    }
+
+    #[test]
+    fn style_examples_are_listed_as_the_style_to_match() {
+        let files = [file("a.rs", "+x\n")];
+        let examples = vec!["fix(graph): keep lanes straight".to_string()];
+        let prompt = build_commit_prompt(
+            commit(&files, CommitStyle::Conventional),
+            &AiMessageOptions::default(),
+            PromptContext {
+                examples: &examples,
+                ..no_context()
+            },
+        );
+        assert!(prompt.contains("Match their style"));
+        assert!(prompt.contains("- fix(graph): keep lanes straight"));
+    }
+
+    #[test]
+    fn an_amend_hands_the_model_the_message_to_improve() {
+        let files = [file("a.rs", "+x\n")];
+        let prompt = build_commit_prompt(
+            CommitPrompt {
+                existing_message: Some("feat: first draft"),
+                ..commit(&files, CommitStyle::Brief)
+            },
+            &AiMessageOptions::default(),
+            no_context(),
+        );
+        assert!(prompt.contains("amends an existing commit"));
+        assert!(prompt.contains("feat: first draft"));
+    }
+
+    #[test]
+    fn asking_for_alternatives_names_the_separator() {
+        let files = [file("a.rs", "+x\n")];
+        let prompt = build_commit_prompt(
+            CommitPrompt {
+                alternatives: true,
+                ..commit(&files, CommitStyle::Brief)
+            },
+            &AiMessageOptions::default(),
+            no_context(),
+        );
+        assert!(prompt.contains("three different commit messages"));
+        assert!(prompt.contains(ALTERNATIVE_SEPARATOR));
+    }
+
+    #[test]
+    fn a_staged_secret_is_listed_but_its_content_is_not_sent() {
+        let files = [file(".env", "+TOKEN=hunter2\n"), file("a.rs", "+x\n")];
+        let prompt = build_commit_prompt(
+            commit(&files, CommitStyle::Brief),
+            &AiMessageOptions::default(),
+            no_context(),
+        );
+        assert!(!prompt.contains("hunter2"));
+        assert!(prompt.contains("M .env (+1 -0) (content not shown)"));
+    }
+
+    #[test]
+    fn project_context_is_included_only_when_present() {
+        let files = [file("a.rs", "+x\n")];
+        let options = AiMessageOptions::default();
+        let without =
+            build_commit_prompt(commit(&files, CommitStyle::Brief), &options, no_context());
+        assert!(!without.contains("Project Context:"));
+        let with = build_commit_prompt(
+            commit(&files, CommitStyle::Brief),
+            &options,
+            PromptContext {
+                project_context: Some("CTX"),
+                ..no_context()
+            },
+        );
+        assert!(with.contains("Project Context:\nCTX"));
+    }
+
+    #[test]
+    fn a_pull_request_prompt_carries_the_branches_commits_and_diff() {
+        let files = [file("a.rs", "+x\n")];
+        let prompt = build_pull_request_prompt(
+            "main",
+            "feature",
+            &["feat: add x\n\nbecause".to_string()],
+            &files,
+            &AiMessageOptions::default(),
+            no_context(),
+        );
+        assert!(prompt.contains("merges feature into main"));
+        assert!(prompt.contains("- feat: add x\n  \n  because"));
+        assert!(prompt.contains("+x"));
+    }
+
+    #[test]
+    fn the_example_reflects_the_options() {
+        let plain = example_message(CommitStyle::Conventional, &AiMessageOptions::default());
+        assert!(plain.starts_with("feat(diff):"));
+        assert!(plain.contains("\n\n- "), "detailed body by default");
+
+        let options = AiMessageOptions {
+            emoji: CommitEmoji::Gitmoji,
+            scope: CommitScope::Never,
+            body: CommitBody::None,
+            ..AiMessageOptions::default()
+        };
+        assert_eq!(
+            example_message(CommitStyle::Conventional, &options),
+            "✨ feat: add word-level intra-line highlighting"
+        );
+        assert!(!example_message(CommitStyle::Brief, &AiMessageOptions::default()).contains('\n'));
+    }
+
+    // ── the changed-file list ─────────────────────────────────────
+
     #[test]
     fn a_huge_changed_file_list_is_capped_and_says_how_many_it_shows() {
         let summary = (0..4_000)
@@ -373,47 +766,6 @@ mod tests {
     fn a_short_changed_file_list_is_passed_through_untouched() {
         let summary = "M src/main.rs\nA src/lib.rs";
         assert_eq!(truncate_summary(summary, MAX_SUMMARY_BYTES), summary);
-    }
-
-    #[test]
-    fn the_prompt_carries_the_capped_summary_not_the_raw_one() {
-        let summary = "M a.rs\n".repeat(MAX_SUMMARY_BYTES);
-        let prompt = build_prompt("diff", &summary, CommitStyle::Brief, None, false);
-        assert!(prompt.len() < summary.len());
-        assert!(prompt.contains("changed files]"));
-    }
-
-    // ── prompts ───────────────────────────────────────────────────
-
-    #[test]
-    fn the_tool_prompt_differs_from_the_plain_one_only_by_the_tool_paragraph() {
-        let plain = build_prompt("D", "S", CommitStyle::Conventional, None, false);
-        let with_tools = build_prompt("D", "S", CommitStyle::Conventional, None, true);
-        assert_eq!(with_tools.replace(TOOL_PARAGRAPH, ""), plain);
-    }
-
-    #[test]
-    fn the_style_instruction_reaches_the_prompt() {
-        for style in CommitStyle::ALL {
-            let prompt = build_prompt("D", "S", *style, None, false);
-            assert!(prompt.contains(style.instruction()));
-        }
-    }
-
-    #[test]
-    fn project_context_is_included_only_when_present() {
-        let without = build_prompt("D", "S", CommitStyle::Brief, None, false);
-        assert!(!without.contains("Project Context:"));
-        let with = build_prompt("D", "S", CommitStyle::Brief, Some("CTX"), false);
-        assert!(with.contains("Project Context:\nCTX"));
-    }
-
-    #[test]
-    fn an_oversize_diff_is_truncated_inside_the_prompt() {
-        let diff = format!("{}\ntail", "a".repeat(MAX_DIFF_BYTES + 10));
-        let prompt = build_prompt(&diff, "S", CommitStyle::Brief, None, false);
-        assert!(prompt.contains("[diff truncated"));
-        assert!(prompt.len() < diff.len() + 2_000);
     }
 
     // ── project context collection ────────────────────────────────

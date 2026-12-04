@@ -1,4 +1,5 @@
-//! AI commit-message generation.
+//! AI generation: commit messages, alternatives to choose from, and pull
+//! request descriptions.
 //!
 //! ## Threading
 //!
@@ -18,40 +19,56 @@
 //! another's commit box.
 
 pub mod catalog;
+mod diff_filter;
+mod failure;
 mod http;
 mod prompt;
 mod provider;
+mod task;
 mod tools;
+mod usage;
 
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, Request};
-use gpui::{AsyncApp, BackgroundExecutor, Context, EventEmitter, Task, WeakEntity};
-use rgitui_settings::{AiProvider, SettingsState};
+use gpui::{
+    AsyncApp, BackgroundExecutor, BorrowAppContext, Context, EventEmitter, Task, WeakEntity,
+};
+use rgitui_i18n::{msg, msgp, Message};
+use rgitui_settings::{AiEndpoint, AiProvider, SettingsState};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use prompt::CommitStyle;
+pub use diff_filter::{withhold_reason, Withheld};
+pub use failure::{failure_of, AiFailure, FailureKind};
+pub use prompt::{example_message, CommitStyle};
 pub use provider::{
-    ai_credentials_ready, effective_host, requires_api_key, uses_custom_endpoint,
-    validate_base_url, BaseUrlError,
+    ai_credentials_ready, effective_host, is_private_network_host, requires_api_key,
+    uses_custom_endpoint, validate_base_url, BaseUrlError, LocalPreset, LOCAL_DEFAULT_BASE_URL,
+    LOCAL_PRESETS,
+};
+pub use task::{
+    clean_commit_message, parse_pull_request, split_alternatives, AiOutput, AiTask, CommitTask,
+    PullRequestTask,
 };
 pub use tools::{
     anthropic_tool_definitions, denied_path, execute_tool, gemini_tool_definitions,
     openai_tool_definitions, DeniedReason, ToolBudget, ToolCall, ToolResult,
 };
+pub use usage::{format_tokens, TokenUsage};
 
+use failure::{fail, fail_status};
 use http::{
     is_retryable, parse_retry_after, read_response_body, retry_delay, MAX_RETRIES, REQUEST_TIMEOUT,
 };
-use prompt::{build_prompt, collect_project_context};
+use prompt::{collect_project_context, PromptContext};
 use provider::{
     auth_style, build_request_body, gemini_endpoint, openai_compat_endpoint, AuthStyle,
-    OpenAiCompatEndpoint, ToolUse, ANTHROPIC_ENDPOINT, ANTHROPIC_VERSION,
+    OpenAiCompatEndpoint, RequestShape, ToolUse, ANTHROPIC_ENDPOINT, ANTHROPIC_VERSION,
 };
 use tools::execute_tool_within;
 
@@ -71,11 +88,10 @@ pub struct GenerationId {
 #[derive(Debug, Clone)]
 pub enum AiEvent {
     GenerationStarted(GenerationId),
-    /// A tool call is being executed, with a human-readable description
-    /// ("Reading diff.rs", "Reading 20 recent commits").
-    ToolCallStarted(GenerationId, String),
-    GenerationCompleted(GenerationId, String),
-    GenerationFailed(GenerationId, String),
+    /// What the generation is doing now ("Reading diff.rs", "Thinking…").
+    ToolCallStarted(GenerationId, Message),
+    GenerationCompleted(GenerationId, AiResult),
+    GenerationFailed(GenerationId, AiFailure),
     /// A generation the user cancelled. Distinct from a failure so the UI can
     /// clear its spinner without raising an error.
     GenerationCancelled(GenerationId),
@@ -85,6 +101,29 @@ pub enum AiEvent {
     RateLimited {
         wait: Duration,
     },
+}
+
+/// What a finished generation produced, and what it took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiResult {
+    pub output: AiOutput,
+    /// Summed over every round trip; empty when the provider reports none.
+    pub usage: TokenUsage,
+    pub provider: AiProvider,
+    pub model: String,
+}
+
+/// One generation to run.
+#[derive(Debug, Clone)]
+pub struct AiRequest {
+    pub task: AiTask,
+    /// The checkout the task describes.
+    pub repo_path: PathBuf,
+    /// Let the model call the repository tools, for tasks that use them.
+    pub use_tools: bool,
+    /// Skip the cooldown: a Regenerate or a request for alternatives is the
+    /// user asking again on purpose, not a double press.
+    pub bypass_cooldown: bool,
 }
 
 /// Minimum time between AI requests (client-side rate limiting).
@@ -160,11 +199,10 @@ fn tool_use_for(index: usize) -> ToolUse {
 fn time_left(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        anyhow::bail!(
-            "Gave up after {} seconds. Try turning off \"Let the model read files\" in \
-             Settings > AI, or staging a smaller change.",
-            GENERATION_DEADLINE.as_secs()
-        );
+        return Err(fail(msg!(
+            "ai.error.gave_up",
+            seconds = GENERATION_DEADLINE.as_secs()
+        )));
     }
     Ok(remaining)
 }
@@ -180,14 +218,35 @@ struct GenerateRequest {
     api_key: Option<String>,
     model: String,
     prompt: String,
+    opening_turn: &'static str,
+    temperature: f32,
+    max_tokens: u32,
     repo_path: PathBuf,
     use_tools: bool,
-    base_url_override: String,
+    endpoint: AiEndpoint,
     openrouter_attribution: bool,
 }
 
+impl GenerateRequest {
+    fn shape(&self) -> RequestShape<'_> {
+        RequestShape {
+            model: &self.model,
+            prompt: &self.prompt,
+            opening_turn: self.opening_turn,
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+        }
+    }
+}
+
+/// The reply text of a finished conversation and what it cost.
+struct Reply {
+    text: String,
+    usage: TokenUsage,
+}
+
 /// Reports tool progress from the background task to the foreground.
-type StatusSender = mpsc::UnboundedSender<String>;
+type StatusSender = mpsc::UnboundedSender<Message>;
 
 /// AI commit message generator.
 pub struct AiGenerator {
@@ -248,84 +307,73 @@ impl AiGenerator {
         cx.notify();
     }
 
-    /// Human-readable description of a tool call for status display.
-    pub fn describe_tool_call(call: &ToolCall) -> String {
+    /// What a tool call is doing, for the progress chip and the status bar.
+    pub fn describe_tool_call(call: &ToolCall) -> Message {
         let args = &call.arguments;
+        let text = |key: &str, fallback: &str| args[key].as_str().unwrap_or(fallback).to_string();
         match call.name.as_str() {
-            tools::TOOL_GET_FILE_CONTENT => {
-                format!("Reading {}", args["path"].as_str().unwrap_or("?"))
-            }
+            tools::TOOL_GET_FILE_CONTENT => msg!("ai.progress.reading", path = text("path", "?")),
             tools::TOOL_GET_FILE_HISTORY => {
-                format!("File history: {}", args["path"].as_str().unwrap_or("?"))
+                msg!("ai.progress.file_history", path = text("path", "?"))
             }
-            tools::TOOL_GET_RECENT_COMMITS => {
-                format!(
-                    "Reading {} recent commits",
-                    args["count"].as_u64().unwrap_or(5)
-                )
-            }
-            tools::TOOL_GET_DIFF => {
-                format!("Reading {} diff", args["kind"].as_str().unwrap_or("staged"))
-            }
-            tools::TOOL_GET_BRANCH_LIST => "Listing branches".to_string(),
-            tools::TOOL_GET_FILE_TREE => {
-                format!("Scanning {}", args["path"].as_str().unwrap_or("."))
-            }
-            other => format!("Calling {}", other),
+            tools::TOOL_GET_RECENT_COMMITS => msgp!(
+                "ai.progress.recent_commits",
+                args["count"].as_u64().unwrap_or(5) as i64
+            ),
+            tools::TOOL_GET_DIFF => match args["kind"].as_str().unwrap_or("staged") {
+                "unstaged" => msg!("ai.progress.diff_unstaged"),
+                "commit" => msg!("ai.progress.diff_commit", commit = text("commit", "?")),
+                _ => msg!("ai.progress.diff_staged"),
+            },
+            tools::TOOL_GET_BRANCH_LIST => msg!("ai.progress.branches"),
+            tools::TOOL_GET_FILE_TREE => msg!("ai.progress.tree", path = text("path", ".")),
+            other => msg!("ai.progress.tool", name = other),
         }
     }
 
-    /// Generate a commit message from a diff string and file summary.
-    pub fn generate_commit_message(
-        &mut self,
-        diff: String,
-        summary: String,
-        repo_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Option<GenerationId> {
-        self.generate_commit_message_with_tools(diff, summary, repo_path, false, None, cx)
-    }
-
-    /// Generate a commit message, optionally letting the model call tools.
+    /// Start a generation.
     ///
     /// Returns the [`GenerationId`] that was started, or `None` when the
     /// request was refused — already generating, or inside the cooldown. The
     /// caller does not need to guard those cases itself, which is what keeps
     /// the button, Ctrl+G and the command palette from disagreeing.
-    /// `style_override` applies to this request only, leaving the saved
-    /// preference alone: "Regenerate in a different style" is a one-off, and
-    /// writing it through to settings both changed every later generation and
-    /// raced an already-open Settings window holding the previous value.
-    pub fn generate_commit_message_with_tools(
-        &mut self,
-        diff: String,
-        summary: String,
-        repo_path: PathBuf,
-        use_tools: bool,
-        style_override: Option<CommitStyle>,
-        cx: &mut Context<Self>,
-    ) -> Option<GenerationId> {
+    ///
+    /// A commit task's `style_override` applies to this request only, leaving
+    /// the saved preference alone: "Regenerate in a different style" is a
+    /// one-off, and writing it through to settings both changed every later
+    /// generation and raced an already-open Settings window holding the
+    /// previous value.
+    pub fn generate(&mut self, request: AiRequest, cx: &mut Context<Self>) -> Option<GenerationId> {
         if self.is_generating() {
             return None;
         }
-        if let Some(wait) = self.cooldown_remaining() {
-            // Informational, and deliberately not a failure: reporting this as
-            // `GenerationFailed` used to clear the spinner of a request that
-            // was still running.
-            cx.emit(AiEvent::RateLimited { wait });
-            return None;
+        if !request.bypass_cooldown {
+            if let Some(wait) = self.cooldown_remaining() {
+                // Informational, and deliberately not a failure: reporting this
+                // as `GenerationFailed` used to clear the spinner of a request
+                // that was still running.
+                cx.emit(AiEvent::RateLimited { wait });
+                return None;
+            }
         }
 
+        let AiRequest {
+            task,
+            repo_path,
+            use_tools,
+            ..
+        } = request;
         let settings_state = cx.global::<SettingsState>();
         let settings = settings_state.settings();
         let provider = settings.ai.provider;
         let api_key = settings_state.ai_api_key();
         let model = settings.ai.model.clone();
-        let commit_style = style_override
-            .unwrap_or_else(|| CommitStyle::from_id(&settings.ai.commit_style).unwrap_or_default());
+        let saved_style = CommitStyle::from_id(&settings.ai.commit_style).unwrap_or_default();
+        let options = settings.ai.message.sanitized();
         let inject_project_context = settings.ai.inject_project_context;
-        let base_url_override = settings.ai.base_url_override.clone();
+        let endpoint = settings.ai.endpoint_for(provider);
         let openrouter_attribution = settings.ai.openrouter_attribution;
+        let use_tools = use_tools && task.allows_tools();
 
         self.next_sequence = self.next_sequence.wrapping_add(1);
         let id = GenerationId {
@@ -337,7 +385,8 @@ impl AiGenerator {
         cx.notify();
 
         let client = cx.http_client();
-        let (status_tx, mut status_rx) = mpsc::unbounded::<String>();
+        let (status_tx, mut status_rx) = mpsc::unbounded::<Message>();
+        let verified_endpoint = endpoint.clone();
 
         let task_id = id.clone();
         self.task = Some(
@@ -366,25 +415,46 @@ impl AiGenerator {
                         } else {
                             None
                         };
+                        let examples = if task.wants_style_examples() {
+                            rgitui_git::recent_commit_subjects(
+                                &background_repo_path,
+                                options.style_examples,
+                            )
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let prompt = task.prompt(
+                            saved_style,
+                            &options,
+                            PromptContext {
+                                project_context: project_context.as_deref(),
+                                examples: &examples,
+                                with_tools: use_tools,
+                            },
+                        );
                         let request = GenerateRequest {
                             client,
                             executor,
                             provider,
                             api_key,
-                            model,
-                            prompt: build_prompt(
-                                &diff,
-                                &summary,
-                                commit_style,
-                                project_context.as_deref(),
-                                use_tools,
-                            ),
+                            model: model.clone(),
+                            prompt,
+                            opening_turn: task.opening_turn(),
+                            temperature: options.temperature,
+                            max_tokens: options.max_output_tokens,
                             repo_path: background_repo_path,
                             use_tools,
-                            base_url_override,
+                            endpoint,
                             openrouter_attribution,
                         };
-                        dispatch(&request, &status_tx).await
+                        let reply = dispatch(&request, &status_tx).await?;
+                        Ok(AiResult {
+                            output: task.parse(&reply.text)?,
+                            usage: reply.usage,
+                            provider,
+                            model,
+                        })
                     })
                     .await;
 
@@ -403,14 +473,20 @@ impl AiGenerator {
                     }
                     this.active = None;
                     this.last_request_finished = Some(Instant::now());
+                    let result: Result<AiResult> = result;
                     match result {
-                        Ok(message) => {
-                            cx.emit(AiEvent::GenerationCompleted(task_id.clone(), message))
+                        Ok(result) => {
+                            record_verification(provider, &verified_endpoint, Ok(()), cx);
+                            cx.emit(AiEvent::GenerationCompleted(task_id.clone(), result))
                         }
-                        Err(error) => cx.emit(AiEvent::GenerationFailed(
-                            task_id.clone(),
-                            describe_error(&error),
-                        )),
+                        Err(error) => {
+                            // The toast used to carry the whole context chain,
+                            // which is precise and unreadable; the outermost
+                            // failure is the sentence written for the user.
+                            let failure = failure_of(&error);
+                            record_verification(provider, &verified_endpoint, Err(&failure), cx);
+                            cx.emit(AiEvent::GenerationFailed(task_id.clone(), failure))
+                        }
                     }
                     cx.notify();
                 });
@@ -421,13 +497,43 @@ impl AiGenerator {
     }
 }
 
-/// Turn an `anyhow` chain into the single actionable sentence the user sees.
-///
-/// The toast used to carry the whole context chain, which is precise and
-/// unreadable. The provider layer already writes actionable sentences; this
-/// just picks the outermost one and drops the plumbing.
-fn describe_error(error: &anyhow::Error) -> String {
-    error.to_string()
+/// Keep the saved verification honest: a request that succeeded proves the
+/// key works against this endpoint, and one the provider refused as
+/// unauthorised proves it does not. Anything else says nothing about the key.
+fn record_verification(
+    provider: AiProvider,
+    endpoint: &AiEndpoint,
+    outcome: std::result::Result<(), &AiFailure>,
+    cx: &mut Context<AiGenerator>,
+) {
+    let Some(verified) = verification_change(outcome) else {
+        return;
+    };
+    cx.update_global::<SettingsState, _>(|state, _cx| {
+        let ai = &mut state.settings_mut().ai;
+        // The endpoint may have been changed while the request was in flight;
+        // the evidence is about the one it went to.
+        if ai.endpoint_for(provider) != *endpoint {
+            return;
+        }
+        if verified {
+            ai.mark_verified(provider, catalog::now_unix());
+        } else {
+            ai.clear_verified(provider);
+        }
+        if let Err(error) = state.save() {
+            log::warn!("Failed to save the AI verification state: {error}");
+        }
+    });
+}
+
+/// Whether an outcome verifies the key (`Some(true)`), disproves it
+/// (`Some(false)`), or says nothing about it. Pure.
+fn verification_change(outcome: std::result::Result<(), &AiFailure>) -> Option<bool> {
+    match outcome {
+        Ok(()) => Some(true),
+        Err(failure) => matches!(failure.status(), Some(401 | 403)).then_some(false),
+    }
 }
 
 // ============================================================================
@@ -437,13 +543,12 @@ fn describe_error(error: &anyhow::Error) -> String {
 /// Route to the right provider family. Three arms rather than the eight
 /// near-identical ones this replaced: DeepSeek and OpenRouter are the OpenAI
 /// shape with a different URL and, for OpenRouter, two optional headers.
-async fn dispatch(req: &GenerateRequest, status: &StatusSender) -> Result<String> {
+async fn dispatch(req: &GenerateRequest, status: &StatusSender) -> Result<Reply> {
     match req.provider {
         AiProvider::Gemini => generate_gemini(req, status).await,
         AiProvider::Anthropic => generate_anthropic(req, status).await,
         other => {
-            let endpoint =
-                openai_compat_endpoint(other, &req.base_url_override, req.openrouter_attribution);
+            let endpoint = openai_compat_endpoint(other, &req.endpoint, req.openrouter_attribution);
             generate_openai_compatible(req, &endpoint, status).await
         }
     }
@@ -457,11 +562,11 @@ fn api_key(req: &GenerateRequest) -> Result<Option<&str>> {
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty());
-    if key.is_none() && requires_api_key(req.provider, &req.base_url_override) {
-        anyhow::bail!(
-            "No {} API key. Add one in Settings > AI.",
-            req.provider.display_name()
-        );
+    if key.is_none() && requires_api_key(req.provider, &req.endpoint) {
+        return Err(fail(msg!(
+            "ai.error.no_key",
+            provider = req.provider.display_name()
+        )));
     }
     Ok(key)
 }
@@ -513,16 +618,19 @@ async fn send_json(
         let request = builder
             .body(AsyncBody::from(body_bytes.clone()))
             .with_context(|| {
-                format!(
-                    "Couldn't build the {} request.",
-                    req.provider.display_name()
+                AiFailure::new(
+                    FailureKind::Other,
+                    msg!(
+                        "ai.error.build_request",
+                        provider = req.provider.display_name()
+                    ),
                 )
             })?;
 
         let mut response = req.client.send(request).await.with_context(|| {
-            format!(
-                "Couldn't reach {}. Check your connection or proxy.",
-                provider_host(req)
+            AiFailure::new(
+                FailureKind::Unreachable,
+                msg!("ai.error.unreachable", host = provider_host(req)),
             )
         })?;
 
@@ -537,7 +645,13 @@ async fn send_json(
 
         if status.is_success() {
             return serde_json::from_slice(&raw).with_context(|| {
-                format!("Couldn't read {}'s response.", req.provider.display_name())
+                AiFailure::new(
+                    FailureKind::Other,
+                    msg!(
+                        "ai.error.unreadable_response",
+                        provider = req.provider.display_name()
+                    ),
+                )
             });
         }
 
@@ -567,35 +681,34 @@ async fn send_json(
 }
 
 fn provider_host(req: &GenerateRequest) -> String {
-    effective_host(req.provider, &req.base_url_override)
+    effective_host(req.provider, &req.endpoint)
 }
 
 /// Map a failing status onto the sentence that tells the user what to do.
 fn status_error(req: &GenerateRequest, status: u16, body: &[u8]) -> anyhow::Error {
     let name = req.provider.display_name();
-    match status {
-        401 | 403 => {
-            anyhow::anyhow!("{name} did not accept this API key. Check it in Settings > AI.")
-        }
+    let message = match status {
+        401 | 403 => msg!("ai.error.key_rejected", provider = name),
         // OpenRouter answers 404 when no live endpoint for the model supports
         // tool use. That is an opaque failure unless it is named.
-        404 if req.provider == AiProvider::OpenRouter && req.use_tools => anyhow::anyhow!(
-            "{} does not support tool calling. Turn off \"Let the model read files\" in \
-             Settings > AI, or pick a model marked Tools in the model list.",
-            req.model
-        ),
-        404 => anyhow::anyhow!(
-            "{} isn't available on this key. Pick another model or refresh the list.",
-            req.model
-        ),
-        429 => anyhow::anyhow!("Rate limited by {name}. This usually clears in a minute."),
-        500..=599 => anyhow::anyhow!("{name} is having trouble ({status}). Try again shortly."),
+        404 if req.provider == AiProvider::OpenRouter && req.use_tools => {
+            msg!("ai.error.no_tool_support", model = req.model.clone())
+        }
+        404 => msg!("ai.error.model_unavailable", model = req.model.clone()),
+        429 => msg!("ai.error.rate_limited", provider = name),
+        500..=599 => msg!("ai.error.server", provider = name, status = status),
         _ => {
             let detail = provider_error_message(body)
                 .unwrap_or_else(|| String::from_utf8_lossy(body).chars().take(300).collect());
-            anyhow::anyhow!("{name} rejected the request ({status}): {detail}")
+            msg!(
+                "ai.error.rejected",
+                provider = name,
+                status = status,
+                detail = detail
+            )
         }
-    }
+    };
+    fail_status(status, message)
 }
 
 /// Pull the provider's own error sentence out of a body, whatever shape it
@@ -624,32 +737,38 @@ async fn generate_openai_compatible(
     req: &GenerateRequest,
     endpoint: &OpenAiCompatEndpoint,
     status: &StatusSender,
-) -> Result<String> {
+) -> Result<Reply> {
     let tools = req
         .use_tools
         .then(|| Value::Array(openai_tool_definitions()));
     let mut history: Vec<Value> = Vec::new();
     let mut budget = ToolBudget::new();
+    let mut usage = TokenUsage::default();
     let deadline = Instant::now() + GENERATION_DEADLINE;
+    let name = endpoint.provider.display_name();
 
     for iteration in 0..MAX_TOOL_ITERATIONS {
         time_left(deadline)?;
         let tool_use = tool_use_for(iteration);
-        let _ = status.unbounded_send(WAITING_ON_MODEL.to_string());
+        let _ = status.unbounded_send(msg!("ai.progress.thinking"));
         let body = build_request_body(
             endpoint.provider,
-            &req.model,
-            &req.prompt,
+            &req.shape(),
             tools.as_ref(),
             tool_use,
             &history,
         );
         let json = send_json(req, &endpoint.url, &endpoint.extra_headers, &body, deadline).await?;
+        usage.add(TokenUsage::from_openai(&json));
 
         // A gateway can answer 200 with an error object; without this the
         // failure surfaces as the useless "No text in ... response".
         if let Some(message) = error_message_in(&json) {
-            anyhow::bail!("{} reported: {}", endpoint.provider.display_name(), message);
+            return Err(fail(msg!(
+                "ai.error.reported",
+                provider = name,
+                detail = message
+            )));
         }
 
         let message = &json["choices"][0]["message"];
@@ -666,11 +785,7 @@ async fn generate_openai_compatible(
             // assistant turn and loop until the iteration cap, then report the
             // generic "Max tool iterations reached".
             if tool_calls.is_empty() {
-                anyhow::bail!(
-                    "{} asked to call a tool but sent no tool call. Try turning off \
-                     \"Let the model read files\" in Settings > AI.",
-                    endpoint.provider.display_name()
-                );
+                return Err(fail(msg!("ai.error.tool_call_missing", provider = name)));
             }
             if is_final_iteration(iteration) {
                 break;
@@ -700,63 +815,60 @@ async fn generate_openai_compatible(
         }
 
         if let Some(text) = non_empty_text(message["content"].as_str()) {
-            return Ok(text);
+            return Ok(Reply { text, usage });
         }
 
         if finish_reason == "length" {
-            anyhow::bail!(
-                "The response hit the output token limit before finishing. Try a shorter diff."
-            );
+            return Err(fail(msg!("ai.error.output_limit")));
         }
         if finish_reason == "content_filter" {
-            anyhow::bail!(
-                "{} filtered this response. Try a different model.",
-                endpoint.provider.display_name()
-            );
+            return Err(fail(msg!("ai.error.filtered", provider = name)));
         }
 
-        anyhow::bail!(
-            "{} returned no commit message (finish_reason={}).",
-            endpoint.provider.display_name(),
-            if finish_reason.is_empty() {
-                "unset"
-            } else {
-                finish_reason
-            }
-        );
+        return Err(empty_reply(name, finish_reason));
     }
 
     Err(iterations_exhausted())
+}
+
+/// A turn that ended with no text and no recognised reason.
+fn empty_reply(provider: &str, reason: &str) -> anyhow::Error {
+    fail(msg!(
+        "ai.error.no_message",
+        provider = provider,
+        reason = if reason.is_empty() { "unset" } else { reason }
+    ))
 }
 
 // ============================================================================
 // Anthropic
 // ============================================================================
 
-async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Result<String> {
+async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Result<Reply> {
     let tools = req
         .use_tools
         .then(|| Value::Array(anthropic_tool_definitions()));
     let mut history: Vec<Value> = Vec::new();
     let mut budget = ToolBudget::new();
+    let mut usage = TokenUsage::default();
     let deadline = Instant::now() + GENERATION_DEADLINE;
+    let name = AiProvider::Anthropic.display_name();
 
     for iteration in 0..MAX_TOOL_ITERATIONS {
         time_left(deadline)?;
         let tool_use = tool_use_for(iteration);
-        let _ = status.unbounded_send(WAITING_ON_MODEL.to_string());
+        let _ = status.unbounded_send(msg!("ai.progress.thinking"));
         // `build_request_body` seeds the opening user turn. Sending
-        // `messages: []` is a 400, which is why this provider had never once
-        // produced a commit message.
+        // `messages: []` is a 400.
         let body = build_request_body(
             AiProvider::Anthropic,
-            &req.model,
-            &req.prompt,
+            &req.shape(),
             tools.as_ref(),
             tool_use,
             &history,
         );
         let json = send_json(req, ANTHROPIC_ENDPOINT, &[], &body, deadline).await?;
+        usage.add(TokenUsage::from_anthropic(&json));
 
         let stop_reason = json["stop_reason"].as_str().unwrap_or("");
         let content = json["content"].as_array().cloned().unwrap_or_default();
@@ -789,10 +901,7 @@ async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Res
             }
 
             if results.is_empty() {
-                anyhow::bail!(
-                    "Anthropic asked to call a tool but sent no tool call. Try turning off \
-                     \"Let the model read files\" in Settings > AI."
-                );
+                return Err(fail(msg!("ai.error.tool_call_missing", provider = name)));
             }
 
             // A text block in the same user turn as the results, not a second
@@ -808,23 +917,14 @@ async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Res
         }
 
         if let Some(text) = first_text_block(&content) {
-            return Ok(text);
+            return Ok(Reply { text, usage });
         }
 
         if stop_reason == "max_tokens" {
-            anyhow::bail!(
-                "The response hit the output token limit before finishing. Try a shorter diff."
-            );
+            return Err(fail(msg!("ai.error.output_limit")));
         }
 
-        anyhow::bail!(
-            "Anthropic returned no commit message (stop_reason={}).",
-            if stop_reason.is_empty() {
-                "unset"
-            } else {
-                stop_reason
-            }
-        );
+        return Err(empty_reply(name, stop_reason));
     }
 
     Err(iterations_exhausted())
@@ -844,41 +944,50 @@ fn first_text_block(content: &[Value]) -> Option<String> {
 // Gemini
 // ============================================================================
 
-async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result<String> {
+async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result<Reply> {
     let tools = req.use_tools.then(gemini_tool_definitions);
     let url = gemini_endpoint(&req.model);
     let mut history: Vec<Value> = Vec::new();
     let mut budget = ToolBudget::new();
+    let mut usage = TokenUsage::default();
     let deadline = Instant::now() + GENERATION_DEADLINE;
+    let name = AiProvider::Gemini.display_name();
 
     for iteration in 0..MAX_TOOL_ITERATIONS {
         time_left(deadline)?;
         let tool_use = tool_use_for(iteration);
-        let _ = status.unbounded_send(WAITING_ON_MODEL.to_string());
+        let _ = status.unbounded_send(msg!("ai.progress.thinking"));
         let body = build_request_body(
             AiProvider::Gemini,
-            &req.model,
-            &req.prompt,
+            &req.shape(),
             tools.as_ref(),
             tool_use,
             &history,
         );
         let raw = send_json(req, &url, &[], &body, deadline).await?;
-        let json: GeminiResponse =
-            serde_json::from_value(raw).context("Couldn't read Gemini's response.")?;
+        usage.add(TokenUsage::from_gemini(&raw));
+        let json: GeminiResponse = serde_json::from_value(raw).with_context(|| {
+            AiFailure::new(
+                FailureKind::Other,
+                msg!("ai.error.unreadable_response", provider = name),
+            )
+        })?;
 
         if let Some(reason) = json
             .prompt_feedback
             .as_ref()
             .and_then(|feedback| feedback.block_reason.as_deref())
         {
-            anyhow::bail!("Gemini blocked this prompt ({reason}).");
+            return Err(fail(msg!(
+                "ai.error.blocked_prompt",
+                provider = name,
+                reason = reason
+            )));
         }
 
-        let candidate = json
-            .candidates
-            .first()
-            .context("Gemini returned no candidates.")?;
+        let Some(candidate) = json.candidates.first() else {
+            return Err(empty_reply(name, "no candidates"));
+        };
         let parts = candidate
             .content
             .as_ref()
@@ -963,20 +1072,21 @@ async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result
         }
 
         if let Some(text) = non_empty_text(Some(&joined_text(parts))) {
-            return Ok(text);
+            return Ok(Reply { text, usage });
         }
 
         // Everything below used to surface as the same "Failed to parse Gemini
         // response", which told the user nothing about what to do.
-        match candidate.finish_reason.as_deref() {
-            Some("MAX_TOKENS") => anyhow::bail!(
-                "The response hit the output token limit before finishing. Try a shorter diff."
-            ),
-            Some("SAFETY") => anyhow::bail!("Gemini blocked this response (SAFETY)."),
-            Some("RECITATION") => anyhow::bail!("Gemini blocked this response (RECITATION)."),
-            Some(other) => anyhow::bail!("Gemini returned no commit message ({other})."),
-            None => anyhow::bail!("Gemini returned no commit message."),
-        }
+        return Err(match candidate.finish_reason.as_deref() {
+            Some("MAX_TOKENS") => fail(msg!("ai.error.output_limit")),
+            Some(reason @ ("SAFETY" | "RECITATION")) => fail(msg!(
+                "ai.error.blocked_response",
+                provider = name,
+                reason = reason
+            )),
+            Some(other) => empty_reply(name, other),
+            None => empty_reply(name, ""),
+        });
     }
 
     Err(iterations_exhausted())
@@ -991,10 +1101,7 @@ async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result
 /// generation did not finish. With tools withheld on the final round this is
 /// reachable only from a provider that ignored that instruction.
 fn iterations_exhausted() -> anyhow::Error {
-    anyhow::anyhow!(
-        "The model kept asking for more context and never wrote a message. Try turning off \
-         \"Let the model read files\" in Settings > AI."
-    )
+    fail(msg!("ai.error.iterations"))
 }
 
 /// An assistant turn to replay, carrying only the fields the chat-completions
@@ -1031,12 +1138,6 @@ fn joined_text(parts: &[GeminiPart]) -> String {
         .collect::<Vec<_>>()
         .join("")
 }
-
-/// What the chip shows while a round trip is in flight.
-///
-/// Without it the chip kept the last tool's description — "Reading foo.rs" —
-/// for the whole of the model's next turn, which reads as a frozen UI.
-const WAITING_ON_MODEL: &str = "Thinking…";
 
 /// Execute a tool, reporting it to the UI first so the chip shows what is
 /// happening rather than an opaque spinner.
@@ -1436,7 +1537,18 @@ mod tests {
             ),
             (
                 call("get_diff", serde_json::json!({ "kind": "unstaged" })),
-                "Reading unstaged diff",
+                "Reading the unstaged diff",
+            ),
+            (
+                call(
+                    "get_diff",
+                    serde_json::json!({ "kind": "commit", "commit": "abc123" }),
+                ),
+                "Reading commit abc123",
+            ),
+            (
+                call("get_recent_commits", serde_json::json!({ "count": 1 })),
+                "Reading 1 recent commit",
             ),
             (
                 call("get_branch_list", serde_json::json!({})),
@@ -1448,31 +1560,52 @@ mod tests {
             ),
         ];
         for (tool_call, expected) in cases {
-            assert_eq!(AiGenerator::describe_tool_call(&tool_call), expected);
+            assert_eq!(
+                AiGenerator::describe_tool_call(&tool_call).english(),
+                expected
+            );
         }
     }
 
     #[test]
     fn malformed_tool_arguments_still_produce_a_description() {
+        let describe = |call: ToolCall| AiGenerator::describe_tool_call(&call).english();
         assert_eq!(
-            AiGenerator::describe_tool_call(&call("get_file_content", serde_json::json!({}))),
+            describe(call("get_file_content", serde_json::json!({}))),
             "Reading ?"
         );
         assert_eq!(
-            AiGenerator::describe_tool_call(&call("get_diff", Value::Null)),
-            "Reading staged diff"
+            describe(call("get_diff", Value::Null)),
+            "Reading the staged diff"
         );
         assert_eq!(
-            AiGenerator::describe_tool_call(&call(
+            describe(call(
                 "get_recent_commits",
                 serde_json::json!({ "count": "many" })
             )),
             "Reading 5 recent commits"
         );
         assert_eq!(
-            AiGenerator::describe_tool_call(&call("future_tool", serde_json::json!({}))),
+            describe(call("future_tool", serde_json::json!({}))),
             "Calling future_tool"
         );
+    }
+
+    // ── verification bookkeeping ──────────────────────────────────
+
+    /// "Connected" means a request proved the key. Only success proves it,
+    /// and only a refusal of the key disproves it: a timeout or a 500 says
+    /// nothing about the key either way.
+    #[test]
+    fn only_success_verifies_and_only_an_auth_refusal_unverifies() {
+        let status = |code| AiFailure::new(FailureKind::Status(code), Message::verbatim("x"));
+        assert_eq!(verification_change(Ok(())), Some(true));
+        assert_eq!(verification_change(Err(&status(401))), Some(false));
+        assert_eq!(verification_change(Err(&status(403))), Some(false));
+        assert_eq!(verification_change(Err(&status(429))), None);
+        assert_eq!(verification_change(Err(&status(500))), None);
+        let unreachable = AiFailure::new(FailureKind::Unreachable, Message::verbatim("x"));
+        assert_eq!(verification_change(Err(&unreachable)), None);
     }
 
     // ── tool output plumbing ──────────────────────────────────────

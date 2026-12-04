@@ -13,7 +13,8 @@ use rgitui_git::{
     RebaseEntryAction, RebasePlanEntry, Signature,
 };
 use rgitui_graph::{GraphView, GraphViewEvent, WorktreeGraphInfo};
-use rgitui_i18n::{msg, Message};
+use rgitui_i18n::msg;
+use rgitui_settings::DiffContentOptions;
 
 use crate::{
     cache::LruCache, BisectView, BisectViewEvent, BlameView, BlameViewEvent, BranchDialog,
@@ -206,9 +207,13 @@ pub(super) fn update_toolbar_for_active_worktree(
         let has_github_token = tab.prs_panel.read(cx).github_token().is_some();
         (has_changes, has_stashes, ahead, behind, has_github_token)
     };
+    let open_pr = workspace
+        .active_branch_pull_request(cx)
+        .map(|pull_request| pull_request.number);
     tab.toolbar.update(cx, |toolbar, cx| {
         toolbar.set_state(true, true, has_stashes, has_changes, has_github_token, cx);
         toolbar.set_ahead_behind(ahead, behind, cx);
+        toolbar.set_open_pr(open_pr, cx);
     });
 }
 
@@ -365,7 +370,7 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
             // The status bar alone. A toast here was a third signal for one
             // event, and it expired at 3s while a tool-calling generation runs
             // 30s or more.
-            this.set_status_message(Message::verbatim("Generating AI commit message..."), cx);
+            this.set_status_message(msg!("workspace.ai.generating"), cx);
         }
         AiEvent::ToolCallStarted(id, description) => {
             // Routed to the chip as well as the status bar: this text is the
@@ -375,9 +380,12 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 let description = description.clone();
                 panel.update(cx, |cp, cx| cp.set_ai_progress(Some(description), cx));
             }
-            this.set_status_message(Message::verbatim(format!("AI: {}", description)), cx);
+            this.set_status_message(
+                msg!("workspace.ai.progress", step = description.clone()),
+                cx,
+            );
         }
-        AiEvent::GenerationCompleted(id, message) => {
+        AiEvent::GenerationCompleted(id, result) => {
             let panel = commit_panel_for(this, id);
             clear_ai_target(this, id);
             let Some(panel) = panel else {
@@ -385,24 +393,39 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 // to report.
                 return;
             };
-            let message = message.clone();
-            panel.update(cx, |cp, cx| cp.apply_ai_message(message, cx));
-            this.set_status_message(Message::verbatim("AI commit message ready."), cx);
+            let usage = result.usage;
+            match result.output.clone() {
+                rgitui_ai::AiOutput::Message(message) => {
+                    panel.update(cx, |cp, cx| cp.apply_ai_message(message, usage, cx));
+                    this.set_status_message(msg!("workspace.ai.ready"), cx);
+                }
+                rgitui_ai::AiOutput::Alternatives(alternatives) => {
+                    panel.update(cx, |cp, cx| {
+                        cp.show_ai_alternatives(alternatives, usage, cx)
+                    });
+                    this.set_status_message(msg!("workspace.ai.alternatives_ready"), cx);
+                }
+                // Pull requests are drafted by their own dialog's generator,
+                // so a commit panel never receives one.
+                rgitui_ai::AiOutput::PullRequest { .. } => {
+                    panel.update(cx, |cp, cx| cp.cancel_ai_generation(cx));
+                }
+            }
         }
-        AiEvent::GenerationFailed(id, error) => {
-            log::error!("AI generation failed: {}", error);
+        AiEvent::GenerationFailed(id, failure) => {
+            log::error!("AI generation failed: {}", failure);
             if let Some(panel) = commit_panel_for(this, id) {
                 panel.update(cx, |cp, cx| cp.fail_ai_generation(cx));
             }
             clear_ai_target(this, id);
-            this.set_status_message(Message::verbatim(error.clone()), cx);
+            this.set_status_message(failure.message.clone(), cx);
             // Sticky, and carrying the fix: an AI failure is almost always a
             // key or a model choice, both of which live one click away.
             let workspace = cx.entity().downgrade();
             this.show_toast_with_action(
-                error.clone(),
+                failure.message.translated().to_string(),
                 ToastKind::Error,
-                "Open Settings",
+                rgitui_i18n::t!("workspace.ai.open_settings").to_string(),
                 move |_event, _window, cx| {
                     workspace
                         .update(cx, |this, cx| this.open_ai_settings(cx))
@@ -418,24 +441,21 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 panel.update(cx, |cp, cx| cp.cancel_ai_generation(cx));
             }
             clear_ai_target(this, id);
-            this.set_status_message(Message::verbatim("AI generation cancelled."), cx);
+            this.set_status_message(msg!("workspace.ai.cancelled"), cx);
         }
         AiEvent::RateLimited { wait } => {
             // Info, not an error, and deliberately without touching any
             // panel's spinner: reporting the cooldown as a failure used to
             // clear the indicator of a request that was still running.
-            let message = format!(
-                "Waiting {}s before the next AI request.",
-                wait.as_secs() + 1
-            );
+            let message = msg!("workspace.ai.cooldown", seconds = wait.as_secs() + 1);
             // A refused request that nothing else is covering leaves the user
             // watching a button they just pressed do nothing: retrying inside
             // the cooldown clears the "AI failed" marker first, so the status
             // line was the only sign anything had happened at all.
             if !ai.read(cx).is_generating() {
-                this.show_toast(message.clone(), ToastKind::Info, cx);
+                this.show_toast(message.translated().to_string(), ToastKind::Info, cx);
             }
-            this.set_status_message(Message::verbatim(message), cx);
+            this.set_status_message(message, cx);
         }
     })
     .detach();
@@ -513,13 +533,21 @@ pub(super) fn subscribe_stash_save_dialog(
     cx.subscribe(
         stash_save_dialog,
         |this, _d, event: &StashSaveDialogEvent, cx| match event {
-            StashSaveDialogEvent::CreateStash { message } => {
+            StashSaveDialogEvent::CreateStash {
+                message,
+                include_untracked,
+            } => {
                 let worktree_path = this.effective_worktree_path(cx);
                 if let Some(tab) = this.tabs.get(this.active_tab) {
                     // Reports its own outcome when it finishes.
                     tab.project.update(cx, |proj, cx| {
-                        proj.stash_save_at(message.as_deref(), &worktree_path, cx)
-                            .detach();
+                        proj.stash_save_at(
+                            message.as_deref(),
+                            *include_untracked,
+                            &worktree_path,
+                            cx,
+                        )
+                        .detach();
                     });
                 }
             }
@@ -572,7 +600,7 @@ pub(super) fn subscribe_create_pr_dialog(
                     });
                 }
                 this.show_toast(
-                    format!("Pull request #{} created", number),
+                    rgitui_i18n::t!("workspace.pr.created", number = number),
                     ToastKind::Success,
                     cx,
                 );
@@ -677,7 +705,7 @@ pub(super) fn subscribe_confirm_dialog(
                                     cx,
                                 );
                                 this.show_toast(
-                                    "Branch deleted. Use command palette 'Undo' to restore.",
+                                    rgitui_i18n::t!("workspace.undo.hint.branch_deleted"),
                                     ToastKind::Info,
                                     cx,
                                 );
@@ -708,6 +736,7 @@ pub(super) fn subscribe_confirm_dialog(
                                 project.update(cx, |proj, cx| {
                                     proj.stash_save_at(
                                         Some("rgitui-undo-discard"),
+                                        false,
                                         &worktree_path,
                                         cx,
                                     )
@@ -719,7 +748,7 @@ pub(super) fn subscribe_confirm_dialog(
                                     cx,
                                 );
                                 this.show_toast(
-                                    "Changes discarded. Use command palette 'Undo' to restore.",
+                                    rgitui_i18n::t!("workspace.undo.hint.changes_discarded"),
                                     ToastKind::Info,
                                     cx,
                                 );
@@ -749,7 +778,7 @@ pub(super) fn subscribe_confirm_dialog(
                                     cx,
                                 );
                                 this.show_toast(
-                                    "Tag deleted. Use command palette 'Undo' to restore.",
+                                    rgitui_i18n::t!("workspace.undo.hint.tag_deleted"),
                                     ToastKind::Info,
                                     cx,
                                 );
@@ -784,7 +813,7 @@ pub(super) fn subscribe_confirm_dialog(
                                     cx,
                                 );
                                 this.show_toast(
-                                    "Reset complete. Use command palette 'Undo' to revert.",
+                                    rgitui_i18n::t!("workspace.undo.hint.reset"),
                                     ToastKind::Info,
                                     cx,
                                 );
@@ -820,6 +849,21 @@ pub(super) fn subscribe_confirm_dialog(
                                 proj.abort_operation_at(&worktree_path, cx).detach();
                             });
                         }
+                        ConfirmAction::WorktreeRemoveWithBranch { path, branch } => {
+                            let path = std::path::PathBuf::from(path);
+                            let removing_inspected = this
+                                .tabs
+                                .get(this.active_tab)
+                                .and_then(|tab| tab.inspecting_worktree.as_ref())
+                                .is_some_and(|inspecting| inspecting.path == path);
+                            if removing_inspected {
+                                set_inspecting_worktree(this, None, cx);
+                            }
+                            let branch = branch.clone();
+                            project.update(cx, |proj, cx| {
+                                proj.remove_worktree_and_branch(path, branch, cx).detach();
+                            });
+                        }
                         ConfirmAction::WorktreeRemove(path) => {
                             let path = std::path::PathBuf::from(path.clone());
                             let removing_inspected = this
@@ -850,7 +894,9 @@ pub(super) fn subscribe_repo_opener(cx: &mut Context<Workspace>, repo_opener: &E
         |this, _ro, event: &RepoOpenerEvent, cx| match event {
             RepoOpenerEvent::OpenRepo(path) => {
                 if let Err(e) = this.open_repo(path.clone(), cx) {
-                    this.show_toast(format!("Failed to open: {}", e), ToastKind::Error, cx);
+                    // Already a whole translated sentence: `open_repo` words
+                    // its error with `workspace.open.failed`.
+                    this.show_toast(e.to_string(), ToastKind::Error, cx);
                 } else {
                     this.refresh_active_tab(cx);
                 }
@@ -950,6 +996,7 @@ pub(super) fn subscribe_global_search(
                 let request_generation = dv.update(cx, |dv, cx| {
                     dv.set_diff_loading(path.clone(), DiffSource::Worktree, cx)
                 });
+                let options = diff_content_options(cx);
 
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                     let path_buf_owned = path_buf;
@@ -957,7 +1004,12 @@ pub(super) fn subscribe_global_search(
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            rgitui_git::compute_file_diff(&repo_path, &path_buf_owned, false)
+                            rgitui_git::compute_file_diff(
+                                &repo_path,
+                                &path_buf_owned,
+                                false,
+                                options,
+                            )
                         })
                         .await;
                     cx.update(|cx| {
@@ -1044,6 +1096,9 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
     cx.subscribe(project, {
         move |this, project, event: &GitProjectEvent, cx| match event {
             GitProjectEvent::AheadBehindRefreshed => {
+                // The overview shows each worktree's drift from the trunk,
+                // which this pass counts.
+                this.refresh_worktree_views(&project, cx);
                 // `is_head` is the branch the *main* checkout has out. Reading
                 // it here would undo the inspected worktree's own counts every
                 // time this fires — which is after every refresh and every
@@ -1073,6 +1128,9 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             | GitProjectEvent::StatusChanged
             | GitProjectEvent::HeadChanged
             | GitProjectEvent::RefsChanged => {
+                // Every tab keeps its worktree marks current, so a tab in the
+                // background can show that a worktree moved on.
+                this.refresh_worktree_views(&project, cx);
                 // A tab in the background needs only its tab-bar mark redrawn,
                 // and that reads the project directly. Everything else waits
                 // until the tab is brought forward: `set_active_tab` replays
@@ -1189,7 +1247,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                 if let Some((tab_index, name)) = vanished_worktree {
                     set_inspecting_worktree_for_tab(this, tab_index, None, cx);
                     this.show_toast(
-                        format!("Worktree '{}' is no longer available.", name),
+                        rgitui_i18n::t!("workspace.worktree.vanished", name = name),
                         ToastKind::Warning,
                         cx,
                     );
@@ -1258,6 +1316,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                     let dv = diff_viewer.clone();
                     let path_str_for_spawn = path_str.clone();
                     let path_str_for_update = path_str.clone();
+                    let options = diff_content_options(cx);
                     cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                         let result = cx
                             .background_executor()
@@ -1266,6 +1325,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                                     &repo_path,
                                     std::path::Path::new(&path_str_for_spawn),
                                     is_staged,
+                                    options,
                                 )
                             })
                             .await;
@@ -1310,13 +1370,14 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                     // Already prewarmed — skip on subsequent StatusChanged events
                 } else {
                     let proj = project.read(cx);
+                    let options = diff_content_options(cx);
                     let prewarm_oids: Vec<git2::Oid> = {
                         let cached = diff_cache.lock().unwrap();
                         proj.recent_commits()
                             .iter()
                             .take(30)
                             .map(|c| c.oid)
-                            .filter(|oid| !cached.contains(oid))
+                            .filter(|oid| !cached.contains(&CommitDiffKey { oid: *oid, options }))
                             .collect()
                     };
                     if !prewarm_oids.is_empty() {
@@ -1360,6 +1421,13 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                         this.operations
                             .active_operations
                             .retain(|op| op.id != operation_id);
+                        if matches!(
+                            update.kind,
+                            rgitui_git::GitOperationKind::Fetch
+                                | rgitui_git::GitOperationKind::Pull
+                        ) {
+                            this.note_fetched(&project);
+                        }
                         this.set_status_message(update.summary.clone(), cx);
                         if this
                             .operations
@@ -1423,6 +1491,25 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                             this.show_toast(failure.translated(), ToastKind::Error, cx);
                         }
                     }
+                    // Stopped on request: said plainly, with no failure banner
+                    // or retry, since nothing went wrong.
+                    GitOperationState::Cancelled => {
+                        this.operations
+                            .active_operations
+                            .retain(|op| op.id != operation_id);
+                        if this
+                            .operations
+                            .active_git_operation
+                            .as_ref()
+                            .is_some_and(|op| op.id == operation_id)
+                        {
+                            this.operations.active_git_operation = None;
+                        }
+                        this.set_status_message(update.summary.clone(), cx);
+                        if announce {
+                            this.show_toast(update.summary.translated(), ToastKind::Info, cx);
+                        }
+                    }
                 }
 
                 toolbar.update(cx, |tb, cx| {
@@ -1453,6 +1540,14 @@ pub(super) fn subscribe_sidebar(
 
     cx.subscribe(&sidebar, {
         move |this, _sidebar, event: &SidebarEvent, cx| match event {
+            SidebarEvent::WorktreeReview(_)
+            | SidebarEvent::WorktreeOpenTerminal(_)
+            | SidebarEvent::WorktreeOpenEditor(_)
+            | SidebarEvent::WorktreeCreatePr(_)
+            | SidebarEvent::WorktreeRemoveWithBranch(_)
+            | SidebarEvent::WorktreeSetLocked(..)
+            | SidebarEvent::WorktreePrune
+            | SidebarEvent::BranchReview(_) => this.handle_worktree_sidebar_event(event, cx),
             SidebarEvent::FileSelected { path, staged } => {
                 log::info!("FileSelected: path={} staged={}", path, staged);
                 let path_buf = std::path::PathBuf::from(path);
@@ -1466,12 +1561,13 @@ pub(super) fn subscribe_sidebar(
                     dv.set_diff_loading(p.clone(), source.clone(), cx)
                 });
                 dp.update(cx, |panel, cx| panel.clear(cx));
+                let options = diff_content_options(cx);
 
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            rgitui_git::compute_file_diff(&repo_path, &path_buf, is_staged)
+                            rgitui_git::compute_file_diff(&repo_path, &path_buf, is_staged, options)
                         })
                         .await;
                     cx.update(|cx| match result {
@@ -1621,10 +1717,13 @@ pub(super) fn subscribe_sidebar(
                     .get(idx)
                     .map(|s| (s.message.clone(), s.oid));
                 let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
+                let options = diff_content_options(cx);
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { rgitui_git::compute_stash_diff(&repo_path, idx) })
+                        .spawn(
+                            async move { rgitui_git::compute_stash_diff(&repo_path, idx, options) },
+                        )
                         .await;
                     cx.update(|cx| {
                         if dv.read(cx).generation() != request_generation {
@@ -1715,20 +1814,13 @@ pub(super) fn subscribe_sidebar(
                 }
             }
             SidebarEvent::WorktreeSelected(index) => {
-                let worktrees = project.read(cx).worktrees().to_vec();
-                if let Some(wt) = worktrees.get(*index) {
-                    let inspecting = (!wt.is_current).then(|| super::InspectingWorktree {
-                        name: wt.name.clone(),
-                        path: wt.path.clone(),
-                    });
-                    set_inspecting_worktree(this, inspecting, cx);
-                    if let Some(oid) = wt.head_oid {
-                        if let Some(tab) = this.tabs.get(this.active_tab) {
-                            tab.graph.update(cx, |g, cx| {
-                                g.scroll_to_commit(oid, cx);
-                            });
-                        }
-                    }
+                let path = project
+                    .read(cx)
+                    .worktrees()
+                    .get(*index)
+                    .map(|worktree| worktree.path.clone());
+                if let Some(path) = path {
+                    this.inspect_worktree_at(&path, cx);
                 }
             }
             SidebarEvent::WorktreeCreate => {
@@ -1742,7 +1834,7 @@ pub(super) fn subscribe_sidebar(
                 if let Some(wt) = worktrees.get(*index) {
                     if wt.is_current {
                         this.show_toast(
-                            "Cannot remove the current worktree".to_string(),
+                            rgitui_i18n::t!("workspace.worktree.remove_current"),
                             ToastKind::Error,
                             cx,
                         );
@@ -1787,16 +1879,10 @@ pub(super) fn subscribe_sidebar(
                     bd.show_visible(None, taken, cx);
                 });
             }
-            SidebarEvent::BranchDelete(name) => {
-                let name = name.clone();
-                this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::BranchDelete(name), cx);
-                });
-            }
-            SidebarEvent::OpenRepo => {
-                this.overlays.repo_opener.update(cx, |ro, cx| {
-                    ro.toggle_visible(cx);
-                });
+            SidebarEvent::BranchDelete(name) => this.confirm_branch_delete(name.clone(), cx),
+            SidebarEvent::SectionsChanged(ids) => {
+                this.layout.sidebar_sections = Some(ids.clone());
+                this.schedule_layout_save(cx);
             }
             SidebarEvent::TagCheckout(name) => {
                 let name = name.clone();
@@ -1858,7 +1944,23 @@ pub(super) fn subscribe_sidebar(
     .detach();
 }
 
-type CommitDiffCache = LruCache<git2::Oid, Arc<rgitui_git::CommitDiff>>;
+/// A commit's diff as cached: the commit, and the options its diff was
+/// computed under, so a diff of other options is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CommitDiffKey {
+    pub oid: git2::Oid,
+    pub options: DiffContentOptions,
+}
+
+pub(super) type CommitDiffCache = LruCache<CommitDiffKey, Arc<rgitui_git::CommitDiff>>;
+
+/// The options diffs are computed under now.
+pub(super) fn diff_content_options(cx: &gpui::App) -> DiffContentOptions {
+    cx.global::<rgitui_settings::SettingsState>()
+        .settings()
+        .diff
+        .content_options()
+}
 
 /// How many speculative diffs may compute at once.
 ///
@@ -1896,8 +1998,8 @@ const DIFF_PREFETCH_MAX_PENDING: usize = 64;
 
 #[derive(Default)]
 struct DiffPrefetchState {
-    pending: VecDeque<(PathBuf, git2::Oid)>,
-    scheduled: HashSet<git2::Oid>,
+    pending: VecDeque<(PathBuf, CommitDiffKey)>,
+    scheduled: HashSet<CommitDiffKey>,
     running: bool,
 }
 
@@ -1918,8 +2020,15 @@ impl DiffPrefetchScheduler {
         }
     }
 
+    /// Fetch the diffs of `oids` ahead, under the options diffs are computed
+    /// under now.
     fn enqueue(&self, repo_path: PathBuf, oids: Vec<git2::Oid>, cx: &mut Context<Workspace>) {
-        let should_start = self.reserve(repo_path, oids);
+        let options = diff_content_options(cx);
+        let keys = oids
+            .into_iter()
+            .map(|oid| CommitDiffKey { oid, options })
+            .collect();
+        let should_start = self.reserve(repo_path, keys);
         if !should_start {
             return;
         }
@@ -1943,13 +2052,16 @@ impl DiffPrefetchScheduler {
             };
 
             let results: Vec<_> = futures::stream::iter(batch)
-                .map(|(repo_path, oid)| {
+                .map(|(repo_path, key): (PathBuf, CommitDiffKey)| {
                     let background = background.clone();
                     async move {
+                        let CommitDiffKey { oid, options } = key;
                         let result = background
-                            .spawn(async move { rgitui_git::compute_commit_diff(&repo_path, oid) })
+                            .spawn(async move {
+                                rgitui_git::compute_commit_diff(&repo_path, oid, options)
+                            })
                             .await;
-                        (oid, result)
+                        (key, result)
                     }
                 })
                 .buffer_unordered(diff_prefetch_concurrency())
@@ -1960,18 +2072,18 @@ impl DiffPrefetchScheduler {
             let mut completed = Vec::with_capacity(results.len());
             {
                 let mut cache = scheduler.cache.lock().unwrap();
-                for (oid, result) in results {
-                    completed.push(oid);
+                for (key, result) in results {
+                    completed.push(key);
                     if let Ok(commit_diff) = result {
                         ok_count += 1;
-                        cache.insert(oid, Arc::new(commit_diff));
+                        cache.insert(key, Arc::new(commit_diff));
                     }
                 }
             }
             {
                 let mut state = scheduler.state.lock().unwrap();
-                for oid in completed {
-                    state.scheduled.remove(&oid);
+                for key in completed {
+                    state.scheduled.remove(&key);
                 }
             }
             log::debug!("diff_prefetch: cached {ok_count} speculative diffs");
@@ -1979,11 +2091,11 @@ impl DiffPrefetchScheduler {
         .detach();
     }
 
-    fn reserve(&self, repo_path: PathBuf, oids: Vec<git2::Oid>) -> bool {
+    fn reserve(&self, repo_path: PathBuf, keys: Vec<CommitDiffKey>) -> bool {
         let uncached: Vec<_> = {
             let cached = self.cache.lock().unwrap();
-            oids.into_iter()
-                .filter(|oid| !cached.contains(oid))
+            keys.into_iter()
+                .filter(|key| !cached.contains(key))
                 .collect()
         };
         if uncached.is_empty() {
@@ -1992,9 +2104,9 @@ impl DiffPrefetchScheduler {
 
         {
             let mut state = self.state.lock().unwrap();
-            for oid in uncached {
-                if state.scheduled.insert(oid) {
-                    state.pending.push_back((repo_path.clone(), oid));
+            for key in uncached {
+                if state.scheduled.insert(key) {
+                    state.pending.push_back((repo_path.clone(), key));
                 }
             }
             // Drop the oldest entries past the cap. They are the furthest from
@@ -2070,7 +2182,11 @@ pub(super) fn subscribe_graph(
                     };
 
                     // Check cache synchronously — instant display on cache hit.
-                    let cached = diff_cache.lock().unwrap().get(&commit_oid);
+                    let options = diff_content_options(cx);
+                    let cached = diff_cache.lock().unwrap().get(&CommitDiffKey {
+                        oid: commit_oid,
+                        options,
+                    });
                     log::debug!(
                         "CommitSelected: diff_cache {}",
                         if cached.is_some() { "hit" } else { "miss" }
@@ -2095,28 +2211,37 @@ pub(super) fn subscribe_graph(
                             dv.update(cx, |dv, cx| dv.clear(cx));
                             dv.read(cx).generation()
                         };
-                        // Enrich commit info (is_signed, co_authors) in background
-                        if let Some(mut info) = commit_info.clone() {
-                            let enrich_path = repo_path.clone();
-                            cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                                let enriched = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        rgitui_git::enrich_commit_info(&enrich_path, commit_oid)
-                                    })
-                                    .await;
-                                if let Ok((is_signed, co_authors)) = enriched {
-                                    info.is_signed = is_signed;
-                                    info.co_authors = co_authors;
-                                }
-                                cx.update(|cx| {
-                                    if dv.read(cx).generation() != display_generation {
+                        // Everything but the signature and co-authors is known
+                        // now, so the panel shows the commit straight away and
+                        // those two arrive when the commit has been read.
+                        match commit_info.clone() {
+                            Some(info) => {
+                                dp.update(cx, |dp, cx| dp.set_commit_arc(info, cached, cx));
+                                let enrich_path = repo_path.clone();
+                                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                                    let enriched = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rgitui_git::enrich_commit_info(&enrich_path, commit_oid)
+                                        })
+                                        .await;
+                                    let Ok((is_signed, co_authors)) = enriched else {
                                         return;
-                                    }
-                                    dp.update(cx, |dp, cx| dp.set_commit_arc(info, cached, cx));
-                                });
-                            })
-                            .detach();
+                                    };
+                                    cx.update(|cx| {
+                                        if dv.read(cx).generation() != display_generation {
+                                            return;
+                                        }
+                                        dp.update(cx, |dp, cx| {
+                                            dp.update_commit_details(
+                                                commit_oid, is_signed, co_authors, cx,
+                                            )
+                                        });
+                                    });
+                                })
+                                .detach();
+                            }
+                            None => dp.update(cx, |dp, cx| dp.clear(cx)),
                         }
                     } else {
                         // Cache miss — submit selected commit first so it gets
@@ -2127,11 +2252,20 @@ pub(super) fn subscribe_graph(
                         let oid_str = commit_oid.to_string();
                         let enrich_path = repo_path.clone();
                         let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
+                        // The author, date and message come from the loaded
+                        // history, so they show now; the changed files fill in
+                        // when the diff is ready. Leaving the previous commit up
+                        // until then showed one commit's details under another
+                        // commit's selection.
+                        dp.update(cx, |dp, cx| match commit_info.clone() {
+                            Some(info) => dp.show_commit_loading(info, cx),
+                            None => dp.clear(cx),
+                        });
 
                         cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                             // Compute diff and enrich commit info in parallel
                             let diff_task = cx.background_executor().spawn(async move {
-                                rgitui_git::compute_commit_diff(&repo_path, commit_oid)
+                                rgitui_git::compute_commit_diff(&repo_path, commit_oid, options)
                             });
                             let enrich_task = cx.background_executor().spawn(async move {
                                 rgitui_git::enrich_commit_info(&enrich_path, commit_oid)
@@ -2143,7 +2277,13 @@ pub(super) fn subscribe_graph(
                             cx.update(|cx| match diff_result {
                                 Ok(commit_diff) => {
                                     let diff_arc = Arc::new(commit_diff);
-                                    cache.lock().unwrap().insert(commit_oid, diff_arc.clone());
+                                    cache.lock().unwrap().insert(
+                                        CommitDiffKey {
+                                            oid: commit_oid,
+                                            options,
+                                        },
+                                        diff_arc.clone(),
+                                    );
 
                                     if dv.read(cx).generation() != request_generation {
                                         return;
@@ -2180,6 +2320,9 @@ pub(super) fn subscribe_graph(
                                                 format!("Failed to load commit: {}", e),
                                                 cx,
                                             )
+                                        });
+                                        dp.update(cx, |dp, cx| {
+                                            dp.show_commit_failed(commit_oid, e.to_string(), cx)
                                         });
                                     }
                                 }
@@ -2277,7 +2420,7 @@ pub(super) fn subscribe_graph(
                     match checkout {
                         CommitCheckout::AlreadyCheckedOut(branch) => {
                             this.show_toast(
-                                format!("'{branch}' is already checked out"),
+                                rgitui_i18n::t!("workspace.checkout.already", branch = branch),
                                 ToastKind::Info,
                                 cx,
                             );
@@ -2351,20 +2494,23 @@ pub(super) fn subscribe_graph(
                                 format!("https://github.com/{}/{}/commit/{}", owner, repo, oid);
                             cx.open_url(&github_url);
                             this.show_toast(
-                                format!("Opening {} on GitHub", &oid.to_string()[..7]),
+                                rgitui_i18n::t!(
+                                    "workspace.github.opening_commit",
+                                    commit = &oid.to_string()[..7]
+                                ),
                                 ToastKind::Info,
                                 cx,
                             );
                         } else {
                             this.show_toast(
-                                "Remote URL is not a known Git host. Cannot open commit.",
+                                rgitui_i18n::t!("workspace.github.unknown_host"),
                                 ToastKind::Warning,
                                 cx,
                             );
                         }
                     } else {
                         this.show_toast(
-                            "No remote configured. Add a remote to open commits on GitHub.",
+                            rgitui_i18n::t!("workspace.github.no_remote"),
                             ToastKind::Warning,
                             cx,
                         );
@@ -2388,7 +2534,7 @@ pub(super) fn subscribe_graph(
                     let state = project.read(cx).repo_state();
                     if !matches!(state, rgitui_git::RepoState::Bisect) {
                         this.show_toast(
-                            "No bisect in progress. Use 'Bisect Start' first.",
+                            rgitui_i18n::t!("workspace.bisect.none"),
                             ToastKind::Warning,
                             cx,
                         );
@@ -2403,7 +2549,7 @@ pub(super) fn subscribe_graph(
                     let state = project.read(cx).repo_state();
                     if !matches!(state, rgitui_git::RepoState::Bisect) {
                         this.show_toast(
-                            "No bisect in progress. Use 'Bisect Start' first.",
+                            rgitui_i18n::t!("workspace.bisect.none"),
                             ToastKind::Warning,
                             cx,
                         );
@@ -2448,6 +2594,7 @@ pub(super) fn subscribe_graph(
                         path: worktree_path.clone(),
                     });
                     set_inspecting_worktree(this, inspecting, cx);
+                    this.mark_worktree_seen(&worktree_path, cx);
                     // Selecting the row cleared the details; say what the row
                     // is instead of "no commit selected".
                     let worktrees = project.read(cx).worktrees().to_vec();
@@ -2550,6 +2697,19 @@ pub(super) fn subscribe_detail_panel(
                     }
                 }
             }
+            // Loading the commit again is selecting it again: the graph's
+            // selection path is the one place that knows how.
+            DetailPanelEvent::RetryLoad(oid) => {
+                let oid = *oid;
+                let graph = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.detail_panel == detail_panel_cloned)
+                    .map(|tab| tab.graph.clone());
+                if let Some(graph) = graph {
+                    graph.update(cx, |_, cx| cx.emit(GraphViewEvent::CommitSelected(oid)));
+                }
+            }
             DetailPanelEvent::NavigatePrevCommit | DetailPanelEvent::NavigateNextCommit => {
                 let is_prev = matches!(event, DetailPanelEvent::NavigatePrevCommit);
                 let proj = project.read(cx);
@@ -2581,12 +2741,13 @@ pub(super) fn subscribe_detail_panel(
                 let dp = detail_panel_cloned.clone();
                 let project_for_async = project.clone();
                 let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
+                let options = diff_content_options(cx);
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                     let result = cx
                         .background_executor()
-                        .spawn(
-                            async move { rgitui_git::compute_commit_diff(&repo_path, target_oid) },
-                        )
+                        .spawn(async move {
+                            rgitui_git::compute_commit_diff(&repo_path, target_oid, options)
+                        })
                         .await;
                     cx.update(|cx| {
                         if dv.read(cx).generation() != request_generation {
@@ -2637,6 +2798,200 @@ pub(super) fn subscribe_detail_panel(
     .detach();
 }
 
+/// A diff viewer's request to read the diff it shows again under the options
+/// in the settings.
+struct ReloadRequest {
+    path: String,
+    source: DiffSource,
+    /// The viewer's generation when it asked; the answer is shown only while
+    /// it still is.
+    generation: u64,
+}
+
+/// Read the diff `viewer` shows again under the options in the settings, and
+/// show it while the viewer has not moved on. A commit's or stash's file list
+/// in the detail panel is swapped for the one read under the new options, so
+/// the next file picked there is under them too.
+fn reload_diff(
+    this: &Workspace,
+    viewer: &Entity<DiffViewer>,
+    caches: &ViewCaches,
+    request: ReloadRequest,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(tab) = this.tabs.iter().find(|tab| tab.diff_viewer == *viewer) else {
+        return;
+    };
+    let repo_path = tab.effective_repo_path(cx);
+    let detail_panel = tab.detail_panel.clone();
+    let options = diff_content_options(cx);
+    let viewer = viewer.downgrade();
+    let ReloadRequest {
+        path,
+        source,
+        generation,
+    } = request;
+    let wanted = path.clone();
+    let kind = source.clone();
+    let show = move |result: anyhow::Result<Arc<rgitui_git::FileDiff>>, cx: &mut gpui::App| {
+        viewer
+            .update(cx, |dv, cx| {
+                if dv.generation() != generation {
+                    return;
+                }
+                match result {
+                    Ok(diff) => dv.set_diff(diff, path.clone(), source.clone(), cx),
+                    Err(error) => dv.set_error(format!("Failed to load '{path}': {error}"), cx),
+                }
+            })
+            .ok();
+    };
+    match kind {
+        DiffSource::Worktree | DiffSource::Index => {
+            let staged = kind == DiffSource::Index;
+            let file = std::path::PathBuf::from(&wanted);
+            cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rgitui_git::compute_file_diff(&repo_path, &file, staged, options)
+                    })
+                    .await;
+                cx.update(|cx| show(result.map(Arc::new), cx));
+            })
+            .detach();
+        }
+        DiffSource::Commit(ref oid) | DiffSource::Stash(ref oid) => {
+            let Ok(oid) = git2::Oid::from_str(oid) else {
+                return show(Err(anyhow::anyhow!("'{oid}' is not a commit id")), cx);
+            };
+            let stash_index = match kind {
+                DiffSource::Stash(_) => {
+                    let index = tab
+                        .project
+                        .read(cx)
+                        .stashes()
+                        .iter()
+                        .position(|stash| stash.oid == oid);
+                    let Some(index) = index else {
+                        return show(
+                            Err(anyhow::anyhow!("This stash entry no longer exists.")),
+                            cx,
+                        );
+                    };
+                    Some(index)
+                }
+                _ => None,
+            };
+            let cache = caches.diff.clone();
+            let cached = match stash_index {
+                None => cache.lock().unwrap().get(&CommitDiffKey { oid, options }),
+                Some(_) => None,
+            };
+            cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                let result = match cached {
+                    Some(cached) => Ok(cached),
+                    None => cx
+                        .background_executor()
+                        .spawn(async move {
+                            match stash_index {
+                                Some(index) => {
+                                    rgitui_git::compute_stash_diff(&repo_path, index, options)
+                                }
+                                None => rgitui_git::compute_commit_diff(&repo_path, oid, options),
+                            }
+                        })
+                        .await
+                        .map(Arc::new),
+                };
+                cx.update(|cx| {
+                    let commit_diff = match result {
+                        Ok(commit_diff) => commit_diff,
+                        Err(error) => return show(Err(error), cx),
+                    };
+                    if stash_index.is_none() {
+                        cache
+                            .lock()
+                            .unwrap()
+                            .insert(CommitDiffKey { oid, options }, Arc::clone(&commit_diff));
+                    }
+                    detail_panel.update(cx, |panel, cx| {
+                        panel.replace_diff(oid, Arc::clone(&commit_diff), cx)
+                    });
+                    let file = commit_diff
+                        .files
+                        .iter()
+                        .find(|file| file.path.to_string_lossy() == wanted.as_str())
+                        .cloned();
+                    match file {
+                        Some(file) => show(Ok(file), cx),
+                        None => show(
+                            Err(anyhow::anyhow!("This file is not part of the change.")),
+                            cx,
+                        ),
+                    }
+                });
+            })
+            .detach();
+        }
+        // A review is read again from what its source names: the two
+        // commits it compared, or the commit it started at and the checkout
+        // whose working tree it ran on to.
+        DiffSource::Compare { ref from, ref to } => {
+            let (from, to) = (from.clone(), to.clone());
+            reload_review(cx, detail_panel, kind.clone(), wanted, show, move || {
+                rgitui_git::compute_compare_diff(&repo_path, &from, &to, options)
+            });
+        }
+        DiffSource::Checkout {
+            ref base,
+            ref checkout,
+        } => {
+            let (base, checkout) = (base.clone(), checkout.clone());
+            reload_review(cx, detail_panel, kind.clone(), wanted, show, move || {
+                rgitui_git::compute_checkout_diff(&checkout, &base, options)
+            });
+        }
+    }
+}
+
+/// Read the review `source` names again with `read`, off the UI thread. Its
+/// file list in the detail panel is swapped for the one just read, so the
+/// next file picked there is under the same options, and `show` is handed
+/// the file `wanted`.
+fn reload_review(
+    cx: &mut Context<Workspace>,
+    detail_panel: Entity<DetailPanel>,
+    source: DiffSource,
+    wanted: String,
+    show: impl FnOnce(anyhow::Result<Arc<rgitui_git::FileDiff>>, &mut gpui::App) + 'static,
+    read: impl FnOnce() -> anyhow::Result<rgitui_git::CommitDiff> + Send + 'static,
+) {
+    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+        let result = cx.background_executor().spawn(async move { read() }).await;
+        cx.update(|cx| {
+            let diff = match result {
+                Ok(diff) => Arc::new(diff),
+                Err(error) => return show(Err(error), cx),
+            };
+            let file = diff
+                .files
+                .iter()
+                .find(|file| file.path.to_string_lossy() == wanted.as_str())
+                .cloned();
+            detail_panel.update(cx, |panel, cx| panel.replace_review_diff(&source, diff, cx));
+            match file {
+                Some(file) => show(Ok(file), cx),
+                None => show(
+                    Err(anyhow::anyhow!("This file is not part of the change.")),
+                    cx,
+                ),
+            }
+        });
+    })
+    .detach();
+}
+
 pub(super) fn subscribe_diff_viewer(
     cx: &mut Context<Workspace>,
     project: &Entity<GitProject>,
@@ -2665,20 +3020,39 @@ pub(super) fn subscribe_diff_viewer(
                     rgitui_diff::NothingToActOn::NotRenderable => {
                         rgitui_i18n::t!("diff.nothing.not_renderable")
                     }
+                    rgitui_diff::NothingToActOn::WhitespaceIgnored => {
+                        rgitui_i18n::t!("diff.nothing.whitespace_ignored")
+                    }
                 };
                 this.show_toast(message.to_string(), ToastKind::Info, cx);
                 return;
             }
+            if let DiffViewerEvent::ReloadRequested {
+                path,
+                source,
+                generation,
+            } = event
+            {
+                let request = ReloadRequest {
+                    path: path.clone(),
+                    source: source.clone(),
+                    generation: *generation,
+                };
+                reload_diff(this, &diff_viewer_ref, &caches, request, cx);
+                return;
+            }
             if let DiffViewerEvent::ContentRequested(request) = event {
-                // Read from the worktree of the tab that owns this viewer:
-                // "the file on disk" and "the staged blob" differ between
-                // linked worktrees of one repository.
-                let repo_path = this
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.diff_viewer == diff_viewer_ref)
-                    .map(|tab| tab.effective_repo_path(cx))
-                    .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf());
+                // Read from the checkout the content names, or else the
+                // worktree of the tab that owns this viewer: "the file on
+                // disk" and "the staged blob" differ between linked worktrees
+                // of one repository.
+                let repo_path = request.checkout.clone().unwrap_or_else(|| {
+                    this.tabs
+                        .iter()
+                        .find(|tab| tab.diff_viewer == diff_viewer_ref)
+                        .map(|tab| tab.effective_repo_path(cx))
+                        .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf())
+                });
                 let request = request.clone();
                 let viewer = diff_viewer_ref.downgrade();
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
@@ -2760,7 +3134,8 @@ pub(super) fn subscribe_diff_viewer(
                     DiffViewerEvent::ConflictResolutionRequested(_) => None,
                     DiffViewerEvent::DiffChanged { .. }
                     | DiffViewerEvent::NothingToActOn(_)
-                    | DiffViewerEvent::ContentRequested(_) => None,
+                    | DiffViewerEvent::ContentRequested(_)
+                    | DiffViewerEvent::ReloadRequested { .. } => None,
                 };
                 if let Some(requested) = requested {
                     let rejection = diff_viewer_ref
@@ -2817,8 +3192,7 @@ pub(super) fn subscribe_diff_viewer(
                         let source = diff_viewer_ref.read(cx).source().patch_source();
                         let Some(source) = source else {
                             this.show_toast(
-                                "This diff has no revision to apply from — select a commit, a \
-                                 stash entry or a comparison first.",
+                                rgitui_i18n::t!("workspace.patch.no_revision"),
                                 ToastKind::Warning,
                                 cx,
                             );
@@ -2943,7 +3317,8 @@ pub(super) fn subscribe_diff_viewer(
                     },
                     DiffViewerEvent::DiffChanged { .. }
                     | DiffViewerEvent::NothingToActOn(_)
-                    | DiffViewerEvent::ContentRequested(_) => {}
+                    | DiffViewerEvent::ContentRequested(_)
+                    | DiffViewerEvent::ReloadRequested { .. } => {}
                 }
             }
         }
@@ -3030,7 +3405,11 @@ pub(super) fn subscribe_commit_panel(
 
     cx.subscribe(commit_panel, {
         move |this, _cp, event: &CommitPanelEvent, cx| match event {
-            CommitPanelEvent::CommitRequested { message, amend } => {
+            CommitPanelEvent::CommitRequested {
+                message,
+                amend,
+                skip_hooks,
+            } => {
                 let worktree_path = this.effective_worktree_path(cx);
                 // Capture the pre-commit HEAD of the worktree the commit targets
                 // (not the main repo's log, which may be a different branch) so a
@@ -3041,8 +3420,12 @@ pub(super) fn subscribe_commit_panel(
                     .map(|o| o.to_string());
                 let msg = message.clone();
                 let is_amend = *amend;
+                let options = rgitui_git::CommitOptions {
+                    amend: is_amend,
+                    skip_hooks: *skip_hooks,
+                };
                 let commit = project.update(cx, |proj, cx| {
-                    proj.commit_at(&msg, is_amend, &worktree_path, cx)
+                    proj.commit_at(&msg, options, &worktree_path, cx)
                 });
                 commit_panel_ref.update(cx, |cp, cx| {
                     cp.set_message(String::new(), cx);
@@ -3072,31 +3455,19 @@ pub(super) fn subscribe_commit_panel(
                 }
             }
             CommitPanelEvent::AmendRequested => {
-                // Read from the loaded snapshot rather than the repository, so
-                // ticking a checkbox never touches the disk on the UI thread.
                 let worktree_path = this.effective_worktree_path(cx);
-                let head_message = {
-                    let proj = project.read(cx);
-                    let head_oid = proj
-                        .worktree_at(&worktree_path)
-                        .and_then(|worktree| worktree.head_oid);
-                    proj.recent_commits()
-                        .iter()
-                        .find(|commit| match head_oid {
-                            Some(oid) => commit.oid == oid,
-                            None => commit.refs.contains(&rgitui_git::RefLabel::Head),
-                        })
-                        .map(|commit| commit.message.clone())
-                };
-                if let Some(message) = head_message {
+                if let Some(message) = head_message(&project, &worktree_path, cx) {
                     commit_panel_ref.update(cx, |cp, cx| cp.prefill_amend_message(message, cx));
                 }
             }
             CommitPanelEvent::GenerateAiMessage => {
-                start_ai_generation(this, &project, &ai, None, cx);
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Generate, cx);
             }
             CommitPanelEvent::RegenerateAiMessage { style } => {
-                start_ai_generation(this, &project, &ai, *style, cx);
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Regenerate(*style), cx);
+            }
+            CommitPanelEvent::SuggestAiAlternatives => {
+                start_ai_generation(this, &project, &ai, CommitAiRequest::Alternatives, cx);
             }
             CommitPanelEvent::CancelAiMessage => {
                 ai.update(cx, |generator, cx| generator.cancel(cx));
@@ -3110,6 +3481,39 @@ pub(super) fn subscribe_commit_panel(
     .detach();
 }
 
+/// The message of the commit HEAD points at in `worktree_path`.
+///
+/// Read from the loaded snapshot rather than the repository, so ticking a
+/// checkbox never touches the disk on the UI thread.
+fn head_message(
+    project: &Entity<GitProject>,
+    worktree_path: &std::path::Path,
+    cx: &gpui::App,
+) -> Option<String> {
+    let proj = project.read(cx);
+    let head_oid = proj
+        .worktree_at(worktree_path)
+        .and_then(|worktree| worktree.head_oid);
+    proj.recent_commits()
+        .iter()
+        .find(|commit| match head_oid {
+            Some(oid) => commit.oid == oid,
+            None => commit.refs.contains(&rgitui_git::RefLabel::Head),
+        })
+        .map(|commit| commit.message.clone())
+}
+
+/// What the commit panel asked the AI for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CommitAiRequest {
+    /// The button, Ctrl+G or the command palette.
+    Generate,
+    /// Regenerate, optionally in a different style for this request only.
+    Regenerate(Option<rgitui_ai::CommitStyle>),
+    /// Three alternatives to choose from.
+    Alternatives,
+}
+
 /// Start a generation for the active tab.
 ///
 /// The one place a request is built, so the button, Ctrl+G and the command
@@ -3117,19 +3521,20 @@ pub(super) fn subscribe_commit_panel(
 /// checked `ai.enabled` and `has_api_key`, so Ctrl+G with AI turned off still
 /// fired a full request and spent tokens.
 ///
-/// `style_override` regenerates in a different commit style for this one
-/// request without changing the saved preference.
+/// A regenerate or a request for alternatives is the user asking again on
+/// purpose, so it skips the cooldown that stops a double press.
 pub(super) fn start_ai_generation(
     workspace: &mut Workspace,
     project: &Entity<GitProject>,
     ai: &Entity<AiGenerator>,
-    style_override: Option<rgitui_ai::CommitStyle>,
+    request: CommitAiRequest,
     cx: &mut Context<Workspace>,
 ) {
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
     let commit_panel = tab.commit_panel.clone();
+    let amend = commit_panel.read(cx).is_amending();
 
     let settings_state = cx.global::<rgitui_settings::SettingsState>();
     let settings = settings_state.settings();
@@ -3137,12 +3542,13 @@ pub(super) fn start_ai_generation(
         settings.ai.enabled,
         rgitui_ai::ai_credentials_ready(&settings.ai, settings_state.has_ai_api_key()),
         commit_panel.read(cx).staged_count(),
+        amend,
     );
     let use_tools = settings.ai.use_tools;
 
     match blocker {
         Some(crate::commit_panel::AiBlocker::NothingStaged) => {
-            workspace.set_status_message(Message::verbatim("Stage some changes first."), cx);
+            workspace.set_status_message(msg!("workspace.ai.nothing_staged"), cx);
             return;
         }
         Some(blocker) => {
@@ -3152,7 +3558,7 @@ pub(super) fn start_ai_generation(
             workspace.show_toast_with_action(
                 blocker.tooltip(),
                 ToastKind::Warning,
-                "Open Settings",
+                rgitui_i18n::t!("workspace.ai.open_settings").to_string(),
                 move |_event, _window, cx| {
                     handle.update(cx, |this, cx| this.open_ai_settings(cx)).ok();
                 },
@@ -3167,16 +3573,34 @@ pub(super) fn start_ai_generation(
     // repository here made "generate message" summarise the main checkout's
     // staged changes while the commit went to the worktree.
     let repo_path = workspace.effective_worktree_path(cx);
-    let summary = project.read(cx).staged_summary_at(&repo_path);
+    // An amend replaces HEAD, so the model sees HEAD's parent against the
+    // index — the old commit and the fix-up together — and the message it
+    // already has, to improve rather than start over.
+    let (base, existing_message) = if amend {
+        (
+            rgitui_git::PromptDiffBase::HeadParent,
+            head_message(project, &repo_path, cx),
+        )
+    } else {
+        (rgitui_git::PromptDiffBase::Head, None)
+    };
+    let (style_override, alternatives, bypass_cooldown) = match request {
+        CommitAiRequest::Generate => (None, false, false),
+        CommitAiRequest::Regenerate(style) => (style, false, true),
+        CommitAiRequest::Alternatives => (None, true, true),
+    };
     let ai_entity = ai.clone();
     let diff_repo_path = repo_path.clone();
 
     let target_panel = commit_panel.downgrade();
     cx.spawn(async move |workspace, cx: &mut gpui::AsyncApp| {
-        let diff_text = cx
+        let files = cx
             .background_executor()
             .spawn(async move {
-                rgitui_git::compute_staged_diff_text(&diff_repo_path).unwrap_or_default()
+                rgitui_git::compute_prompt_diff(&diff_repo_path, base).unwrap_or_else(|error| {
+                    log::warn!("Couldn't read the staged change for the AI prompt: {error}");
+                    Vec::new()
+                })
             })
             .await;
         cx.update(|cx| {
@@ -3185,12 +3609,18 @@ pub(super) fn start_ai_generation(
                 // returns `None` when it refuses, emitting its own event; the
                 // panel's spinner is driven by `GenerationStarted`, so nothing
                 // here needs to pre-set it.
-                generator.generate_commit_message_with_tools(
-                    diff_text,
-                    summary,
-                    repo_path,
-                    use_tools,
-                    style_override,
+                generator.generate(
+                    rgitui_ai::AiRequest {
+                        task: rgitui_ai::AiTask::Commit(rgitui_ai::CommitTask {
+                            files,
+                            existing_message,
+                            style_override,
+                            alternatives,
+                        }),
+                        repo_path,
+                        use_tools,
+                        bypass_cooldown,
+                    },
                     cx,
                 )
             });
@@ -3305,6 +3735,7 @@ pub(super) fn subscribe_toolbar(
             ToolbarEvent::CreatePr => {
                 this.open_create_pr_dialog(cx);
             }
+            ToolbarEvent::ViewPr(number) => this.show_pull_request(*number, cx),
         }
     })
     .detach();
@@ -3503,7 +3934,11 @@ pub(super) fn subscribe_bisect_view(
             BisectViewEvent::CopyOID(oid) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(oid.clone()));
                 let short = &oid[..7.min(oid.len())];
-                this.show_toast(format!("Copied OID: {}", short), ToastKind::Success, cx);
+                this.show_toast(
+                    rgitui_i18n::t!("graph.copied.sha", sha = short),
+                    ToastKind::Success,
+                    cx,
+                );
             }
             BisectViewEvent::Good(oid) => {
                 if let Ok(git_oid) = git2::Oid::from_str(oid) {
@@ -3511,7 +3946,10 @@ pub(super) fn subscribe_bisect_view(
                         proj.bisect_good(Some(git_oid), cx).detach();
                     });
                     this.show_toast(
-                        format!("Marked {} as good", &oid[..7.min(oid.len())]),
+                        rgitui_i18n::t!(
+                            "workspace.bisect.marked_good",
+                            commit = &oid[..7.min(oid.len())]
+                        ),
                         ToastKind::Success,
                         cx,
                     );
@@ -3523,7 +3961,10 @@ pub(super) fn subscribe_bisect_view(
                         proj.bisect_bad(Some(git_oid), cx).detach();
                     });
                     this.show_toast(
-                        format!("Marked {} as bad", &oid[..7.min(oid.len())]),
+                        rgitui_i18n::t!(
+                            "workspace.bisect.marked_bad",
+                            commit = &oid[..7.min(oid.len())]
+                        ),
                         ToastKind::Success,
                         cx,
                     );
@@ -3535,7 +3976,10 @@ pub(super) fn subscribe_bisect_view(
                         proj.bisect_skip(Some(git_oid), cx).detach();
                     });
                     this.show_toast(
-                        format!("Skipped {}", &oid[..7.min(oid.len())]),
+                        rgitui_i18n::t!(
+                            "workspace.bisect.skipped",
+                            commit = &oid[..7.min(oid.len())]
+                        ),
                         ToastKind::Success,
                         cx,
                     );
@@ -3565,7 +4009,7 @@ pub(super) fn subscribe_repo_clone_dialog(
                     .map(|tab| tab.project.clone())
                     .unwrap_or_else(|| cx.new(|_| rgitui_git::GitProject::empty_at(path.clone())));
                 this.show_toast(
-                    format!("Cloning '{}' to '{}'", url, path.display()),
+                    rgitui_i18n::t!("workspace.clone.started", url = url, path = path.display()),
                     ToastKind::Info,
                     cx,
                 );
@@ -3604,6 +4048,7 @@ pub(super) fn subscribe_repo_clone_dialog(
 mod tests {
     use super::{diff_change_shows_diff, extract_stash_summary, DiffPrefetchScheduler};
     use crate::workspace::BottomPanelMode;
+    use rgitui_settings::DiffContentOptions;
 
     #[test]
     fn only_a_new_file_takes_blame_or_history_back_to_the_diff() {
@@ -3620,6 +4065,7 @@ mod tests {
         }
     }
 
+    use super::CommitDiffKey;
     use crate::cache::LruCache;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -3628,8 +4074,15 @@ mod tests {
     fn diff_prefetch_reservation_is_singleflight() {
         let cache = Arc::new(Mutex::new(LruCache::new(4)));
         let scheduler = DiffPrefetchScheduler::new(cache);
-        let first = git2::Oid::from_bytes(&[1; 20]).unwrap();
-        let second = git2::Oid::from_bytes(&[2; 20]).unwrap();
+        let options = DiffContentOptions::default();
+        let first = CommitDiffKey {
+            oid: git2::Oid::from_bytes(&[1; 20]).unwrap(),
+            options,
+        };
+        let second = CommitDiffKey {
+            oid: git2::Oid::from_bytes(&[2; 20]).unwrap(),
+            options,
+        };
 
         assert!(scheduler.reserve(PathBuf::from("repo"), vec![first, first]));
         assert!(!scheduler.reserve(PathBuf::from("repo"), vec![first, second]));
@@ -3638,6 +4091,52 @@ mod tests {
         assert!(state.running);
         assert_eq!(state.pending.len(), 2);
         assert_eq!(state.scheduled.len(), 2);
+    }
+
+    #[test]
+    fn a_commit_diff_cached_under_other_options_is_not_reused() {
+        let cache = Arc::new(Mutex::new(LruCache::new(4)));
+        let scheduler = DiffPrefetchScheduler::new(Arc::clone(&cache));
+        let oid = git2::Oid::from_bytes(&[3; 20]).unwrap();
+        let default = DiffContentOptions::default();
+        let ignoring = DiffContentOptions {
+            ignore_whitespace: rgitui_settings::IgnoreWhitespace::All,
+            ..default
+        };
+        cache.lock().unwrap().insert(
+            CommitDiffKey {
+                oid,
+                options: default,
+            },
+            Arc::new(rgitui_git::CommitDiff {
+                files: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+            }),
+        );
+        assert!(cache
+            .lock()
+            .unwrap()
+            .get(&CommitDiffKey {
+                oid,
+                options: ignoring
+            })
+            .is_none());
+        // The commit is fetched again under the new options.
+        assert!(scheduler.reserve(
+            PathBuf::from("repo"),
+            vec![CommitDiffKey {
+                oid,
+                options: ignoring
+            }]
+        ));
+        assert!(!scheduler.reserve(
+            PathBuf::from("repo"),
+            vec![CommitDiffKey {
+                oid,
+                options: default
+            }]
+        ));
     }
 
     #[test]

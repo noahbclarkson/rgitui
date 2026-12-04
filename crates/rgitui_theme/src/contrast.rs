@@ -191,6 +191,137 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
+    /// The least contrast an overlay or fill needs against the surface under
+    /// it to be seen at all. Hover is the faintest state by design.
+    const MIN_STATE_CONTRAST: f32 = 1.08;
+
+    #[test]
+    fn hover_selected_disabled_and_filled_states_show_on_every_surface_of_every_builtin_theme() {
+        let bad = failures(MIN_STATE_CONTRAST, |theme| {
+            let c = &theme.colors;
+            let mut out = Vec::new();
+            for (surface, bg) in text_surfaces(theme) {
+                for (name, color) in [
+                    ("ghost_element_hover", c.ghost_element_hover),
+                    ("ghost_element_active", c.ghost_element_active),
+                    ("ghost_element_selected", c.ghost_element_selected),
+                    ("element_background", c.element_background),
+                    ("element_hover", c.element_hover),
+                    ("element_selected", c.element_selected),
+                    ("element_disabled", c.element_disabled),
+                ] {
+                    out.push((format!("{name} on {surface}"), contrast_ratio(color, bg)));
+                }
+            }
+            out
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn labels_on_filled_controls_stay_legible_in_every_builtin_theme() {
+        let bad = failures(MIN_TEXT_CONTRAST, |theme| {
+            let c = &theme.colors;
+            text_surfaces(theme)
+                .into_iter()
+                .map(|(surface, bg)| {
+                    (
+                        format!("text on element_background over {surface}"),
+                        contrast_ratio(c.text, bg.blend(c.element_background)),
+                    )
+                })
+                .collect()
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn a_disabled_fill_reads_differently_from_an_enabled_one() {
+        let bad = failures(MIN_STATE_CONTRAST, |theme| {
+            let c = &theme.colors;
+            text_surfaces(theme)
+                .into_iter()
+                .map(|(surface, bg)| {
+                    let enabled = bg.blend(c.element_background);
+                    let disabled = bg.blend(c.element_disabled);
+                    (
+                        format!("element_background vs element_disabled on {surface}"),
+                        contrast_ratio(enabled, disabled),
+                    )
+                })
+                .collect()
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn dividers_show_on_every_surface_of_every_builtin_theme() {
+        // Popover and dialog dividers use `border`; dividers inside a panel
+        // use `border_variant`, which only has to show on the panels.
+        let bad = failures(MIN_STATE_CONTRAST, |theme| {
+            let c = &theme.colors;
+            let mut out: Vec<(String, f32)> = text_surfaces(theme)
+                .into_iter()
+                .map(|(surface, bg)| (format!("border on {surface}"), contrast_ratio(c.border, bg)))
+                .collect();
+            for (surface, bg) in [
+                ("surface_background", c.surface_background),
+                ("panel_background", c.panel_background),
+            ] {
+                out.push((
+                    format!("border_variant on {surface}"),
+                    contrast_ratio(c.border_variant, bg),
+                ));
+            }
+            out
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn primary_buttons_are_legible_and_their_states_differ_in_every_builtin_theme() {
+        let bad = failures(MIN_TEXT_CONTRAST, |theme| {
+            let c = &theme.colors;
+            vec![
+                (
+                    "on_accent on accent".into(),
+                    contrast_ratio(c.on_accent, c.accent),
+                ),
+                (
+                    "on_accent on accent_hover".into(),
+                    contrast_ratio(c.on_accent, c.accent_hover),
+                ),
+            ]
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+        let same = failures(MIN_STATE_CONTRAST, |theme| {
+            let c = &theme.colors;
+            vec![(
+                "accent vs accent_hover".into(),
+                contrast_ratio(c.accent, c.accent_hover),
+            )]
+        });
+        assert!(same.is_empty(), "{same:#?}");
+    }
+
+    #[test]
+    fn graph_lanes_are_visible_on_the_graph_in_every_builtin_theme() {
+        let bad = failures(MIN_INDICATOR_CONTRAST, |theme| {
+            let c = &theme.colors;
+            let mut out = Vec::new();
+            for (i, lane) in c.lanes.iter().enumerate() {
+                for (surface, bg) in [
+                    ("panel_background", c.panel_background),
+                    ("surface_background", c.surface_background),
+                ] {
+                    out.push((format!("lane {i} on {surface}"), contrast_ratio(*lane, bg)));
+                }
+            }
+            out
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     #[test]
     fn status_and_file_state_colours_are_legible_as_text_in_every_builtin_theme() {
         // These colour file names, ref labels and messages, not just icons, so

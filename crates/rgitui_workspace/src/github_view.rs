@@ -113,7 +113,8 @@ pub(crate) struct ItemRow<'a> {
     pub author: &'a str,
     pub created: Option<i64>,
     pub labels: &'a [GithubLabel],
-    pub comments: u32,
+    /// The comment count, where the list reports one.
+    pub comments: Option<u32>,
     pub selected: bool,
     /// The list has keyboard focus, so the selected row gets the focus ring.
     pub list_focused: bool,
@@ -185,7 +186,7 @@ impl ItemRow<'_> {
             .flex_row()
             .items_start()
             .gap_2()
-            .rounded_sm()
+            .rounded_medium()
             .border_1()
             .border_color(if ring {
                 colors.border_focused
@@ -228,7 +229,7 @@ impl ItemRow<'_> {
                                     .min_w_0()
                                     .child(Label::new(title).size(LabelSize::Small).truncate()),
                             )
-                            .when(self.comments > 0, |el| {
+                            .when_some(self.comments.filter(|count| *count > 0), |el, count| {
                                 el.child(
                                     div()
                                         .flex_none()
@@ -242,7 +243,7 @@ impl ItemRow<'_> {
                                                 .color(Color::Muted),
                                         )
                                         .child(
-                                            Label::new(self.comments.to_string())
+                                            Label::new(count.to_string())
                                                 .size(LabelSize::XSmall)
                                                 .color(Color::Muted),
                                         ),
@@ -270,7 +271,7 @@ pub(crate) fn label_chip(label: &GithubLabel, cx: &App) -> AnyElement {
         .gap_1()
         .h(rems(1.125))
         .px_1p5()
-        .rounded_sm()
+        .rounded_small()
         .border_1()
         .border_color(colors.border_variant)
         .child(div().size(px(7.)).rounded_full().bg(dot))
@@ -381,7 +382,7 @@ impl DetailHeader<'_> {
                             .color(Color::Muted),
                     )
                     .child(
-                        div().min_w_0().font_family("Lilex").child(
+                        div().min_w_0().child(
                             Label::new(t!("github.head_into_base", head = head, base = base))
                                 .size(LabelSize::XSmall)
                                 .color(Color::Muted)
@@ -603,10 +604,16 @@ pub(crate) fn loading_rows(id: &'static str, cx: &App) -> AnyElement {
                         div()
                             .w(relative(title_width))
                             .h(rems(0.75))
-                            .rounded_sm()
+                            .rounded_small()
                             .bg(bone),
                     )
-                    .child(div().w(relative(0.35)).h(rems(0.625)).rounded_sm().bg(bone)),
+                    .child(
+                        div()
+                            .w(relative(0.35))
+                            .h(rems(0.625))
+                            .rounded_small()
+                            .bg(bone),
+                    ),
             )
     });
     div()

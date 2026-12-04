@@ -18,7 +18,10 @@ pub mod static_catalog;
 
 use anyhow::{Context as _, Result};
 use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, Request};
-use rgitui_settings::{cache_dir, AiProvider};
+use rgitui_i18n::{msg, Message};
+use rgitui_settings::{cache_dir, AiEndpoint, AiProvider};
+
+use crate::failure::{fail, fail_status, AiFailure, FailureKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,12 +42,12 @@ pub enum ToolSupport {
 }
 
 impl ToolSupport {
-    /// The badge text for the picker, or `None` when nothing honest can be
-    /// said.
-    pub fn badge(self) -> Option<&'static str> {
+    /// The badge text for the picker, in the active language, or `None` when
+    /// nothing honest can be said.
+    pub fn badge(self) -> Option<gpui::SharedString> {
         match self {
-            ToolSupport::Supported => Some("Tools"),
-            ToolSupport::Unsupported => Some("No tools"),
+            ToolSupport::Supported => Some(rgitui_i18n::t!("settings.ai.model.tools")),
+            ToolSupport::Unsupported => Some(rgitui_i18n::t!("settings.ai.model.no_tools")),
             ToolSupport::Unknown => None,
         }
     }
@@ -203,8 +206,8 @@ pub fn now_unix() -> i64 {
 /// A gateway serves a different model list from the provider's own host, so
 /// an overridden base URL gets its own file: sharing one would leave the
 /// gateway's models on screen after the override is removed.
-fn catalog_path(provider: AiProvider, base_url_override: &str) -> PathBuf {
-    let file = match crate::provider::openai_compat_models_url(provider, base_url_override) {
+fn catalog_path(provider: AiProvider, endpoint: &AiEndpoint) -> PathBuf {
+    let file = match crate::provider::openai_compat_models_url(provider, endpoint) {
         Some(url) => format!("{}-{:016x}.json", provider.id(), stable_hash(&url)),
         None => format!("{}.json", provider.id()),
     };
@@ -222,8 +225,8 @@ fn stable_hash(value: &str) -> u64 {
 
 /// Read a provider's cached catalogue. OpenRouter's runs to several hundred KB
 /// of JSON, so call this from a background task.
-pub fn read_cached(provider: AiProvider, base_url_override: &str) -> Option<CachedCatalog> {
-    let json = std::fs::read_to_string(catalog_path(provider, base_url_override)).ok()?;
+pub fn read_cached(provider: AiProvider, endpoint: &AiEndpoint) -> Option<CachedCatalog> {
+    let json = std::fs::read_to_string(catalog_path(provider, endpoint)).ok()?;
     parse_cached(&json)
 }
 
@@ -241,10 +244,10 @@ fn parse_cached(json: &str) -> Option<CachedCatalog> {
 /// cannot leave a truncated file that then fails to parse forever.
 pub fn write_cached(
     provider: AiProvider,
-    base_url_override: &str,
+    endpoint: &AiEndpoint,
     catalog: &CachedCatalog,
 ) -> Result<()> {
-    let path = catalog_path(provider, base_url_override);
+    let path = catalog_path(provider, endpoint);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -264,9 +267,9 @@ pub fn write_cached(
 
 /// Whether fetching this provider's catalogue requires the user's API key.
 /// Only OpenRouter's is public — and a custom endpoint may be keyless.
-pub fn catalog_needs_key(provider: AiProvider, base_url_override: &str) -> bool {
+pub fn catalog_needs_key(provider: AiProvider, endpoint: &AiEndpoint) -> bool {
     !matches!(provider, AiProvider::OpenRouter)
-        && crate::provider::requires_api_key(provider, base_url_override)
+        && crate::provider::requires_api_key(provider, endpoint)
 }
 
 /// OpenRouter's whole text-model catalogue, sorted by coding ability — the
@@ -283,24 +286,25 @@ pub async fn fetch_models(
     provider: AiProvider,
     client: &Arc<dyn HttpClient>,
     api_key: Option<&str>,
-    base_url_override: &str,
+    endpoint: &AiEndpoint,
 ) -> Result<Vec<ModelInfo>> {
-    if catalog_needs_key(provider, base_url_override)
-        && api_key.map(str::trim).unwrap_or("").is_empty()
-    {
-        anyhow::bail!(
-            "{} needs an API key before its model list can be loaded.",
-            provider.display_name()
-        );
+    let name = provider.display_name();
+    if catalog_needs_key(provider, endpoint) && api_key.map(str::trim).unwrap_or("").is_empty() {
+        return Err(fail(msg!("ai.error.catalog_needs_key", provider = name)));
     }
 
     // A gateway serves its own catalogue at `<base>/models`. Sending the key
     // to the official host instead would disclose a gateway-only credential
     // and report a connection failure for a provider that generates fine.
-    let gateway_url = crate::provider::openai_compat_models_url(provider, base_url_override);
+    let gateway_url = crate::provider::openai_compat_models_url(provider, endpoint);
     let (url, mut builder) = match gateway_url {
         Some(url) => (url, Request::builder()),
         None => match provider {
+            // Never reached: a local server always resolves a gateway URL.
+            AiProvider::Local => (
+                format!("{}/models", crate::provider::LOCAL_DEFAULT_BASE_URL),
+                Request::builder(),
+            ),
             AiProvider::OpenRouter => (OPENROUTER_MODELS_URL.to_string(), Request::builder()),
             AiProvider::Anthropic => (
                 // The default limit is 20; without this the list renders silently
@@ -338,32 +342,47 @@ pub async fn fetch_models(
         .uri(&url)
         .timeout(CATALOG_REQUEST_TIMEOUT)
         .body(AsyncBody::from(Vec::new()))
-        .with_context(|| format!("Failed to build the {} model-list request", provider))?;
+        .with_context(|| {
+            AiFailure::new(
+                FailureKind::Other,
+                msg!("ai.error.build_request", provider = name),
+            )
+        })?;
 
     let mut response = client.send(request).await.with_context(|| {
-        format!(
-            "Couldn't reach {}",
-            crate::provider::effective_host(provider, base_url_override)
+        AiFailure::new(
+            FailureKind::Unreachable,
+            msg!(
+                "ai.error.unreachable",
+                host = crate::provider::effective_host(provider, endpoint)
+            ),
         )
     })?;
 
     let status = response.status();
     let body = read_response_body(&mut response).await?;
     if !status.is_success() {
-        anyhow::bail!(
-            "{} rejected the model-list request ({}).",
-            provider.display_name(),
-            status
-        );
+        return Err(fail_status(
+            status.as_u16(),
+            msg!(
+                "ai.error.catalog_rejected",
+                provider = name,
+                status = status.as_u16()
+            ),
+        ));
     }
 
-    let json: serde_json::Value = serde_json::from_slice(&body)
-        .with_context(|| format!("Couldn't read {}'s model list", provider.display_name()))?;
+    let json: serde_json::Value = serde_json::from_slice(&body).with_context(|| {
+        AiFailure::new(
+            FailureKind::Other,
+            msg!("ai.error.unreadable_response", provider = name),
+        )
+    })?;
 
     let mut models = parse_models(provider, &json);
     enrich_from_static(provider, &mut models);
     if models.is_empty() {
-        anyhow::bail!("{} returned no usable models.", provider.display_name());
+        return Err(fail(msg!("ai.error.catalog_empty", provider = name)));
     }
     Ok(models)
 }
@@ -376,7 +395,7 @@ pub fn parse_models(provider: AiProvider, json: &serde_json::Value) -> Vec<Model
         AiProvider::Anthropic => parse_anthropic(json),
         AiProvider::Gemini => parse_gemini(json),
         AiProvider::OpenAi => parse_openai(json),
-        AiProvider::DeepSeek => parse_deepseek(json),
+        AiProvider::DeepSeek | AiProvider::Local => parse_plain_list(json),
     }
 }
 
@@ -589,7 +608,10 @@ pub fn is_openai_o_series(id: &str) -> bool {
     tail.is_empty() || tail.starts_with('-')
 }
 
-fn parse_deepseek(json: &serde_json::Value) -> Vec<ModelInfo> {
+/// An OpenAI-shaped `/models` list that carries ids and nothing else, as
+/// DeepSeek and local servers return it. Nothing is filtered: a local server
+/// lists exactly what the user has installed.
+fn parse_plain_list(json: &serde_json::Value) -> Vec<ModelInfo> {
     let Some(items) = json["data"].as_array() else {
         return Vec::new();
     };
@@ -673,7 +695,7 @@ pub enum PinnedModelStatus {
     },
     /// In the catalogue but in conflict with current settings.
     Incompatible {
-        reason: String,
+        reason: Message,
     },
     /// No catalogue to check against — offline, no key, or bundled-only.
     Unverified,
@@ -695,11 +717,7 @@ pub fn classify_pinned(
     if let Some(model) = catalog.iter().find(|model| model.id == pinned) {
         if use_tools && model.tool_support == ToolSupport::Unsupported {
             return PinnedModelStatus::Incompatible {
-                reason: format!(
-                    "`{}` does not support tool calling. Turn off \"Let the model read files\" \
-                     or choose a model marked Tools.",
-                    model.id
-                ),
+                reason: msg!("ai.catalog.no_tool_support", model = model.id.clone()),
             };
         }
         return PinnedModelStatus::Known(Box::new(model.clone()));
@@ -1167,22 +1185,47 @@ mod tests {
         assert!(parse_cached(r#"{ "schema": 2, "fetched_at": 42, "models": ["#).is_none());
     }
 
+    fn endpoint(base_url: &str) -> AiEndpoint {
+        AiEndpoint {
+            base_url: base_url.to_string(),
+            allow_insecure_http: false,
+        }
+    }
+
     #[test]
     fn only_openrouters_catalogue_is_public() {
-        assert!(!catalog_needs_key(AiProvider::OpenRouter, ""));
+        assert!(!catalog_needs_key(AiProvider::OpenRouter, &endpoint("")));
         // A keyless local gateway serves its own list without a credential.
         assert!(!catalog_needs_key(
             AiProvider::OpenAi,
-            "http://localhost:11434/v1"
+            &endpoint("http://localhost:11434/v1")
         ));
+        assert!(!catalog_needs_key(AiProvider::Local, &endpoint("")));
         for provider in [
             AiProvider::Gemini,
             AiProvider::OpenAi,
             AiProvider::Anthropic,
             AiProvider::DeepSeek,
         ] {
-            assert!(catalog_needs_key(provider, ""));
+            assert!(catalog_needs_key(provider, &endpoint("")));
         }
+    }
+
+    /// A local server lists what is installed, tags and all.
+    #[test]
+    fn a_local_servers_list_is_taken_as_it_comes() {
+        let json = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "llama3.2:latest", "object": "model" },
+                { "id": "nomic-embed-text:latest", "object": "model" }
+            ]
+        });
+        let ids: Vec<String> = parse_models(AiProvider::Local, &json)
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(ids, vec!["llama3.2:latest", "nomic-embed-text:latest"]);
     }
 
     // ── pinned-model classification ───────────────────────────────
@@ -1258,7 +1301,7 @@ mod tests {
             true,
         ) {
             PinnedModelStatus::Incompatible { reason } => {
-                assert!(reason.contains("does not support tool calling"));
+                assert!(reason.english().contains("does not support tool calling"));
             }
             other => panic!("expected Incompatible, got {other:?}"),
         }

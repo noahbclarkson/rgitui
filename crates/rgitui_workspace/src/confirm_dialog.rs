@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
 use rgitui_git::RepoState;
-use rgitui_i18n::t;
+use rgitui_i18n::{t, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
 
@@ -25,6 +25,12 @@ pub enum ConfirmAction {
     /// Abort the merge, rebase or other operation the repository is in.
     AbortOperation(RepoState),
     WorktreeRemove(String),
+    /// Remove the worktree at `path` and delete `branch`, the branch it has
+    /// checked out.
+    WorktreeRemoveWithBranch {
+        path: String,
+        branch: String,
+    },
 }
 
 /// Events emitted by the confirmation dialog.
@@ -39,6 +45,9 @@ pub enum ConfirmDialogEvent {
 pub struct ConfirmDialog {
     visible: bool,
     action: Option<ConfirmAction>,
+    /// Something about this particular case the general warning does not
+    /// say, such as a branch holding commits nothing else has.
+    warning: Option<Message>,
     focus_handle: FocusHandle,
     pending_focus: bool,
 }
@@ -50,6 +59,7 @@ impl ConfirmDialog {
         Self {
             visible: false,
             action: None,
+            warning: None,
             focus_handle: cx.focus_handle(),
             pending_focus: false,
         }
@@ -57,10 +67,27 @@ impl ConfirmDialog {
 
     /// Ask to confirm `action`. Focus moves to the dialog on its next draw.
     pub fn show_visible(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        self.show_with_warning(action, None, cx);
+    }
+
+    /// Ask to confirm `action`, with `warning` under the usual text.
+    pub fn show_with_warning(
+        &mut self,
+        action: ConfirmAction,
+        warning: Option<Message>,
+        cx: &mut Context<Self>,
+    ) {
         self.action = Some(action);
+        self.warning = warning;
         self.visible = true;
         self.pending_focus = true;
         cx.notify();
+    }
+
+    /// Carry out `action` without asking, as if it had been confirmed: for
+    /// when the user turned confirmations of destructive operations off.
+    pub fn confirm_without_asking(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        cx.emit(ConfirmDialogEvent::Confirmed(action));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -105,6 +132,7 @@ impl ConfirmDialog {
                     | ConfirmAction::ResetHard(_)
                     | ConfirmAction::AbortOperation(_)
                     | ConfirmAction::WorktreeRemove(_)
+                    | ConfirmAction::WorktreeRemoveWithBranch { .. }
             )
         )
     }
@@ -142,6 +170,9 @@ impl ConfirmDialog {
             Some(ConfirmAction::AbortOperation(_)) => t!("common.abort"),
             Some(ConfirmAction::ForcePush) => t!("confirm.force_push"),
             Some(ConfirmAction::WorktreeRemove(_)) => t!("confirm.remove_worktree"),
+            Some(ConfirmAction::WorktreeRemoveWithBranch { .. }) => {
+                t!("confirm.remove_worktree_branch")
+            }
             None => t!("confirm.confirm"),
         }
     }
@@ -205,6 +236,14 @@ impl ConfirmDialog {
                 t!("confirm.title.remove_worktree"),
                 t!("confirm.body.remove_worktree", path = path),
             ),
+            ConfirmAction::WorktreeRemoveWithBranch { path, branch } => (
+                t!("confirm.title.remove_worktree_branch"),
+                t!(
+                    "confirm.body.remove_worktree_branch",
+                    path = path,
+                    branch = branch
+                ),
+            ),
         }
     }
 }
@@ -255,7 +294,20 @@ impl Render for ConfirmDialog {
         Dialog::new("confirm-dialog", title)
             .icon(icon)
             .width(DIALOG_WIDTH_WIDE)
-            .child(Label::new(message).size(LabelSize::Small))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Label::new(message).size(LabelSize::Small))
+                    .when_some(self.warning.as_ref(), |body, warning| {
+                        body.child(
+                            Label::new(warning.translated())
+                                .size(LabelSize::Small)
+                                .color(Color::Warning),
+                        )
+                    }),
+            )
             .hint(t!("common.confirm_hint"))
             .button(
                 Button::new("confirm-cancel", t!("common.cancel"))
@@ -268,12 +320,17 @@ impl Render for ConfirmDialog {
             .button(
                 Button::new("confirm-ok", confirm_label)
                     .size(ButtonSize::Default)
-                    .style(if is_destructive {
-                        ButtonStyle::Tinted(TintColor::Error)
-                    } else {
-                        ButtonStyle::Filled
+                    .map(|button| {
+                        // A destructive action is tinted with its severity
+                        // rather than given the accent, which says "go".
+                        if is_destructive {
+                            button
+                                .style(ButtonStyle::Tinted(TintColor::Error))
+                                .color(color)
+                        } else {
+                            button.style(ButtonStyle::Primary)
+                        }
                     })
-                    .color(color)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm(cx);
                     })),

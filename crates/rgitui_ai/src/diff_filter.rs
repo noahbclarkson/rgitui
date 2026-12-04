@@ -1,0 +1,348 @@
+//! What of a diff may be shown to a provider, and how much of it.
+//!
+//! One rule set serves both the prompt and the `get_diff` tool, so a file the
+//! prompt withholds cannot be fetched by asking for it:
+//!
+//! - **Withheld**: anything [`denied_path`] refuses — credentials, keys, git
+//!   internals. Only its name and size go out.
+//! - **Summarised**: lockfiles and generated files. They are real changes, but
+//!   their content says nothing a commit message needs and can be large enough
+//!   to crowd out every source file.
+//!
+//! The byte budget is shared fairly: the smallest files go in whole and the
+//! largest split what is left, instead of cutting the concatenated patch from
+//! the top, which let one early lockfile fill the whole budget.
+
+use rgitui_git::PromptFileDiff;
+
+use crate::tools::{denied_path, safe_truncate};
+
+/// Why a file's content was not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// Credentials, keys or git internals.
+    Secret,
+    /// A dependency lockfile.
+    Lockfile,
+    /// Generated or minified output.
+    Generated,
+}
+
+/// Lockfiles by exact name. `*.lock` covers Cargo, yarn, Gemfile, poetry,
+/// composer and most others.
+const LOCKFILE_NAMES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "go.sum",
+];
+
+/// Directories whose contents are build output.
+const GENERATED_DIRECTORIES: &[&str] = &["dist"];
+
+/// Whether `path`'s content must stay out of the prompt, and why. `generated`
+/// is the `linguist-generated` attribute from `.gitattributes`.
+pub fn withhold_reason(path: &str, generated: bool) -> Option<Withheld> {
+    if denied_path(path).is_some() {
+        return Some(Withheld::Secret);
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let components: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
+    let file_name = components.last().copied().unwrap_or_default();
+
+    if file_name.ends_with(".lock") || LOCKFILE_NAMES.contains(&file_name) {
+        return Some(Withheld::Lockfile);
+    }
+    if generated
+        || file_name.contains(".min.")
+        || components[..components.len().saturating_sub(1)]
+            .iter()
+            .any(|dir| GENERATED_DIRECTORIES.contains(dir))
+    {
+        return Some(Withheld::Generated);
+    }
+    None
+}
+
+/// The one line that stands in for a withheld file.
+pub fn placeholder(path: &str, changed_lines: usize, reason: Withheld) -> String {
+    let what = match reason {
+        Withheld::Secret => "content withheld",
+        Withheld::Lockfile => "lockfile, content omitted",
+        Withheld::Generated => "generated file, content omitted",
+    };
+    format!("[{path}: {changed_lines} lines changed, {what}]\n")
+}
+
+/// Reserved per truncated file for the note that says so.
+const TRUNCATION_NOTE_RESERVE: usize = 96;
+
+/// Render `files` as one diff of at most about `budget` bytes, in their
+/// original order.
+///
+/// Every file appears: withheld ones as a placeholder line, the rest as much
+/// of their patch as their share allows. Shares are handed out smallest file
+/// first, each taking what it needs up to an equal split of what remains, so
+/// the remainder ends up with the largest files.
+pub fn render_files(files: &[PromptFileDiff], budget: usize) -> String {
+    let texts: Vec<String> = files
+        .iter()
+        .map(|file| match withhold_reason(&file.path, file.generated) {
+            Some(reason) => placeholder(&file.path, file.changed_lines(), reason),
+            None => ensure_trailing_newline(&file.patch),
+        })
+        .collect();
+
+    let shares = fair_shares(&texts.iter().map(String::len).collect::<Vec<_>>(), budget);
+    let mut out = String::new();
+    for ((file, text), share) in files.iter().zip(&texts).zip(shares) {
+        if text.len() <= share {
+            out.push_str(text);
+            continue;
+        }
+        let keep = share.saturating_sub(TRUNCATION_NOTE_RESERVE);
+        let truncated = safe_truncate(text, keep);
+        let cut = truncated.rfind('\n').map_or(0, |index| index + 1);
+        out.push_str(&truncated[..cut]);
+        out.push_str(&format!(
+            "[{}: diff truncated, showing {} of {} bytes]\n",
+            file.path,
+            cut,
+            text.len()
+        ));
+    }
+    out
+}
+
+/// Each length's share of `budget`. Pure, so the split is testable on its own.
+///
+/// Lengths are visited shortest first; each gets what it asks for, capped at
+/// an equal split of what is still unallocated among those not yet visited.
+pub fn fair_shares(lengths: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&index| lengths[index]);
+    let mut shares = vec![0; lengths.len()];
+    let mut remaining = budget;
+    for (visited, &index) in order.iter().enumerate() {
+        let left = lengths.len() - visited;
+        let share = lengths[index].min(remaining / left);
+        shares[index] = share;
+        remaining -= share;
+    }
+    shares
+}
+
+/// Split unified-diff output, as `git diff` or `git show` print it, into the
+/// text before the first file and one entry per file.
+///
+/// Counts come from the `+`/`-` lines of each section; status and the
+/// generated flag are left for the caller.
+pub fn split_unified_diff(text: &str) -> (String, Vec<PromptFileDiff>) {
+    let mut preamble = String::new();
+    let mut files: Vec<PromptFileDiff> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            files.push(PromptFileDiff {
+                path: path_from_header(header.trim_end()),
+                status: 'M',
+                patch: String::new(),
+                additions: 0,
+                deletions: 0,
+                generated: false,
+                binary: false,
+            });
+        }
+        let Some(file) = files.last_mut() else {
+            preamble.push_str(line);
+            continue;
+        };
+        if line.starts_with('+') && !line.starts_with("+++ ") {
+            file.additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            file.deletions += 1;
+        } else if line.starts_with("Binary files ") {
+            file.binary = true;
+        }
+        file.patch.push_str(line);
+    }
+    (preamble, files)
+}
+
+/// The new-side path of a `diff --git a/<old> b/<new>` header.
+fn path_from_header(header: &str) -> String {
+    let unquoted = header.replace('"', "");
+    match unquoted.rfind(" b/") {
+        Some(index) => unquoted[index + 3..].to_string(),
+        None => unquoted.strip_prefix("a/").unwrap_or(&unquoted).to_string(),
+    }
+}
+
+fn ensure_trailing_newline(text: &str) -> String {
+    if text.is_empty() || text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, patch: &str) -> PromptFileDiff {
+        PromptFileDiff {
+            path: path.to_string(),
+            status: 'M',
+            patch: patch.to_string(),
+            additions: patch.lines().filter(|l| l.starts_with('+')).count(),
+            deletions: patch.lines().filter(|l| l.starts_with('-')).count(),
+            generated: false,
+            binary: false,
+        }
+    }
+
+    // ── the rule set ──────────────────────────────────────────────
+
+    #[test]
+    fn credentials_are_withheld_wherever_they_sit() {
+        for path in [".env", "app/.env.local", "certs/server.pem", ".git/config"] {
+            assert_eq!(
+                withhold_reason(path, false),
+                Some(Withheld::Secret),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn lockfiles_are_summarised() {
+        for path in [
+            "Cargo.lock",
+            "web/yarn.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "go.sum",
+        ] {
+            assert_eq!(
+                withhold_reason(path, false),
+                Some(Withheld::Lockfile),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_output_is_summarised() {
+        assert_eq!(
+            withhold_reason("static/app.min.js", false),
+            Some(Withheld::Generated)
+        );
+        assert_eq!(
+            withhold_reason("web/dist/bundle.js", false),
+            Some(Withheld::Generated)
+        );
+        assert_eq!(
+            withhold_reason("src/schema.rs", true),
+            Some(Withheld::Generated)
+        );
+    }
+
+    #[test]
+    fn ordinary_source_is_shown() {
+        for path in [
+            "src/main.rs",
+            "src/lock.rs",
+            "docs/distribution.md",
+            "src/dist.rs",
+            "minify.rs",
+        ] {
+            assert_eq!(withhold_reason(path, false), None, "{path}");
+        }
+    }
+
+    // ── rendering ─────────────────────────────────────────────────
+
+    #[test]
+    fn a_staged_secret_never_reaches_the_prompt() {
+        let files = [
+            file(".env", "+DATABASE_URL=postgres://user:hunter2@host/db\n"),
+            file("src/main.rs", "+fn main() {}\n"),
+        ];
+        let out = render_files(&files, 40_000);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("[.env: 1 lines changed, content withheld]"));
+        assert!(out.contains("+fn main() {}"));
+    }
+
+    /// A lockfile bump early in path order used to fill the whole budget
+    /// before any source file was reached.
+    #[test]
+    fn a_lockfile_cannot_crowd_out_the_source() {
+        let lock = format!("{}\n", "+checksum = \"abc\"\n".repeat(10_000));
+        let files = [
+            file("Cargo.lock", &lock),
+            file("src/lib.rs", "+pub fn added() {}\n"),
+        ];
+        let out = render_files(&files, 1_000);
+        assert!(out.contains("+pub fn added() {}"));
+        assert!(out.contains("[Cargo.lock: 10000 lines changed, lockfile, content omitted]"));
+        assert!(!out.contains("checksum"));
+    }
+
+    #[test]
+    fn small_files_go_in_whole_and_the_largest_takes_what_is_left() {
+        let big = "+x\n".repeat(5_000);
+        let files = [
+            file("big.rs", &big),
+            file("a.rs", "+a\n"),
+            file("b.rs", "+b\n"),
+        ];
+        let out = render_files(&files, 2_000);
+        assert!(out.contains("+a\n") && out.contains("+b\n"));
+        assert!(out.contains("[big.rs: diff truncated, showing"));
+        assert!(
+            out.len() <= 2_000 + TRUNCATION_NOTE_RESERVE,
+            "{}",
+            out.len()
+        );
+        // The original order is kept.
+        assert!(out.find("big.rs").unwrap() < out.find("+a").unwrap());
+    }
+
+    #[test]
+    fn shares_never_exceed_the_budget_and_fill_it_when_needed() {
+        let shares = fair_shares(&[10, 1_000, 20, 1_000], 530);
+        assert_eq!(shares, vec![10, 250, 20, 250]);
+        assert_eq!(fair_shares(&[5, 6], 1_000), vec![5, 6]);
+        assert!(fair_shares(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn truncation_never_splits_a_character() {
+        let files = [file("a.rs", &format!("+{}\n", "é".repeat(2_000)))];
+        let out = render_files(&files, 500);
+        assert!(out.is_char_boundary(out.len()));
+    }
+
+    // ── parsing git's output ──────────────────────────────────────
+
+    #[test]
+    fn unified_output_splits_into_a_preamble_and_files() {
+        let text = "commit abc\nAuthor: x\n\n    msg\n\n\
+                    diff --git a/.env b/.env\nindex 1..2\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-A=1\n+A=2\n\
+                    diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -0,0 +1 @@\n+fn x() {}\n";
+        let (preamble, files) = split_unified_diff(text);
+        assert!(preamble.starts_with("commit abc"));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, ".env");
+        assert_eq!((files[0].additions, files[0].deletions), (1, 1));
+        assert_eq!(files[1].path, "src/x.rs");
+        assert!(files[1].patch.starts_with("diff --git"));
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_is_recovered() {
+        let (_, files) = split_unified_diff("diff --git \"a/my file.txt\" \"b/my file.txt\"\n+x\n");
+        assert_eq!(files[0].path, "my file.txt");
+    }
+}

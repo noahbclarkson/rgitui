@@ -1,3 +1,9 @@
+//! GitHub's OAuth device flow: rgitui asks for a code, the user enters it at
+//! github.com/login/device, and rgitui polls until GitHub hands over a token.
+//!
+//! The OAuth app is registered with github.com, so this flow only signs in to
+//! github.com. A GitHub Enterprise Server host needs a token pasted instead.
+
 use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request};
 use serde::Deserialize;
@@ -6,7 +12,36 @@ use std::sync::Arc;
 const GITHUB_CLIENT_ID: &str = "Ov23liZmUKi2hDtDEiWq";
 const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
-const GITHUB_SCOPES: &str = "repo";
+/// `repo` for private repositories, `workflow` so a push may touch
+/// `.github/workflows`, `read:org` for organisation membership and SSO.
+pub const GITHUB_SCOPES: &[&str] = &["repo", "workflow", "read:org"];
+/// The only host the device flow can sign in to.
+pub const DEVICE_FLOW_HOST: &str = "github.com";
+
+/// Whether browser sign-in works for an account on `host`.
+pub fn supports_device_flow(host: &str) -> bool {
+    host.trim().eq_ignore_ascii_case(DEVICE_FLOW_HOST)
+}
+
+/// `value` encoded for an `application/x-www-form-urlencoded` body.
+fn form_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn device_code_request_body() -> String {
+    format!(
+        "client_id={GITHUB_CLIENT_ID}&scope={}",
+        form_encode(&GITHUB_SCOPES.join(" "))
+    )
+}
 
 #[derive(Debug, Deserialize)]
 pub struct DeviceCodeResponse {
@@ -24,35 +59,41 @@ struct TokenPollResponse {
     error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum DeviceFlowStatus {
-    Idle,
-    WaitingForUser {
-        user_code: String,
-        verification_uri: String,
-    },
-    Success,
-    Error(String),
+/// Why the device flow stopped without a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceFlowError {
+    /// The code ran out before it was entered.
+    Expired,
+    /// The user declined on github.com.
+    Denied,
+    /// GitHub answered with an error code of its own.
+    Github(String),
+    /// GitHub could not be reached, or its answer could not be read.
+    Transport(String),
 }
 
-pub async fn request_device_code(http: Arc<dyn HttpClient>) -> Result<DeviceCodeResponse, String> {
-    let body = format!("client_id={GITHUB_CLIENT_ID}&scope={GITHUB_SCOPES}");
+pub async fn request_device_code(
+    http: Arc<dyn HttpClient>,
+) -> Result<DeviceCodeResponse, DeviceFlowError> {
     let request = Request::builder()
         .method(Method::POST)
         .uri(GITHUB_DEVICE_CODE_URL)
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(AsyncBody::from(body.into_bytes()))
-        .map_err(|e| e.to_string())?;
+        .body(AsyncBody::from(device_code_request_body().into_bytes()))
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
 
-    let mut response = http.send(request).await.map_err(|e| e.to_string())?;
+    let mut response = http
+        .send(request)
+        .await
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
     let mut buf = Vec::new();
     response
         .body_mut()
         .read_to_end(&mut buf)
         .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse device code response: {e}"))
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
+    serde_json::from_slice(&buf).map_err(|e| DeviceFlowError::Transport(e.to_string()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,7 +103,7 @@ pub enum PollResult {
     Token(String),
 }
 
-fn token_poll_response_to_result(poll: TokenPollResponse) -> Result<PollResult, String> {
+fn token_poll_response_to_result(poll: TokenPollResponse) -> Result<PollResult, DeviceFlowError> {
     if let Some(token) = poll.access_token {
         if poll.token_type.is_some() && !token.is_empty() {
             return Ok(PollResult::Token(token));
@@ -72,19 +113,21 @@ fn token_poll_response_to_result(poll: TokenPollResponse) -> Result<PollResult, 
     match poll.error.as_deref() {
         Some("authorization_pending") => Ok(PollResult::Pending),
         Some("slow_down") => Ok(PollResult::SlowDown),
-        Some("expired_token") => Err("Device code expired. Please try again.".into()),
-        Some("access_denied") => Err("Access was denied. Please try again.".into()),
-        Some(err) => Err(format!("GitHub error: {err}")),
-        None => Err("Unexpected response from GitHub".into()),
+        Some("expired_token") => Err(DeviceFlowError::Expired),
+        Some("access_denied") => Err(DeviceFlowError::Denied),
+        Some(err) => Err(DeviceFlowError::Github(err.to_string())),
+        None => Err(DeviceFlowError::Github("unexpected_response".to_string())),
     }
 }
 
 pub async fn poll_for_token(
     http: Arc<dyn HttpClient>,
     device_code: &str,
-) -> Result<PollResult, String> {
+) -> Result<PollResult, DeviceFlowError> {
     let body = format!(
-        "client_id={GITHUB_CLIENT_ID}&device_code={device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code"
+        "client_id={GITHUB_CLIENT_ID}&device_code={}&grant_type={}",
+        form_encode(device_code),
+        form_encode("urn:ietf:params:oauth:grant-type:device_code")
     );
     let request = Request::builder()
         .method(Method::POST)
@@ -92,18 +135,21 @@ pub async fn poll_for_token(
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(AsyncBody::from(body.into_bytes()))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
 
-    let mut response = http.send(request).await.map_err(|e| e.to_string())?;
+    let mut response = http
+        .send(request)
+        .await
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
     let mut buf = Vec::new();
     response
         .body_mut()
         .read_to_end(&mut buf)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
 
     let poll: TokenPollResponse =
-        serde_json::from_slice(&buf).map_err(|e| format!("Failed to parse token response: {e}"))?;
+        serde_json::from_slice(&buf).map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
 
     token_poll_response_to_result(poll)
 }
@@ -183,7 +229,7 @@ mod tests {
         };
         assert_eq!(
             token_poll_response_to_result(poll),
-            Err("Unexpected response from GitHub".to_string())
+            Err(DeviceFlowError::Github("unexpected_response".to_string()))
         );
     }
 
@@ -196,8 +242,41 @@ mod tests {
         };
         assert_eq!(
             token_poll_response_to_result(poll),
-            Err("Unexpected response from GitHub".to_string())
+            Err(DeviceFlowError::Github("unexpected_response".to_string()))
         );
+    }
+
+    #[test]
+    fn expiry_and_refusal_are_typed() {
+        let poll = |error: &str| TokenPollResponse {
+            access_token: None,
+            token_type: None,
+            error: Some(error.to_string()),
+        };
+        assert_eq!(
+            token_poll_response_to_result(poll("expired_token")),
+            Err(DeviceFlowError::Expired)
+        );
+        assert_eq!(
+            token_poll_response_to_result(poll("access_denied")),
+            Err(DeviceFlowError::Denied)
+        );
+    }
+
+    #[test]
+    fn the_sign_in_asks_for_workflow_and_org_access() {
+        assert_eq!(
+            device_code_request_body(),
+            format!("client_id={GITHUB_CLIENT_ID}&scope=repo%20workflow%20read%3Aorg")
+        );
+    }
+
+    #[test]
+    fn only_github_com_signs_in_through_the_browser() {
+        assert!(supports_device_flow("github.com"));
+        assert!(supports_device_flow(" GitHub.com "));
+        assert!(!supports_device_flow("github.acme.corp"));
+        assert!(!supports_device_flow("gitlab.com"));
     }
 
     #[test]
@@ -216,44 +295,5 @@ mod tests {
         }"#;
         let poll: TokenPollResponse = serde_json::from_str(json).unwrap();
         assert_eq!(poll.error.as_deref(), Some("access_denied"));
-    }
-
-    #[test]
-    fn test_device_flow_status_variants() {
-        let idle = DeviceFlowStatus::Idle;
-        assert!(matches!(idle, DeviceFlowStatus::Idle));
-
-        let waiting = DeviceFlowStatus::WaitingForUser {
-            user_code: "EFGH-5678".to_string(),
-            verification_uri: "https://github.com/login/device".to_string(),
-        };
-        if let DeviceFlowStatus::WaitingForUser { user_code, .. } = &waiting {
-            assert_eq!(user_code, "EFGH-5678");
-        }
-
-        let success = DeviceFlowStatus::Success;
-        assert!(matches!(success, DeviceFlowStatus::Success));
-
-        let error = DeviceFlowStatus::Error("rate limit".to_string());
-        if let DeviceFlowStatus::Error(msg) = &error {
-            assert_eq!(msg, "rate limit");
-        }
-    }
-
-    #[test]
-    fn test_device_flow_status_debug() {
-        let status = DeviceFlowStatus::WaitingForUser {
-            user_code: "EFGH-5678".to_string(),
-            verification_uri: "https://github.com/login/device".to_string(),
-        };
-        let repr = format!("{:?}", status);
-        assert!(repr.contains("WaitingForUser"));
-    }
-
-    #[test]
-    fn test_device_flow_status_clone_eq() {
-        let a = DeviceFlowStatus::Error("test".to_string());
-        let b = a.clone();
-        assert_eq!(a, b);
     }
 }

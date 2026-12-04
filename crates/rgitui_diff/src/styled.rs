@@ -14,6 +14,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{HighlightStyle, SharedString};
+use rgitui_git::LineEnding;
+
+use crate::look::{ShownLine, TextLook};
 
 /// A line longer than this is drawn cut short, with the rest a click away.
 pub(crate) const MAX_LINE_BYTES: usize = 4000;
@@ -170,11 +173,19 @@ impl Clipped {
 /// A line ready to draw.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct StyledLine {
-    /// The text drawn: the whole line, or its first [`MAX_LINE_BYTES`].
+    /// The line's text: the whole line, or its first [`MAX_LINE_BYTES`].
     pub text: SharedString,
+    /// What is drawn for `text`, when that differs from it: tabs expanded,
+    /// whitespace marked.
+    pub shown: Option<Arc<ShownLine>>,
+    /// Colour runs over what is drawn.
     pub spans: Spans,
     /// Set when `text` is only the start of the line.
     pub clip: Option<Arc<Clipped>>,
+    /// How the line ends, shown when the line it replaces or is replaced by
+    /// ends differently: an otherwise identical pair of lines then says why
+    /// it is a change.
+    pub eol: Option<LineEnding>,
 }
 
 impl StyledLine {
@@ -191,6 +202,7 @@ impl StyledLine {
         let (shown, hidden_bytes) = clip(line);
         Self {
             text: SharedString::from(shown),
+            shown: None,
             spans: Spans::default(),
             clip: (hidden_bytes > 0).then(|| {
                 Arc::new(Clipped {
@@ -198,7 +210,43 @@ impl StyledLine {
                     full: full(),
                 })
             }),
+            eol: None,
         }
+    }
+
+    /// The line drawn the way `look` draws lines, its whitespace marks
+    /// coloured from `palette`. For a line with no colours of its own.
+    pub fn with_look(mut self, look: &TextLook, palette: &mut PaletteBuilder) -> Self {
+        self.shown = ShownLine::of(&self.text, look).map(Arc::new);
+        if let Some(shown) = &self.shown {
+            self.spans = palette.spans(&shown.decorate(&[], look.marker));
+        }
+        self
+    }
+
+    /// Colour the line with `highlights`, byte ranges of its text.
+    pub fn set_highlights(
+        &mut self,
+        highlights: &[(Range<usize>, HighlightStyle)],
+        look: &TextLook,
+        palette: &mut PaletteBuilder,
+    ) {
+        self.spans = match &self.shown {
+            Some(shown) => palette.spans(&shown.decorate(highlights, look.marker)),
+            None => palette.spans(highlights),
+        };
+    }
+
+    /// What is drawn for the line.
+    pub fn drawn(&self) -> &SharedString {
+        self.shown.as_ref().map_or(&self.text, |shown| &shown.text)
+    }
+
+    /// Where byte `offset` of what is drawn is in the line's text.
+    pub fn text_offset(&self, offset: usize) -> usize {
+        self.shown
+            .as_ref()
+            .map_or(offset, |shown| shown.to_real(offset))
     }
 
     /// Bytes of the line not drawn.
@@ -221,7 +269,8 @@ impl StyledLine {
                     FullLine::Diff { .. } => 0,
                 }
         });
-        text + self.spans.heap_bytes() + clip
+        let shown = self.shown.as_ref().map_or(0, |shown| shown.heap_bytes());
+        text + shown + self.spans.heap_bytes() + clip
     }
 }
 
@@ -232,6 +281,7 @@ pub(crate) struct DraftLine {
     pub text: SharedString,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
     pub clip: Option<Arc<Clipped>>,
+    pub eol: Option<LineEnding>,
 }
 
 impl DraftLine {
@@ -241,6 +291,7 @@ impl DraftLine {
             text: text.into(),
             highlights: Vec::new(),
             clip: None,
+            eol: None,
         }
     }
 
@@ -248,12 +299,18 @@ impl DraftLine {
         self.clip.is_some()
     }
 
-    pub fn finish(self, palette: &mut PaletteBuilder) -> StyledLine {
-        StyledLine {
-            spans: palette.spans(&self.highlights),
+    /// The line ready to draw the way `look` draws lines, its colours as
+    /// runs of `palette`.
+    pub fn finish(self, palette: &mut PaletteBuilder, look: &TextLook) -> StyledLine {
+        let mut line = StyledLine {
+            shown: ShownLine::of(&self.text, look).map(Arc::new),
             text: self.text,
+            spans: Spans::default(),
             clip: self.clip,
-        }
+            eol: self.eol,
+        };
+        line.set_highlights(&self.highlights, look, palette);
+        line
     }
 
     /// Merge word-level highlight spans into the existing highlights list.

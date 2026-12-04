@@ -2,10 +2,12 @@ use gpui::prelude::*;
 use gpui::{div, px, App, ClickEvent, SharedString, Window};
 use rgitui_theme::{ActiveTheme, MotionDuration, StyledExt};
 
-use crate::{EnterFrom, KeyBinding, Label, LabelSize, MotionExt};
+use crate::{EnterFrom, Icon, IconName, IconSize, KeyBinding, Label, LabelSize, MotionExt};
 
 pub struct ContextMenuItem {
     label: SharedString,
+    icon: Option<IconName>,
+    destructive: bool,
     disabled: bool,
     is_separator: bool,
     shortcut: Option<SharedString>,
@@ -16,6 +18,8 @@ impl ContextMenuItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            icon: None,
+            destructive: false,
             disabled: false,
             is_separator: false,
             shortcut: None,
@@ -26,6 +30,8 @@ impl ContextMenuItem {
     pub fn separator() -> Self {
         Self {
             label: "".into(),
+            icon: None,
+            destructive: false,
             disabled: false,
             is_separator: true,
             shortcut: None,
@@ -35,6 +41,18 @@ impl ContextMenuItem {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// A leading icon.
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Draws the entry in the error colour: it discards or rewrites work.
+    pub fn destructive(mut self, destructive: bool) -> Self {
+        self.destructive = destructive;
         self
     }
 
@@ -97,7 +115,9 @@ impl RenderOnce for ContextMenu {
         let colors = cx.colors();
         let hover_bg = colors.ghost_element_hover;
         let active_bg = colors.ghost_element_active;
-        let separator = colors.border_variant;
+        // Dividers in a popover use the full border colour: the variant is
+        // tuned for panels and can match the popover's own surface.
+        let separator = colors.border;
 
         // Rows sit inset 4px inside the menu's edge, Zed-style, so their
         // rounded hover background never touches the menu border.
@@ -121,7 +141,7 @@ impl RenderOnce for ContextMenu {
                 .h_7()
                 .px_2()
                 .gap_3()
-                .rounded_sm();
+                .rounded_medium();
 
             if disabled {
                 row = row.cursor_not_allowed();
@@ -135,11 +155,17 @@ impl RenderOnce for ContextMenu {
                 }
             }
 
-            let text_color = if disabled {
-                crate::Color::Disabled
+            let (text_color, icon_color) = if disabled {
+                (crate::Color::Disabled, crate::Color::Disabled)
+            } else if item.destructive {
+                (crate::Color::Error, crate::Color::Error)
             } else {
-                crate::Color::Default
+                (crate::Color::Default, crate::Color::Muted)
             };
+
+            if let Some(icon) = item.icon {
+                row = row.child(Icon::new(icon).size(IconSize::XSmall).color(icon_color));
+            }
 
             row = row.child(
                 div().flex_1().min_w_0().child(

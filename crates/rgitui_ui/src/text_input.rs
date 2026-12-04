@@ -23,9 +23,9 @@ use gpui::prelude::*;
 use gpui::{
     div, px, rems, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
+    Rems, Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
 };
-use rgitui_theme::{ActiveTheme, Color};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{IconButton, IconName};
@@ -259,7 +259,7 @@ pub struct TextInput {
     placeholder: Placeholder,
     focus_handle: FocusHandle,
     masked: bool,
-    font_size: Option<Pixels>,
+    font_size: Option<Rems>,
     compact: bool,
     disabled: bool,
     read_only: bool,
@@ -369,7 +369,10 @@ impl TextInput {
         self.placeholder = Placeholder::Message(key);
     }
 
-    pub fn set_font_size(&mut self, size: Pixels) {
+    /// Draw the text at `size` instead of the default body size. In rems, so
+    /// it follows the UI font size: `rems_from_px(12.)` for 12px at the
+    /// default size.
+    pub fn set_font_size(&mut self, size: Rems) {
         self.font_size = Some(size);
     }
 
@@ -524,7 +527,8 @@ impl TextInput {
 
     fn font_size(&self, window: &Window) -> Pixels {
         self.font_size
-            .unwrap_or_else(|| rems(0.875).to_pixels(window.rem_size()))
+            .unwrap_or(rems(0.875))
+            .to_pixels(window.rem_size())
     }
 
     fn line_height(&self, window: &Window) -> Pixels {
@@ -1220,11 +1224,11 @@ impl Render for TextInput {
         let show_clear = self.clearable && !self.is_empty() && self.editable();
 
         let min_h = if multiline {
-            px(0.)
+            rems_from_px(0.)
         } else if self.compact {
-            px(24.0)
+            rems_from_px(24.0)
         } else {
-            px(32.0)
+            rems_from_px(32.0)
         };
 
         let text_area = div()
@@ -1376,7 +1380,7 @@ impl Render for TextInput {
             .min_h(min_h)
             .px(if self.compact { px(8.) } else { px(10.) })
             .py(if self.compact { px(2.) } else { px(5.) })
-            .rounded(px(6.))
+            .rounded(Radius::SMALL)
             .border_1()
             .border_color(border_color)
             .bg(bg)

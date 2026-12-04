@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{div, rems, AnyElement, ElementId, Hsla, SharedString};
 use rgitui_git::{compact_ref_labels, CompactRefLabel, RefLabel};
 use rgitui_i18n::t;
-use rgitui_theme::Color;
+use rgitui_theme::{Color, StyledExt};
 use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Tooltip};
 
 /// One ref as a commit row shows it.
@@ -172,7 +172,7 @@ fn ref_chip(
         .h(rems(1.125))
         .px_1()
         .gap_1()
-        .rounded_sm()
+        .rounded_small()
         .border_1()
         .border_color(border)
         .bg(fill)
@@ -217,7 +217,7 @@ fn count_chip(
         .items_center()
         .h(rems(1.125))
         .px_1()
-        .rounded_sm()
+        .rounded_small()
         .border_1()
         .border_color(colors.lane.opacity(0.28))
         .hover(move |s| s.border_color(colors.lane.opacity(0.6)))

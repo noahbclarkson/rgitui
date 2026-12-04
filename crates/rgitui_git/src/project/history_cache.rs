@@ -11,8 +11,10 @@ use crate::{CommitInfo, RefLabel, Signature};
 
 /// Version 2 saves the whole loaded window under the commit list's own key.
 /// A version 1 file sits under a different name and is never read, which is
-/// what makes it a miss rather than an error.
-const SCHEMA_VERSION: u32 = 2;
+/// what makes it a miss rather than an error. Version 3 commits carry their
+/// `Co-authored-by` trailers, which version 2 saved empty; a version 2 file
+/// is likewise under another name and never read.
+const SCHEMA_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A commit list saved by an earlier run, still valid for the repository as it
@@ -415,6 +417,15 @@ mod tests {
 
         let mut parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
         parsed.schema_version = 1;
+        assert!(hydrate(parsed, "repo", 7).is_none());
+    }
+
+    /// Version 2 saved every commit without its co-authors, so its commits
+    /// must be loaded again rather than shown without agent attribution.
+    #[test]
+    fn a_version_two_file_is_a_miss() {
+        let mut parsed: CacheFile = serde_json::from_slice(&encoded(1, 7)).unwrap();
+        parsed.schema_version = 2;
         assert!(hydrate(parsed, "repo", 7).is_none());
     }
 

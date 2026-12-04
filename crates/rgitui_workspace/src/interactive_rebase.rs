@@ -7,8 +7,8 @@ use gpui::{
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize,
-    TextInput, Tooltip,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize,
+    Label, LabelSize, OverlayHeader, OverlayPlacement, TextInput, Tooltip,
 };
 
 use crate::keymap;
@@ -678,7 +678,7 @@ impl Render for InteractiveRebase {
                     .bg(action_bg)
                     .border_1()
                     .border_color(action_border)
-                    .rounded(px(4.))
+                    .rounded_small()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.cycle_action(idx_for_action, cx);
@@ -692,7 +692,7 @@ impl Render for InteractiveRebase {
 
             // OID
             row = row.child(
-                div().w(px(56.)).flex_shrink_0().child(
+                div().w(px(56.)).flex_shrink_0().code_font_family(cx).child(
                     Label::new(oid_short)
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
@@ -730,8 +730,7 @@ impl Render for InteractiveRebase {
         }
 
         // Build the modal
-        let modal = div()
-            .id("interactive-rebase-modal")
+        let modal = overlay_card("interactive-rebase-modal", cx)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(
@@ -748,135 +747,122 @@ impl Render for InteractiveRebase {
                     cx.stop_propagation();
                 },
             )
-            .v_flex()
             .w(px(700.))
             .max_h(px(560.))
-            .elevation_3(cx)
-            .p_4()
-            .gap_3()
-            // Title
-            .child(Label::new(t!("common.interactive_rebase")).color(Color::Default))
-            // Subtitle
-            .child(
-                Label::new(header_text)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-            // Commit list
-            .child(scrollable("rebase-entries-scroll", rows))
-            // Keyboard hints
+            .child(OverlayHeader::new(t!("common.interactive_rebase")).description(header_text))
             .child(
                 div()
-                    .h_flex()
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_4()
                     .gap_3()
-                    .pt_1()
+                    // Commit list
+                    .child(scrollable("rebase-entries-scroll", rows))
+                    // Keyboard hints
                     .child(
-                        Label::new(t!("rebase.hint.navigate"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                        div()
+                            .h_flex()
+                            .gap_3()
+                            .pt_1()
+                            .child(
+                                Label::new(t!("rebase.hint.navigate"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(t!("rebase.hint.reorder"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(t!("rebase.hint.set_action"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(t!("rebase.hint.start"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                Label::new(t!("rebase.hint.cancel"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
                     )
+                    // Buttons
                     .child(
-                        Label::new(t!("rebase.hint.reorder"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("rebase.hint.set_action"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("rebase.hint.start"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("rebase.hint.cancel"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            )
-            // Buttons
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .pt_2()
-                    .child(
-                        Button::new("rebase-cancel", t!("common.cancel"))
-                            .size(ButtonSize::Default)
-                            .style(ButtonStyle::Subtle)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.dismiss(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rebase-start", t!("rebase.start"))
-                            .size(ButtonSize::Default)
-                            .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.execute(cx);
-                            })),
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                Button::new("rebase-cancel", t!("common.cancel"))
+                                    .size(ButtonSize::Default)
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.dismiss(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rebase-start", t!("rebase.start"))
+                                    .size(ButtonSize::Default)
+                                    .style(ButtonStyle::Primary)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.execute(cx);
+                                    })),
+                            ),
                     ),
             );
 
-        // Backdrop
-        div()
-            .id("interactive-rebase-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::Hsla {
-                a: 0.5,
-                ..colors.background
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss(cx);
-            }))
-            .child(modal)
-            // Ghost preview: renders during drag to show the entry floating at the cursor.
-            // Positioned as an absolute overlay on top of the backdrop so it draws above
-            // the modal content. Only visible when dragging_index is set.
-            .when(self.dragging_index.is_some(), |el| {
-                let ghost_y = self.ghost_offset_y.unwrap_or(px(100.0));
-                el.child(
-                    div()
-                        .id("rebase-drag-ghost")
-                        .absolute()
-                        .top(px(ghost_y.as_f32() - REBASE_ENTRY_HEIGHT / 2.0))
-                        .left(px(80.0))
-                        .w(px(600.))
-                        .h(px(REBASE_ENTRY_HEIGHT))
-                        .bg(colors.element_background)
-                        .border_1()
-                        .border_color(colors.text_accent)
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .px_3()
-                        .child(
-                            Label::new(
-                                self.dragging_index
-                                    .and_then(|i| self.entries.get(i))
-                                    .map(|e| e.original_message.clone())
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(50)
-                                    .collect::<String>(),
-                            )
-                            .size(LabelSize::Small)
-                            .color(Color::Default),
-                        ),
-                )
-            })
-            .into_any_element()
+        overlay(
+            "interactive-rebase-backdrop",
+            OverlayPlacement::Center,
+            modal,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.dismiss(cx);
+        }))
+        // Ghost preview: renders during drag to show the entry floating at the cursor.
+        // Positioned as an absolute overlay on top of the backdrop so it draws above
+        // the modal content. Only visible when dragging_index is set.
+        .when(self.dragging_index.is_some(), |el| {
+            let ghost_y = self.ghost_offset_y.unwrap_or(px(100.0));
+            el.child(
+                div()
+                    .id("rebase-drag-ghost")
+                    .absolute()
+                    .top(px(ghost_y.as_f32() - REBASE_ENTRY_HEIGHT / 2.0))
+                    .left(px(80.0))
+                    .w(px(600.))
+                    .h(px(REBASE_ENTRY_HEIGHT))
+                    .bg(colors.element_background)
+                    .border_1()
+                    .border_color(colors.text_accent)
+                    .rounded_medium()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .child(
+                        Label::new(
+                            self.dragging_index
+                                .and_then(|i| self.entries.get(i))
+                                .map(|e| e.original_message.clone())
+                                .unwrap_or_default()
+                                .chars()
+                                .take(50)
+                                .collect::<String>(),
+                        )
+                        .size(LabelSize::Small)
+                        .color(Color::Default),
+                    ),
+            )
+        })
+        .into_any_element()
     }
 }
 

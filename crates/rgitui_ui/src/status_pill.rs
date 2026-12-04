@@ -16,7 +16,10 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
     Unconfigured,
+    /// A credential is stored but nothing has proved it works yet.
+    KeySaved,
     Testing,
+    /// A test or a successful request proved the credential.
     Connected,
     Failed,
 }
@@ -25,6 +28,7 @@ impl ConnectionState {
     pub fn icon(self) -> IconName {
         match self {
             ConnectionState::Unconfigured => IconName::DotOutline,
+            ConnectionState::KeySaved => IconName::Lock,
             ConnectionState::Testing => IconName::HalfCircle,
             ConnectionState::Connected => IconName::CheckCircle,
             ConnectionState::Failed => IconName::XCircle,
@@ -34,6 +38,7 @@ impl ConnectionState {
     pub fn color(self) -> Color {
         match self {
             ConnectionState::Unconfigured => Color::Muted,
+            ConnectionState::KeySaved => Color::Default,
             ConnectionState::Testing => Color::Accent,
             ConnectionState::Connected => Color::Success,
             ConnectionState::Failed => Color::Error,
@@ -44,6 +49,7 @@ impl ConnectionState {
     pub fn default_label(self) -> SharedString {
         match self {
             ConnectionState::Unconfigured => t!("settings.ai.status.no_key"),
+            ConnectionState::KeySaved => t!("settings.ai.status.key_saved"),
             ConnectionState::Testing => t!("settings.ai.status.testing"),
             ConnectionState::Connected => t!("settings.ai.status.connected"),
             ConnectionState::Failed => t!("settings.ai.status.failed"),
@@ -156,7 +162,9 @@ impl RenderOnce for StatusPill {
                     ),
                 )
             })
-            .when(has_detail, |this| this.min_h(px(30.)))
+            .when(has_detail, |this| {
+                this.min_h(rgitui_theme::rems_from_px(30.))
+            })
     }
 }
 
@@ -168,6 +176,7 @@ mod tests {
     fn every_state_has_a_distinct_icon_so_it_reads_without_colour() {
         let states = [
             ConnectionState::Unconfigured,
+            ConnectionState::KeySaved,
             ConnectionState::Testing,
             ConnectionState::Connected,
             ConnectionState::Failed,
@@ -182,6 +191,7 @@ mod tests {
     fn every_state_has_a_distinct_colour_and_label() {
         let states = [
             ConnectionState::Unconfigured,
+            ConnectionState::KeySaved,
             ConnectionState::Testing,
             ConnectionState::Connected,
             ConnectionState::Failed,

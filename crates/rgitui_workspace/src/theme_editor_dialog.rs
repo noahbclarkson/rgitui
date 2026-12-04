@@ -1,17 +1,31 @@
+//! The theme editor: edit a theme's palette and see the window follow.
+//!
+//! The editor edits the palette a theme is designed from (surfaces, borders,
+//! text levels, accent, status and version-control colours) and derives the
+//! rest, as the built-in themes do. Every valid edit is shown at once in the
+//! window behind; Cancel puts the configured theme back. Saving writes a user
+//! theme under the name in the Name field. A built-in is never overwritten:
+//! editing one saves a copy, and "Reset to Built-in" removes a user theme that
+//! shadows a built-in of the same name.
+
 use gpui::prelude::*;
 use gpui::{
-    div, px, relative, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, Window,
+    div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Window,
 };
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{
-    hex_to_hsla_strict, hsla_to_hex, json_theme::save_theme_to_file, ActiveTheme, Appearance,
-    Color, StyledExt, Theme, ThemeState,
+use rgitui_settings::SettingsState;
+use rgitui_theme::contrast::{
+    contrast_ratio, MIN_INDICATOR_CONTRAST, MIN_SECONDARY_TEXT_CONTRAST, MIN_TEXT_CONTRAST,
 };
-use rgitui_theme::{StatusColors, ThemeColors};
+use rgitui_theme::json_theme::{delete_theme_file, save_theme_to_file};
+use rgitui_theme::{
+    builtin_theme, hex_to_hsla_strict, hsla_to_hex, is_builtin_theme, ActiveTheme, Appearance,
+    Color, StyledExt, Theme, ThemePalette, ThemeState,
+};
 use rgitui_ui::{
-    scrollable, Button, ButtonStyle, Icon, IconName, IconSize, Label, LabelSize, TextInput,
-    TextInputEvent,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName,
+    IconSize, Label, OverlayHeader, OverlayPlacement, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -24,341 +38,406 @@ pub enum ThemeEditorEvent {
     Closed,
 }
 
-struct ColorFieldEntry {
-    label: &'static str,
-    getter: fn(&ThemeColors) -> Hsla,
-    setter: fn(&mut ThemeColors, Hsla),
+/// The groups the palette's fields are shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Surfaces,
+    Text,
+    Status,
+    VersionControl,
 }
 
-type ColorFieldSpec = (
-    &'static str,
-    fn(&ThemeColors) -> Hsla,
-    fn(&mut ThemeColors, Hsla),
-);
+impl Section {
+    const ALL: [Section; 4] = [
+        Section::Surfaces,
+        Section::Text,
+        Section::Status,
+        Section::VersionControl,
+    ];
 
-struct StatusFieldEntry {
-    label: &'static str,
-    getter: fn(&StatusColors) -> Hsla,
-    setter: fn(&mut StatusColors, Hsla),
+    fn title(self) -> SharedString {
+        match self {
+            Section::Surfaces => t!("theme_editor.section.surfaces"),
+            Section::Text => t!("theme_editor.section.text"),
+            Section::Status => t!("theme_editor.section.status"),
+            Section::VersionControl => t!("theme_editor.section.version_control"),
+        }
+    }
 }
 
-type StatusFieldSpec = (
-    &'static str,
-    fn(&StatusColors) -> Hsla,
-    fn(&mut StatusColors, Hsla),
-);
+/// One editable palette colour.
+struct PaletteField {
+    label: &'static str,
+    section: Section,
+    get: fn(&ThemePalette) -> Hsla,
+    set: fn(&mut ThemePalette, Hsla),
+    /// The contrast the colour is held to against the theme's surfaces, for
+    /// colours that are read; `None` for surfaces and borders.
+    floor: Option<f32>,
+}
+
+fn palette_fields() -> Vec<PaletteField> {
+    use Section::*;
+    let field = |label, section, get, set, floor| PaletteField {
+        label,
+        section,
+        get,
+        set,
+        floor,
+    };
+    vec![
+        field(
+            key!("theme_editor.background"),
+            Surfaces,
+            |p| p.background,
+            |p, v| p.background = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.surface"),
+            Surfaces,
+            |p| p.surface,
+            |p, v| p.surface = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.panel"),
+            Surfaces,
+            |p| p.panel,
+            |p, v| p.panel = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.elevated"),
+            Surfaces,
+            |p| p.elevated,
+            |p, v| p.elevated = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.border"),
+            Surfaces,
+            |p| p.border,
+            |p, v| p.border = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.border_variant"),
+            Surfaces,
+            |p| p.border_variant,
+            |p, v| p.border_variant = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.text"),
+            Text,
+            |p| p.text,
+            |p, v| p.text = v,
+            Some(MIN_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.text_muted"),
+            Text,
+            |p| p.text_muted,
+            |p, v| p.text_muted = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.placeholder"),
+            Text,
+            |p| p.text_placeholder,
+            |p, v| p.text_placeholder = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.text_disabled"),
+            Text,
+            |p| p.text_disabled,
+            |p, v| p.text_disabled = v,
+            None,
+        ),
+        field(
+            key!("theme_editor.accent"),
+            Text,
+            |p| p.accent,
+            |p, v| p.accent = v,
+            Some(MIN_INDICATOR_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.error"),
+            Status,
+            |p| p.error,
+            |p, v| p.error = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.warning"),
+            Status,
+            |p| p.warning,
+            |p, v| p.warning = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.success"),
+            Status,
+            |p| p.success,
+            |p, v| p.success = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.info"),
+            Status,
+            |p| p.info,
+            |p, v| p.info = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.added"),
+            VersionControl,
+            |p| p.added,
+            |p, v| p.added = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.modified"),
+            VersionControl,
+            |p| p.modified,
+            |p, v| p.modified = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.deleted"),
+            VersionControl,
+            |p| p.deleted,
+            |p, v| p.deleted = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.conflict"),
+            VersionControl,
+            |p| p.conflict,
+            |p, v| p.conflict = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.renamed"),
+            VersionControl,
+            |p| p.renamed,
+            |p, v| p.renamed = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+        field(
+            key!("theme_editor.untracked"),
+            VersionControl,
+            |p| p.untracked,
+            |p, v| p.untracked = v,
+            Some(MIN_SECONDARY_TEXT_CONTRAST),
+        ),
+    ]
+}
+
+/// The lowest contrast `color` has against the surfaces text is drawn on.
+fn lowest_contrast(color: Hsla, palette: &ThemePalette) -> f32 {
+    [
+        palette.background,
+        palette.surface,
+        palette.panel,
+        palette.elevated,
+    ]
+    .into_iter()
+    .map(|ground| contrast_ratio(color, ground))
+    .fold(f32::INFINITY, f32::min)
+}
+
+/// The name a save writes: what was typed (or the theme's own name when the
+/// field is empty), turned into a copy's name when it would overwrite a
+/// built-in theme.
+fn save_name(
+    typed: &str,
+    current: &str,
+    is_builtin: impl Fn(&str) -> bool,
+    copy_name: impl Fn(&str) -> String,
+) -> String {
+    let typed = typed.trim();
+    let name = if typed.is_empty() { current } else { typed };
+    if is_builtin(name) {
+        copy_name(name)
+    } else {
+        name.to_string()
+    }
+}
+
+/// A theme name for a copy of `name`.
+fn copy_name(name: &str) -> String {
+    t!("theme_editor.copy_name", name = name).to_string()
+}
+
+/// The outcome of the last save or reset, kept as data and worded in
+/// `render` so it follows a language change.
+enum SaveStatus {
+    Saved { name: String, invalid_count: usize },
+    SaveFailed(String),
+    Reset(String),
+    ResetFailed(String),
+}
 
 pub struct ThemeEditorDialog {
     visible: bool,
-    editable_theme: Arc<Theme>,
+    /// The theme as opened or last saved: its name, appearance and colours
+    /// for fields left empty or invalid.
+    base: Arc<Theme>,
     focus_handle: FocusHandle,
-    color_fields: Vec<ColorFieldEntry>,
-    status_fields: Vec<StatusFieldEntry>,
-    color_inputs: Vec<Entity<TextInput>>,
-    status_inputs: Vec<Entity<TextInput>>,
+    fields: Vec<PaletteField>,
+    name_input: Entity<TextInput>,
+    inputs: Vec<Entity<TextInput>>,
+    invalid: Vec<usize>,
     save_status: Option<SaveStatus>,
-    invalid_color_fields: Vec<usize>,
-    invalid_status_fields: Vec<usize>,
     needs_focus: bool,
-}
-
-/// The outcome of the last save, kept as data and worded in `render` so it
-/// follows a language change.
-enum SaveStatus {
-    Saved { path: String, invalid_count: usize },
-    Failed(String),
-}
-
-/// Which colour a field edits.
-#[derive(Debug, Clone, Copy)]
-enum Field {
-    Color(usize),
-    Status(usize),
 }
 
 impl ThemeEditorDialog {
     pub fn new_for_active_theme(cx: &mut Context<Self>) -> Self {
-        let theme = cx.global::<ThemeState>().theme().clone();
+        let theme = Self::active_base_theme(cx);
         Self::new(theme, cx)
     }
 
+    /// The active theme as it is in the theme list: without an accent
+    /// override, which is a setting rather than part of the theme.
+    fn active_base_theme(cx: &Context<Self>) -> Arc<Theme> {
+        let state = cx.global::<ThemeState>();
+        let active = state.theme();
+        state
+            .available_themes()
+            .iter()
+            .find(|theme| theme.name == active.name)
+            .cloned()
+            .unwrap_or_else(|| active.clone())
+    }
+
     pub fn show_for_active_theme(&mut self, cx: &mut Context<Self>) {
-        let theme = cx.global::<ThemeState>().theme().clone();
-        self.editable_theme = theme;
-        self.rebuild_inputs(cx);
+        self.base = Self::active_base_theme(cx);
+        self.load_theme(cx);
         self.save_status = None;
-        self.invalid_color_fields.clear();
-        self.invalid_status_fields.clear();
         self.needs_focus = true;
         self.visible = true;
         cx.notify();
     }
 
     pub fn new(theme: Arc<Theme>, cx: &mut Context<Self>) -> Self {
-        let (color_fields, color_inputs) = Self::build_color_fields(&theme.colors, cx);
-        let (status_fields, status_inputs) = Self::build_status_fields(&theme.status, cx);
-        Self::watch_inputs(&color_inputs, &status_inputs, cx);
-        Self {
+        let name_input = cx.new(TextInput::new);
+        let mut this = Self {
             visible: false,
-            editable_theme: theme,
+            base: theme,
             focus_handle: cx.focus_handle(),
-            color_fields,
-            status_fields,
-            color_inputs,
-            status_inputs,
+            fields: palette_fields(),
+            name_input,
+            inputs: Vec::new(),
+            invalid: Vec::new(),
             save_status: None,
-            invalid_color_fields: Vec::new(),
-            invalid_status_fields: Vec::new(),
             needs_focus: false,
-        }
+        };
+        this.load_theme(cx);
+        this
     }
 
     pub fn is_visible(&self) -> bool {
         self.visible
     }
 
+    /// Close without saving, putting the configured theme back in place of
+    /// the live preview.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        rgitui_theme::reapply_settings_theme(cx);
         cx.emit(ThemeEditorEvent::Closed);
         cx.notify();
     }
 
-    fn build_color_fields(
-        colors: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> (Vec<ColorFieldEntry>, Vec<Entity<TextInput>>) {
-        let field_specs: Vec<ColorFieldSpec> = vec![
-            (
-                key!("theme_editor.background"),
-                |c: &ThemeColors| c.background,
-                |c: &mut ThemeColors, v| c.background = v,
-            ),
-            (
-                key!("theme_editor.surface"),
-                |c: &ThemeColors| c.surface_background,
-                |c, v| c.surface_background = v,
-            ),
-            (
-                key!("theme_editor.elevated"),
-                |c: &ThemeColors| c.elevated_surface_background,
-                |c, v| c.elevated_surface_background = v,
-            ),
-            (
-                key!("theme_editor.border"),
-                |c: &ThemeColors| c.border,
-                |c, v| c.border = v,
-            ),
-            (
-                key!("theme_editor.text"),
-                |c: &ThemeColors| c.text,
-                |c, v| c.text = v,
-            ),
-            (
-                key!("theme_editor.text_muted"),
-                |c: &ThemeColors| c.text_muted,
-                |c, v| c.text_muted = v,
-            ),
-            (
-                key!("theme_editor.text_accent"),
-                |c: &ThemeColors| c.text_accent,
-                |c, v| c.text_accent = v,
-            ),
-            (
-                key!("theme_editor.placeholder"),
-                |c: &ThemeColors| c.text_placeholder,
-                |c, v| c.text_placeholder = v,
-            ),
-            (
-                key!("theme_editor.icon"),
-                |c: &ThemeColors| c.icon,
-                |c, v| c.icon = v,
-            ),
-            (
-                key!("theme_editor.focus_ring"),
-                |c: &ThemeColors| c.border_focused,
-                |c, v| c.border_focused = v,
-            ),
-            (
-                key!("theme_editor.selected_border"),
-                |c: &ThemeColors| c.border_selected,
-                |c, v| c.border_selected = v,
-            ),
-            (
-                key!("theme_editor.added"),
-                |c: &ThemeColors| c.vc_added,
-                |c, v| c.vc_added = v,
-            ),
-            (
-                key!("theme_editor.modified"),
-                |c: &ThemeColors| c.vc_modified,
-                |c, v| c.vc_modified = v,
-            ),
-            (
-                key!("theme_editor.deleted"),
-                |c: &ThemeColors| c.vc_deleted,
-                |c, v| c.vc_deleted = v,
-            ),
-            (
-                key!("theme_editor.untracked"),
-                |c: &ThemeColors| c.vc_untracked,
-                |c, v| c.vc_untracked = v,
-            ),
-            (
-                key!("theme_editor.conflict"),
-                |c: &ThemeColors| c.vc_conflict,
-                |c, v| c.vc_conflict = v,
-            ),
-            (
-                key!("theme_editor.renamed"),
-                |c: &ThemeColors| c.vc_renamed,
-                |c, v| c.vc_renamed = v,
-            ),
-        ];
-
-        let mut inputs = vec![];
-        let mut entries = vec![];
-        for (label, getter, setter) in field_specs {
-            let hex = hsla_to_hex(getter(colors));
-            let input = cx.new(|cx| {
-                let mut ti = TextInput::new(cx);
-                ti.set_text(hex, cx);
-                ti
-            });
-            inputs.push(input);
-            entries.push(ColorFieldEntry {
-                label,
-                getter,
-                setter,
-            });
-        }
-        (entries, inputs)
-    }
-
-    fn build_status_fields(
-        status: &StatusColors,
-        cx: &mut Context<Self>,
-    ) -> (Vec<StatusFieldEntry>, Vec<Entity<TextInput>>) {
-        let field_specs: Vec<StatusFieldSpec> = vec![
-            (
-                key!("theme_editor.error"),
-                |c: &StatusColors| c.error,
-                |c: &mut StatusColors, v| c.error = v,
-            ),
-            (
-                key!("theme_editor.warning"),
-                |c: &StatusColors| c.warning,
-                |c, v| c.warning = v,
-            ),
-            (
-                key!("theme_editor.success"),
-                |c: &StatusColors| c.success,
-                |c, v| c.success = v,
-            ),
-            (
-                key!("theme_editor.info"),
-                |c: &StatusColors| c.info,
-                |c, v| c.info = v,
-            ),
-        ];
-
-        let mut inputs = vec![];
-        let mut entries = vec![];
-        for (label, getter, setter) in field_specs {
-            let hex = hsla_to_hex(getter(status));
-            let input = cx.new(|cx| {
-                let mut ti = TextInput::new(cx);
-                ti.set_text(hex, cx);
-                ti
-            });
-            inputs.push(input);
-            entries.push(StatusFieldEntry {
-                label,
-                getter,
-                setter,
-            });
-        }
-        (entries, inputs)
-    }
-
-    fn rebuild_inputs(&mut self, cx: &mut Context<Self>) {
-        let mut color_inputs = vec![];
-        for field in &self.color_fields {
-            let hex = hsla_to_hex((field.getter)(&self.editable_theme.colors));
-            let input = cx.new(|cx| {
-                let mut ti = TextInput::new(cx);
-                ti.set_text(hex, cx);
-                ti
-            });
-            color_inputs.push(input);
-        }
-        self.color_inputs = color_inputs;
-
-        let mut status_inputs = vec![];
-        for field in &self.status_fields {
-            let hex = hsla_to_hex((field.getter)(&self.editable_theme.status));
-            let input = cx.new(|cx| {
-                let mut ti = TextInput::new(cx);
-                ti.set_text(hex, cx);
-                ti
-            });
-            status_inputs.push(input);
-        }
-        self.status_inputs = status_inputs;
-        Self::watch_inputs(&self.color_inputs, &self.status_inputs, cx);
-    }
-
-    fn watch_inputs(
-        color_inputs: &[Entity<TextInput>],
-        status_inputs: &[Entity<TextInput>],
-        cx: &mut Context<Self>,
-    ) {
-        let fields = color_inputs
+    /// Fill the name and colour fields from `self.base`.
+    fn load_theme(&mut self, cx: &mut Context<Self>) {
+        let name = if is_builtin_theme(&self.base.name) {
+            copy_name(&self.base.name)
+        } else {
+            self.base.name.clone()
+        };
+        self.name_input
+            .update(cx, |input, cx| input.set_text(name, cx));
+        let palette = self.base.palette();
+        self.inputs = self
+            .fields
             .iter()
-            .enumerate()
-            .map(|(index, input)| (Field::Color(index), input))
-            .chain(
-                status_inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(index, input)| (Field::Status(index), input)),
-            );
-        for (field, input) in fields {
+            .map(|field| {
+                let hex = hsla_to_hex((field.get)(&palette));
+                cx.new(|cx| {
+                    let mut input = TextInput::new(cx);
+                    input.set_text(hex, cx);
+                    input
+                })
+            })
+            .collect();
+        for (index, input) in self.inputs.iter().enumerate() {
             cx.subscribe(
                 input,
                 move |this: &mut Self, input, event: &TextInputEvent, cx| {
-                    this.on_field_event(field, input, event, cx);
+                    this.on_field_event(index, input, event, cx);
                 },
             )
             .detach();
         }
+        self.invalid.clear();
+    }
+
+    /// The palette the fields describe; a field that is empty or not a
+    /// colour keeps the base theme's value and is listed in the second half.
+    fn read_palette(&self, cx: &Context<Self>) -> (ThemePalette, Vec<usize>) {
+        let mut palette = self.base.palette();
+        let mut invalid = Vec::new();
+        for (index, field) in self.fields.iter().enumerate() {
+            let text = self.inputs[index].read(cx).text().trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            match hex_to_hsla_strict(&text) {
+                Some(color) => (field.set)(&mut palette, color),
+                None => invalid.push(index),
+            }
+        }
+        (palette, invalid)
+    }
+
+    /// Show the edited theme in the window behind.
+    fn preview(&mut self, cx: &mut Context<Self>) {
+        let (palette, _) = self.read_palette(cx);
+        let theme = Theme::from_palette(self.base.name.clone(), self.base.appearance, &palette);
+        cx.update_global::<ThemeState, _>(|state, _| state.set_active_theme(Arc::new(theme)));
+        cx.refresh_windows();
     }
 
     /// A colour field is flagged when the user leaves it holding something
-    /// that is not a colour, or when a save skips it; it clears as soon as
-    /// what is typed parses. A half-typed `#1e1e2` is not an error yet.
+    /// that is not a colour; it clears as soon as what is typed parses. A
+    /// half-typed `#1e1e2` is not an error yet. Every valid edit previews.
     fn on_field_event(
         &mut self,
-        field: Field,
+        index: usize,
         input: Entity<TextInput>,
         event: &TextInputEvent,
         cx: &mut Context<Self>,
     ) {
         let text = input.read(cx).text().trim().to_string();
         let valid = text.is_empty() || hex_to_hsla_strict(&text).is_some();
-        let (list, index) = match field {
-            Field::Color(index) => (&mut self.invalid_color_fields, index),
-            Field::Status(index) => (&mut self.invalid_status_fields, index),
-        };
         let invalid = match event {
             TextInputEvent::Changed(_) if valid => false,
             TextInputEvent::Blurred if !valid => true,
             _ => return,
         };
-        list.retain(|i| *i != index);
+        self.invalid.retain(|i| *i != index);
         if invalid {
-            list.push(index);
+            self.invalid.push(index);
         }
         input.update(cx, |e, cx| e.set_invalid(invalid, cx));
+        if valid {
+            self.preview(cx);
+        }
         cx.notify();
     }
 
@@ -373,80 +452,205 @@ impl ThemeEditorDialog {
         }
     }
 
-    /// Tab and Shift+Tab: through every colour field and on to Cancel and
-    /// Save, wrapping inside the editor.
+    /// Tab and Shift+Tab: through every field and on to the buttons,
+    /// wrapping inside the editor.
     fn advance_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::dialog_frame::step_focus_within(&self.focus_handle, reverse, window, cx);
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let mut colors = self.editable_theme.colors.clone();
-        let mut status = self.editable_theme.status.clone();
-        let mut invalid_color_fields = Vec::new();
-        let mut invalid_status_fields = Vec::new();
-
-        for (i, field) in self.color_fields.iter().enumerate() {
-            let text = self.color_inputs[i].read(cx).text().trim().to_string();
-            if text.is_empty() {
-                continue;
-            }
-            // Use strict parser: invalid hex is flagged for feedback instead of
-            // silently reverting to the current color.
-            match hex_to_hsla_strict(&text) {
-                Some(hsla) => (field.setter)(&mut colors, hsla),
-                None => invalid_color_fields.push(i),
-            }
-        }
-
-        for (i, field) in self.status_fields.iter().enumerate() {
-            let text = self.status_inputs[i].read(cx).text().trim().to_string();
-            if text.is_empty() {
-                continue;
-            }
-            match hex_to_hsla_strict(&text) {
-                Some(hsla) => (field.setter)(&mut status, hsla),
-                None => invalid_status_fields.push(i),
-            }
-        }
-
-        let invalid_count = invalid_color_fields.len() + invalid_status_fields.len();
-        for (index, input) in self.color_inputs.iter().enumerate() {
-            let invalid = invalid_color_fields.contains(&index);
-            input.update(cx, |e, cx| e.set_invalid(invalid, cx));
-        }
-        for (index, input) in self.status_inputs.iter().enumerate() {
-            let invalid = invalid_status_fields.contains(&index);
-            input.update(cx, |e, cx| e.set_invalid(invalid, cx));
-        }
-        self.invalid_color_fields = invalid_color_fields;
-        self.invalid_status_fields = invalid_status_fields;
-
-        let mut theme = (*self.editable_theme).clone();
-        theme.colors = colors;
-        theme.status = status;
-
-        match save_theme_to_file(&theme) {
-            Ok(path) => {
-                log::info!("Theme saved to {}", path.display());
-                self.save_status = Some(SaveStatus::Saved {
-                    path: path.display().to_string(),
-                    invalid_count,
-                });
-                let new_theme = Arc::new(theme);
-                cx.update_global::<ThemeState, _>(|state, _cx| {
-                    state.insert_theme(new_theme.clone());
-                });
-                // Update editable_theme so subsequent saves start from the last-saved state,
-                // not the pre-save state. This matters if the user keeps the dialog open
-                // and edits another color field before saving again.
-                self.editable_theme = new_theme.clone();
-                cx.emit(ThemeEditorEvent::Saved(new_theme.clone()));
-            }
-            Err(e) => {
-                self.save_status = Some(SaveStatus::Failed(e.to_string()));
-            }
-        }
+    /// Put a copy's name in the Name field, so Save writes a new theme.
+    fn duplicate(&mut self, cx: &mut Context<Self>) {
+        let typed = self.name_input.read(cx).text().trim().to_string();
+        let current = if typed.is_empty() {
+            self.base.name.clone()
+        } else {
+            typed
+        };
+        let name = copy_name(&current);
+        self.name_input
+            .update(cx, |input, cx| input.set_text(name, cx));
         cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let (palette, invalid) = self.read_palette(cx);
+        for (index, input) in self.inputs.iter().enumerate() {
+            let flagged = invalid.contains(&index);
+            input.update(cx, |e, cx| e.set_invalid(flagged, cx));
+        }
+        let invalid_count = invalid.len();
+        self.invalid = invalid;
+
+        let typed = self.name_input.read(cx).text().to_string();
+        let name = save_name(&typed, &self.base.name, is_builtin_theme, copy_name);
+        let theme = Theme::from_palette(name, self.base.appearance, &palette);
+        let write = cx
+            .background_executor()
+            .spawn(async move { save_theme_to_file(&theme).map(|_| theme) });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |this, cx| match result {
+                Ok(theme) => this.saved(Arc::new(theme), invalid_count, cx),
+                Err(e) => {
+                    this.save_status = Some(SaveStatus::SaveFailed(e.to_string()));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Add the saved theme to the list and make it the theme for its
+    /// appearance, so it stays in use after the editor closes.
+    fn saved(&mut self, theme: Arc<Theme>, invalid_count: usize, cx: &mut Context<Self>) {
+        let name = theme.name.clone();
+        let appearance = theme.appearance;
+        cx.update_global::<ThemeState, _>(|state, _| state.add_themes([theme.clone()]));
+        cx.update_global::<SettingsState, _>(|state, _| {
+            let settings = state.settings_mut();
+            match appearance {
+                Appearance::Light => settings.light_theme = name.clone(),
+                Appearance::Dark => settings.dark_theme = name.clone(),
+            }
+            settings.theme = name.clone();
+            if let Err(e) = state.save() {
+                log::error!("Failed to save settings: {}", e);
+            }
+        });
+        rgitui_theme::reapply_settings_theme(cx);
+        self.base = theme.clone();
+        self.name_input
+            .update(cx, |input, cx| input.set_text(name.clone(), cx));
+        self.save_status = Some(SaveStatus::Saved {
+            name,
+            invalid_count,
+        });
+        cx.emit(ThemeEditorEvent::Saved(theme));
+        cx.notify();
+    }
+
+    /// Remove the user theme that replaces a built-in of the same name and
+    /// show the built-in as shipped.
+    fn reset_to_builtin(&mut self, cx: &mut Context<Self>) {
+        let name = self.base.name.clone();
+        let Some(builtin) = builtin_theme(&name) else {
+            return;
+        };
+        let file_name = name.clone();
+        let delete = cx
+            .background_executor()
+            .spawn(async move { delete_theme_file(&file_name) });
+        cx.spawn(async move |this, cx| {
+            let result = delete.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        cx.update_global::<ThemeState, _>(|state, _| state.remove_theme(&name));
+                        this.base = Arc::new(builtin);
+                        this.load_theme(cx);
+                        rgitui_theme::reapply_settings_theme(cx);
+                        this.preview(cx);
+                        this.save_status = Some(SaveStatus::Reset(name));
+                    }
+                    Err(e) => this.save_status = Some(SaveStatus::ResetFailed(e.to_string())),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn status_line(&self) -> (SharedString, Color) {
+        match &self.save_status {
+            Some(SaveStatus::SaveFailed(error)) => (
+                t!("theme_editor.save_failed", error = error.clone()),
+                Color::Error,
+            ),
+            Some(SaveStatus::Saved {
+                name,
+                invalid_count: 0,
+            }) => (
+                t!("theme_editor.saved", name = name.clone()),
+                Color::Success,
+            ),
+            Some(SaveStatus::Saved {
+                name,
+                invalid_count,
+            }) => (
+                tp!(
+                    "theme_editor.saved_partly",
+                    *invalid_count,
+                    name = name.clone()
+                ),
+                Color::Warning,
+            ),
+            Some(SaveStatus::Reset(name)) => (
+                t!("theme_editor.reset_done", name = name.clone()),
+                Color::Success,
+            ),
+            Some(SaveStatus::ResetFailed(error)) => (
+                t!("theme_editor.reset_failed", error = error.clone()),
+                Color::Error,
+            ),
+            None => (t!("theme_editor.hint"), Color::Placeholder),
+        }
+    }
+
+    fn render_field(
+        &self,
+        index: usize,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = cx.colors();
+        let field = &self.fields[index];
+        let input = &self.inputs[index];
+        let color = (field.get)(palette);
+        let warning = field
+            .floor
+            .map(|floor| (floor, lowest_contrast(color, palette)))
+            .filter(|(floor, ratio)| ratio < floor)
+            .map(|(_, ratio)| t!("theme_editor.low_contrast", ratio = format!("{ratio:.1}")));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .py(px(2.))
+            .child(
+                div().w(px(170.)).min_w_0().child(
+                    Label::new(rgitui_i18n::translate(field.label))
+                        .body()
+                        .truncate(),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(24.))
+                    .rounded_small()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(color),
+            )
+            .child(div().w(px(140.)).code_font_family(cx).child(input.clone()))
+            .when_some(warning, |row, warning| {
+                row.child(
+                    div()
+                        .id(gpui::ElementId::NamedInteger(
+                            "theme-editor-contrast".into(),
+                            index as u64,
+                        ))
+                        .child(
+                            Icon::new(IconName::AlertTriangle)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .tooltip(Tooltip::text(warning)),
+                )
+            })
     }
 }
 
@@ -458,322 +662,198 @@ impl Render for ThemeEditorDialog {
             return div().id("theme-editor").into_any_element();
         }
 
-        // Focus the first color input the first time the dialog renders after
-        // opening, so Enter/Tab work immediately without a manual click.
+        // Focus the name field the first time the dialog renders after
+        // opening, so typing and Tab work without a click.
         if self.needs_focus {
             self.needs_focus = false;
-            if let Some(handle) = self
-                .color_inputs
-                .first()
-                .map(|i| i.read(cx).focus_handle(cx))
-            {
-                handle.focus(window, cx);
-            }
+            let handle = self.name_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
         }
 
         let colors = cx.colors().clone();
-        let theme = self.editable_theme.clone();
-        let theme_name = theme.name.clone();
-        let appearance = theme.appearance;
+        let (palette, _) = self.read_palette(cx);
+        let subtitle = match self.base.appearance {
+            Appearance::Dark => t!("theme_editor.subtitle.dark", name = self.base.name.clone()),
+            Appearance::Light => t!("theme_editor.subtitle.light", name = self.base.name.clone()),
+        };
+        let can_reset = is_builtin_theme(&self.base.name);
 
-        div()
-            .id("theme-editor-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+        let name_row = div()
             .flex()
+            .flex_row()
             .items_center()
-            .justify_center()
-            .bg(crate::dialog_frame::backdrop(colors.background))
-            // No click-outside dismiss here, unlike the small dialogs: a stray
-            // click would throw away every colour edited so far. Cancel and
-            // Esc are deliberate.
+            .gap_3()
             .child(
                 div()
-                    .id("theme-editor-modal")
-                    .track_focus(&self.focus_handle)
-                    .map(|el| {
-                        keymap::bind_actions(
-                            el,
-                            "ThemeEditor",
-                            &["Menu", "ThemeEditor"],
-                            cx,
-                            Self::dispatch_command,
-                        )
-                    })
-                    .v_flex()
-                    .w(px(860.))
-                    .max_w(relative(0.92))
-                    .h(px(580.))
-                    .max_h(relative(0.9))
-                    .elevation_3(cx)
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    // Header
-                    .child(
-                        div()
-                            .id("theme-editor-header")
-                            .h_flex()
-                            .items_center()
-                            .gap_3()
-                            .px(px(20.))
-                            .py(px(16.))
-                            .border_b_1()
-                            .border_color(colors.border)
-                            .bg(colors.surface_background)
-                            .rounded_t(px(12.))
-                            .child(
-                                Icon::new(IconName::Edit)
-                                    .size(IconSize::Small)
-                                    .color(Color::Accent),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .child(
-                                        Label::new(t!("theme_editor.title"))
-                                            .size(LabelSize::Large)
-                                            .weight(gpui::FontWeight::BOLD),
-                                    )
-                                    .child(
-                                        Label::new(format!(
-                                            "{} · {}",
-                                            theme_name,
-                                            if appearance == Appearance::Dark {
-                                                t!("theme_editor.dark")
-                                            } else {
-                                                t!("theme_editor.light")
-                                            }
-                                        ))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                    ),
-                            ),
-                    )
-                    // Body
-                    .child(scrollable(
-                        "theme-editor-scroll",
-                        div()
-                            .id("theme-editor-body")
-                            .flex_1()
-                            .px(px(20.))
-                            .py(px(16.))
-                            .v_flex()
-                            .gap(px(24.))
-                            // Theme Colors section
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_2()
-                                    .child(
-                                        Label::new(t!("theme_editor.colors"))
-                                            .size(LabelSize::Small)
-                                            .weight(gpui::FontWeight::BOLD)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(div().v_flex().gap_1().children(
-                                        self.color_inputs.iter().enumerate().map(
-                                            |(i, input_ent)| {
-                                                let hex_val = input_ent.read(cx).text().to_string();
-                                                let field = &self.color_fields[i];
-                                                let label_text = field.label;
-                                                let fallback =
-                                                    (field.getter)(&self.editable_theme.colors);
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .px(px(8.))
-                                                    .py(px(2.))
-                                                    .child(
-                                                        div().w(px(180.)).overflow_hidden().child(
-                                                            Label::new(rgitui_i18n::translate(
-                                                                label_text,
-                                                            ))
-                                                            .size(LabelSize::Small)
-                                                            .truncate(),
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .size(px(28.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(colors.border)
-                                                            .bg(Self::preview_color(
-                                                                &hex_val, fallback,
-                                                            )),
-                                                    )
-                                                    .child(input_ent.clone())
-                                            },
-                                        ),
-                                    )),
-                            )
-                            // Status Colors section
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_2()
-                                    .child(
-                                        Label::new(t!("theme_editor.status_colors"))
-                                            .size(LabelSize::Small)
-                                            .weight(gpui::FontWeight::BOLD)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(div().v_flex().gap_1().children(
-                                        self.status_inputs.iter().enumerate().map(
-                                            |(i, input_ent)| {
-                                                let hex_val = input_ent.read(cx).text().to_string();
-                                                let field = &self.status_fields[i];
-                                                let label_text = field.label;
-                                                let fallback =
-                                                    (field.getter)(&self.editable_theme.status);
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .px(px(8.))
-                                                    .py(px(2.))
-                                                    .child(
-                                                        div().w(px(180.)).overflow_hidden().child(
-                                                            Label::new(rgitui_i18n::translate(
-                                                                label_text,
-                                                            ))
-                                                            .size(LabelSize::Small)
-                                                            .truncate(),
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .size(px(28.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(colors.border)
-                                                            .bg(Self::preview_color(
-                                                                &hex_val, fallback,
-                                                            )),
-                                                    )
-                                                    .child(input_ent.clone())
-                                            },
-                                        ),
-                                    )),
-                            ),
-                    ))
-                    // Footer
-                    .child(
-                        div()
-                            .id("theme-editor-footer")
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(20.))
-                            .py(px(12.))
-                            .border_t_1()
-                            .border_color(colors.border)
-                            .bg(colors.surface_background)
-                            .rounded_b(px(12.))
-                            .child({
-                                let (text, color) = match &self.save_status {
-                                    Some(SaveStatus::Failed(error)) => (
-                                        t!("theme_editor.save_failed", error = error.clone()),
-                                        Color::Error,
-                                    ),
-                                    Some(SaveStatus::Saved {
-                                        path,
-                                        invalid_count: 0,
-                                    }) => (
-                                        t!("theme_editor.saved", path = path.clone()),
-                                        Color::Success,
-                                    ),
-                                    Some(SaveStatus::Saved {
-                                        path,
-                                        invalid_count,
-                                    }) => (
-                                        tp!(
-                                            "theme_editor.saved_partly",
-                                            *invalid_count,
-                                            path = path.clone()
-                                        ),
-                                        Color::Warning,
-                                    ),
-                                    None => (t!("theme_editor.hint"), Color::Placeholder),
-                                };
-                                Label::new(text).size(LabelSize::Small).color(color)
-                            })
-                            .child(
-                                div().h_flex().gap_2().children([
-                                    Button::new("btn-cancel", t!("common.cancel"))
-                                        .style(ButtonStyle::Subtle)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.dismiss(cx);
-                                        })),
-                                    Button::new("btn-save", t!("theme_editor.save"))
-                                        .style(ButtonStyle::Filled)
-                                        .color(Color::Accent)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.save(cx);
-                                        })),
-                                ]),
-                            ),
+                    .w(px(170.))
+                    .child(Label::new(t!("theme_editor.name")).body()),
+            )
+            .child(div().flex_1().min_w_0().child(self.name_input.clone()))
+            .child(
+                Button::new("theme-editor-duplicate", t!("theme_editor.duplicate"))
+                    .style(ButtonStyle::Outlined)
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.duplicate(cx))),
+            )
+            .when(can_reset, |row| {
+                row.child(
+                    Button::new("theme-editor-reset", t!("theme_editor.reset"))
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Compact)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.reset_to_builtin(cx)),
+                        ),
+                )
+            });
+
+        let mut body = div()
+            .id("theme-editor-body")
+            .v_flex()
+            .px_4()
+            .py_3()
+            .gap(px(20.))
+            .child(name_row);
+        for section in Section::ALL {
+            let mut group = div()
+                .v_flex()
+                .gap_1()
+                .child(Label::new(section.title()).caption().color(Color::Muted));
+            for index in (0..self.fields.len()).filter(|i| self.fields[*i].section == section) {
+                group = group.child(self.render_field(index, &palette, cx));
+            }
+            body = body.child(group);
+        }
+
+        let (status_text, status_color) = self.status_line();
+        let footer = div()
+            .id("theme-editor-footer")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(status_text)
+                        .caption()
+                        .color(status_color)
+                        .truncate(),
+                ),
+            )
+            .child(
+                Button::new("btn-cancel", t!("common.cancel"))
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss(cx))),
+            )
+            .child(
+                Button::new("btn-save", t!("theme_editor.save"))
+                    .style(ButtonStyle::Primary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+            );
+
+        let card = overlay_card("theme-editor-modal", cx)
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "ThemeEditor",
+                    &["Menu", "ThemeEditor"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
+            .w(px(720.))
+            .h(px(600.))
+            .child(
+                OverlayHeader::new(t!("theme_editor.title"))
+                    .icon(IconName::Edit)
+                    .description(subtitle)
+                    .divider()
+                    .end(
+                        IconButton::new("theme-editor-close", IconName::X)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .tooltip(t!("common.close"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss(cx))),
                     ),
             )
-            .into_any_element()
-    }
-}
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scrollable("theme-editor-scroll", body)),
+            )
+            .child(footer);
 
-impl ThemeEditorDialog {
-    fn preview_color(hex: &str, fallback: Hsla) -> Hsla {
-        hex_to_hsla_strict(hex.trim()).unwrap_or(fallback)
+        // No click-outside dismiss here, unlike the small dialogs: a stray
+        // click would throw away every colour edited so far. Cancel and Esc
+        // are deliberate.
+        overlay("theme-editor-backdrop", OverlayPlacement::Center, card).into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ThemeEditorDialog;
-    use gpui::Hsla;
+    use super::*;
 
-    fn fallback() -> Hsla {
-        Hsla {
-            h: 0.5,
-            s: 0.5,
-            l: 0.5,
-            a: 1.0,
+    fn copy(name: &str) -> String {
+        format!("{name} Copy")
+    }
+
+    #[test]
+    fn saving_a_builtin_writes_a_copy_instead() {
+        let builtin = |name: &str| name == "Catppuccin Mocha";
+        assert_eq!(
+            save_name("Catppuccin Mocha", "Catppuccin Mocha", builtin, copy),
+            "Catppuccin Mocha Copy"
+        );
+        assert_eq!(
+            save_name("My Theme", "Catppuccin Mocha", builtin, copy),
+            "My Theme"
+        );
+    }
+
+    #[test]
+    fn an_empty_name_keeps_the_themes_own() {
+        let none = |_: &str| false;
+        assert_eq!(save_name("  ", "Mine", none, copy), "Mine");
+    }
+
+    #[test]
+    fn every_palette_colour_has_exactly_one_field() {
+        let fields = palette_fields();
+        let mut palette = rgitui_theme::builtin_theme("Catppuccin Mocha")
+            .expect("built in")
+            .palette();
+        // Give every field its own colour; if two fields wrote the same slot,
+        // reading them back would not return what each was given.
+        for (i, field) in fields.iter().enumerate() {
+            (field.set)(
+                &mut palette,
+                Hsla {
+                    h: i as f32 / 64.0,
+                    s: 0.5,
+                    l: 0.5,
+                    a: 1.0,
+                },
+            );
+        }
+        for (i, field) in fields.iter().enumerate() {
+            assert_eq!((field.get)(&palette).h, i as f32 / 64.0, "{}", field.label);
         }
     }
 
     #[test]
-    fn preview_color_empty_returns_fallback() {
-        assert_eq!(ThemeEditorDialog::preview_color("", fallback()), fallback());
-    }
-
-    #[test]
-    fn preview_color_partial_returns_fallback() {
-        assert_eq!(
-            ThemeEditorDialog::preview_color("#12", fallback()),
-            fallback()
-        );
-    }
-
-    #[test]
-    fn preview_color_non_hex_returns_fallback() {
-        assert_eq!(
-            ThemeEditorDialog::preview_color("#zzzzzz", fallback()),
-            fallback()
-        );
-    }
-
-    #[test]
-    fn preview_color_valid_hex_parses() {
-        let parsed = ThemeEditorDialog::preview_color("#ff0000", fallback());
-        assert!((parsed.l - 0.5).abs() < 1e-3);
-        assert!((parsed.s - 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn preview_color_valid_hex_with_alpha() {
-        let parsed = ThemeEditorDialog::preview_color("#00ff0080", fallback());
-        assert!(parsed.a < 1.0);
+    fn contrast_is_measured_against_the_faintest_surface() {
+        let palette = rgitui_theme::builtin_theme("Catppuccin Mocha")
+            .expect("built in")
+            .palette();
+        let lowest = lowest_contrast(palette.text, &palette);
+        assert!(lowest <= contrast_ratio(palette.text, palette.background));
+        assert!(lowest >= MIN_TEXT_CONTRAST);
     }
 }

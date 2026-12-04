@@ -1,7 +1,6 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::t;
-use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
 use crate::dialog_frame::{context_line, field, field_note, Dialog};
@@ -181,10 +180,8 @@ impl Render for RenameDialog {
             )
             .button(
                 Button::new("do-rename", t!("rename_dialog.rename"))
-                    .icon(IconName::Edit)
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_rename)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_rename(cx);

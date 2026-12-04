@@ -1,9 +1,9 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, AnyView, App, ClickEvent, CursorStyle, ElementId, Hsla, MouseButton,
-    SharedString, StyleRefinement, Window,
+    div, point, px, AnyElement, AnyView, App, BoxShadow, ClickEvent, CursorStyle, ElementId,
+    FontWeight, Hsla, MouseButton, SharedString, StyleRefinement, Window,
 };
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{ActiveTheme, Color, Radius, StyledExt};
 
 use crate::{Icon, IconName, IconSize, Label, LabelSize, Tooltip};
 
@@ -13,6 +13,10 @@ type TooltipBuilder = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
 /// Button visual styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ButtonStyle {
+    /// The one action a surface exists for (Create, Save, Commit): filled
+    /// with the accent, its label in the colour that reads on it. Use it
+    /// once per surface.
+    Primary,
     /// Solid background color.
     Filled,
     /// Default: transparent, shows bg on hover.
@@ -85,6 +89,12 @@ impl ButtonStyle {
     fn colors(self, cx: &App) -> ResolvedColors {
         let colors = cx.colors();
         match self {
+            ButtonStyle::Primary => ResolvedColors {
+                background: Some(colors.accent),
+                hover: Some(colors.accent_hover),
+                active: Some(colors.accent_active),
+                border: None,
+            },
             ButtonStyle::Filled => ResolvedColors {
                 background: Some(colors.element_background),
                 hover: Some(colors.element_hover),
@@ -139,8 +149,20 @@ impl ButtonStyle {
     fn is_solid(self) -> bool {
         matches!(
             self,
-            ButtonStyle::Filled | ButtonStyle::Outlined | ButtonStyle::Tinted(_)
+            ButtonStyle::Primary
+                | ButtonStyle::Filled
+                | ButtonStyle::Outlined
+                | ButtonStyle::Tinted(_)
         )
+    }
+
+    /// The label and icon colour for an enabled button of this style, unless
+    /// the caller set one.
+    fn label_color(self, cx: &App) -> Option<Color> {
+        match self {
+            ButtonStyle::Primary => Some(Color::Custom(cx.colors().on_accent)),
+            _ => None,
+        }
     }
 }
 
@@ -254,7 +276,7 @@ impl RenderOnce for ButtonLike {
             .id(self.id)
             .h_flex()
             .h(height)
-            .rounded_md()
+            .rounded(Radius::MEDIUM)
             .border_1()
             .border_color(resolved.border.unwrap_or(gpui::transparent_black()));
 
@@ -299,9 +321,25 @@ impl RenderOnce for ButtonLike {
 
             container = container.cursor(CursorStyle::PointingHand);
 
-            let focus_color = colors.border_focused;
-            container =
-                container.focus_visible(move |s: StyleRefinement| s.border_color(focus_color));
+            container = if self.style == ButtonStyle::Primary {
+                // The usual ring is the accent, which vanishes on an accent
+                // fill: draw the label colour just inside the edge and the
+                // accent ring around it instead.
+                let inner = colors.on_accent;
+                let ring = colors.border_focused;
+                container.focus_visible(move |s: StyleRefinement| {
+                    s.border_color(inner).shadow(vec![BoxShadow {
+                        color: ring,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                })
+            } else {
+                let focus_color = colors.border_focused;
+                container.focus_visible(move |s: StyleRefinement| s.border_color(focus_color))
+            };
 
             // A selected ghost button keeps its selected background under the
             // pointer; hover would otherwise hide the state it is showing.
@@ -453,13 +491,15 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let label_color = if self.disabled {
             Color::Disabled
         } else if self.selected {
             Color::Accent
         } else {
-            self.label_color.unwrap_or(Color::Default)
+            self.label_color
+                .or_else(|| self.style.label_color(cx))
+                .unwrap_or(Color::Default)
         };
 
         let icon_el = self.icon.map(|name| {
@@ -467,9 +507,12 @@ impl RenderOnce for Button {
                 .size(self.size.icon_size())
                 .color(label_color)
         });
-        let label_el = Label::new(self.label)
+        let mut label_el = Label::new(self.label)
             .size(self.size.label_size())
             .color(label_color);
+        if self.style == ButtonStyle::Primary {
+            label_el = label_el.weight(FontWeight::MEDIUM);
+        }
 
         let mut base = ButtonLike::new(self.id)
             .style(self.style)
@@ -580,13 +623,13 @@ impl IconButton {
 }
 
 impl RenderOnce for IconButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let icon_color = if self.disabled {
             Color::Disabled
         } else if self.selected {
             Color::Accent
         } else {
-            self.color
+            self.style.label_color(cx).unwrap_or(self.color)
         };
 
         let icon_el = Icon::new(self.icon)

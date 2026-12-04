@@ -34,6 +34,8 @@ pub enum ToolbarEvent {
     StashSave,
     StashPop,
     CreatePr,
+    /// Show the current branch's open pull request, by number.
+    ViewPr(u64),
     Refresh,
     Settings,
     Search,
@@ -54,6 +56,9 @@ pub struct Toolbar {
     has_github_token: bool,
     ahead: usize,
     behind: usize,
+    /// The number of the current branch's open pull request, when the
+    /// pull requests GitHub last sent include one.
+    open_pr: Option<u64>,
 }
 
 impl EventEmitter<ToolbarEvent> for Toolbar {}
@@ -77,6 +82,16 @@ impl Toolbar {
             has_github_token: false,
             ahead: 0,
             behind: 0,
+            open_pr: None,
+        }
+    }
+
+    /// The current branch's open pull request, which turns Create PR into
+    /// View PR.
+    pub fn set_open_pr(&mut self, open_pr: Option<u64>, cx: &mut Context<Self>) {
+        if self.open_pr != open_pr {
+            self.open_pr = open_pr;
+            cx.notify();
         }
     }
 
@@ -186,7 +201,7 @@ impl Toolbar {
             .h(ButtonSize::Default.height())
             .px(px(8.))
             .gap_1()
-            .rounded_md()
+            .rounded_medium()
             // Transparent until keyboard focus recolours it, as on `Button`,
             // so the ring costs no layout.
             .border_1()
@@ -246,7 +261,7 @@ impl Toolbar {
 
         let fetch = Self::network_button(
             "tb-fetch",
-            IconName::Refresh,
+            IconName::Fetch,
             t!("toolbar.fetch"),
             None,
             ToolbarButtonState {
@@ -364,9 +379,15 @@ impl Toolbar {
                     ),
             )
             .child(VerticalDivider::new())
-            // PR creation group
-            .child(
-                Button::new("tb-pr", t!("toolbar.create_pr"))
+            // Pull request group: the branch's open pull request, or a new one
+            .child(match self.open_pr {
+                Some(number) => Button::new("tb-pr", t!("toolbar.view_pr", number = number))
+                    .icon(IconName::GitPullRequest)
+                    .tooltip(t!("toolbar.view_pr.tooltip", number = number))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ToolbarEvent::ViewPr(number))
+                    })),
+                None => Button::new("tb-pr", t!("toolbar.create_pr"))
                     .icon(IconName::GitPullRequest)
                     .disabled(!self.has_github_token)
                     .tooltip_fn(keymap::command_tooltip(
@@ -380,7 +401,7 @@ impl Toolbar {
                     .on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::CreatePr)),
                     ),
-            )
+            })
     }
 
     fn render_right_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -473,7 +494,7 @@ impl Render for Toolbar {
         div()
             .h_flex()
             .w_full()
-            .h(px(toolbar_h))
+            .h(rgitui_theme::rems_from_px(toolbar_h))
             .px(px(8.))
             .justify_between()
             .bg(toolbar_bg)

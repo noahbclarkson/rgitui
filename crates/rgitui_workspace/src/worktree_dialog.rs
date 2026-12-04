@@ -4,7 +4,6 @@ use gpui::{
     Window,
 };
 use rgitui_i18n::{key, t};
-use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
 use crate::dialog_frame::{field, field_note, Dialog, DIALOG_WIDTH_WIDE};
@@ -275,8 +274,7 @@ impl Render for WorktreeDialog {
             .button(
                 Button::new("worktree-dialog-create", t!("worktree_dialog.create"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_create)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.try_create(cx);

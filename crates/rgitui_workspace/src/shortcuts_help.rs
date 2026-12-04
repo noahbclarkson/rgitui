@@ -21,14 +21,14 @@ use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
-    MouseButton, Render, SharedString, Window,
+    div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, MouseButton,
+    Render, SharedString, Window,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize,
-    KeyBinding, Label, LabelSize, MotionExt, TextInput, TextInputEvent, Tooltip,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName,
+    IconSize, KeyBinding, Label, LabelSize, OverlayPlacement, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap::{self, CommandBindings, CommandGroup, KeymapSummary, NoteSeverity};
@@ -167,7 +167,7 @@ impl ShortcutsHelp {
             .min_h(px(26.))
             .px_1p5()
             .gap_2()
-            .rounded(px(4.))
+            .rounded_small()
             .hover(move |style| style.bg(hover_bg))
             .tooltip(Tooltip::text(SharedString::from(id.description())))
             .child(
@@ -290,119 +290,134 @@ fn translated_group_title(view: &str) -> Option<SharedString> {
 /// [`panel_command_title`]. The full sentence from the registry stays on the
 /// row's tooltip.
 fn command_title(id: CommandId) -> SharedString {
-    static PALETTE_LABELS: OnceLock<HashMap<CommandId, &'static str>> = OnceLock::new();
+    static PALETTE_LABELS: OnceLock<HashMap<CommandId, crate::PaletteCommand>> = OnceLock::new();
     let labels = PALETTE_LABELS.get_or_init(|| {
         crate::command_palette::palette_commands()
             .into_iter()
-            .map(|command| (command.id, command.label))
+            .map(|command| (command.id, command))
             .collect()
     });
-    let title = match labels.get(&id) {
-        Some(label) => label.split_once(": ").map_or(*label, |(_, name)| name),
-        None => panel_command_title(id).unwrap_or_else(|| id.description().trim_end_matches('.')),
-    };
-    SharedString::from(title)
+    match labels.get(&id) {
+        Some(command) => {
+            let label = command.label();
+            match label.split_once(": ") {
+                Some((_, name)) => SharedString::from(name.to_string()),
+                None => label,
+            }
+        }
+        None => match panel_command_title(id) {
+            Some(key) => rgitui_i18n::translate(key),
+            None => SharedString::from(id.description().trim_end_matches('.')),
+        },
+    }
 }
 
-/// Short names for the commands the palette does not list: panel keys,
-/// selection movement and focus. Their registry descriptions are sentences
-/// written for the tooltip ("Put Current followed by Incoming into the
-/// selected conflict's Result."), too long to scan beside the palette's
-/// two-word names. Each is read under its group's heading, so "Cursor down"
-/// in the Diff group needs no "diff" in it. Kept here rather than in the
-/// `commands!` registry because only this sheet shows them;
+/// Short names, as message keys, for the commands the palette does not
+/// list: panel keys, selection movement and focus. Their registry
+/// descriptions are sentences written for the tooltip ("Put Current followed
+/// by Incoming into the selected conflict's Result."), too long to scan beside
+/// the palette's two-word names. Each is read under its group's heading, so
+/// "Cursor down" in the Diff group needs no "diff" in it. Kept here rather
+/// than in the `commands!` registry because only this sheet shows them;
 /// `every_bound_command_has_a_short_title` fails when a bound command is
 /// added without one.
 fn panel_command_title(id: CommandId) -> Option<&'static str> {
     use CommandId::*;
     Some(match id {
-        CommandPalette => "Command Palette",
-        NextTab => "Next Tab",
-        PrevTab => "Previous Tab",
-        CloseTab => "Close Tab",
-        FocusSidebar => "Focus Sidebar",
-        FocusGraph => "Focus Commit Graph",
-        FocusDetailPanel => "Focus Details",
-        FocusDiffViewer => "Focus Diff",
-        FocusNextPanel => "Next Panel",
-        FocusPrevPanel => "Previous Panel",
-        ShrinkDetailPanel => "Narrow Details",
-        GrowDetailPanel => "Widen Details",
-        ShrinkDiffViewer => "Shorten Diff",
-        GrowDiffViewer => "Heighten Diff",
-        Cancel => "Dismiss",
-        Confirm => "Activate / Submit",
-        SelectNext => "Next Row",
-        SelectPrev => "Previous Row",
-        SelectFirst => "First Row",
-        SelectLast => "Last Row",
-        GraphSelectNext => "Next Commit",
-        GraphSelectPrev => "Previous Commit",
-        GraphSelectFirst => "Newest Commit",
-        GraphSelectLast => "Oldest Commit",
-        GraphExtendSelectionNext => "Extend Selection Down",
-        GraphExtendSelectionPrev => "Extend Selection Up",
-        SquashSelected => "Squash Selected",
-        GraphCancel => "Close Search or Menu",
-        CopyCommitSha => "Copy SHA",
-        CopyCommitMessage => "Copy Message",
-        DiffSelectNext => "Cursor Down",
-        DiffSelectPrev => "Cursor Up",
-        DiffSelectFirst => "First Line",
-        DiffSelectLast => "Last Line",
-        NextHunk => "Next Hunk",
-        PrevHunk => "Previous Hunk",
-        ToggleDiffDisplayMode => "Unified / Split",
-        DiffToggleFileView => "Changes / Whole File",
-        DiffTogglePreview => "Rendered / Source",
-        DiffToggleImageZoom => "Image Fit / Actual Size",
-        DiffShowBlame => "Blame File",
-        DiffShowHistory => "File History",
-        TogglePartialSelection => "Line Selection",
-        StageSelection => "Stage Selection",
-        UnstageSelection => "Unstage Selection",
-        StageCurrentHunk => "Stage Hunk",
-        UnstageCurrentHunk => "Unstage Hunk",
-        ApplySelection => "Apply Selection",
-        RevertSelection => "Revert Selection",
-        ApplyFile => "Apply File",
-        RevertFile => "Revert File",
-        CopyDiffSelection => "Copy Lines",
-        SelectAllDiffLines => "Select All Lines",
-        ConflictUseCurrent => "Use Current",
-        ConflictUseIncoming => "Use Incoming",
-        ConflictUseBoth => "Use Both, Current First",
-        ConflictUseBothReverse => "Use Both, Incoming First",
-        ConflictReset => "Reset Conflict",
-        ConflictSave => "Save and Stage",
-        ConflictOpenEditor => "Open in Editor",
-        ToggleFileTree => "Flat / Tree Layout",
-        PrevCommitDetails => "Previous Commit",
-        NextCommitDetails => "Next Commit",
-        FileSearch => "Filter Files",
-        ToggleStageRow => "Stage / Unstage",
-        DiscardRow => "Discard or Delete",
-        FilterBranches => "Filter Branches",
-        BlameShowDiff => "Back to Diff",
-        BlameShowHistory => "File History",
-        HistoryShowDiff => "Back to Diff",
-        HistoryShowBlame => "Blame File",
-        RebaseMoveUp => "Move Up",
-        RebaseMoveDown => "Move Down",
-        RebasePick => "Pick",
-        RebaseReword => "Reword",
-        RebaseSquash => "Squash",
-        RebaseFixup => "Fixup",
-        RebaseDrop => "Drop",
-        ReflogCopySha => "Copy SHA",
-        ReflogCheckout => "Check Out",
-        ReflogResetSoft => "Reset Here (soft)",
-        ReflogResetHard => "Reset Here (hard)",
-        ThemeEditorNextField => "Next Field",
-        ThemeEditorPrevField => "Previous Field",
-        SubmitPullRequest => "Create Pull Request",
-        CopyText => "Copy Selection",
-        SelectAllText => "Select All Text",
+        CommandPalette => key!("shortcuts.title.command_palette"),
+        NextTab => key!("shortcuts.title.next_tab"),
+        PrevTab => key!("shortcuts.title.prev_tab"),
+        CloseTab => key!("shortcuts.title.close_tab"),
+        FocusSidebar => key!("shortcuts.title.focus_sidebar"),
+        FocusGraph => key!("shortcuts.title.focus_graph"),
+        FocusDetailPanel => key!("shortcuts.title.focus_detail_panel"),
+        FocusDiffViewer => key!("shortcuts.title.focus_diff_viewer"),
+        FocusNextPanel => key!("shortcuts.title.focus_next_panel"),
+        FocusPrevPanel => key!("shortcuts.title.focus_prev_panel"),
+        ShrinkDetailPanel => key!("shortcuts.title.shrink_detail_panel"),
+        GrowDetailPanel => key!("shortcuts.title.grow_detail_panel"),
+        ShrinkDiffViewer => key!("shortcuts.title.shrink_diff_viewer"),
+        GrowDiffViewer => key!("shortcuts.title.grow_diff_viewer"),
+        Cancel => key!("shortcuts.title.cancel"),
+        Confirm => key!("shortcuts.title.confirm"),
+        SelectNext => key!("shortcuts.title.select_next"),
+        SelectPrev => key!("shortcuts.title.select_prev"),
+        SelectFirst => key!("shortcuts.title.select_first"),
+        SelectLast => key!("shortcuts.title.select_last"),
+        GraphSelectNext => key!("shortcuts.title.graph_select_next"),
+        GraphSelectPrev => key!("shortcuts.title.graph_select_prev"),
+        GraphSelectFirst => key!("shortcuts.title.graph_select_first"),
+        GraphSelectLast => key!("shortcuts.title.graph_select_last"),
+        GraphExtendSelectionNext => key!("shortcuts.title.graph_extend_selection_next"),
+        GraphExtendSelectionPrev => key!("shortcuts.title.graph_extend_selection_prev"),
+        SquashSelected => key!("shortcuts.title.squash_selected"),
+        GraphCancel => key!("shortcuts.title.graph_cancel"),
+        CopyCommitSha => key!("shortcuts.title.copy_commit_sha"),
+        CopyCommitMessage => key!("shortcuts.title.copy_commit_message"),
+        DiffSelectNext => key!("shortcuts.title.diff_select_next"),
+        DiffSelectPrev => key!("shortcuts.title.diff_select_prev"),
+        DiffSelectFirst => key!("shortcuts.title.diff_select_first"),
+        DiffSelectLast => key!("shortcuts.title.diff_select_last"),
+        NextHunk => key!("shortcuts.title.next_hunk"),
+        PrevHunk => key!("shortcuts.title.prev_hunk"),
+        ToggleDiffDisplayMode => key!("shortcuts.title.toggle_diff_display_mode"),
+        DiffToggleFileView => key!("shortcuts.title.diff_toggle_file_view"),
+        DiffTogglePreview => key!("shortcuts.title.diff_toggle_preview"),
+        DiffToggleImageZoom => key!("shortcuts.title.diff_toggle_image_zoom"),
+        DiffShowBlame => key!("shortcuts.title.diff_show_blame"),
+        DiffShowHistory => key!("shortcuts.title.diff_show_history"),
+        TogglePartialSelection => key!("shortcuts.title.toggle_partial_selection"),
+        StageSelection => key!("shortcuts.title.stage_selection"),
+        UnstageSelection => key!("shortcuts.title.unstage_selection"),
+        StageCurrentHunk => key!("shortcuts.title.stage_current_hunk"),
+        UnstageCurrentHunk => key!("shortcuts.title.unstage_current_hunk"),
+        ApplySelection => key!("shortcuts.title.apply_selection"),
+        RevertSelection => key!("shortcuts.title.revert_selection"),
+        ApplyFile => key!("shortcuts.title.apply_file"),
+        RevertFile => key!("shortcuts.title.revert_file"),
+        CopyDiffSelection => key!("shortcuts.title.copy_diff_selection"),
+        SelectAllDiffLines => key!("shortcuts.title.select_all_diff_lines"),
+        DiffClearSelection => key!("shortcuts.title.diff_clear_selection"),
+        DiffExtendSelectionLeft => key!("shortcuts.title.diff_extend_selection_left"),
+        DiffExtendSelectionRight => key!("shortcuts.title.diff_extend_selection_right"),
+        DiffExtendSelectionUp => key!("shortcuts.title.diff_extend_selection_up"),
+        DiffExtendSelectionDown => key!("shortcuts.title.diff_extend_selection_down"),
+        DiffExtendSelectionWordLeft => key!("shortcuts.title.diff_extend_selection_word_left"),
+        DiffExtendSelectionWordRight => key!("shortcuts.title.diff_extend_selection_word_right"),
+        ConflictUseCurrent => key!("shortcuts.title.conflict_use_current"),
+        ConflictUseIncoming => key!("shortcuts.title.conflict_use_incoming"),
+        ConflictUseBoth => key!("shortcuts.title.conflict_use_both"),
+        ConflictUseBothReverse => key!("shortcuts.title.conflict_use_both_reverse"),
+        ConflictReset => key!("shortcuts.title.conflict_reset"),
+        ConflictSave => key!("shortcuts.title.conflict_save"),
+        ConflictOpenEditor => key!("shortcuts.title.conflict_open_editor"),
+        ToggleFileTree => key!("shortcuts.title.toggle_file_tree"),
+        PrevCommitDetails => key!("shortcuts.title.prev_commit_details"),
+        NextCommitDetails => key!("shortcuts.title.next_commit_details"),
+        FileSearch => key!("shortcuts.title.file_search"),
+        ToggleStageRow => key!("shortcuts.title.toggle_stage_row"),
+        DiscardRow => key!("shortcuts.title.discard_row"),
+        FilterBranches => key!("shortcuts.title.filter_branches"),
+        BlameShowDiff => key!("shortcuts.title.blame_show_diff"),
+        BlameShowHistory => key!("shortcuts.title.blame_show_history"),
+        HistoryShowDiff => key!("shortcuts.title.history_show_diff"),
+        HistoryShowBlame => key!("shortcuts.title.history_show_blame"),
+        RebaseMoveUp => key!("shortcuts.title.rebase_move_up"),
+        RebaseMoveDown => key!("shortcuts.title.rebase_move_down"),
+        RebasePick => key!("shortcuts.title.rebase_pick"),
+        RebaseReword => key!("shortcuts.title.rebase_reword"),
+        RebaseSquash => key!("shortcuts.title.rebase_squash"),
+        RebaseFixup => key!("shortcuts.title.rebase_fixup"),
+        RebaseDrop => key!("shortcuts.title.rebase_drop"),
+        ReflogCopySha => key!("shortcuts.title.reflog_copy_sha"),
+        ReflogCheckout => key!("shortcuts.title.reflog_checkout"),
+        ReflogResetSoft => key!("shortcuts.title.reflog_reset_soft"),
+        ReflogResetHard => key!("shortcuts.title.reflog_reset_hard"),
+        ThemeEditorNextField => key!("shortcuts.title.theme_editor_next_field"),
+        ThemeEditorPrevField => key!("shortcuts.title.theme_editor_prev_field"),
+        SubmitPullRequest => key!("shortcuts.title.submit_pull_request"),
+        CopyText => key!("shortcuts.title.copy_text"),
+        SelectAllText => key!("shortcuts.title.select_all_text"),
         _ => return None,
     })
 }
@@ -554,24 +569,18 @@ impl Render for ShortcutsHelp {
             .py_2p5()
             .gap_3()
             .border_b_1()
-            .border_color(colors.border_variant)
+            .border_color(colors.border)
             .child(
                 div()
                     .v_flex()
                     .flex_none()
-                    .child(
-                        Label::new(t!("common.keyboard_shortcuts"))
-                            .size(LabelSize::Default)
-                            .weight(FontWeight::MEDIUM),
-                    )
+                    .child(Label::new(t!("common.keyboard_shortcuts")).title())
                     .when_some(subtitle, |title, subtitle| {
-                        title.child(Label::new(subtitle).size(LabelSize::XSmall).color(
-                            if has_problems {
-                                Color::Warning
-                            } else {
-                                Color::Muted
-                            },
-                        ))
+                        title.child(Label::new(subtitle).caption().color(if has_problems {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        }))
                     }),
             )
             .child(
@@ -612,7 +621,7 @@ impl Render for ShortcutsHelp {
             .px_4()
             .justify_between()
             .border_t_1()
-            .border_color(colors.border_variant)
+            .border_color(colors.border)
             .child(
                 Label::new(t!("shortcuts.close_hint"))
                     .size(LabelSize::XSmall)
@@ -629,40 +638,23 @@ impl Render for ShortcutsHelp {
                 },
             );
 
-        let modal = div()
-            .id("shortcuts-help-container")
+        let modal = overlay_card("shortcuts-help-container", cx)
             .track_focus(&self.focus_handle)
             .map(|el| {
                 keymap::bind_actions(el, "ShortcutsHelp", &["Menu"], cx, Self::dispatch_command)
             })
-            .v_flex()
             .w(modal_width)
             .h(modal_height)
-            .elevation_3(cx)
-            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(body)
-            .child(footer)
-            // The same entrance as every dialog (`rgitui_ui::Modal`).
-            .enter_from("shortcuts-help-entrance", EnterFrom::Below);
+            .child(footer);
 
-        div()
-            .id("shortcuts-help-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(crate::dialog_frame::backdrop(colors.background))
+        overlay("shortcuts-help-backdrop", OverlayPlacement::Center, modal)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.dismiss(cx)),
             )
-            .child(modal)
             .into_any_element()
     }
 }

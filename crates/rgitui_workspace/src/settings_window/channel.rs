@@ -19,6 +19,9 @@ pub enum SettingsWindowAction {
     SettingsChanged,
     /// Show a toast in the workspace window.
     Toast(ToastKind, String),
+    /// An account on `host` was just signed in and verified, so an operation
+    /// that failed for want of credentials there can be retried.
+    AccountConnected { host: String },
 }
 
 /// App-scoped sender for [`SettingsWindowAction`]s. The `Workspace` owns the

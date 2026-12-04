@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    div, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
     InteractiveElement, ListSizingBehavior, ParentElement, Render, ScrollStrategy, SharedString,
     Styled, UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::{BisectDecision, BisectLogEntry};
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{EmptyState, Label, LabelSize, Scrollbar, Tooltip};
 
 use crate::keymap;
@@ -143,14 +143,14 @@ impl BisectView {
         div()
             .h_flex()
             .w_full()
-            .h(px(34.))
+            .h(rems_from_px(34.))
             .px_3()
             .gap_2()
             .flex_shrink_0()
             .bg(colors.toolbar_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(Label::new(t!("bisect.title")).size(LabelSize::Small))
+            .child(Label::new(t!("bisect.title")).title())
             .when(start > 0, |el| {
                 el.child(
                     Label::new(t!("bisect.started"))
@@ -203,7 +203,7 @@ impl BisectView {
 }
 
 impl Render for BisectView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.entries.is_empty() {
             return self.render_empty_state(cx);
         }
@@ -213,7 +213,7 @@ impl Render for BisectView {
         let view: WeakEntity<BisectView> = cx.weak_entity();
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
-        let row_height = compactness.spacing(24.0);
+        let row_height = scaled_px(compactness.spacing(24.0), window.rem_size());
         let highlighted_row = self.highlighted_row;
 
         let editor_bg = cx.colors().editor_background;
@@ -228,7 +228,7 @@ impl Render for BisectView {
         let list = uniform_list(
             "bisect-entries",
             count,
-            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let entry = &entries[i];
@@ -273,7 +273,7 @@ impl Render for BisectView {
                         div()
                             .id(ElementId::NamedInteger("bisect-entry".into(), i as u64))
                             .h_flex()
-                            .h(px(row_height))
+                            .h(row_height)
                             .w_full()
                             .px_3()
                             .gap_3()
@@ -294,16 +294,16 @@ impl Render for BisectView {
                             })
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(rems_from_px(64.))
                                     .flex_shrink_0()
-                                    .font_family("Lilex")
+                                    .code_font_family(cx)
                                     .text_xs()
                                     .text_color(text_muted)
                                     .child(sha_display),
                             )
                             .child(
                                 div()
-                                    .w(px(56.))
+                                    .w(rems_from_px(56.))
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(decision_color)

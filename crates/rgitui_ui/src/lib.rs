@@ -15,6 +15,7 @@ mod label;
 mod list_item;
 mod modal;
 mod motion;
+mod overlay;
 mod picker;
 mod scroll_list;
 mod scrollbar;
@@ -46,6 +47,7 @@ pub use label::*;
 pub use list_item::*;
 pub use modal::*;
 pub use motion::*;
+pub use overlay::*;
 pub use picker::*;
 pub use scroll_list::*;
 pub use scrollbar::*;
@@ -59,6 +61,12 @@ pub use text_input::*;
 pub use toast::*;
 pub use tooltip::*;
 pub use window_controls::*;
+
+pub mod selectable_text;
+pub use selectable_text::{
+    SelectableText, SelectionColors, Separator, SourceText, TextKey, TextPoint, TextSelection,
+    TextSource,
+};
 
 // Re-export theme helpers that UI components need
 pub use rgitui_theme::{ActiveTheme, Color, MotionDuration, MotionEasing, StyledExt};

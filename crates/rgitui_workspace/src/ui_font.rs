@@ -8,8 +8,10 @@
 
 use gpui::{App, Font, FontFallbacks, SharedString};
 
-/// The family used when the `ui_font` setting is empty.
-const DEFAULT_UI_FONT: &str = "Lilex";
+/// The family used when the `ui_font` setting is empty: the bundled IBM Plex
+/// Sans. Code, hashes and paths use the code font instead
+/// (`rgitui_theme::Typography`).
+pub(crate) const DEFAULT_UI_FONT: &str = "IBM Plex Sans";
 
 /// The UI font, rebuilt only when the configured family or the language
 /// changes. Building a [`Font`] allocates its fallback list, and a root
@@ -61,7 +63,9 @@ pub(crate) fn build_ui_font(primary: &str, locale_id: &str) -> Font {
 
 /// Fallback families for the UI font.
 ///
-/// The monospace families cover Latin text the configured font lacks. A
+/// The bundled sans comes first, then each platform's own interface sans, so
+/// a configured family that is missing degrades to a proportional face
+/// rather than a monospace one. A
 /// Simplified Chinese UI adds that script's fonts at the end, so Han characters
 /// get Simplified glyph shapes rather than whatever the platform picks first.
 /// They are left out for every other language: the platform's own fallback
@@ -70,18 +74,18 @@ pub(crate) fn build_ui_font(primary: &str, locale_id: &str) -> Font {
 /// families are skipped, so listing fonts an install lacks is harmless.
 fn ui_font_fallbacks(locale_id: &str) -> Vec<&'static str> {
     let mut families = vec![
-        "JetBrains Mono",
-        "JetBrainsMono Nerd Font",
-        "Lilex",
+        DEFAULT_UI_FONT,
         #[cfg(target_os = "windows")]
-        "Cascadia Code",
+        "Segoe UI",
         #[cfg(target_os = "macos")]
-        "SF Mono",
-        #[cfg(target_os = "macos")]
-        "Menlo",
+        "Helvetica Neue",
         #[cfg(target_os = "linux")]
-        "DejaVu Sans Mono",
-        "Courier New",
+        "Cantarell",
+        #[cfg(target_os = "linux")]
+        "Noto Sans",
+        #[cfg(target_os = "linux")]
+        "DejaVu Sans",
+        "Arial",
     ];
     if rgitui_i18n::locale_script(locale_id).as_deref() == Some("hans") {
         families.extend([
@@ -112,7 +116,8 @@ mod tests {
     fn ui_font_fallbacks_add_chinese_fonts_only_for_a_simplified_chinese_ui() {
         let english = ui_font_fallbacks("en");
         assert!(!english.contains(&"Noto Sans CJK SC"));
-        assert_eq!(english.last(), Some(&"Courier New"));
+        assert_eq!(english.first(), Some(&DEFAULT_UI_FONT));
+        assert_eq!(english.last(), Some(&"Arial"));
 
         let chinese = ui_font_fallbacks("zh-CN");
         assert!(chinese.contains(&"Noto Sans CJK SC"));
@@ -124,11 +129,11 @@ mod tests {
 
     #[test]
     fn the_primary_font_is_not_its_own_fallback() {
-        let font = build_ui_font("JetBrains Mono", "en");
+        let font = build_ui_font(DEFAULT_UI_FONT, "en");
         let fallbacks = font.fallbacks.expect("fallbacks set");
         assert!(!fallbacks
             .fallback_list()
             .iter()
-            .any(|f| f == "JetBrains Mono"));
+            .any(|f| f == DEFAULT_UI_FONT));
     }
 }

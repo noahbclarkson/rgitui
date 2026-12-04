@@ -534,7 +534,11 @@ fn scoped_hunks(
     // harmless deletion and hide the non-regular addition that follows it.
     let mut options = git2::DiffOptions::new();
     options.include_typechange(true);
-    let diff = repo.diff_tree_to_tree(from_tree.as_ref(), to_tree.as_ref(), Some(&mut options))?;
+    let mut diff =
+        repo.diff_tree_to_tree(from_tree.as_ref(), to_tree.as_ref(), Some(&mut options))?;
+    // The viewer pairs renames and copies; so must this, or a renamed file's
+    // hunk indices would name hunks of a whole-file addition.
+    super::diff::detect_renames(&mut diff)?;
 
     for (delta_index, delta) in diff.deltas().enumerate() {
         let old_path = delta.old_file().path().map(Path::to_path_buf);

@@ -6,54 +6,63 @@ mod file_view;
 mod heap_size;
 mod highlight;
 mod image_view;
+mod look;
+mod options;
 #[cfg(test)]
 mod presentation_tests;
 mod prose;
+mod row_view;
 mod styled;
+mod text_select;
 mod views;
 
 pub use content::{
     format_bytes, ContentRequest, FileKind, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
 };
-pub use highlight::{highlight_code_block, load_syntax_assets, BlockHighlights};
+pub use highlight::{
+    highlight_code_block, load_syntax_assets, syntax_theme_names, BlockHighlights,
+};
 pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
 pub use prose::{
     DocumentText, ImageLookup, MarkdownBlock, MarkdownRenderer, MAX_EMBEDDED_IMAGES,
     MAX_EMBEDDED_IMAGE_BYTES, MAX_MARKDOWN_BYTES,
 };
+pub use text_select::{CopyKind, SelectionStep};
 pub use views::ContentView;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use similar::{capture_diff_slices, Algorithm};
 
 use gpui::prelude::*;
 use gpui::{
-    div, list, px, uniform_list, AnyElement, App, ClickEvent, ClipboardItem, Context, CursorStyle,
-    ElementId, EventEmitter, FocusHandle, FontStyle, FontWeight, HighlightStyle, ListAlignment,
-    ListHorizontalSizingBehavior, ListSizingBehavior, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollStrategy, SharedString, StyledText,
-    UniformListScrollHandle, WeakEntity, Window,
+    div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, EventEmitter,
+    FocusHandle, FontStyle, FontWeight, HighlightStyle, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseUpEvent, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 use rgitui_git::{
-    ConflictSnapshot, DiffLine, FileChangeKind, FileDiff, MergeSection, ThreeWayFileDiff,
-    WorktreePatchDirection, WorktreePatchScope, WorktreePatchSource,
+    ConflictSnapshot, DiffLine, FileChangeKind, FileDiff, LineEnding, MergeSection,
+    ThreeWayFileDiff, WorktreePatchDirection, WorktreePatchScope, WorktreePatchSource,
 };
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Appearance, Color, StyledExt, ThemeState};
+use rgitui_settings::{DiffContentOptions, SettingsState, WordDiff};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt, ThemeState};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, DiffStat, EmptyState, EstimatedListScroll, Icon, IconButton,
-    IconName, IconSize, Label, LabelSize, Scrollbar, Spinner,
+    IconName, IconSize, Label, LabelSize, Scrollbar, Spinner, TextSelection,
 };
 use syntect::highlighting::{
-    FontStyle as SyntectFontStyle, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
+    FontStyle as SyntectFontStyle, HighlightIterator, HighlightState, Highlighter,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
+use look::TextLook;
+use options::RowStyle;
 use styled::{Clipped, DraftLine, FullLine, LineKey, Palette, PaletteBuilder, StyledLine};
 
 /// Line numbers for a single selected line: (old_file_line, new_file_line).
@@ -101,6 +110,15 @@ pub enum DiffViewerEvent {
     /// a rendered document or an image. The workspace reads them off the UI
     /// thread and answers with [`DiffViewer::set_content`].
     ContentRequested(ContentRequest),
+    /// The options a diff is computed under changed. The workspace reads the
+    /// diff of `path` from `source` again under the options in the settings
+    /// and hands it back with [`DiffViewer::set_diff`] while the viewer's
+    /// generation is still `generation`.
+    ReloadRequested {
+        path: String,
+        source: DiffSource,
+        generation: u64,
+    },
 }
 
 /// Why a key press in the viewer did nothing.
@@ -116,6 +134,10 @@ pub enum NothingToActOn {
     NotInDiff,
     /// The rendered view was asked for on a file that has none.
     NotRenderable,
+    /// A hunk or line operation was asked for while whitespace changes are
+    /// left out of the diff, whose hunks are then not the ones a patch is
+    /// built from.
+    WhitespaceIgnored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +305,16 @@ pub enum DiffSource {
     /// identified by OID for caching and blame; both resolve to a tree pair in
     /// [`Self::patch_source`], so apply and revert treat them identically.
     Compare { from: String, to: String },
+    /// What the checkout at `checkout` holds that `base` does not, the
+    /// uncommitted work in its working tree included: `base` → the files on
+    /// disk there.
+    ///
+    /// One end is a working tree, which no revision names, so there is no
+    /// tree pair to generate a patch from. A patch made from `base` and the
+    /// checkout's `HEAD` would be of other content than the rows on screen,
+    /// and a hunk picked from those rows would land on the wrong lines of it:
+    /// this content is read, not applied or reverted.
+    Checkout { base: String, checkout: PathBuf },
 }
 
 impl DiffSource {
@@ -303,6 +335,7 @@ impl DiffSource {
             DiffSource::Commit(_) | DiffSource::Stash(_) | DiffSource::Compare { .. } => {
                 &[DiffOperation::Apply, DiffOperation::Revert]
             }
+            DiffSource::Checkout { .. } => &[],
         }
     }
 
@@ -334,7 +367,10 @@ impl DiffSource {
     /// treated like working-tree content by the blame/history prefetch.
     pub fn commit_id(&self) -> Option<&str> {
         match self {
-            DiffSource::Worktree | DiffSource::Index | DiffSource::Compare { .. } => None,
+            DiffSource::Worktree
+            | DiffSource::Index
+            | DiffSource::Compare { .. }
+            | DiffSource::Checkout { .. } => None,
             DiffSource::Commit(oid) | DiffSource::Stash(oid) => Some(oid),
         }
     }
@@ -349,14 +385,20 @@ impl DiffSource {
                 Some(oid[..7.min(oid.len())].to_string())
             }
             DiffSource::Compare { from, to } => Some(format!("{from}...{to}")),
+            DiffSource::Checkout { base, checkout } => Some(format!(
+                "{}...{}",
+                &base[..7.min(base.len())],
+                checkout_name(checkout)
+            )),
         }
     }
 
     /// The tree pair an apply or revert should be generated from, or `None` for
-    /// working-tree content, which supports staging instead.
+    /// content with a working tree at one end: the mutable sources, which
+    /// support staging instead, and a checkout's uncommitted work.
     pub fn patch_source(&self) -> Option<WorktreePatchSource> {
         match self {
-            DiffSource::Worktree | DiffSource::Index => None,
+            DiffSource::Worktree | DiffSource::Index | DiffSource::Checkout { .. } => None,
             DiffSource::Commit(oid) | DiffSource::Stash(oid) => git2::Oid::from_str(oid)
                 .ok()
                 .map(WorktreePatchSource::Commit),
@@ -406,6 +448,11 @@ impl DiffSource {
                 "{from}...{to} is a comparison of two revisions and cannot be staged — press a \
                  to apply its changes to your working tree instead."
             )),
+            (DiffSource::Checkout { checkout, .. }, _) => Some(format!(
+                "This review includes uncommitted changes in {}, which can be read here but \
+                 not staged, applied or reverted — commit them there, then review it again.",
+                checkout_name(checkout)
+            )),
         }
     }
 
@@ -418,9 +465,20 @@ impl DiffSource {
             DiffSource::Index => (t!("diff.badge.staged"), Color::Added),
             DiffSource::Commit(_) => (t!("diff.badge.committed"), Color::Muted),
             DiffSource::Stash(_) => (t!("diff.badge.stashed"), Color::Muted),
-            DiffSource::Compare { .. } => (t!("diff.badge.compared"), Color::Muted),
+            DiffSource::Compare { .. } | DiffSource::Checkout { .. } => {
+                (t!("diff.badge.compared"), Color::Muted)
+            }
         }
     }
+}
+
+/// A checkout as a message names it: its directory, or the whole path when
+/// it has no last component.
+fn checkout_name(checkout: &Path) -> String {
+    checkout.file_name().map_or_else(
+        || checkout.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 #[derive(Clone)]
@@ -443,6 +501,9 @@ enum DisplayRow {
         kind: DisplayLineKind,
         chunk: u32,
     },
+    /// git's "\ No newline at end of file" about the line above, a line of
+    /// the kind given.
+    NoNewline { kind: DisplayLineKind },
 }
 
 #[derive(Clone)]
@@ -469,6 +530,9 @@ enum SideBySideRow {
         right_kind: SideBySideLineKind,
         chunk: u32,
     },
+    /// git's "\ No newline at end of file" about the last line of the old
+    /// side (`left`), the new side (`right`), or both, in the rows above.
+    NoNewline { left: bool, right: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -612,26 +676,49 @@ enum ThreeWayRow {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DisplayLineKind {
     Context,
     Addition,
     Deletion,
 }
 
+/// A deleted or added line waiting for the rest of its block, so the block's
+/// deletions and additions can be paired for the word diff.
+struct PendingLine {
+    /// Its number on its own side.
+    number: usize,
+    draft: DraftLine,
+    ending: LineEnding,
+    /// git noted that the line has no newline after it.
+    no_newline: bool,
+}
+
+/// Note the line endings of a deleted line and the added line paired with
+/// it when they differ between CRLF and LF, so a change of line ending alone
+/// says what changed. A missing final newline has a row of its own.
+fn mark_line_endings(deleted: &mut PendingLine, added: &mut PendingLine) {
+    let differs = deleted.ending != added.ending
+        && deleted.ending != LineEnding::None
+        && added.ending != LineEnding::None;
+    if differs {
+        deleted.draft.eol = Some(deleted.ending);
+        added.draft.eol = Some(added.ending);
+    }
+}
+
 struct SyntaxAssets {
     syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
 }
 
 static SYNTAX_ASSETS: OnceLock<SyntaxAssets> = OnceLock::new();
 
-enum SyntaxLineHighlighter {
+enum SyntaxLineHighlighter<'h> {
     Plain,
     Syntect {
         syntax_set: &'static SyntaxSet,
         syntax: &'static SyntaxReference,
-        /// Built once per theme rather than per line.
+        /// Built once per diff rather than per line.
         ///
         /// `HighlightLines::new` looks cheap and is not: it constructs a
         /// `Highlighter`, which walks every scope selector in the theme into two
@@ -639,27 +726,32 @@ enum SyntaxLineHighlighter {
         /// 100-200 element sort in front of every line of every diff. The
         /// `Highlighter` is a pure function of the theme, so it is shared; only
         /// the parse and highlight state have to be per line.
-        highlighter: &'static Highlighter<'static>,
+        highlighter: &'h Highlighter<'h>,
     },
 }
 
 /// Cache key for pre-computed display rows. The `source` distinguishes the two
 /// mutable working-tree variants from each other and from any commit or stash.
+/// `style` is the [`RowStyle::key`] the rows were prepared under, and
+/// `options` the options the diff was computed under, so rows of another
+/// theme, look or diff are never shown.
 /// Content is not part of the key: a cached entry keeps the `FileDiff` it was
 /// prepared from, and [`DisplayCache::get`] checks it against the diff asked
 /// for wherever the source alone does not settle what the content is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DisplayCacheKey {
     file_path: String,
-    is_dark: bool,
+    style: u64,
+    options: DiffContentOptions,
     source: DiffSource,
 }
 
 impl DisplayCacheKey {
-    fn new(file_path: String, is_dark: bool, source: DiffSource) -> Self {
+    fn new(file_path: String, style: u64, options: DiffContentOptions, source: DiffSource) -> Self {
         Self {
             file_path,
-            is_dark,
+            style,
+            options,
             source,
         }
     }
@@ -799,6 +891,7 @@ fn prepared_heap_bytes(
             } => header_bytes(header, context_name),
             DisplayRow::Line { styled, .. } => styled.heap_bytes(),
             DisplayRow::Continuation { text, .. } => text.len(),
+            DisplayRow::NoNewline { .. } => 0,
         })
         .sum();
     let split: usize = sbs_rows
@@ -809,7 +902,9 @@ fn prepared_heap_bytes(
                 context_name,
                 ..
             } => header_bytes(header, context_name),
-            SideBySideRow::Pair { .. } | SideBySideRow::Continuation { .. } => 0,
+            SideBySideRow::Pair { .. }
+            | SideBySideRow::Continuation { .. }
+            | SideBySideRow::NoNewline { .. } => 0,
         })
         .sum();
     unified
@@ -838,6 +933,9 @@ pub struct DiffViewer {
     base_three_way_rows: Arc<Vec<ThreeWayRow>>,
     /// The styles the diff rows' colour runs index.
     palette: Palette,
+    /// The styles the conflict rows' colour runs index: their whitespace
+    /// marks, as conflict lines have no syntax colours.
+    three_way_palette: Palette,
     /// Cut-short lines the reader asked to see whole.
     expanded_lines: Arc<HashSet<LineKey>>,
     display_longest_row_ix: usize,
@@ -855,8 +953,28 @@ pub struct DiffViewer {
     partial_mode: bool,
     selection_anchor: Option<usize>,
     mouse_selecting: bool,
-    /// Tracks the current theme appearance to drive syntax highlighting.
-    current_appearance: Appearance,
+    /// The characters selected in the code, apart from the rows selected in
+    /// the gutter: starting either clears the other.
+    text_selection: TextSelection,
+    /// Where the context menu was opened, while it is open.
+    context_menu: Option<gpui::Point<gpui::Pixels>>,
+    /// The horizontal scroll both sides of the side-by-side view share when
+    /// lines are not wrapped.
+    split_scroll: gpui::ScrollHandle,
+    /// What rows are prepared with now: the code colours from the theme and
+    /// the `syntax_theme` setting, and how lines are drawn.
+    row_style: RowStyle,
+    /// The diff options as last seen in the settings. The diff on screen was
+    /// asked for under them, or a reload under them has been asked for.
+    content_options: DiffContentOptions,
+    /// The options changed while no diff was on screen to reload: the next
+    /// one to arrive was asked for under the old ones and is asked for again.
+    reload_pending: bool,
+    /// The diff on screen is being read again under new options. Hunk and
+    /// line operations wait for it, as they do for refreshed rows.
+    reload_in_flight: bool,
+    /// Whether the header's View popover is open.
+    view_menu_open: bool,
     /// Top item index to restore after a display mode switch.
     pending_scroll_top: Option<usize>,
     /// True while a diff is being fetched in the background. Drives the loading
@@ -896,7 +1014,7 @@ pub struct DiffViewer {
     /// Unified or side by side, kept while a conflict borrows `display_mode`
     /// for the three-way view so the next ordinary diff opens as the last did.
     preferred_layout: DiffDisplayMode,
-    /// The `diff_view_mode` setting as last seen, so a change to it in the
+    /// The `diff.view_mode` setting as last seen, so a change to it in the
     /// settings window is applied and anything else in the settings is not
     /// mistaken for one.
     settings_view_mode: rgitui_settings::DiffViewMode,
@@ -930,11 +1048,11 @@ pub struct DiffViewer {
     content_epoch: u64,
     /// The whole-file view's rows.
     file: file_view::FileRows,
-    /// The content version and appearance `file` was built from.
-    file_built_from: Option<(u64, Appearance)>,
-    /// The content version and appearance rows are being built from now, so
-    /// a second request for the same rows does not restart the work.
-    file_building: Option<(u64, Appearance)>,
+    /// The content version and [`RowStyle::key`] `file` was built from.
+    file_built_from: Option<(u64, u64)>,
+    /// The content version and style rows are being built from now, so a
+    /// second request for the same rows does not restart the work.
+    file_building: Option<(u64, u64)>,
     /// Why the whole-file view has no rows, when the content is loaded and
     /// that is the reason.
     file_issue: Option<views::TextIssue>,
@@ -1014,6 +1132,41 @@ struct LineToggle {
 /// tokens a side: the comparison is quadratic in them.
 const WORD_DIFF_MAX_TOKENS: usize = 100;
 
+/// Character-level changes are found only between lines of at most this many
+/// characters a side, for the same reason.
+const CHAR_DIFF_MAX_CHARS: usize = 400;
+
+/// The byte ranges that changed in an old line and in the new line paired
+/// with it.
+type WordSpans = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+/// The stretch of each line between the start and the end the two share,
+/// which is what changed when no word did.
+fn differing_middle(old: &str, new: &str) -> WordSpans {
+    let prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(old.len().min(new.len()), |((ix, _), _)| ix);
+    // Only on character boundaries, and never into the shared start.
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let span = |text: &str| {
+        let range = prefix..text.len() - suffix;
+        if range.is_empty() {
+            Vec::new()
+        } else {
+            vec![range]
+        }
+    };
+    (span(old), span(new))
+}
+
 /// `row` kept inside a list that now has `row_count` rows.
 fn clamp_row(row: Option<usize>, row_count: usize) -> Option<usize> {
     match row {
@@ -1072,12 +1225,16 @@ struct HunkActionColors {
 /// row at the smallest button size and carry their key in the tooltip.
 /// Revert takes the change back out of files on disk, so it turns the error
 /// colour under the pointer — the warning arrives before the click, not after.
+///
+/// While whitespace is ignored the buttons are disabled and say why: the
+/// hunks on screen are not the ones a patch is built from.
 fn hunk_action_group(
     view: &WeakEntity<DiffViewer>,
     operations: &'static [DiffOperation],
     hunk_index: usize,
     id_prefix: &'static str,
     colors: HunkActionColors,
+    blocked: bool,
 ) -> gpui::Div {
     let mut group = div()
         .h_flex()
@@ -1085,7 +1242,7 @@ fn hunk_action_group(
         .items_center()
         .gap_0p5()
         .p_px()
-        .rounded_sm()
+        .rounded_small()
         .border_1()
         .border_color(colors.border)
         .bg(colors.background);
@@ -1099,20 +1256,26 @@ fn hunk_action_group(
         .size(ButtonSize::None)
         .style(ButtonStyle::Subtle)
         .color(Color::Muted)
-        .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-            operation.hunk_button_label(),
-            key_hint(operation.key()),
-        ))
-        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            view.update(cx, |this, cx| {
-                this.request_hunk_operation(operation, hunk_index, cx);
-            })
-            .ok();
-        });
+        .disabled(blocked);
+        let button = if blocked {
+            button.tooltip(t!("diff.ignore_whitespace.blocked"))
+        } else {
+            button
+                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                    operation.hunk_button_label(),
+                    key_hint(operation.key()),
+                ))
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    view.update(cx, |this, cx| {
+                        this.request_hunk_operation(operation, hunk_index, cx);
+                    })
+                    .ok();
+                })
+        };
         group = group.child(
             div()
-                .rounded_sm()
-                .when(operation == DiffOperation::Revert, |wrapper| {
+                .rounded_small()
+                .when(!blocked && operation == DiffOperation::Revert, |wrapper| {
                     wrapper.hover(move |style| style.bg(destructive_hover))
                 })
                 .child(button),
@@ -1217,12 +1380,14 @@ impl DiffViewer {
         // Rendered Markdown colours code blocks while drawing, on the UI
         // thread, so the grammars it needs are loaded ahead of it.
         highlight::preload_syntax_assets(cx);
+        // The theme and accent colour code through the derived syntax colours,
+        // so a change to either prepares the rows again.
         cx.observe_global::<ThemeState>(|this: &mut Self, cx| {
-            this.rehighlight(cx);
+            this.restyle(cx);
         })
         .detach();
-        cx.observe_global::<rgitui_settings::SettingsState>(|this: &mut Self, cx| {
-            this.apply_view_mode_setting(cx);
+        cx.observe_global::<SettingsState>(|this: &mut Self, cx| {
+            this.apply_settings(cx);
         })
         .detach();
         // A conflict's placeholder rows (a deleted side, an unresolved result)
@@ -1238,13 +1403,22 @@ impl DiffViewer {
             image_view::release_renders(embedded.values().cloned().collect(), cx);
         })
         .detach();
-        let settings_view_mode = cx
-            .global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_view_mode;
+        let diff_settings = &cx.global::<SettingsState>().settings().diff;
+        let settings_view_mode = diff_settings.view_mode;
+        let content_options = diff_settings.content_options();
         let layout = layout_for_setting(settings_view_mode);
+        let row_style = RowStyle::current(cx);
+        highlight::set_active_style(Arc::clone(&row_style.syntax));
+        let focus_handle = cx.focus_handle();
+        // A side-by-side row holds two versions of a line; a selection takes
+        // its text from one of them.
+        let text_selection = TextSelection::new(focus_handle.clone());
+        text_selection.confine_to_scope(true);
 
         Self {
+            text_selection,
+            context_menu: None,
+            split_scroll: gpui::ScrollHandle::new(),
             diff: None,
             display_mode: layout,
             preferred_layout: layout,
@@ -1298,19 +1472,24 @@ impl DiffViewer {
             base_sbs_rows: Arc::new(Vec::new()),
             base_three_way_rows: Arc::new(Vec::new()),
             palette: Palette::default(),
+            three_way_palette: Palette::default(),
             expanded_lines: Arc::default(),
             display_longest_row_ix: 0,
             three_way_diff: None,
             conflict_choices: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
             wrap_list_state: ListState::new(0, ListAlignment::Top, px(200.)),
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             highlighted_row: None,
             selected_lines: None,
             partial_mode: false,
             selection_anchor: None,
             mouse_selecting: false,
-            current_appearance: Appearance::Dark,
+            row_style,
+            content_options,
+            reload_pending: false,
+            reload_in_flight: false,
+            view_menu_open: false,
             pending_scroll_top: None,
             loading: false,
             loading_indicator_visible: false,
@@ -1325,18 +1504,58 @@ impl DiffViewer {
         }
     }
 
-    /// Follow the `diff_view_mode` setting when it changes. A layout the user
-    /// picked in the viewer stands until then.
-    fn apply_view_mode_setting(&mut self, cx: &mut Context<Self>) {
-        let mode = cx
-            .global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_view_mode;
-        if mode == self.settings_view_mode {
+    /// Follow the diff settings when they change, in this viewer and every
+    /// other: the layout when `diff.view_mode` changes (a layout the user
+    /// picked in the viewer stands until then), the rows when the colours or
+    /// how lines are drawn change, and the diff itself when the options it is
+    /// computed under change.
+    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        let diff = &cx.global::<SettingsState>().settings().diff;
+        let mode = diff.view_mode;
+        let options = diff.content_options();
+        if mode != self.settings_view_mode {
+            self.settings_view_mode = mode;
+            self.set_layout(layout_for_setting(mode), cx);
+        }
+        if options != self.content_options {
+            self.content_options = options;
+            self.request_reload(cx);
+        }
+        self.restyle(cx);
+        // Wrapping and line numbers are read as the rows are drawn.
+        cx.notify();
+    }
+
+    /// Ask for the diff on screen again under the current options. A diff on
+    /// its way now was asked for under the old ones, so it is asked for again
+    /// once it arrives.
+    fn request_reload(&mut self, cx: &mut Context<Self>) {
+        // A conflict's regions come from git's merge, which these options do
+        // not apply to: its result is what gets written.
+        if self.three_way_diff.is_some() || self.display_mode == DiffDisplayMode::ThreeWay {
             return;
         }
-        self.settings_view_mode = mode;
-        self.set_layout(layout_for_setting(mode), cx);
+        let (Some(path), Some(_)) = (self.file_path.clone(), self.diff.as_ref()) else {
+            self.reload_pending = self.loading;
+            return;
+        };
+        self.reload_pending = false;
+        // An answer to a request made under the old options is dropped, and
+        // hunk operations wait for the rows of the new diff: an index into
+        // the old rows can name another hunk under the new options.
+        self.generation = self.generation.wrapping_add(1);
+        self.reload_in_flight = true;
+        cx.emit(DiffViewerEvent::ReloadRequested {
+            path,
+            source: self.source.clone(),
+            generation: self.generation,
+        });
+        cx.notify();
+    }
+
+    /// The options the diff on screen was computed under.
+    pub fn content_options(&self) -> DiffContentOptions {
+        self.content_options
     }
 
     /// Lay the diff out unified or side by side, keeping the row at the top
@@ -1358,62 +1577,52 @@ impl DiffViewer {
             self.highlighted_row = clamp_row(self.highlighted_row, self.row_count());
             self.selected_lines = None;
             self.selection_anchor = None;
+            self.text_selection.clear();
         }
         cx.notify();
     }
 
-    /// Re-compute syntax-highlighted display rows when the theme appearance changes.
-    fn rehighlight(&mut self, cx: &mut Context<Self>) {
-        log::debug!("DiffViewer::rehighlight: appearance changed");
-        let appearance = cx.theme().appearance;
-        if appearance == self.current_appearance {
+    /// Prepare every row again when what rows are prepared with changes: the
+    /// UI theme or accent, the `syntax_theme` setting, the word diff or how
+    /// lines are drawn. Rows already in the cache under the old style stay
+    /// there, ready for a switch back.
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        let style = RowStyle::current(cx);
+        if style.key() == self.row_style.key() {
             return;
         }
-        // Clear the display cache since the appearance changed.
-        self.display_cache.clear();
-        self.current_appearance = appearance;
+        log::debug!("DiffViewer::restyle");
+        highlight::set_active_style(Arc::clone(&style.syntax));
+        self.row_style = style;
         // The whole-file rows carry syntax colours too.
         self.prepare_presentation(cx);
-        // Three-way rows are plain text and theme-independent. In particular,
-        // do not invalidate an in-flight three-way preparation, which would
-        // otherwise leave its loading state waiting for a discarded result.
         if self.three_way_diff.is_some() {
-            cx.notify();
+            self.rebuild_three_way_rows(cx);
             return;
         }
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
-        let colors = cx.colors();
-        let added_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_added
-            }),
-            ..Default::default()
-        };
-        let deleted_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_deleted
-            }),
-            ..Default::default()
-        };
         if let (Some(diff), Some(path)) = (self.diff.clone(), self.file_path.clone()) {
-            let cache_key = DisplayCacheKey::new(
-                path.clone(),
-                appearance == Appearance::Dark,
-                self.source.clone(),
-            );
-            self.spawn_display_preparation(
-                diff,
-                path,
-                cache_key,
-                appearance,
-                added_word_bg,
-                deleted_word_bg,
-                cx,
-            );
+            let cache_key = self.cache_key(&path);
+            match self.display_cache.get(&cache_key, &diff) {
+                Some(cached) => self.apply_prepared_rows(cached, cx),
+                None => {
+                    self.rows_stale = true;
+                    self.spawn_display_preparation(diff, path, cache_key, cx);
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// The key the rows of `path` from the source on screen are cached under
+    /// with the current style and options.
+    fn cache_key(&self, path: &str) -> DisplayCacheKey {
+        DisplayCacheKey::new(
+            path.to_string(),
+            self.row_style.key(),
+            self.content_options,
+            self.source.clone(),
+        )
     }
 
     fn spawn_display_preparation(
@@ -1421,25 +1630,17 @@ impl DiffViewer {
         diff: Arc<FileDiff>,
         path: String,
         cache_key: DisplayCacheKey,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
         cx: &mut Context<Self>,
     ) {
         let generation = self.preparation_generation;
+        let style = self.row_style.clone();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let diff_for_prepare = Arc::clone(&diff);
             let path_for_prepare = path.clone();
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    Self::prepare_display_rows(
-                        &diff_for_prepare,
-                        &path_for_prepare,
-                        appearance,
-                        added_word_bg,
-                        deleted_word_bg,
-                    )
+                    Self::prepare_display_rows(&diff_for_prepare, &path_for_prepare, &style)
                 })
                 .await;
 
@@ -1474,6 +1675,9 @@ impl DiffViewer {
         self.display_rows = Arc::clone(&self.base_display_rows);
         self.sbs_rows = Arc::clone(&self.base_sbs_rows);
         self.display_longest_row_ix = prepared.display_longest_row_ix;
+        // A selection names rows by their place, which new rows give to
+        // other lines.
+        self.text_selection.clear();
         self.loading = false;
         self.loading_indicator_visible = false;
         self.rows_stale = false;
@@ -1511,7 +1715,7 @@ impl DiffViewer {
     /// Whether hunk and line operations may act on the rows on screen: they
     /// are diff rows, and they describe the file as it now is.
     fn rows_are_current(&self) -> bool {
-        !self.loading && !self.rows_stale && self.row_set().is_diff()
+        !self.loading && !self.rows_stale && !self.reload_in_flight && self.row_set().is_diff()
     }
 
     /// Say why a hunk or line operation cannot run when the pane is not
@@ -1555,6 +1759,9 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.error = None;
+        self.reload_in_flight = false;
+        // Asked for before the options last changed.
+        let asked_under_old_options = std::mem::take(&mut self.reload_pending);
         // Showing a standard diff supersedes any active conflict view. Clearing
         // the three-way state here (before the cache-hit early-return) prevents the
         // render match from routing to the stale ThreeWay arm after switching from a
@@ -1567,14 +1774,10 @@ impl DiffViewer {
         if self.display_mode == DiffDisplayMode::ThreeWay {
             self.display_mode = self.preferred_layout;
         }
-        let appearance = cx.theme().appearance;
-        let is_dark = appearance == Appearance::Dark;
-        let cache_key = DisplayCacheKey::new(path.clone(), is_dark, source.clone());
-
-        self.current_appearance = appearance;
         self.diff = Some(Arc::clone(&diff));
         self.file_path = Some(path.clone());
         self.source = source;
+        let cache_key = self.cache_key(&path);
         // A refresh keeps the cursor and line mode so the next keystroke acts
         // where the user was — pressing `s` again stages the hunk that moved up
         // into the cursor's place. The selection is dropped either way: its rows
@@ -1587,6 +1790,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
 
         cx.emit(DiffViewerEvent::DiffChanged {
             path: path.clone(),
@@ -1595,6 +1800,9 @@ impl DiffViewer {
             refresh: is_refresh,
         });
         self.content_source_changed(is_refresh, cx);
+        if asked_under_old_options {
+            self.request_reload(cx);
+        }
 
         if let Some(cached) = self.display_cache.get(&cache_key, &diff) {
             log::debug!("DiffViewer: display_cache hit for path={}", path);
@@ -1603,21 +1811,6 @@ impl DiffViewer {
         }
 
         log::debug!("DiffViewer: display_cache miss for path={}", path);
-        let colors = cx.colors();
-        let added_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_added
-            }),
-            ..Default::default()
-        };
-        let deleted_word_bg = HighlightStyle {
-            background_color: Some(gpui::Hsla {
-                a: 0.25,
-                ..colors.vc_deleted
-            }),
-            ..Default::default()
-        };
         if is_refresh {
             // Keep the previous rows on screen until the new ones are ready,
             // instead of blanking the pane between two near-identical frames.
@@ -1628,15 +1821,7 @@ impl DiffViewer {
             self.sync_wrap_list_state();
         }
         cx.notify();
-        self.spawn_display_preparation(
-            diff,
-            path,
-            cache_key,
-            appearance,
-            added_word_bg,
-            deleted_word_bg,
-            cx,
-        );
+        self.spawn_display_preparation(diff, path, cache_key, cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -1646,6 +1831,9 @@ impl DiffViewer {
         self.loading = false;
         self.rows_stale = false;
         self.error = None;
+        // Nothing is on its way to be shown any more.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
@@ -1660,6 +1848,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
@@ -1699,10 +1889,12 @@ impl DiffViewer {
     /// Install freshly prepared conflict rows. Their lines are numbered as
     /// they are built, so a line shown whole in the old rows is not known in
     /// the new ones.
-    fn install_three_way_rows(&mut self, rows: Vec<ThreeWayRow>) {
+    fn install_three_way_rows(&mut self, (rows, palette): (Vec<ThreeWayRow>, Palette)) {
         self.base_three_way_rows = Arc::new(rows);
+        self.three_way_palette = palette;
         self.three_way_rows = Arc::clone(&self.base_three_way_rows);
         self.expanded_lines = Arc::default();
+        self.text_selection.clear();
     }
 
     /// Show or stop showing the whole of the cut-short line `key`, whose row
@@ -1715,6 +1907,7 @@ impl DiffViewer {
         self.rebuild_expanded_rows();
         self.selected_lines = None;
         self.selection_anchor = None;
+        self.text_selection.clear();
         self.highlighted_row = Some(row.min(self.row_count().saturating_sub(1)));
         self.sync_wrap_list_state();
         cx.notify();
@@ -1754,8 +1947,9 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
-        let appearance = cx.theme().appearance;
-        self.current_appearance = appearance;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None; // No standard FileDiff when showing 3-way
         self.file_path = Some(diff.path.display().to_string());
         // A conflicted file lives in the working tree; the three-way renderer
@@ -1775,6 +1969,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.reset_presentation(cx);
         cx.emit(DiffViewerEvent::DiffChanged {
             path: self.file_path.clone().unwrap_or_default(),
@@ -1797,10 +1993,11 @@ impl DiffViewer {
     ) {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         let generation = self.preparation_generation;
+        let look = self.row_style.look;
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let rows = cx
                 .background_executor()
-                .spawn(async move { Self::compute_three_way_rows(&diff, &choices) })
+                .spawn(async move { Self::compute_three_way_rows(&diff, &choices, &look) })
                 .await;
             this.update(cx, |this, cx| {
                 if !should_apply_prepared(this.preparation_generation, generation) {
@@ -1823,6 +2020,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = Some(path.clone());
         self.source = DiffSource::Worktree;
@@ -1836,6 +2036,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.emit(DiffViewerEvent::DiffChanged {
@@ -1861,6 +2063,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = Some(path.clone());
         self.source = source;
@@ -1875,6 +2080,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.emit(DiffViewerEvent::DiffChanged {
@@ -1895,6 +2102,9 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.begin_loading(cx);
         self.error = None;
+        // Asked for under the options as they are now.
+        self.reload_pending = false;
+        self.reload_in_flight = false;
         self.diff = None;
         self.file_path = None;
         self.source = DiffSource::Worktree;
@@ -1909,6 +2119,8 @@ impl DiffViewer {
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
+        self.text_selection.clear();
+        self.context_menu = None;
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
@@ -1921,6 +2133,7 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.reload_in_flight = false;
         self.error = Some(message.into());
         cx.notify();
     }
@@ -1930,6 +2143,9 @@ impl DiffViewer {
     }
 
     fn handle_line_click(&mut self, row_ix: usize, shift: bool, cx: &mut Context<Self>) {
+        // The rows selected in the gutter and the characters selected in the
+        // code are two selections; starting one ends the other.
+        self.text_selection.clear();
         // The keyboard cursor follows the pointer, so arrow keys carry on from
         // the clicked line rather than from wherever the cursor was left.
         self.highlighted_row = Some(row_ix);
@@ -2056,16 +2272,15 @@ impl DiffViewer {
     }
 
     /// Whether the active layout renders through the wrap-mode `gpui::list`
-    /// (backed by `wrap_list_state`) rather than the uniform list. Side-by-side and
-    /// three-way always wrap so their columns stay aligned, regardless of the
-    /// `diff_wrap_lines` setting; unified follows the setting.
+    /// (backed by `wrap_list_state`) rather than the uniform list. Unified,
+    /// side-by-side and the whole file follow the `diff_wrap_lines` setting;
+    /// the three columns of a conflict always wrap so they stay aligned, and a
+    /// rendered document is prose.
     fn wrap_active(&self, cx: &App) -> bool {
-        cx.global::<rgitui_settings::SettingsState>()
-            .settings()
-            .diff_wrap_lines
+        cx.global::<SettingsState>().settings().diff.wrap_lines
             || matches!(
                 self.row_set(),
-                views::RowSet::Split | views::RowSet::ThreeWay | views::RowSet::Markdown
+                views::RowSet::ThreeWay | views::RowSet::Markdown
             )
     }
 
@@ -2265,7 +2480,9 @@ impl DiffViewer {
         cx.notify();
     }
 
-    /// Selects every row in the diff.
+    /// Selects all the text of the side being read: the whole diff, or one
+    /// column of a side-by-side or conflict view. What it spans is also what
+    /// the stage and apply keys then act on.
     pub fn select_all_lines(&mut self, cx: &mut Context<Self>) {
         if self.row_set() == views::RowSet::Markdown {
             if let Some(renderer) = &self.markdown_renderer {
@@ -2274,22 +2491,28 @@ impl DiffViewer {
             }
             return;
         }
-        let row_count = self.row_count();
-        if row_count == 0 {
+        if self.row_count() == 0 {
             return;
         }
-        self.selection_anchor = Some(0);
-        self.selected_lines = Some(0..row_count);
+        self.selected_lines = None;
+        self.selection_anchor = None;
+        self.text_selection.select_scope(self.current_text_scope());
+        self.sync_text_source();
         cx.notify();
     }
 
-    /// Copies the selected diff lines to the clipboard.
+    /// Copies the selected text to the clipboard, or, with none, the selected
+    /// rows.
     pub fn copy_selection(&self, cx: &mut Context<Self>) {
         if self.row_set() == views::RowSet::Markdown {
             // The selection is in the rendered text, which the renderer owns.
             if let Some(renderer) = &self.markdown_renderer {
                 renderer.copy_selection(cx);
             }
+            return;
+        }
+        if let Some(text) = self.selected_code_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             return;
         }
         self.copy_selected_lines(cx);
@@ -2312,7 +2535,10 @@ impl DiffViewer {
     fn request_staging(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
         // Only the working tree can be staged and only the index unstaged;
         // committed and stashed content has neither.
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
@@ -2334,9 +2560,48 @@ impl DiffViewer {
         if hunks.is_empty() {
             self.report_nothing_to_act_on(cx);
         }
-        for idx in hunks {
-            cx.emit(DiffViewerEvent::for_hunk(operation, idx));
+        for request in self.hunk_requests(operation, &hunks) {
+            cx.emit(request);
         }
+    }
+
+    /// Say that nothing can be staged, applied or reverted while whitespace
+    /// is ignored, when it is. Returns whether it is.
+    fn refuse_while_whitespace_ignored(&mut self, cx: &mut Context<Self>) -> bool {
+        let ignored = self.content_options.ignores_whitespace();
+        if ignored {
+            cx.emit(DiffViewerEvent::NothingToActOn(
+                NothingToActOn::WhitespaceIgnored,
+            ));
+        }
+        ignored
+    }
+
+    /// The requests that run `operation` on `hunks`. A hunk patch is built
+    /// from the diff git makes by default, so under other context lines or
+    /// another algorithm the hunks on screen are not the ones it would be
+    /// built from; then the hunks go as one request for their changed lines.
+    fn hunk_requests(&self, operation: DiffOperation, hunks: &[usize]) -> Vec<DiffViewerEvent> {
+        if self.content_options.has_default_hunks() {
+            return hunks
+                .iter()
+                .map(|&hunk| DiffViewerEvent::for_hunk(operation, hunk))
+                .collect();
+        }
+        let lines = self.changes_in_hunks(hunks);
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        vec![match operation {
+            DiffOperation::Stage => DiffViewerEvent::LineStageRequested(lines),
+            DiffOperation::Unstage => DiffViewerEvent::LineUnstageRequested(lines),
+            DiffOperation::Apply | DiffOperation::Revert => {
+                DiffViewerEvent::WorktreePatchRequested {
+                    operation,
+                    scope: WorktreePatchScope::Lines(lines),
+                }
+            }
+        }]
     }
 
     /// Requests staging of just the hunk under the cursor.
@@ -2350,12 +2615,19 @@ impl DiffViewer {
     }
 
     fn request_current_hunk(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
         match self.current_hunk_index() {
-            Some(idx) => cx.emit(DiffViewerEvent::for_hunk(operation, idx)),
+            Some(idx) => {
+                for request in self.hunk_requests(operation, &[idx]) {
+                    cx.emit(request);
+                }
+            }
             None => self.report_nothing_to_act_on(cx),
         }
     }
@@ -2367,8 +2639,13 @@ impl DiffViewer {
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.source.offers(operation) && self.rows_are_current() {
-            cx.emit(DiffViewerEvent::for_hunk(operation, index));
+        if self.source.offers(operation)
+            && self.rows_are_current()
+            && !self.refuse_while_whitespace_ignored(cx)
+        {
+            for request in self.hunk_requests(operation, &[index]) {
+                cx.emit(request);
+            }
         }
     }
 
@@ -2377,7 +2654,7 @@ impl DiffViewer {
     /// Without a cursor the cursor is also put on the first hunk in view, so
     /// the same key acts the second time and the user can see on what.
     fn report_nothing_to_act_on(&mut self, cx: &mut Context<Self>) {
-        let reason = if self.partial_mode && self.selected_lines.is_some() {
+        let reason = if self.partial_mode && self.action_rows().is_some() {
             NothingToActOn::NoChangedLines
         } else {
             let row_count = self.row_count();
@@ -2424,11 +2701,21 @@ impl DiffViewer {
         self.request_whole_file_patch(DiffOperation::Revert, cx);
     }
 
+    /// The rows an operation acts on: the rows selected in the gutter, or
+    /// else the rows the selected text spans, with the side of a
+    /// side-by-side row it was selected on.
+    fn action_rows(&self) -> Option<(Range<usize>, Option<copy::Side>)> {
+        match &self.selected_lines {
+            Some(rows) => Some((rows.clone(), None)),
+            None => self.text_selection_rows(),
+        }
+    }
+
     /// The change lines under the selection, or the cursor hunk's if there is none.
     fn change_lines_under_selection(&self) -> Vec<(Option<usize>, Option<usize>)> {
-        match &self.selected_lines {
-            Some(selection) => self
-                .lines_under_selection(selection.clone())
+        match self.action_rows() {
+            Some((rows, side)) => self
+                .lines_under_selection(rows, side)
                 .into_iter()
                 .filter(Self::is_change_line)
                 .collect(),
@@ -2438,8 +2725,8 @@ impl DiffViewer {
 
     /// The hunks under the selection, or the cursor's hunk if there is none.
     fn hunks_to_act_on(&self) -> Vec<usize> {
-        match &self.selected_lines {
-            Some(selection) => self.hunks_under_selection(selection.clone()),
+        match self.action_rows() {
+            Some((rows, _)) => self.hunks_under_selection(rows),
             None => self
                 .current_hunk_index()
                 .map(|i| vec![i])
@@ -2483,7 +2770,10 @@ impl DiffViewer {
     /// content does not support the operation, so the key is inert rather than
     /// wrong on a working-tree diff.
     fn request_worktree_patch(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation) || self.report_not_in_diff(cx) || !self.rows_are_current()
+        if !self.source.offers(operation)
+            || self.report_not_in_diff(cx)
+            || !self.rows_are_current()
+            || self.refuse_while_whitespace_ignored(cx)
         {
             return;
         }
@@ -2502,30 +2792,19 @@ impl DiffViewer {
     /// the same file would race; one request covering every selected line cannot.
     fn selected_patch_scope(&self) -> Option<WorktreePatchScope> {
         if self.partial_mode {
-            let lines = match &self.selected_lines {
-                Some(selection) => self
-                    .lines_under_selection(selection.clone())
-                    .into_iter()
-                    .filter(Self::is_change_line)
-                    .collect(),
-                None => self.current_hunk_changes(),
-            };
+            let lines = self.change_lines_under_selection();
             if lines.is_empty() {
                 return None;
             }
             return Some(WorktreePatchScope::Lines(lines));
         }
 
-        let hunks = match &self.selected_lines {
-            Some(selection) => self.hunks_under_selection(selection.clone()),
-            None => self
-                .current_hunk_index()
-                .map(|i| vec![i])
-                .unwrap_or_default(),
-        };
+        let hunks = self.hunks_to_act_on();
         match hunks.as_slice() {
             [] => None,
-            [only] => Some(WorktreePatchScope::Hunk(*only)),
+            [only] if self.content_options.has_default_hunks() => {
+                Some(WorktreePatchScope::Hunk(*only))
+            }
             several => {
                 let lines = self.changes_in_hunks(several);
                 if lines.is_empty() {
@@ -2585,7 +2864,8 @@ impl DiffViewer {
 
     /// Returns all unique hunk indices that have at least one row within `range`.
     /// Works by tracking the current hunk as we iterate through display rows,
-    /// emitting the hunk index each time we encounter a hunk header within the range.
+    /// starting from the hunk the first row belongs to, so a selection that
+    /// begins below its hunk's header still names that hunk.
     fn hunks_under_selection(&self, range: Range<usize>) -> Vec<usize> {
         let mut hunks = Vec::new();
         let mut seen = HashSet::new();
@@ -2595,7 +2875,13 @@ impl DiffViewer {
         match &self.display_mode {
             DiffDisplayMode::Unified => {
                 let rows = &self.display_rows;
-                let mut current_hunk: Option<usize> = None;
+                let mut current_hunk: Option<usize> = rows[..start.min(rows.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|row| match row {
+                        DisplayRow::HunkHeader { hunk_index, .. } => Some(*hunk_index),
+                        _ => None,
+                    });
                 for i in start..end {
                     if let DisplayRow::HunkHeader { hunk_index, .. } = &rows[i] {
                         current_hunk = Some(*hunk_index);
@@ -2608,7 +2894,13 @@ impl DiffViewer {
             }
             DiffDisplayMode::SideBySide => {
                 let rows = &self.sbs_rows;
-                let mut current_hunk: Option<usize> = None;
+                let mut current_hunk: Option<usize> = rows[..start.min(rows.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|row| match row {
+                        SideBySideRow::HunkHeader { hunk_index, .. } => Some(*hunk_index),
+                        _ => None,
+                    });
                 for i in start..end {
                     if let SideBySideRow::HunkHeader { hunk_index, .. } = &rows[i] {
                         current_hunk = Some(*hunk_index);
@@ -2621,7 +2913,9 @@ impl DiffViewer {
             }
             DiffDisplayMode::ThreeWay => {
                 let rows = &self.three_way_rows;
-                let mut current_hunk: Option<usize> = None;
+                let mut current_hunk: Option<usize> = (0..start.min(rows.len()))
+                    .rev()
+                    .find(|&i| matches!(rows[i], ThreeWayRow::HunkHeader { .. }));
                 for i in start..end {
                     if let ThreeWayRow::HunkHeader { .. } = &rows[i] {
                         current_hunk = Some(i);
@@ -2637,8 +2931,13 @@ impl DiffViewer {
     }
 
     /// Returns the (old_file_line, new_file_line) pairs for all rows in the given range.
-    /// Used for line-level partial staging.
-    fn lines_under_selection(&self, range: Range<usize>) -> Vec<(Option<usize>, Option<usize>)> {
+    /// Used for line-level partial staging. `side` confines a side-by-side
+    /// selection to the deletions (old) or additions (new) it was made on.
+    fn lines_under_selection(
+        &self,
+        range: Range<usize>,
+        side: Option<copy::Side>,
+    ) -> Vec<(Option<usize>, Option<usize>)> {
         let start = range.start;
         let end = range.end.min(self.row_count());
         let mut lines = Vec::new();
@@ -2671,10 +2970,14 @@ impl DiffViewer {
                         // change lines — keyed on the side's kind — so each side is
                         // staged against the correct (old / new) target set. Context
                         // pairs contribute nothing.
-                        if *left_kind == SideBySideLineKind::Deletion {
+                        if side != Some(copy::Side::New)
+                            && *left_kind == SideBySideLineKind::Deletion
+                        {
                             lines.push((*left_num, None));
                         }
-                        if *right_kind == SideBySideLineKind::Addition {
+                        if side != Some(copy::Side::Old)
+                            && *right_kind == SideBySideLineKind::Addition
+                        {
                             lines.push((None, *right_num));
                         }
                     }
@@ -2732,8 +3035,9 @@ impl DiffViewer {
                         lines.push((*old_num, *new_num));
                     }
                 }
-                // The rest of a line shown whole is part of its line.
-                DisplayRow::Continuation { .. } => {}
+                // The rest of a line shown whole is part of its line, and the
+                // no-newline note is about the line above.
+                DisplayRow::Continuation { .. } | DisplayRow::NoNewline { .. } => {}
             }
         }
         lines
@@ -3030,46 +3334,29 @@ impl DiffViewer {
         SYNTAX_ASSETS.get_or_init(|| {
             log::info!("DiffViewer: initializing SyntaxAssets (one-time cost)");
             SyntaxAssets {
-                syntax_set: SyntaxSet::load_defaults_newlines(),
-                theme_set: ThemeSet::load_defaults(),
+                // bat's grammars: syntect's defaults plus TypeScript, TOML,
+                // Kotlin, Swift, Dockerfile, Vue and many more.
+                syntax_set: two_face::syntax::extra_newlines(),
             }
         })
     }
 
-    fn syntax_theme(appearance: Appearance) -> &'static Theme {
-        let assets = Self::syntax_assets();
-        let preferred_name = match appearance {
-            Appearance::Dark => "base16-ocean.dark",
-            Appearance::Light => "base16-ocean.light",
-        };
-        assets
-            .theme_set
-            .themes
-            .get(preferred_name)
-            .or_else(|| {
-                // Graceful fallback: for light pick any non-dark theme, else any
-                if appearance == Appearance::Light {
-                    assets
-                        .theme_set
-                        .themes
-                        .iter()
-                        .find(|(k, _)| k.contains("light") || k.contains("Light"))
-                        .map(|(_, v)| v)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| assets.theme_set.themes.values().next())
-            .expect("syntect theme set should contain at least one theme")
-    }
-
     fn syntax_for_path(path: &str) -> Option<&'static SyntaxReference> {
         let assets = Self::syntax_assets();
-        assets
-            .syntax_set
-            .find_syntax_for_file(Path::new(path))
-            .ok()
-            .flatten()
+        // Extensions the grammars claim for a language a repository is less
+        // likely to hold: `.fs` is F# far more often than GLSL.
+        let preferred = match Path::new(path).extension().and_then(|ext| ext.to_str()) {
+            Some("fs") => assets.syntax_set.find_syntax_by_name("F#"),
+            _ => None,
+        };
+        preferred
+            .or_else(|| {
+                assets
+                    .syntax_set
+                    .find_syntax_for_file(Path::new(path))
+                    .ok()
+                    .flatten()
+            })
             .or_else(|| {
                 Path::new(path)
                     .file_name()
@@ -3077,67 +3364,43 @@ impl DiffViewer {
                     .and_then(|name| assets.syntax_set.find_syntax_by_token(name))
             })
             .or_else(|| {
-                // Fallback: map common extensions that syntect's defaults don't cover
-                // to the closest available syntax grammar.
+                // Variants of a language the grammars know under another
+                // name. PowerShell has no grammar here: bat's is left out of
+                // the fancy-regex build, so its scripts read as shell.
                 let ext = Path::new(path).extension()?.to_str()?;
                 let fallback_name = match ext {
-                    // TypeScript / JSX / TSX → JavaScript
-                    "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "JavaScript",
-                    // Markup variants → HTML
-                    "vue" | "svelte" | "astro" | "hbs" | "ejs" | "njk" | "liquid" => "HTML",
-                    // Style variants → CSS
-                    "scss" | "sass" | "less" | "styl" | "pcss" | "postcss" => "CSS",
-                    // Config / data → JSON or YAML
+                    "jsx" => "TypeScriptReact",
+                    "mjs" | "cjs" => "JavaScript",
+                    "astro" | "hbs" | "ejs" | "njk" | "liquid" | "eex" | "heex" | "leex" => "HTML",
+                    "pcss" | "postcss" => "CSS",
                     "jsonc" | "json5" | "geojson" | "webmanifest" | "eslintrc" | "prettierrc"
                     | "babelrc" => "JSON",
-                    "toml" | "ini" | "cfg" | "conf" | "env" | "properties" | "editorconfig" => {
-                        // TOML/INI are closest to YAML in structure for basic highlighting
-                        "YAML"
-                    }
-                    // Shell variants → Bash
+                    "editorconfig" => "INI",
                     "ps1" | "psm1" | "psd1" | "nu" => "Bourne Again Shell (bash)",
-                    // Docker / container
-                    "dockerfile" => "Makefile",
-                    // Systems languages → C/C++
-                    "zig" | "odin" | "v" => "C",
-                    "kt" | "kts" => "Java",
-                    "swift" => "Objective-C",
-                    "dart" => "Java",
-                    // Functional languages
-                    "ex" | "exs" | "eex" | "heex" | "leex" => "Ruby",
-                    "elm" | "hs" | "purs" => "Haskell",
-                    "fs" | "fsx" | "fsi" => "C#",
-                    "ml" | "mli" | "re" | "rei" => "OCaml",
-                    // Other
-                    "proto" | "protobuf" => "C",
-                    "graphql" | "gql" => "JavaScript",
-                    "tf" | "hcl" => "JSON",
-                    "cmake" => "Makefile",
-                    "r" | "rmd" => "R",
-                    "sql" | "pgsql" | "mysql" | "tsql" => "SQL",
+                    "rei" => "OCaml",
+                    "rmd" => "Markdown",
+                    "pgsql" | "mysql" | "tsql" => "SQL",
                     _ => return None,
                 };
                 assets.syntax_set.find_syntax_by_name(fallback_name)
             })
             .or_else(|| {
-                // Final fallback: match known filenames without extensions
                 let filename = Path::new(path).file_name()?.to_str()?;
                 let fallback_name = match filename {
-                    "Dockerfile" | "Containerfile" | "Justfile" | "Brewfile" => "Makefile",
-                    ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".env"
-                    | ".envrc" => "Bourne Again Shell (bash)",
-                    ".gitignore" | ".dockerignore" | ".prettierignore" | ".eslintignore" => {
-                        "Bourne Again Shell (bash)"
-                    }
-                    "tsconfig.json" | "package.json" | "composer.json" | ".swcrc" => "JSON",
-                    "CMakeLists.txt" => "Makefile",
+                    "Containerfile" => "Dockerfile",
+                    "Justfile" => "Makefile",
+                    ".dockerignore" | ".prettierignore" | ".eslintignore" => "Git Ignore",
+                    ".swcrc" => "JSON",
                     _ => return None,
                 };
                 assets.syntax_set.find_syntax_by_name(fallback_name)
             })
     }
 
-    fn syntax_line_highlighter(path: &str, appearance: Appearance) -> SyntaxLineHighlighter {
+    fn syntax_line_highlighter<'h>(
+        path: &str,
+        highlighter: &'h Highlighter<'h>,
+    ) -> SyntaxLineHighlighter<'h> {
         let assets = Self::syntax_assets();
         let Some(syntax) = Self::syntax_for_path(path) else {
             return SyntaxLineHighlighter::Plain;
@@ -3146,23 +3409,8 @@ impl DiffViewer {
         SyntaxLineHighlighter::Syntect {
             syntax_set: &assets.syntax_set,
             syntax,
-            highlighter: Self::syntax_highlighter(appearance),
+            highlighter,
         }
-    }
-
-    /// The shared [`Highlighter`] for an appearance.
-    ///
-    /// There are only ever two, and each is derived entirely from a `'static`
-    /// theme, so they are built once and handed out by reference.
-    fn syntax_highlighter(appearance: Appearance) -> &'static Highlighter<'static> {
-        static DARK: OnceLock<Highlighter<'static>> = OnceLock::new();
-        static LIGHT: OnceLock<Highlighter<'static>> = OnceLock::new();
-
-        let cell = match appearance {
-            Appearance::Dark => &DARK,
-            Appearance::Light => &LIGHT,
-        };
-        cell.get_or_init(|| Highlighter::new(Self::syntax_theme(appearance)))
     }
 
     fn syntect_style_to_highlight(style: syntect::highlighting::Style) -> HighlightStyle {
@@ -3187,15 +3435,17 @@ impl DiffViewer {
         highlight
     }
 
-    /// `text` trimmed of trailing whitespace, cut short if too long to draw,
-    /// and coloured as far as it is drawn. `full` says where the whole line is
-    /// kept, and is asked only when the line was cut.
+    /// `text` without its line terminator — trailing whitespace is part of
+    /// the line, and a change to it is a change — cut short if too long to
+    /// draw, and coloured as far as it is drawn. `full` says where the whole
+    /// line is kept, and is asked only when the line was cut.
     fn highlight_text(
         text: &str,
         highlighter: &mut SyntaxLineHighlighter,
         full: impl FnOnce() -> FullLine,
     ) -> DraftLine {
-        let (trimmed, hidden_bytes) = styled::clip(text.trim_end());
+        let (content, _) = rgitui_git::split_line_ending(text);
+        let (trimmed, hidden_bytes) = styled::clip(content);
         let draft = |highlights| DraftLine {
             text: SharedString::from(trimmed),
             highlights,
@@ -3205,6 +3455,7 @@ impl DiffViewer {
                     full: full(),
                 })
             }),
+            eol: None,
         };
         if trimmed.is_empty() {
             return draft(Vec::new());
@@ -3288,6 +3539,7 @@ impl DiffViewer {
                         DisplayRow::Line { styled, .. } => drawn(styled),
                         DisplayRow::HunkHeader { header, .. } => header.len(),
                         DisplayRow::Continuation { text, .. } => text.len(),
+                        DisplayRow::NoNewline { .. } => NOTE_WIDTH,
                     };
                     (i, len)
                 })
@@ -3308,6 +3560,7 @@ impl DiffViewer {
                         SideBySideRow::Continuation { left, right, .. } => {
                             left.len().max(right.len())
                         }
+                        SideBySideRow::NoNewline { .. } => NOTE_WIDTH,
                     };
                     (i, len)
                 })
@@ -3419,75 +3672,11 @@ impl DiffViewer {
         )
     }
 
-    fn render_styled_text(
-        window: &Window,
-        text: &StyledLine,
-        palette: &[HighlightStyle],
-        default_color: gpui::Hsla,
-        row_height: f32,
-        wrap: bool,
-    ) -> gpui::AnyElement {
-        // Runs (colors / font) are built from this style. StyledText's layout
-        // reads `window.text_style()` — NOT this local — for white_space,
-        // line_height, etc., so we also push those onto the ancestor div below.
-        let mut run_style = window.text_style();
-        run_style.color = default_color;
-        run_style.line_height = px(row_height).into();
-
-        let styled_text = StyledText::new(text.text.clone());
-        // Guard: if text is empty but highlights exist, GPUI panics on
-        // StyledText::with_default_highlights (Text: '', run: len: N).
-        // This can happen with word-level diff on whitespace-only lines.
-        // Pass highlights as a borrowed-iter (cloned per-element) to skip the
-        // Vec allocation per row per frame.
-        let styled = if text.text.is_empty() {
-            styled_text
-                .with_default_highlights(&run_style, std::iter::empty())
-                .into_any_element()
-        } else {
-            styled_text
-                .with_default_highlights(&run_style, text.spans.runs(palette))
-                .into_any_element()
-        };
-
-        // The text layouter reads `window.text_style()` at its request_layout
-        // time, so white_space and line_height must be on an ancestor div via
-        // `with_text_style` — setting them on a local TextStyle that is only
-        // handed to `with_default_highlights` does nothing for layout.
-        if wrap {
-            // `overflow_hidden` is also required so Taffy passes a definite
-            // width down to the text layouter inside a flex container (per
-            // zed's text.rs storybook example).
-            div()
-                .overflow_hidden()
-                .line_height(px(row_height))
-                .whitespace_normal()
-                .child(styled)
-                .into_any_element()
-        } else {
-            // No-wrap: ancestor `overflow_x_scroll` scroll area handles
-            // horizontal scrolling; the StyledText extends to its natural
-            // width inside it.
-            div()
-                .line_height(px(row_height))
-                .whitespace_nowrap()
-                .child(styled)
-                .into_any_element()
-        }
-    }
-
-    fn prepare_display_rows(
-        diff: &FileDiff,
-        path: &str,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
-    ) -> PreparedDisplayRows {
+    fn prepare_display_rows(diff: &FileDiff, path: &str, style: &RowStyle) -> PreparedDisplayRows {
         // Syntax highlighting and word-level LCS are computed once for the
         // unified representation. Side-by-side rows share those lines' text
         // and colour runs instead of running a second pass or copying them.
-        let (display_rows, palette) =
-            Self::compute_display_rows(diff, path, appearance, added_word_bg, deleted_word_bg);
+        let (display_rows, palette) = Self::compute_display_rows(diff, path, style);
         let sbs_rows = Self::compute_sbs_rows(&display_rows);
         let display_longest_row_ix =
             Self::longest_row_ix(DiffDisplayMode::Unified, &display_rows, &[], &[]);
@@ -3506,10 +3695,14 @@ impl DiffViewer {
         let mut rows = Vec::new();
         let mut pending_dels: Vec<(usize, StyledLine)> = Vec::new();
         let mut pending_adds: Vec<(usize, StyledLine)> = Vec::new();
+        // The no-newline notes of the block being gathered, by side: they are
+        // shown under the block, whose two sides end at different rows.
+        let mut pending_marks = (false, false);
 
         let flush = |rows: &mut Vec<SideBySideRow>,
                      dels: &mut Vec<(usize, StyledLine)>,
-                     adds: &mut Vec<(usize, StyledLine)>| {
+                     adds: &mut Vec<(usize, StyledLine)>,
+                     marks: &mut (bool, bool)| {
             let max_len = dels.len().max(adds.len());
             for i in 0..max_len {
                 let (left_num, left_styled, left_kind) = dels.get(i).map_or_else(
@@ -3531,6 +3724,10 @@ impl DiffViewer {
             }
             dels.clear();
             adds.clear();
+            let (left, right) = std::mem::take(marks);
+            if left || right {
+                rows.push(SideBySideRow::NoNewline { left, right });
+            }
         };
 
         for row in display_rows {
@@ -3540,20 +3737,38 @@ impl DiffViewer {
                     context_name,
                     hunk_index,
                 } => {
-                    flush(&mut rows, &mut pending_dels, &mut pending_adds);
+                    flush(
+                        &mut rows,
+                        &mut pending_dels,
+                        &mut pending_adds,
+                        &mut pending_marks,
+                    );
                     rows.push(SideBySideRow::HunkHeader {
                         header: header.clone(),
                         context_name: context_name.clone(),
                         hunk_index: *hunk_index,
                     });
                 }
+                DisplayRow::NoNewline { kind } => match kind {
+                    DisplayLineKind::Deletion => pending_marks.0 = true,
+                    DisplayLineKind::Addition => pending_marks.1 = true,
+                    DisplayLineKind::Context => rows.push(SideBySideRow::NoNewline {
+                        left: true,
+                        right: true,
+                    }),
+                },
                 DisplayRow::Line {
                     old_num,
                     new_num,
                     styled,
                     kind: DisplayLineKind::Context,
                 } => {
-                    flush(&mut rows, &mut pending_dels, &mut pending_adds);
+                    flush(
+                        &mut rows,
+                        &mut pending_dels,
+                        &mut pending_adds,
+                        &mut pending_marks,
+                    );
                     rows.push(SideBySideRow::Pair {
                         left_num: *old_num,
                         left_styled: styled.clone(),
@@ -3578,27 +3793,39 @@ impl DiffViewer {
                 DisplayRow::Line { .. } | DisplayRow::Continuation { .. } => {}
             }
         }
-        flush(&mut rows, &mut pending_dels, &mut pending_adds);
+        flush(
+            &mut rows,
+            &mut pending_dels,
+            &mut pending_adds,
+            &mut pending_marks,
+        );
         rows
     }
 
+    /// The rows of a conflict, and the palette their whitespace marks index:
+    /// its lines have no syntax colours, but are drawn the way `look` draws.
     fn compute_three_way_rows(
         diff: &ThreeWayFileDiff,
         choices: &[Option<ConflictChoice>],
-    ) -> Vec<ThreeWayRow> {
+        look: &TextLook,
+    ) -> (Vec<ThreeWayRow>, Palette) {
         let mut rows = Vec::new();
         let mut conflict_index = 0;
         let mut left_line = 1;
         let mut mid_line = 1;
         let mut right_line = 1;
         let mut next_id = 0;
+        let mut palette = PaletteBuilder::default();
         let conflict_count = diff.conflict_count();
+        let mut styled = |text: &str, next_id: &mut u32| {
+            Self::plain_styled(text, next_id).with_look(look, &mut palette)
+        };
 
         for section in &diff.sections {
             match section {
                 MergeSection::Resolved(content) => {
                     for line in Self::display_lines(content, false) {
-                        let styled = Self::plain_styled(&line, &mut next_id);
+                        let styled = styled(&line, &mut next_id);
                         rows.push(ThreeWayRow::Triple {
                             left_num: next_line_number(&mut left_line, true),
                             left_styled: styled.clone(),
@@ -3692,7 +3919,7 @@ impl DiffViewer {
                                 &mut left_line,
                                 left_has_real_lines && line_index < ours_lines.len(),
                             ),
-                            left_styled: Self::plain_styled(
+                            left_styled: styled(
                                 ours_lines.get(line_index).map(String::as_str).unwrap_or(""),
                                 &mut next_id,
                             ),
@@ -3701,7 +3928,7 @@ impl DiffViewer {
                                 &mut mid_line,
                                 result_has_real_lines && line_index < result_lines.len(),
                             ),
-                            mid_styled: Self::plain_styled(
+                            mid_styled: styled(
                                 result_lines
                                     .get(line_index)
                                     .map(String::as_str)
@@ -3717,7 +3944,7 @@ impl DiffViewer {
                                 &mut right_line,
                                 right_has_real_lines && line_index < theirs_lines.len(),
                             ),
-                            right_styled: Self::plain_styled(
+                            right_styled: styled(
                                 theirs_lines
                                     .get(line_index)
                                     .map(String::as_str)
@@ -3731,7 +3958,7 @@ impl DiffViewer {
                 }
             }
         }
-        rows
+        (rows, palette.finish())
     }
 
     fn display_lines(content: &[u8], binary: bool) -> Vec<String> {
@@ -3765,12 +3992,12 @@ impl DiffViewer {
     fn compute_display_rows(
         diff: &FileDiff,
         path: &str,
-        appearance: Appearance,
-        added_word_bg: HighlightStyle,
-        deleted_word_bg: HighlightStyle,
+        style: &RowStyle,
     ) -> (Vec<DisplayRow>, Palette) {
         let mut rows = Vec::new();
         let mut palette = PaletteBuilder::default();
+        let look = &style.look;
+        let syntax_highlighter = style.syntax.highlighter();
         for (i, hunk) in diff.hunks.iter().enumerate() {
             let header_str = hunk.header.trim().to_string();
             rows.push(DisplayRow::HunkHeader {
@@ -3780,66 +4007,65 @@ impl DiffViewer {
             });
             let mut old_line = hunk.old_start as usize;
             let mut new_line = hunk.new_start as usize;
-            let mut highlighter = Self::syntax_line_highlighter(path, appearance);
+            let mut highlighter = Self::syntax_line_highlighter(path, &syntax_highlighter);
 
-            let mut pending_dels: Vec<(usize, DraftLine)> = Vec::new();
-            let mut pending_adds: Vec<(usize, DraftLine)> = Vec::new();
+            let mut pending_dels: Vec<PendingLine> = Vec::new();
+            let mut pending_adds: Vec<PendingLine> = Vec::new();
+            // The kind of the line git's no-newline note would be about.
+            let mut last_kind = None;
 
             let flush = |rows: &mut Vec<DisplayRow>,
                          palette: &mut PaletteBuilder,
-                         dels: &mut Vec<(usize, DraftLine)>,
-                         adds: &mut Vec<(usize, DraftLine)>| {
+                         dels: &mut Vec<PendingLine>,
+                         adds: &mut Vec<PendingLine>| {
                 // Word-diff pairs rows by index, so applying it when the
                 // deletion and addition counts disagree (reformats, insertions
                 // that split a line, etc.) produces dense token-coincidence
                 // noise instead of useful change markers. The row-level red/
                 // green coloring alone is clearer in that case.
                 if dels.len() == adds.len() {
-                    for ((_, del), (_, add)) in dels.iter_mut().zip(adds.iter_mut()) {
+                    for (del, add) in dels.iter_mut().zip(adds.iter_mut()) {
+                        mark_line_endings(del, add);
                         // A cut-short line's change could lie past the cut,
                         // and tokenising megabytes is what cutting avoids.
-                        if del.is_clipped() || add.is_clipped() {
+                        if del.draft.is_clipped() || add.draft.is_clipped() {
                             continue;
                         }
-                        let (del_spans, add_spans) = Self::compute_word_diff(&del.text, &add.text);
-                        del.apply_word_highlights(
+                        let (del_spans, add_spans) =
+                            Self::changed_spans(&del.draft.text, &add.draft.text, style.word_diff);
+                        del.draft.apply_word_highlights(
                             del_spans,
                             Vec::new(),
-                            deleted_word_bg,
-                            added_word_bg,
+                            style.deleted_word_bg,
+                            style.added_word_bg,
                         );
-                        add.apply_word_highlights(
+                        add.draft.apply_word_highlights(
                             Vec::new(),
                             add_spans,
-                            deleted_word_bg,
-                            added_word_bg,
+                            style.deleted_word_bg,
+                            style.added_word_bg,
                         );
                     }
                 }
-                // A paired deletion is followed by its addition, then the
-                // rest of whichever side is longer.
-                let mut dels = dels.drain(..);
-                let mut adds = adds.drain(..);
-                loop {
-                    let (del, add) = (dels.next(), adds.next());
-                    if del.is_none() && add.is_none() {
-                        break;
-                    }
-                    if let Some((line, draft)) = del {
-                        rows.push(DisplayRow::Line {
-                            old_num: Some(line),
-                            new_num: None,
-                            styled: draft.finish(palette),
-                            kind: DisplayLineKind::Deletion,
-                        });
-                    }
-                    if let Some((line, draft)) = add {
-                        rows.push(DisplayRow::Line {
-                            old_num: None,
-                            new_num: Some(line),
-                            styled: draft.finish(palette),
-                            kind: DisplayLineKind::Addition,
-                        });
+                // Every deletion of the block, then every addition, as git
+                // prints them: a reader takes in the old lines, then the new.
+                for (pending, kind) in dels
+                    .drain(..)
+                    .map(|line| (line, DisplayLineKind::Deletion))
+                    .chain(adds.drain(..).map(|line| (line, DisplayLineKind::Addition)))
+                {
+                    let (old_num, new_num) = match kind {
+                        DisplayLineKind::Deletion => (Some(pending.number), None),
+                        _ => (None, Some(pending.number)),
+                    };
+                    rows.push(DisplayRow::Line {
+                        old_num,
+                        new_num,
+                        styled: pending.draft.finish(palette, look),
+                        kind,
+                    });
+                    if pending.no_newline {
+                        rows.push(DisplayRow::NoNewline { kind });
                     }
                 }
             };
@@ -3861,22 +4087,49 @@ impl DiffViewer {
                             old_num: Some(old_line),
                             new_num: Some(new_line),
                             styled: Self::highlight_text(text, &mut highlighter, full)
-                                .finish(&mut palette),
+                                .finish(&mut palette, look),
                             kind: DisplayLineKind::Context,
                         });
                         old_line += 1;
                         new_line += 1;
+                        last_kind = Some(DisplayLineKind::Context);
                     }
                     DiffLine::Deletion(text) => {
-                        pending_dels
-                            .push((old_line, Self::highlight_text(text, &mut highlighter, full)));
+                        pending_dels.push(PendingLine {
+                            number: old_line,
+                            draft: Self::highlight_text(text, &mut highlighter, full),
+                            ending: line.ending(),
+                            no_newline: false,
+                        });
                         old_line += 1;
+                        last_kind = Some(DisplayLineKind::Deletion);
                     }
                     DiffLine::Addition(text) => {
-                        pending_adds
-                            .push((new_line, Self::highlight_text(text, &mut highlighter, full)));
+                        pending_adds.push(PendingLine {
+                            number: new_line,
+                            draft: Self::highlight_text(text, &mut highlighter, full),
+                            ending: line.ending(),
+                            no_newline: false,
+                        });
                         new_line += 1;
+                        last_kind = Some(DisplayLineKind::Addition);
                     }
+                    DiffLine::NoNewline => match last_kind {
+                        Some(DisplayLineKind::Context) => rows.push(DisplayRow::NoNewline {
+                            kind: DisplayLineKind::Context,
+                        }),
+                        Some(DisplayLineKind::Deletion) => {
+                            if let Some(last) = pending_dels.last_mut() {
+                                last.no_newline = true;
+                            }
+                        }
+                        Some(DisplayLineKind::Addition) => {
+                            if let Some(last) = pending_adds.last_mut() {
+                                last.no_newline = true;
+                            }
+                        }
+                        None => {}
+                    },
                 }
             }
             flush(
@@ -3896,32 +4149,106 @@ impl DiffViewer {
     /// Uses `Algorithm::Lcs` (Longest Common Subsequence) — the only `similar`
     /// algorithm that is fully iterative with no recursive `DiffHook` callbacks.
     ///
-    /// **Why trim before diff?** `highlight_text` stores text with `trim_end()`
-    /// (trailing whitespace removed). Computing diff on raw text produces spans
-    /// into trailing whitespace that exceed `StyledLine` bounds → GPUI panic.
-    /// Trimming both strings first ensures spans always land within the
-    /// `StyledLine` content.
+    /// Words are compared without the whitespace between them, so a change
+    /// of spacing alone would mark nothing: trailing whitespace that differs
+    /// is marked on its own, and two lines whose words all match but which
+    /// still differ have the stretch between their common start and common
+    /// end marked, so a whitespace-only change is never invisible.
     ///
     /// LCS is O(NM) time/space and entirely iterative. Word-level highlighting
     /// is skipped when either text exceeds 100 words (10,000 entries ≈ 80 KB).
-    pub(crate) fn compute_word_diff(
-        old_text: &str,
-        new_text: &str,
-    ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> WordSpans {
+        // Lines too long to compare word by word are left unmarked.
+        let Some((mut del_spans, mut add_spans)) = Self::compute_token_diff(old_text, new_text)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        if old_text == new_text {
+            return (del_spans, add_spans);
+        }
+        if del_spans.is_empty() && add_spans.is_empty() {
+            return differing_middle(old_text, new_text);
+        }
+        let old_tail = old_text.trim_end().len()..old_text.len();
+        let new_tail = new_text.trim_end().len()..new_text.len();
+        if old_text[old_tail.clone()] != new_text[new_tail.clone()] {
+            if !old_tail.is_empty() {
+                del_spans.push(old_tail);
+            }
+            if !new_tail.is_empty() {
+                add_spans.push(new_tail);
+            }
+        }
+        (del_spans, add_spans)
+    }
+
+    /// The changes inside a pair of changed lines, as finely as `mode` asks:
+    /// none, by word, or by character.
+    pub(crate) fn changed_spans(old_text: &str, new_text: &str, mode: WordDiff) -> WordSpans {
+        match mode {
+            WordDiff::Off => (Vec::new(), Vec::new()),
+            WordDiff::Words => Self::compute_word_diff(old_text, new_text),
+            WordDiff::Characters => Self::compute_char_diff(old_text, new_text),
+        }
+    }
+
+    /// The characters each of two lines has that the other does not, a run
+    /// of neighbouring characters as one span. Lines too long to compare by
+    /// character have the stretch between their common start and end marked
+    /// instead: the comparison is quadratic in their length.
+    pub(crate) fn compute_char_diff(old_text: &str, new_text: &str) -> WordSpans {
+        if old_text == new_text {
+            return (Vec::new(), Vec::new());
+        }
+        let old: Vec<(usize, char)> = old_text.char_indices().collect();
+        let new: Vec<(usize, char)> = new_text.char_indices().collect();
+        if old.len() > CHAR_DIFF_MAX_CHARS || new.len() > CHAR_DIFF_MAX_CHARS {
+            return differing_middle(old_text, new_text);
+        }
+        let old_chars: Vec<char> = old.iter().map(|(_, ch)| *ch).collect();
+        let new_chars: Vec<char> = new.iter().map(|(_, ch)| *ch).collect();
+        let span = |chars: &[(usize, char)], index: usize| {
+            let (start, ch) = chars[index];
+            start..start + ch.len_utf8()
+        };
+        let mut del_spans = Vec::new();
+        let mut add_spans = Vec::new();
+        for op in capture_diff_slices(Algorithm::Lcs, &old_chars, &new_chars) {
+            for change in op.iter_changes(&old_chars, &new_chars) {
+                match change.tag() {
+                    similar::ChangeTag::Delete => {
+                        if let Some(index) = change.old_index() {
+                            del_spans.push(span(&old, index));
+                        }
+                    }
+                    similar::ChangeTag::Insert => {
+                        if let Some(index) = change.new_index() {
+                            add_spans.push(span(&new, index));
+                        }
+                    }
+                    similar::ChangeTag::Equal => {}
+                }
+            }
+        }
+        (
+            Self::merge_nearby_spans(del_spans, 0),
+            Self::merge_nearby_spans(add_spans, 0),
+        )
+    }
+
+    /// The word-level differences of the two lines without their trailing
+    /// whitespace, or `None` when either has too many words to compare.
+    fn compute_token_diff(old_text: &str, new_text: &str) -> Option<WordSpans> {
         let old_trimmed = old_text.trim_end();
         let new_trimmed = new_text.trim_end();
 
         // Cap at 100 words per line: LCS is O(NM) in space. Tokenising stops
         // at the cap, so a long line costs no more than a short one here.
-        let (Some(old_word_ranges), Some(new_word_ranges)) = (
-            Self::split_word_ranges(old_trimmed, WORD_DIFF_MAX_TOKENS),
-            Self::split_word_ranges(new_trimmed, WORD_DIFF_MAX_TOKENS),
-        ) else {
-            return (Vec::new(), Vec::new());
-        };
+        let old_word_ranges = Self::split_word_ranges(old_trimmed, WORD_DIFF_MAX_TOKENS)?;
+        let new_word_ranges = Self::split_word_ranges(new_trimmed, WORD_DIFF_MAX_TOKENS)?;
 
         if old_word_ranges.is_empty() && new_word_ranges.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Some((Vec::new(), Vec::new()));
         }
 
         let old_wv: Vec<&str> = old_word_ranges
@@ -3969,7 +4296,7 @@ impl DiffViewer {
         let del_spans = Self::extend_spans_to_punctuation(del_spans, old_trimmed);
         let add_spans = Self::extend_spans_to_punctuation(add_spans, new_trimmed);
 
-        (del_spans, add_spans)
+        Some((del_spans, add_spans))
     }
 
     /// Split `text` into tokens for word-level diffing.
@@ -4068,13 +4395,58 @@ impl DiffViewer {
     }
 }
 
-/// Height of one row in the diff viewer's file-operations menu, in pixels.
+/// Height of one row in the diff viewer's file-operations menu, in pixels at
+/// the default UI font size, like the lengths below; they grow with it.
 const FILE_MENU_ITEM_HEIGHT: f32 = 28.0;
-/// Minimum width of the file-operations menu, in pixels.
+/// Minimum width of the file-operations menu.
 const FILE_MENU_WIDTH: f32 = 220.0;
-/// Where the menu's dismiss backdrop starts, in pixels from the top of the
-/// viewer. Must clear the header so the toggle button stays clickable.
-const FILE_MENU_BACKDROP_TOP: f32 = 26.0;
+/// The width of the View popover.
+const VIEW_MENU_WIDTH: f32 = 300.0;
+/// The height of the header's first line.
+const HEADER_HEIGHT: f32 = 26.0;
+/// Where the header's menus open, from the top of the viewer.
+const HEADER_MENU_TOP: f32 = 28.0;
+/// Where the menus' dismiss backdrop starts, from the top of the viewer. Must
+/// clear the header so the toggle buttons stay clickable.
+const HEADER_MENU_BACKDROP_TOP: f32 = HEADER_HEIGHT;
+
+/// One option of the View popover: its name and a row of choices, the
+/// current one selected. Choosing one writes it to the diff settings.
+fn view_option<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: SharedString,
+    choices: Vec<(T, SharedString)>,
+    current: T,
+    set: fn(&mut rgitui_settings::DiffSettings, T),
+) -> gpui::Div {
+    let mut row = div().flex().flex_row().flex_wrap().gap_0p5();
+    for (ix, (value, text)) in choices.into_iter().enumerate() {
+        let selected = value == current;
+        row = row.child(
+            Button::new(ElementId::NamedInteger(id.into(), ix as u64), text)
+                .size(ButtonSize::Compact)
+                .style(if selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .selected(selected)
+                .color(Color::Muted)
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    options::update_diff_settings(cx, |diff| set(diff, value));
+                }),
+        );
+    }
+    div()
+        .v_flex()
+        .gap_1()
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        )
+        .child(row)
+}
 
 impl DiffViewer {
     /// The header's file-operations toggle. Renders nothing when the displayed
@@ -4097,8 +4469,195 @@ impl DiffViewer {
             .tooltip(t!("diff.file.tooltip", revision = revision))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.file_menu_open = !this.file_menu_open;
+                this.view_menu_open = false;
                 cx.notify();
             }))
+            .into_any_element()
+    }
+
+    /// The header's View button, which opens the popover of diff options.
+    fn render_view_menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("diff-view-menu", t!("diff.view"))
+            .size(ButtonSize::Compact)
+            .style(if self.view_menu_open {
+                ButtonStyle::Filled
+            } else {
+                ButtonStyle::Subtle
+            })
+            .selected(self.view_menu_open)
+            .color(Color::Muted)
+            .tooltip(t!("diff.view.tooltip"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_view_menu(cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Open or close the View popover of diff options.
+    pub fn toggle_view_menu(&mut self, cx: &mut Context<Self>) {
+        self.view_menu_open = !self.view_menu_open;
+        self.file_menu_open = false;
+        cx.notify();
+    }
+
+    /// Wrap long lines, or stop wrapping them, in every diff.
+    pub fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        options::update_diff_settings(cx, |diff| diff.wrap_lines = !diff.wrap_lines);
+    }
+
+    /// Mark all whitespace, or stop marking any, in every diff.
+    pub fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
+        use rgitui_settings::WhitespaceDisplay;
+        options::update_diff_settings(cx, |diff| {
+            diff.show_whitespace = match diff.show_whitespace {
+                WhitespaceDisplay::Off => WhitespaceDisplay::All,
+                WhitespaceDisplay::Trailing | WhitespaceDisplay::All => WhitespaceDisplay::Off,
+            };
+        });
+    }
+
+    /// The View popover: every diff option, written to the settings, so every
+    /// open diff and the Settings page follow.
+    fn render_view_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        use rgitui_settings::{
+            ContextLines, DiffAlgorithm, IgnoreWhitespace, TabWidth, WhitespaceDisplay,
+        };
+        let diff = cx.global::<SettingsState>().settings().diff.clone();
+        let check = |on: bool| {
+            if on {
+                rgitui_ui::CheckState::Checked
+            } else {
+                rgitui_ui::CheckState::Unchecked
+            }
+        };
+        let digits = |n: usize| SharedString::from(n.to_string());
+        let card = div()
+            .id("diff-view-menu-popover")
+            .v_flex()
+            .w_full()
+            .max_h_full()
+            .p_2()
+            .gap_2()
+            .elevation_2(cx)
+            .on_mouse_down(
+                MouseButton::Left,
+                |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                },
+            )
+            .child(
+                rgitui_ui::Checkbox::new("diff-view-wrap", check(diff.wrap_lines))
+                    .label(t!("diff.view.wrap"))
+                    .on_toggle(|_, cx| {
+                        options::update_diff_settings(cx, |diff| {
+                            diff.wrap_lines = !diff.wrap_lines
+                        });
+                    }),
+            )
+            .child(
+                rgitui_ui::Checkbox::new("diff-view-numbers", check(diff.show_line_numbers))
+                    .label(t!("diff.view.line_numbers"))
+                    .on_toggle(|_, cx| {
+                        options::update_diff_settings(cx, |diff| {
+                            diff.show_line_numbers = !diff.show_line_numbers
+                        });
+                    }),
+            )
+            .child(view_option(
+                "diff-view-whitespace",
+                t!("diff.view.whitespace"),
+                vec![
+                    (WhitespaceDisplay::Off, t!("diff.view.whitespace.off")),
+                    (
+                        WhitespaceDisplay::Trailing,
+                        t!("diff.view.whitespace.trailing"),
+                    ),
+                    (WhitespaceDisplay::All, t!("diff.view.whitespace.all")),
+                ],
+                diff.show_whitespace,
+                |diff, value| diff.show_whitespace = value,
+            ))
+            .child(view_option(
+                "diff-view-ignore-whitespace",
+                t!("diff.view.ignore_whitespace"),
+                vec![
+                    (
+                        IgnoreWhitespace::None,
+                        t!("diff.view.ignore_whitespace.none"),
+                    ),
+                    (
+                        IgnoreWhitespace::AtEndOfLine,
+                        t!("diff.view.ignore_whitespace.at_eol"),
+                    ),
+                    (
+                        IgnoreWhitespace::Amount,
+                        t!("diff.view.ignore_whitespace.amount"),
+                    ),
+                    (IgnoreWhitespace::All, t!("diff.view.ignore_whitespace.all")),
+                ],
+                diff.ignore_whitespace,
+                |diff, value| diff.ignore_whitespace = value,
+            ))
+            .child(view_option(
+                "diff-view-context",
+                t!("diff.view.context"),
+                ContextLines::ALL
+                    .into_iter()
+                    .map(|lines| {
+                        let label = match lines.lines() {
+                            Some(count) => digits(count as usize),
+                            None => t!("diff.view.context.whole_file"),
+                        };
+                        (lines, label)
+                    })
+                    .collect(),
+                diff.context_lines,
+                |diff, value| diff.context_lines = value,
+            ))
+            .child(view_option(
+                "diff-view-word-diff",
+                t!("diff.view.word_diff"),
+                vec![
+                    (WordDiff::Off, t!("diff.view.word_diff.off")),
+                    (WordDiff::Words, t!("diff.view.word_diff.words")),
+                    (WordDiff::Characters, t!("diff.view.word_diff.characters")),
+                ],
+                diff.word_diff,
+                |diff, value| diff.word_diff = value,
+            ))
+            .child(view_option(
+                "diff-view-tab-width",
+                t!("diff.view.tab_width"),
+                TabWidth::ALL
+                    .into_iter()
+                    .map(|width| (width, digits(width.columns())))
+                    .collect(),
+                diff.tab_width,
+                |diff, value| diff.tab_width = value,
+            ))
+            .child(view_option(
+                "diff-view-algorithm",
+                t!("diff.view.algorithm"),
+                vec![
+                    (DiffAlgorithm::Default, t!("diff.view.algorithm.default")),
+                    (DiffAlgorithm::Patience, t!("diff.view.algorithm.patience")),
+                    (DiffAlgorithm::Minimal, t!("diff.view.algorithm.minimal")),
+                ],
+                diff.algorithm,
+                |diff, value| diff.algorithm = value,
+            ));
+        // The diff panel can be shorter than the options are tall. The frame
+        // spans what is left of the panel under the header and the card
+        // scrolls inside it, so no option ends up below the window's edge.
+        div()
+            .absolute()
+            .top(rems_from_px(HEADER_MENU_TOP))
+            .right(px(8.))
+            .bottom(px(8.))
+            .w(rems_from_px(VIEW_MENU_WIDTH))
+            .flex()
+            .flex_col()
+            .child(rgitui_ui::scrollable("diff-view-menu-scroll", card))
             .into_any_element()
     }
 
@@ -4110,20 +4669,21 @@ impl DiffViewer {
         self.file_menu_open && !self.file_menu_operations().is_empty()
     }
 
-    /// A backdrop over the diff body that dismisses the open file menu.
+    /// A backdrop over the diff body that dismisses the open header menu: the
+    /// file-operations menu or the View popover.
     ///
-    /// Starts below the header so the toggle button stays uncovered: a backdrop
-    /// over the button would eat its mouse-down, and the button would reopen the
+    /// Starts below the header so the toggle buttons stay uncovered: a backdrop
+    /// over a button would eat its mouse-down, and the button would reopen the
     /// menu it had just closed.
-    fn render_file_menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.file_menu_visible() {
+    fn render_header_menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.file_menu_visible() && !self.view_menu_open {
             return None;
         }
         Some(
             div()
                 .id("diff-file-menu-backdrop")
                 .absolute()
-                .top(px(FILE_MENU_BACKDROP_TOP))
+                .top(rems_from_px(HEADER_MENU_BACKDROP_TOP))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -4131,6 +4691,7 @@ impl DiffViewer {
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
                         this.file_menu_open = false;
+                        this.view_menu_open = false;
                         cx.notify();
                         cx.stop_propagation();
                     }),
@@ -4139,8 +4700,12 @@ impl DiffViewer {
         )
     }
 
-    /// The open file-operations menu, positioned under the header's toggle.
-    fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The open header menu, positioned under its toggle: the View popover or
+    /// the file-operations menu.
+    fn render_header_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.view_menu_open {
+            return Some(self.render_view_menu(cx));
+        }
         if !self.file_menu_visible() {
             return None;
         }
@@ -4151,10 +4716,10 @@ impl DiffViewer {
         let mut menu = div()
             .id("diff-file-menu-popover")
             .absolute()
-            .top(px(28.))
+            .top(rems_from_px(HEADER_MENU_TOP))
             .right(px(8.))
             .v_flex()
-            .min_w(px(FILE_MENU_WIDTH))
+            .min_w(rems_from_px(FILE_MENU_WIDTH))
             .p_1()
             .elevation_2(cx)
             // Clicking inside the menu must not reach the viewer's own click
@@ -4187,11 +4752,11 @@ impl DiffViewer {
                     )))
                     .h_flex()
                     .w_full()
-                    .h(px(FILE_MENU_ITEM_HEIGHT))
+                    .h(rems_from_px(FILE_MENU_ITEM_HEIGHT))
                     .px_1p5()
                     .gap_1()
                     .items_center()
-                    .rounded_sm()
+                    .rounded_medium()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(active_bg))
@@ -4337,7 +4902,7 @@ impl DiffViewer {
         let title = div()
             .id("diff-file-title")
             .h_flex()
-            .h(px(26.))
+            .h(rems_from_px(HEADER_HEIGHT))
             .flex_1()
             .min_w(px(160.))
             // Clip rather than spill under the controls when a narrow pane
@@ -4357,6 +4922,19 @@ impl DiffViewer {
                         Label::new(SharedString::from(directory.to_string()))
                             .size(LabelSize::XSmall)
                             .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+            })
+            // A renamed or copied file names where it came from, so the
+            // change reads as one file moved rather than one deleted and
+            // another added.
+            .when_some(self.moved_from_label(), |title, moved_from| {
+                title.child(
+                    div().min_w_0().child(
+                        Label::new(moved_from)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Renamed)
                             .truncate(),
                     ),
                 )
@@ -4411,10 +4989,27 @@ impl DiffViewer {
             .flex_wrap()
             .items_center()
             .justify_end()
-            .min_h(px(26.))
+            .min_h(rems_from_px(HEADER_HEIGHT))
             .gap_1();
         if let (false, Some(diff)) = (is_conflict, &self.diff) {
             let presentation = self.presentation();
+            // A stash is also a merge commit, but its first parent is exactly
+            // what it holds; only a real merge gets the note.
+            if diff.against_first_parent && matches!(self.source, DiffSource::Commit(_)) {
+                controls = controls.child(
+                    div()
+                        .id("diff-first-parent")
+                        .pr_1()
+                        .tooltip(rgitui_ui::Tooltip::text(t!(
+                            "diff.header.first_parent.tooltip"
+                        )))
+                        .child(
+                            Label::new(t!("diff.header.first_parent"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning),
+                        ),
+                );
+            }
             if show_controls {
                 if presentation == views::Presentation::File && self.file.missing_final_newline {
                     controls = controls.child(
@@ -4432,13 +5027,7 @@ impl DiffViewer {
                     );
                 }
                 if let Some(position) = self.position_label() {
-                    controls = controls.child(
-                        div().pr_1().child(
-                            Label::new(position)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                    );
+                    controls = controls.child(self.render_change_stepper(position, cx));
                 }
             }
             // A change with no lines — a binary file, a mode change — has no
@@ -4451,7 +5040,12 @@ impl DiffViewer {
                     ),
                 );
             }
-            if show_controls && presentation == views::Presentation::Changes {
+            // Picking lines is for acting on them: content that offers no
+            // operation has nothing to pick them for.
+            if show_controls
+                && presentation == views::Presentation::Changes
+                && !self.source.operations().is_empty()
+            {
                 let line_keys = self
                     .source
                     .operations()
@@ -4489,6 +5083,9 @@ impl DiffViewer {
             }
             if let Some(toggle) = self.render_rendered_toggle(cx) {
                 controls = controls.child(toggle);
+            }
+            if presentation != views::Presentation::Image {
+                controls = controls.child(self.render_view_menu_button(cx));
             }
             if !diff.hunks.is_empty() {
                 controls = controls.child(self.render_file_menu_button(cx));
@@ -4588,7 +5185,7 @@ impl DiffViewer {
                 .flex_wrap()
                 .items_center()
                 .w_full()
-                .min_h(px(26.))
+                .min_h(rems_from_px(HEADER_HEIGHT))
                 .flex_shrink_0()
                 .pl_2()
                 .pr_1()
@@ -4600,6 +5197,46 @@ impl DiffViewer {
                 .child(controls)
                 .into_any_element(),
         )
+    }
+
+    /// Where the cursor is among the changes — `position` — between the
+    /// buttons that step to the previous and the next one, which carry the
+    /// keys that do the same.
+    fn render_change_stepper(&self, position: SharedString, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h_flex()
+            .gap_0p5()
+            .pr_1()
+            .child(
+                IconButton::new("diff-previous-change", IconName::ChevronUp)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                        t!("diff.change.previous"),
+                        "[",
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.select_prev_hunk(cx);
+                    })),
+            )
+            .child(
+                Label::new(position)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                IconButton::new("diff-next-change", IconName::ChevronDown)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                        t!("diff.change.next"),
+                        "]",
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.select_next_hunk(cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Where the cursor is among the stops of the next/previous-hunk keys:
@@ -4715,6 +5352,18 @@ impl DiffViewer {
         )
     }
 
+    /// Where the displayed file was renamed or copied from, as the header
+    /// says it.
+    fn moved_from_label(&self) -> Option<SharedString> {
+        let diff = self.diff.as_ref()?;
+        let old_path = diff.old_path.as_ref()?.display().to_string();
+        Some(if diff.kind == FileChangeKind::Copied {
+            t!("diff.header.copied_from", path = old_path)
+        } else {
+            t!("diff.header.renamed_from", path = old_path)
+        })
+    }
+
     /// Copy the displayed file's repository-relative path, and confirm it on
     /// the button for a moment.
     fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -4739,7 +5388,7 @@ impl DiffViewer {
 }
 
 impl Render for DiffViewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         log::trace!(
             "DiffViewer::render: path={:?} display_rows={} sbs_rows={}",
             self.file_path,
@@ -4750,7 +5399,7 @@ impl Render for DiffViewer {
         // no file at all read the same whatever the file would be shown as.
         if self.error.is_none() && !self.loading && self.diff.is_some() {
             match self.presentation() {
-                views::Presentation::File => return self.render_file_view(cx),
+                views::Presentation::File => return self.render_file_view(window, cx),
                 views::Presentation::Image => return self.render_image_view(cx),
                 views::Presentation::Markdown => return self.render_prose_view(cx),
                 views::Presentation::Changes => {}
@@ -4765,102 +5414,16 @@ impl Render for DiffViewer {
         }
 
         let colors = cx.colors();
-
-        let display_rows = self.display_rows.clone();
-        let sbs_rows = self.sbs_rows.clone();
-        let three_way_rows = self.three_way_rows.clone();
-        // Stage/unstage for working-tree content, apply/revert for everything
-        // else; the hunk headers below render one button per entry.
-        let hunk_operations = self.source.operations();
-        let display_mode = self.display_mode;
-        let view: WeakEntity<DiffViewer> = cx.weak_entity();
-
-        let editor_bg = colors.editor_background;
-        let text_color = colors.text;
-        let text_muted = colors.text_muted;
-        let text_placeholder_color = colors.text_placeholder;
-        let border_variant = colors.border_variant;
-        let vc_added = colors.vc_added;
-        let vc_deleted = colors.vc_deleted;
-        let conflict_color = Color::Conflict.color(cx);
-        let hunk_action_colors = HunkActionColors {
-            border: border_variant,
-            background: editor_bg,
-            // Stronger than the theme's `error_background`, which is made to
-            // sit under error text and barely shows behind a small button.
-            destructive_hover: gpui::Hsla {
-                a: 0.28,
-                ..cx.status().error
-            },
-        };
-        let element_bg = colors.element_background;
         let toolbar_bg = colors.toolbar_background;
-
-        // Row colours are flattened onto the editor background so the cursor,
-        // selection and hover tints can be laid over them: `Hsla::blend` keeps
-        // the alpha of the colour underneath, so a translucent base would make
-        // every tint on top of it translucent too.
-        let tint =
-            |color: gpui::Hsla, alpha: f32| editor_bg.blend(gpui::Hsla { a: alpha, ..color });
-        let added_line_bg = tint(vc_added, 0.12);
-        let deleted_line_bg = tint(vc_deleted, 0.12);
-        let added_gutter_bg = tint(vc_added, 0.20);
-        let deleted_gutter_bg = tint(vc_deleted, 0.20);
-        let empty_fill_bg = tint(text_color, 0.04);
-        let conflict_line_bg = tint(conflict_color, 0.12);
-        let resolved_line_bg = tint(vc_added, 0.12);
-        let gutter_bg = tint(text_color, 0.04);
-        // Line numbers sit a step below the code so the eye reads the code
-        // first; the cursor's row lifts its numbers to full strength.
-        let line_number_color = text_placeholder_color;
-
-        let settings_state = cx.global::<rgitui_settings::SettingsState>();
-        let compactness = settings_state.settings().compactness;
-        // Side-by-side and three-way columns scroll horizontally per row with no
-        // scrollbar, so a line wider than its column is silently clipped and adjacent
-        // rows fall out of alignment. Force wrap for those layouts so overflow is
-        // always visible and the columns stay aligned; the unified layout keeps the
-        // user's wrap preference (it has a global horizontal scrollbar).
-        let wrap_enabled = settings_state.settings().diff_wrap_lines
-            || matches!(
-                self.display_mode,
-                DiffDisplayMode::SideBySide | DiffDisplayMode::ThreeWay
-            );
-        let row_height = compactness.spacing(20.0);
-        // Wide enough for the largest line number either side shows; a fixed
-        // width clipped the numbers of a hunk past line 9,999.
-        let number_width = file_view::number_column_width(
-            self.diff
-                .as_ref()
-                .and_then(|diff| {
-                    diff.hunks
-                        .iter()
-                        .map(|hunk| {
-                            (hunk.old_start + hunk.old_lines).max(hunk.new_start + hunk.new_lines)
-                        })
-                        .max()
-                })
-                .unwrap_or(0) as usize,
-        );
-        let hunk_header_height = row_height;
-
-        let highlighted_row = self.highlighted_row;
-        let highlight_bg = gpui::Hsla {
-            a: 0.10,
-            ..colors.text_accent
-        };
-        let row_hover_bg = gpui::Hsla {
-            a: 0.04,
-            ..text_color
-        };
-        let selection_bg = gpui::Hsla {
-            a: 0.15,
-            ..colors.text_accent
-        };
-        let selected_lines = self.selected_lines.clone();
+        let border_variant = colors.border_variant;
+        let display_mode = self.display_mode;
+        // Unified and side by side follow the wrap setting; the conflict view
+        // always wraps, so its three columns stay aligned.
+        let wrap_enabled = self.wrap_active(cx);
+        self.prepare_text_selection(cx);
+        let painter = self.row_painter(window, cx);
+        let row_height = painter.row_height;
         let display_longest_row_ix = self.display_longest_row_ix;
-        let palette = Arc::clone(&self.palette);
-        let expanded_lines = Arc::clone(&self.expanded_lines);
 
         // Restore scroll position after a display mode switch. The deferred scroll is
         // applied by GPUI's layout pass before the list content is painted, so the
@@ -4881,1361 +5444,54 @@ impl Render for DiffViewer {
 
         let list = match display_mode {
             DiffDisplayMode::Unified => {
-                let view = view.clone();
-                let row_count = display_rows.len();
-                let build_unified = move |range: Range<usize>,
-                                          window: &mut Window,
-                                          _cx: &mut App|
-                      -> Vec<gpui::AnyElement> {
-                    range
-                        .map(|i| {
-                            let row = &display_rows[i];
-                            let piece;
-                            let (old_num, new_num, styled, kind, note, is_piece) = match row {
-                                DisplayRow::HunkHeader {
-                                    header,
-                                    context_name,
-                                    hunk_index,
-                                } => {
-                                    let line_range: SharedString =
-                                        Self::extract_line_range(header).into();
-                                    let ctx_name: SharedString = context_name.clone().into();
-                                    let has_context = !context_name.is_empty();
-                                    let idx = *hunk_index;
-                                    let view_hunk = view.clone();
-                                    let view_hunk_drag = view.clone();
-                                    let is_hunk_selected =
-                                        selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                                    let hunk_bg = row_background(
-                                        element_bg,
-                                        is_hunk_selected,
-                                        highlighted_row == Some(i),
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-
-                                    let mut hunk_row = div()
-                                        .id(ElementId::NamedInteger(
-                                            "hunk-header".into(),
-                                            i as u64,
-                                        ))
-                                        .h_flex()
-                                        .h(px(hunk_header_height))
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .bg(hunk_bg)
-                                        .border_t_1()
-                                        .border_b_1()
-                                        .border_color(border_variant)
-                                        .cursor(CursorStyle::IBeam)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_hunk
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_hunk_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_muted)
-                                                .child(line_range),
-                                        );
-
-                                    if has_context {
-                                        hunk_row = hunk_row.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_xs()
-                                                .text_color(text_placeholder_color)
-                                                .italic()
-                                                .child(
-                                                    Label::new(ctx_name)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Placeholder)
-                                                        .italic()
-                                                        .truncate(),
-                                                ),
-                                        );
-                                    } else {
-                                        hunk_row = hunk_row.child(div().flex_1().min_w_0());
-                                    }
-
-                                    // One button per operation the source
-                                    // supports: Stage/Unstage for working-tree
-                                    // content, Apply/Revert for a commit, a
-                                    // stash, or a comparison.
-                                    hunk_row = hunk_row.child(hunk_action_group(
-                                        &view,
-                                        hunk_operations,
-                                        idx,
-                                        "hunk",
-                                        hunk_action_colors,
-                                    ));
-
-                                    return hunk_row.into_any_element();
-                                }
-                                DisplayRow::Line {
-                                    old_num,
-                                    new_num,
-                                    styled,
-                                    kind,
-                                } => (
-                                    *old_num,
-                                    *new_num,
-                                    styled,
-                                    *kind,
-                                    Self::line_note(
-                                        &view,
-                                        &expanded_lines,
-                                        "diff-long-line",
-                                        i,
-                                        styled,
-                                    ),
-                                    false,
-                                ),
-                                // A piece of a line shown whole: a line row
-                                // with no numbers, no sign and no note.
-                                DisplayRow::Continuation { text, kind, .. } => {
-                                    piece = StyledLine::plain(text.clone());
-                                    (None, None, &piece, *kind, None, true)
-                                }
-                            };
-                            let (prefix, text_col, line_bg, gutter_accent) = match kind {
-                                DisplayLineKind::Context => (" ", text_color, editor_bg, gutter_bg),
-                                DisplayLineKind::Addition => {
-                                    ("+", vc_added, added_line_bg, added_gutter_bg)
-                                }
-                                DisplayLineKind::Deletion => {
-                                    ("-", vc_deleted, deleted_line_bg, deleted_gutter_bg)
-                                }
-                            };
-                            let prefix = if is_piece { "" } else { prefix };
-
-                            let old_str = line_number_label(old_num);
-                            let new_str = line_number_label(new_num);
-                            let prefix_str: SharedString = prefix.into();
-                            let is_highlighted = highlighted_row == Some(i);
-                            let is_selected =
-                                selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                            let effective_bg = row_background(
-                                line_bg,
-                                is_selected,
-                                is_highlighted,
-                                selection_bg,
-                                highlight_bg,
-                            );
-                            let hover_bg = effective_bg.blend(row_hover_bg);
-                            let number_color = if is_highlighted {
-                                text_color
-                            } else {
-                                line_number_color
-                            };
-
-                            let view_line = view.clone();
-                            let view_line_drag = view.clone();
-                            let mut row_div = div()
-                                .id(ElementId::NamedInteger("diff-line".into(), i as u64))
-                                .bg(effective_bg)
-                                .hover(move |s| s.bg(hover_bg))
-                                .cursor(CursorStyle::IBeam)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |event: &MouseDownEvent,
-                                          _window: &mut Window,
-                                          cx: &mut App| {
-                                        let shift = event.modifiers.shift;
-                                        view_line
-                                            .update(cx, |this, cx| {
-                                                this.begin_mouse_selection(i, shift, cx);
-                                            })
-                                            .ok();
-                                    },
-                                )
-                                .on_mouse_move(
-                                    move |event: &MouseMoveEvent,
-                                          _window: &mut Window,
-                                          cx: &mut App| {
-                                        if event.dragging() {
-                                            view_line_drag
-                                                .update(cx, |this, cx| {
-                                                    this.extend_mouse_selection(i, cx);
-                                                })
-                                                .ok();
-                                        }
-                                    },
-                                );
-                            if wrap_enabled {
-                                // Wrap mode: w_full makes the row span the list width so
-                                // bg is consistent; flex_shrink_0 keeps the row from being
-                                // squeezed vertically when content totals exceed viewport,
-                                // which would make wrapped lines overlap the row below.
-                                row_div = row_div
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .h_flex()
-                                    .items_start()
-                                    .min_h(px(row_height));
-                            } else {
-                                // No-wrap: w_full spans available width so bg is
-                                // consistent across the scrolled area; the row's min-
-                                // content width (sum of children's min-content widths)
-                                // is what the list uses to determine horizontal scroll
-                                // range.
-                                row_div = row_div.w_full().h_flex().h(px(row_height));
-                            }
-
-                            // One divider, between the numbers and the code,
-                            // rather than one after each number column.
-                            let make_gutter_cell = |val: SharedString, divider: bool| {
-                                div()
-                                    .w(px(number_width))
-                                    .flex_shrink_0()
-                                    .min_h(px(row_height))
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .bg(gutter_accent)
-                                    .when(divider, |cell| {
-                                        cell.border_r_1().border_color(border_variant)
-                                    })
-                                    .text_xs()
-                                    .font_family("Lilex")
-                                    .text_color(number_color)
-                                    .pr(px(6.))
-                                    .child(val)
-                            };
-                            let prefix_cell = div()
-                                .w(px(18.))
-                                .flex_shrink_0()
-                                .min_h(px(row_height))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_family("Lilex")
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(text_col)
-                                .child(prefix_str);
-
-                            // Text content. Wrap mode uses a flex child with min_w_0 so
-                            // the text layouter receives a bounded width and can word-
-                            // wrap. No-wrap mode lets the text set its natural width so
-                            // the enclosing list can scroll horizontally.
-                            let content_area: gpui::AnyElement = if wrap_enabled {
-                                // No vertical padding in wrap mode — it adds ~4px
-                                // between logical lines because the row grows with
-                                // the padded content height, not the text box.
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pl(px(6.))
-                                    .text_xs()
-                                    .font_family("Lilex")
-                                    .text_color(text_col)
-                                    .child(Self::render_styled_text(
-                                        window, styled, &palette, text_col, row_height, true,
-                                    ))
-                                    .children(note)
-                                    .into_any_element()
-                            } else {
-                                // Without wrapping the end of a cut-short line
-                                // is thousands of columns to the right, so its
-                                // note leads the row, where it can be seen.
-                                div()
-                                    .h_flex()
-                                    .h_full()
-                                    .gap(px(8.))
-                                    .pl(px(6.))
-                                    .pr(px(12.))
-                                    .text_xs()
-                                    .font_family("Lilex")
-                                    .text_color(text_col)
-                                    .children(note)
-                                    .child(Self::render_styled_text(
-                                        window, styled, &palette, text_col, row_height, false,
-                                    ))
-                                    .into_any_element()
-                            };
-
-                            row_div
-                                .child(make_gutter_cell(old_str, false))
-                                .child(make_gutter_cell(new_str, true))
-                                .child(prefix_cell)
-                                .child(content_area)
-                                .into_any_element()
-                        })
-                        .collect()
-                };
-
-                if wrap_enabled {
-                    // Virtualized wrap mode: `gpui::list` caches per-row heights in a
-                    // SumTree so only the visible window (plus overdraw) renders each
-                    // frame. `overflow_x_hidden` on the wrapper prevents any
-                    // non-wrapping long line from bleeding into neighboring panels.
-                    let list_body = list(self.wrap_list_state.clone(), move |ix, window, cx| {
-                        build_unified(ix..ix + 1, window, cx)
-                            .into_iter()
-                            .next()
-                            .expect("build_unified returns exactly one row")
-                    })
-                    .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                    .flex_grow(1.0);
-                    // v_flex parent so `list_body`'s `flex_grow` actually
-                    // gives it a definite height — without it the List is
-                    // 0px tall and renders nothing in wrap mode.
-                    div()
-                        .id("diff-lines-wrap")
-                        .v_flex()
-                        .flex_grow(1.0)
-                        .min_h(px(0.))
-                        .min_w_0()
-                        .overflow_x_hidden()
-                        .child(list_body)
-                        .into_any_element()
-                } else {
-                    uniform_list("diff-lines", row_count, build_unified)
-                        .with_sizing_behavior(ListSizingBehavior::Auto)
-                        .with_horizontal_sizing_behavior(
-                            ListHorizontalSizingBehavior::Unconstrained,
-                        )
-                        .with_width_from_item(Some(display_longest_row_ix))
-                        .flex_grow(1.0)
-                        .track_scroll(&self.scroll_handle)
-                        .into_any_element()
-                }
+                let rows = Arc::clone(&self.display_rows);
+                let row_count = rows.len();
+                let painter = painter.clone();
+                self.rows_list(
+                    "diff-lines",
+                    row_count,
+                    wrap_enabled,
+                    Some(display_longest_row_ix),
+                    move |range, window, _cx| {
+                        range
+                            .map(|row| painter.unified_row(row, &rows[row], window))
+                            .collect()
+                    },
+                )
             }
             DiffDisplayMode::SideBySide => {
-                let view = view.clone();
-                let row_count = sbs_rows.len();
-                let build_sbs = move |range: Range<usize>,
-                                      window: &mut Window,
-                                      _cx: &mut App|
-                      -> Vec<gpui::AnyElement> {
-                    range
-                        .map(|i| {
-                            let row = &sbs_rows[i];
-                            let (left_piece, right_piece);
-                            let (
-                                left_num,
-                                left_styled,
-                                left_kind,
-                                right_num,
-                                right_styled,
-                                right_kind,
-                                is_piece,
-                            ) = match row {
-                                SideBySideRow::HunkHeader {
-                                    header,
-                                    context_name,
-                                    hunk_index,
-                                } => {
-                                    let line_range: SharedString =
-                                        Self::extract_line_range(header).into();
-                                    let ctx_name: SharedString = context_name.clone().into();
-                                    let has_context = !context_name.is_empty();
-                                    let idx = *hunk_index;
-                                    let view_sbs_hunk = view.clone();
-                                    let view_sbs_hunk_drag = view.clone();
-                                    let is_sbs_hunk_selected =
-                                        selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                                    let sbs_hunk_bg = row_background(
-                                        element_bg,
-                                        is_sbs_hunk_selected,
-                                        highlighted_row == Some(i),
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-
-                                    let mut hunk_row = div()
-                                        .id(ElementId::NamedInteger(
-                                            "sbs-hunk-header".into(),
-                                            i as u64,
-                                        ))
-                                        .h_flex()
-                                        .h(px(hunk_header_height))
-                                        .w_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .bg(sbs_hunk_bg)
-                                        .border_t_1()
-                                        .border_b_1()
-                                        .border_color(border_variant)
-                                        .cursor(CursorStyle::IBeam)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_sbs_hunk
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_sbs_hunk_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_muted)
-                                                .child(line_range),
-                                        );
-
-                                    if has_context {
-                                        hunk_row = hunk_row.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_xs()
-                                                .text_color(text_placeholder_color)
-                                                .italic()
-                                                .child(
-                                                    Label::new(ctx_name)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(Color::Placeholder)
-                                                        .italic()
-                                                        .truncate(),
-                                                ),
-                                        );
-                                    } else {
-                                        hunk_row = hunk_row.child(div().flex_1().min_w_0());
-                                    }
-
-                                    // Same operations as the unified header, from
-                                    // the same source decision.
-                                    hunk_row = hunk_row.child(hunk_action_group(
-                                        &view,
-                                        hunk_operations,
-                                        idx,
-                                        "sbs-hunk",
-                                        hunk_action_colors,
-                                    ));
-
-                                    return hunk_row.into_any_element();
-                                }
-                                SideBySideRow::Pair {
-                                    left_num,
-                                    left_styled,
-                                    left_kind,
-                                    right_num,
-                                    right_styled,
-                                    right_kind,
-                                } => (
-                                    *left_num,
-                                    left_styled,
-                                    *left_kind,
-                                    *right_num,
-                                    right_styled,
-                                    *right_kind,
-                                    false,
-                                ),
-                                // Pieces of a line shown whole: a pair row
-                                // with no numbers and no notes.
-                                SideBySideRow::Continuation {
-                                    left,
-                                    left_kind,
-                                    right,
-                                    right_kind,
-                                    ..
-                                } => {
-                                    left_piece = StyledLine::plain(left.clone());
-                                    right_piece = StyledLine::plain(right.clone());
-                                    (
-                                        None,
-                                        &left_piece,
-                                        *left_kind,
-                                        None,
-                                        &right_piece,
-                                        *right_kind,
-                                        true,
-                                    )
-                                }
-                            };
-                            let left_note = (!is_piece)
-                                .then(|| {
-                                    Self::line_note(
-                                        &view,
-                                        &expanded_lines,
-                                        "sbs-left-long-line",
-                                        i,
-                                        left_styled,
-                                    )
-                                })
-                                .flatten();
-                            // The two sides of a context row are one
-                            // line: its note goes on the left alone.
-                            let right_note = (!is_piece
-                                && right_kind != SideBySideLineKind::Context)
-                                .then(|| {
-                                    Self::line_note(
-                                        &view,
-                                        &expanded_lines,
-                                        "sbs-right-long-line",
-                                        i,
-                                        right_styled,
-                                    )
-                                })
-                                .flatten();
-                            let (left_bg, left_gutter_bg, left_text_col) = match left_kind {
-                                SideBySideLineKind::Context => (editor_bg, gutter_bg, text_color),
-                                SideBySideLineKind::Deletion => {
-                                    (deleted_line_bg, deleted_gutter_bg, vc_deleted)
-                                }
-                                SideBySideLineKind::Addition => {
-                                    (added_line_bg, added_gutter_bg, vc_added)
-                                }
-                                SideBySideLineKind::Empty => {
-                                    (empty_fill_bg, gutter_bg, text_placeholder_color)
-                                }
-                            };
-                            let (right_bg, right_gutter_bg, right_text_col) = match right_kind {
-                                SideBySideLineKind::Context => (editor_bg, gutter_bg, text_color),
-                                SideBySideLineKind::Addition => {
-                                    (added_line_bg, added_gutter_bg, vc_added)
-                                }
-                                SideBySideLineKind::Deletion => {
-                                    (deleted_line_bg, deleted_gutter_bg, vc_deleted)
-                                }
-                                SideBySideLineKind::Empty => {
-                                    (empty_fill_bg, gutter_bg, text_placeholder_color)
-                                }
-                            };
-
-                            let left_num_str = line_number_label(left_num);
-                            let right_num_str = line_number_label(right_num);
-                            let is_highlighted = highlighted_row == Some(i);
-                            let is_sbs_selected =
-                                selected_lines.as_ref().is_some_and(|r| r.contains(&i));
-                            let effective_left_bg = row_background(
-                                left_bg,
-                                is_sbs_selected,
-                                is_highlighted,
-                                selection_bg,
-                                highlight_bg,
-                            );
-                            let effective_right_bg = row_background(
-                                right_bg,
-                                is_sbs_selected,
-                                is_highlighted,
-                                selection_bg,
-                                highlight_bg,
-                            );
-                            let number_color = if is_highlighted {
-                                text_color
-                            } else {
-                                line_number_color
-                            };
-
-                            let view_sbs_line = view.clone();
-                            let view_sbs_line_drag = view.clone();
-                            let mut row_div = div()
-                                .id(ElementId::NamedInteger("sbs-line".into(), i as u64))
-                                .w_full()
-                                .cursor(CursorStyle::IBeam)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |event: &MouseDownEvent,
-                                          _window: &mut Window,
-                                          cx: &mut App| {
-                                        let shift = event.modifiers.shift;
-                                        view_sbs_line
-                                            .update(cx, |this, cx| {
-                                                this.begin_mouse_selection(i, shift, cx);
-                                            })
-                                            .ok();
-                                    },
-                                )
-                                .on_mouse_move(
-                                    move |event: &MouseMoveEvent,
-                                          _window: &mut Window,
-                                          cx: &mut App| {
-                                        if event.dragging() {
-                                            view_sbs_line_drag
-                                                .update(cx, |this, cx| {
-                                                    this.extend_mouse_selection(i, cx);
-                                                })
-                                                .ok();
-                                        }
-                                    },
-                                );
-                            if wrap_enabled {
-                                row_div = row_div
-                                    .flex_shrink_0()
-                                    .h_flex()
-                                    .items_start()
-                                    .min_h(px(row_height));
-                            } else {
-                                row_div = row_div.h_flex().h(px(row_height));
-                            }
-
-                            // Build gutter (as wide as the largest line number, column-height).
-                            let make_gutter = |num_str: SharedString,
-                                               gutter_bg_val: gpui::Hsla|
-                             -> gpui::AnyElement {
-                                let mut g = div()
-                                    .w(px(number_width))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .bg(gutter_bg_val)
-                                    .border_r_1()
-                                    .border_color(border_variant)
-                                    .text_xs()
-                                    .font_family("Lilex")
-                                    .text_color(number_color)
-                                    .pr(px(6.))
-                                    .child(num_str);
-                                g = if wrap_enabled {
-                                    g.min_h(px(row_height))
-                                } else {
-                                    g.h_full()
-                                };
-                                g.into_any_element()
-                            };
-
-                            // Build a column: gutter (outside scroll) + text.
-                            // - wrap mode: text_div is a plain block with flex_1 +
-                            //   min_w_0 so it inherits column's flex share as its
-                            //   max width; render_styled_text returns StyledText
-                            //   directly so the text layouter word-wraps.
-                            // - no-wrap mode: an inner scroll area (with id) holds
-                            //   the text. The gutter stays OUTSIDE that scroll area
-                            //   so it remains visible when the text scrolls right.
-                            let build_column = |side: &'static str,
-                                                bg_val: gpui::Hsla,
-                                                gutter_bg_val: gpui::Hsla,
-                                                num_str: SharedString,
-                                                text_col_val: gpui::Hsla,
-                                                styled: &StyledLine,
-                                                note: Option<AnyElement>,
-                                                window: &mut Window|
-                             -> gpui::AnyElement {
-                                if wrap_enabled {
-                                    let text_div = div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .pl(px(6.))
-                                        .text_xs()
-                                        .font_family("Lilex")
-                                        .text_color(text_col_val)
-                                        .child(Self::render_styled_text(
-                                            window,
-                                            styled,
-                                            &palette,
-                                            text_col_val,
-                                            row_height,
-                                            true,
-                                        ))
-                                        .children(note);
-                                    div()
-                                        .h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_start()
-                                        .min_h(px(row_height))
-                                        .bg(bg_val)
-                                        .child(make_gutter(num_str, gutter_bg_val))
-                                        .child(text_div)
-                                        .into_any_element()
-                                } else {
-                                    // Split view: each column has a fixed flex share
-                                    // of row width. Use per-row overflow_x_scroll so
-                                    // long lines scroll inside the column instead of
-                                    // bleeding into the adjacent column.
-                                    let scroll_area = div()
-                                        .id(ElementId::NamedInteger(side.into(), i as u64))
-                                        .h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .pl(px(6.))
-                                        .text_xs()
-                                        .font_family("Lilex")
-                                        .text_color(text_col_val)
-                                        .overflow_x_scroll()
-                                        .child(Self::render_styled_text(
-                                            window,
-                                            styled,
-                                            &palette,
-                                            text_col_val,
-                                            row_height,
-                                            false,
-                                        ))
-                                        .children(note);
-                                    div()
-                                        .h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .bg(bg_val)
-                                        .child(make_gutter(num_str, gutter_bg_val))
-                                        .child(scroll_area)
-                                        .into_any_element()
-                                }
-                            };
-
-                            let mut divider = div().w(px(2.)).flex_shrink_0().bg(border_variant);
-                            divider = if wrap_enabled {
-                                divider.min_h(px(row_height))
-                            } else {
-                                divider.h_full()
-                            };
-
-                            row_div
-                                .child(build_column(
-                                    "sbs-left",
-                                    effective_left_bg,
-                                    left_gutter_bg,
-                                    left_num_str,
-                                    left_text_col,
-                                    left_styled,
-                                    left_note,
-                                    window,
-                                ))
-                                .child(divider)
-                                .child(build_column(
-                                    "sbs-right",
-                                    effective_right_bg,
-                                    right_gutter_bg,
-                                    right_num_str,
-                                    right_text_col,
-                                    right_styled,
-                                    right_note,
-                                    window,
-                                ))
-                                .into_any_element()
-                        })
-                        .collect()
-                };
-
-                if wrap_enabled {
-                    let list_body = list(self.wrap_list_state.clone(), move |ix, window, cx| {
-                        build_sbs(ix..ix + 1, window, cx)
-                            .into_iter()
-                            .next()
-                            .expect("build_sbs returns exactly one row")
-                    })
-                    .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                    .flex_grow(1.0);
-                    div()
-                        .id("diff-lines-sbs-wrap")
-                        .v_flex()
-                        .flex_grow(1.0)
-                        .min_h(px(0.))
-                        .min_w_0()
-                        .overflow_x_hidden()
-                        .child(list_body)
-                        .into_any_element()
-                } else {
-                    // Split view: each column has an independent per-row horizontal
-                    // scroll area, so the list itself should be viewport-width
-                    // (no Unconstrained sizing, no global horizontal scrollbar).
-                    uniform_list("diff-lines-sbs", row_count, build_sbs)
-                        .with_sizing_behavior(ListSizingBehavior::Auto)
-                        .flex_grow(1.0)
-                        .track_scroll(&self.scroll_handle)
-                        .into_any_element()
-                }
+                let rows = Arc::clone(&self.sbs_rows);
+                let row_count = rows.len();
+                let painter = painter.clone();
+                // Unwrapped, the list is the pane's width and each side
+                // scrolls inside its own column, both by one shared offset.
+                self.rows_list(
+                    "diff-lines-sbs",
+                    row_count,
+                    wrap_enabled,
+                    None,
+                    move |range, window, _cx| {
+                        range
+                            .map(|row| painter.split_row(row, &rows[row], window))
+                            .collect()
+                    },
+                )
             }
             DiffDisplayMode::ThreeWay => {
-                let view = view.clone();
-                let tw_rows = three_way_rows.clone();
-                let row_count = tw_rows.len();
-                let build_tw = move |range: Range<usize>,
-                                     window: &mut Window,
-                                     _cx: &mut App|
-                      -> Vec<gpui::AnyElement> {
-                    range
-                        .map(|i| {
-                            let row = &tw_rows[i];
-                            let pieces: [StyledLine; 3];
-                            let (
-                                left_num,
-                                left_styled,
-                                left_kind,
-                                mid_num,
-                                mid_styled,
-                                mid_kind,
-                                right_num,
-                                right_styled,
-                                right_kind,
-                                is_piece,
-                            ) = match row {
-                                ThreeWayRow::HunkHeader {
-                                    conflict_index,
-                                    conflict_count,
-                                    detail,
-                                    resolved,
-                                    allow_both,
-                                } => {
-                                    let header = t!(
-                                        "diff.conflict.header",
-                                        index = conflict_index + 1,
-                                        total = conflict_count,
-                                        detail = detail.label()
-                                    );
-                                    let is_selected = selected_lines
-                                        .as_ref()
-                                        .is_some_and(|range| range.contains(&i));
-                                    let header_bg = row_background(
-                                        element_bg,
-                                        is_selected,
-                                        highlighted_row == Some(i),
-                                        selection_bg,
-                                        highlight_bg,
-                                    );
-                                    let view_hunk = view.clone();
-                                    let view_hunk_drag = view.clone();
-                                    let current_view = view.clone();
-                                    let incoming_view = view.clone();
-                                    let both_current_view = view.clone();
-                                    let both_incoming_view = view.clone();
-                                    let reset_view = view.clone();
-                                    let conflict_index = *conflict_index;
-                                    return div()
-                                        .id(ElementId::NamedInteger(
-                                            "tw-hunk-header".into(),
-                                            i as u64,
-                                        ))
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .flex_shrink_0()
-                                        .min_h(px(hunk_header_height))
-                                        .w_full()
-                                        .min_w_0()
-                                        .px(px(8.))
-                                        .items_center()
-                                        .gap_x(px(6.))
-                                        .bg(header_bg)
-                                        .border_t_1()
-                                        .border_b_1()
-                                        .border_color(border_variant)
-                                        .cursor(CursorStyle::IBeam)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_hunk
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_hunk_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(160.))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_xs()
-                                                .text_color(if *resolved {
-                                                    vc_added
-                                                } else {
-                                                    conflict_color
-                                                })
-                                                .child(header),
-                                        )
-                                        .child(
-                                            Button::new(
-                                                ElementId::NamedInteger(
-                                                    "tw-use-current".into(),
-                                                    conflict_index as u64,
-                                                ),
-                                                t!("diff.conflict.use_current"),
-                                            )
-                                            .size(ButtonSize::Compact)
-                                            .style(ButtonStyle::Subtle)
-                                            .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                                t!("diff.conflict.use_current.tooltip"),
-                                                "1",
-                                            ))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                current_view
-                                                    .update(cx, |this, cx| {
-                                                        this.set_conflict_choice(
-                                                            conflict_index,
-                                                            Some(ConflictChoice::Ours),
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .ok();
-                                            }),
-                                        )
-                                        .when(*allow_both, |element| {
-                                            element
-                                                .child(
-                                                    Button::new(
-                                                        ElementId::NamedInteger(
-                                                            "tw-use-both-current".into(),
-                                                            conflict_index as u64,
-                                                        ),
-                                                        t!("diff.conflict.both_current_first"),
-                                                    )
-                                                    .size(ButtonSize::Compact)
-                                                    .style(ButtonStyle::Subtle)
-                                                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                                        t!("diff.conflict.both_current_first.tooltip"),
-                                                        "B",
-                                                    ))
-                                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                                        both_current_view
-                                                            .update(cx, |this, cx| {
-                                                                this.set_conflict_choice(
-                                                                    conflict_index,
-                                                                    Some(
-                                                                        ConflictChoice::BothOursFirst,
-                                                                    ),
-                                                                    cx,
-                                                                );
-                                                            })
-                                                            .ok();
-                                                    }),
-                                                )
-                                                .child(
-                                                    Button::new(
-                                                        ElementId::NamedInteger(
-                                                            "tw-use-both-incoming".into(),
-                                                            conflict_index as u64,
-                                                        ),
-                                                        t!("diff.conflict.both_incoming_first"),
-                                                    )
-                                                    .size(ButtonSize::Compact)
-                                                    .style(ButtonStyle::Subtle)
-                                                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                                        t!("diff.conflict.both_incoming_first.tooltip"),
-                                                        "Shift+B",
-                                                    ))
-                                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                                        both_incoming_view
-                                                            .update(cx, |this, cx| {
-                                                                this.set_conflict_choice(
-                                                                    conflict_index,
-                                                                    Some(
-                                                                        ConflictChoice::BothTheirsFirst,
-                                                                    ),
-                                                                    cx,
-                                                                );
-                                                            })
-                                                            .ok();
-                                                    }),
-                                                )
-                                        })
-                                        .child(
-                                            Button::new(
-                                                ElementId::NamedInteger(
-                                                    "tw-use-incoming".into(),
-                                                    conflict_index as u64,
-                                                ),
-                                                t!("diff.conflict.use_incoming"),
-                                            )
-                                            .size(ButtonSize::Compact)
-                                            .style(ButtonStyle::Subtle)
-                                            .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                                t!("diff.conflict.use_incoming.tooltip"),
-                                                "3",
-                                            ))
-                                            .on_click(move |_: &ClickEvent, _, cx| {
-                                                incoming_view
-                                                    .update(cx, |this, cx| {
-                                                        this.set_conflict_choice(
-                                                            conflict_index,
-                                                            Some(ConflictChoice::Theirs),
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .ok();
-                                            }),
-                                        )
-                                        .when(*resolved, |element| {
-                                            element.child(
-                                                Button::new(
-                                                    ElementId::NamedInteger(
-                                                        "tw-reset".into(),
-                                                        conflict_index as u64,
-                                                    ),
-                                                    t!("diff.conflict.reset"),
-                                                )
-                                                .size(ButtonSize::Compact)
-                                                .style(ButtonStyle::Subtle)
-                                                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                                    t!("diff.conflict.reset.tooltip"),
-                                                    "0",
-                                                ))
-                                                .on_click(move |_: &ClickEvent, _, cx| {
-                                                    reset_view
-                                                        .update(cx, |this, cx| {
-                                                            this.set_conflict_choice(
-                                                                conflict_index,
-                                                                None,
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .ok();
-                                                }),
-                                            )
-                                        })
-                                        .into_any_element();
-                                }
-                                ThreeWayRow::Triple {
-                                    left_num,
-                                    left_styled,
-                                    left_kind,
-                                    mid_num,
-                                    mid_styled,
-                                    mid_kind,
-                                    right_num,
-                                    right_styled,
-                                    right_kind,
-                                } => (
-                                    *left_num,
-                                    left_styled,
-                                    *left_kind,
-                                    *mid_num,
-                                    mid_styled,
-                                    *mid_kind,
-                                    *right_num,
-                                    right_styled,
-                                    *right_kind,
-                                    false,
-                                ),
-                                // Pieces of lines shown whole: a row with no
-                                // numbers and no notes.
-                                ThreeWayRow::Continuation { texts, kinds, .. } => {
-                                    pieces = texts.clone().map(StyledLine::plain);
-                                    let [left_kind, mid_kind, right_kind] = *kinds;
-                                    (
-                                        None,
-                                        &pieces[0],
-                                        left_kind,
-                                        None,
-                                        &pieces[1],
-                                        mid_kind,
-                                        None,
-                                        &pieces[2],
-                                        right_kind,
-                                        true,
-                                    )
-                                }
-                            };
-                                    let note = |side: &'static str, line: &StyledLine| {
-                                        if is_piece {
-                                            None
-                                        } else {
-                                            Self::line_note(&view, &expanded_lines, side, i, line)
-                                        }
-                                    };
-                                    let conflict_bg =
-                                        |kind: ThreeWayLineKind, base: gpui::Hsla| -> gpui::Hsla {
-                                            match kind {
-                                                ThreeWayLineKind::Conflict => conflict_line_bg,
-                                                ThreeWayLineKind::Resolved => resolved_line_bg,
-                                                ThreeWayLineKind::Unchanged => base,
-                                            }
-                                        };
-                                    let is_highlighted = highlighted_row == Some(i);
-                                    let is_selected = selected_lines
-                                        .as_ref()
-                                        .is_some_and(|range| range.contains(&i));
-                                    let row_bg = |base: gpui::Hsla| {
-                                        if is_selected {
-                                            selection_bg
-                                        } else if is_highlighted {
-                                            highlight_bg
-                                        } else {
-                                            base
-                                        }
-                                    };
-                                    let left_bg = row_bg(conflict_bg(left_kind, editor_bg));
-                                    let mid_bg = row_bg(conflict_bg(mid_kind, editor_bg));
-                                    let right_bg = row_bg(conflict_bg(right_kind, editor_bg));
-                                    let left_text_col = match left_kind {
-                                        ThreeWayLineKind::Conflict => conflict_color,
-                                        _ => text_color,
-                                    };
-                                    let right_text_col = match right_kind {
-                                        ThreeWayLineKind::Conflict => conflict_color,
-                                        _ => text_color,
-                                    };
-                                    let left_num_str: SharedString =
-                                        left_num.map(|n| n.to_string()).unwrap_or_default().into();
-                                    let mid_num_str: SharedString =
-                                        mid_num.map(|n| n.to_string()).unwrap_or_default().into();
-                                    let right_num_str: SharedString =
-                                        right_num.map(|n| n.to_string()).unwrap_or_default().into();
-
-                                    let view_row = view.clone();
-                                    let view_row_drag = view.clone();
-                                    let mut row_div = div()
-                                        .id(ElementId::NamedInteger("tw-row".into(), i as u64))
-                                        .w_full()
-                                        .flex()
-                                        .cursor(CursorStyle::IBeam)
-                                        .border_b_1()
-                                        .border_color(gpui::Hsla {
-                                            a: 0.5,
-                                            ..border_variant
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            move |event: &MouseDownEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                let shift = event.modifiers.shift;
-                                                view_row
-                                                    .update(cx, |this, cx| {
-                                                        this.begin_mouse_selection(i, shift, cx);
-                                                    })
-                                                    .ok();
-                                            },
-                                        )
-                                        .on_mouse_move(
-                                            move |event: &MouseMoveEvent,
-                                                  _window: &mut Window,
-                                                  cx: &mut App| {
-                                                if event.dragging() {
-                                                    view_row_drag
-                                                        .update(cx, |this, cx| {
-                                                            this.extend_mouse_selection(i, cx);
-                                                        })
-                                                        .ok();
-                                                }
-                                            },
-                                        );
-                                    row_div = if wrap_enabled {
-                                        row_div.flex_shrink_0().items_start().min_h(px(row_height))
-                                    } else {
-                                        row_div.h(px(row_height))
-                                    };
-
-                                    // Same pattern as split view: gutter is OUTSIDE the
-                                    // scroll area so the line number stays visible while
-                                    // the text scrolls horizontally.
-                                    let make_col = |side: &'static str,
-                                                    bg: gpui::Hsla,
-                                                    num_str: SharedString,
-                                                    text_col_val: gpui::Hsla,
-                                                    styled: &StyledLine,
-                                                    border_right: bool,
-                                                    window: &mut Window|
-                                     -> gpui::AnyElement {
-                                        let note = note(side, styled);
-                                        let mut num_div = div()
-                                            .w(px(36.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .justify_end()
-                                            .pr(px(6.))
-                                            .text_xs()
-                                            .font_family("Lilex")
-                                            .text_color(line_number_color);
-                                        if wrap_enabled {
-                                            num_div = num_div.min_h(px(row_height));
-                                        }
-                                        if wrap_enabled {
-                                            let text_div = div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_col_val)
-                                                .child(Self::render_styled_text(
-                                                    window,
-                                                    styled,
-                                                    &[],
-                                                    text_col_val,
-                                                    row_height,
-                                                    true,
-                                                ))
-                                                .children(note);
-                                            let mut col = div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_start()
-                                                .min_h(px(row_height))
-                                                .px(px(4.))
-                                                .bg(bg)
-                                                .gap(px(2.));
-                                            if border_right {
-                                                col = col
-                                                    .border_r_1()
-                                                    .border_color(border_variant);
-                                            }
-                                            col.child(num_div.child(num_str))
-                                                .child(text_div)
-                                                .into_any_element()
-                                        } else {
-                                            // Three-way split: each column is 1/3 of row width.
-                                            // Per-row overflow_x_scroll clips long lines inside
-                                            // their column rather than bleeding across the
-                                            // dividers into adjacent versions.
-                                            let scroll_area = div()
-                                                .id(ElementId::NamedInteger(
-                                                    side.into(),
-                                                    i as u64,
-                                                ))
-                                                .h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h_full()
-                                                .text_xs()
-                                                .font_family("Lilex")
-                                                .text_color(text_col_val)
-                                                .overflow_x_scroll()
-                                                .child(Self::render_styled_text(
-                                                    window,
-                                                    styled,
-                                                    &[],
-                                                    text_col_val,
-                                                    row_height,
-                                                    false,
-                                                ))
-                                                .children(note);
-                                            let mut col = div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .h_flex()
-                                                .h_full()
-                                                .px(px(4.))
-                                                .bg(bg)
-                                                .gap(px(2.));
-                                            if border_right {
-                                                col = col
-                                                    .border_r_1()
-                                                    .border_color(border_variant);
-                                            }
-                                            col.child(num_div.child(num_str))
-                                                .child(scroll_area)
-                                                .into_any_element()
-                                        }
-                                    };
-
-                                    row_div
-                                        .child(make_col(
-                                            "tw-left",
-                                            left_bg,
-                                            left_num_str.clone(),
-                                            left_text_col,
-                                            left_styled,
-                                            true,
-                                            window,
-                                        ))
-                                        .child(make_col(
-                                            "tw-mid",
-                                            mid_bg,
-                                            mid_num_str.clone(),
-                                            text_color,
-                                            mid_styled,
-                                            true,
-                                            window,
-                                        ))
-                                        .child(make_col(
-                                            "tw-right",
-                                            right_bg,
-                                            right_num_str.clone(),
-                                            right_text_col,
-                                            right_styled,
-                                            false,
-                                            window,
-                                        ))
-                                        .into_any_element()
-                        })
-                        .collect()
-                };
-
-                if wrap_enabled {
-                    let list_body = list(self.wrap_list_state.clone(), move |ix, window, cx| {
-                        build_tw(ix..ix + 1, window, cx)
-                            .into_iter()
-                            .next()
-                            .expect("build_tw returns exactly one row")
-                    })
-                    .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                    .flex_grow(1.0);
-                    div()
-                        .id("diff-lines-tw-wrap")
-                        .v_flex()
-                        .flex_grow(1.0)
-                        .min_h(px(0.))
-                        .min_w_0()
-                        .overflow_x_hidden()
-                        .child(list_body)
-                        .into_any_element()
-                } else {
-                    uniform_list("diff-lines-tw", row_count, build_tw)
-                        .with_sizing_behavior(ListSizingBehavior::Auto)
-                        .flex_grow(1.0)
-                        .track_scroll(&self.scroll_handle)
-                        .into_any_element()
-                }
+                let rows = Arc::clone(&self.three_way_rows);
+                let row_count = rows.len();
+                let painter = painter.clone();
+                self.rows_list(
+                    "diff-lines-tw",
+                    row_count,
+                    wrap_enabled,
+                    None,
+                    move |range, window, _cx| {
+                        range
+                            .map(|row| painter.three_way_row(row, &rows[row], window))
+                            .collect()
+                    },
+                )
             }
         };
 
@@ -6251,7 +5507,7 @@ impl Render for DiffViewer {
                     .min_w_0()
                     .overflow_hidden()
                     .h_flex()
-                    .h(px(24.))
+                    .h(rems_from_px(24.))
                     .px(px(8.))
                     .gap_1()
                     .items_center()
@@ -6300,12 +5556,12 @@ impl Render for DiffViewer {
         }
 
         // Wrap the list in a row container that holds a vertical scrollbar on
-        // the right, then append a horizontal scrollbar below only for the one
-        // mode that scrolls the whole list horizontally: no-wrap unified. Split
-        // and three-way always wrap (their columns never scroll horizontally), so
-        // they need no horizontal scrollbar. Wrap mode is backed by `gpui::list`,
-        // so the vertical scrollbar drives `ListState`; no-wrap unified stays on
-        // the uniform list's base `ScrollHandle`.
+        // the right, then append a horizontal scrollbar below when lines are
+        // not wrapped: the unified list scrolls sideways as a whole, the two
+        // sides of the side-by-side view by the offset they share. The
+        // conflict view always wraps. Wrap mode is backed by `gpui::list`, so
+        // the vertical scrollbar drives `ListState`; unwrapped, the uniform
+        // list's base `ScrollHandle`.
         let vscroll: AnyElement = if wrap_enabled {
             // Wrap mode is backed by `gpui::list`, whose measured content height
             // grows as rows scroll into view. Drive the scrollbar from a fixed
@@ -6327,26 +5583,49 @@ impl Render for DiffViewer {
             .into_any_element()
         };
 
+        // The selection's tracker covers the rows, ahead of them, so it
+        // follows a drag across and past them.
         let list_row = div()
             .flex_grow(1.0)
             .h_flex()
             .items_stretch()
             .min_h(px(0.))
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_grow(1.0)
+                    .min_w_0()
+                    .v_flex()
+                    .child(self.text_selection.tracker())
+                    .child(list),
+            )
             .child(vscroll);
 
         let mut body = div().v_flex().flex_grow(1.0).min_h(px(0.)).child(list_row);
-        let show_hscroll = !wrap_enabled && display_mode == DiffDisplayMode::Unified;
-        if show_hscroll {
-            let h_handle = self.scroll_handle.0.borrow().base_handle.clone();
-            body = body.child(Scrollbar::horizontal("diff-hscroll", h_handle));
+        if !wrap_enabled {
+            match display_mode {
+                DiffDisplayMode::Unified => {
+                    let h_handle = self.scroll_handle.0.borrow().base_handle.clone();
+                    body = body.child(Scrollbar::horizontal("diff-hscroll", h_handle));
+                }
+                DiffDisplayMode::SideBySide => {
+                    body = body.child(Scrollbar::horizontal(
+                        "diff-split-hscroll",
+                        self.split_scroll.clone(),
+                    ));
+                }
+                DiffDisplayMode::ThreeWay => {}
+            }
         }
         container = container.child(body);
         // Backdrop first so the menu paints on top of it.
-        if let Some(backdrop) = self.render_file_menu_backdrop(cx) {
+        if let Some(backdrop) = self.render_header_menu_backdrop(cx) {
             container = container.child(backdrop);
         }
-        if let Some(menu) = self.render_file_menu(cx) {
+        if let Some(menu) = self.render_header_menu(cx) {
+            container = container.child(menu);
+        }
+        if let Some(menu) = self.render_context_menu(cx) {
             container = container.child(menu);
         }
 
@@ -6496,7 +5775,12 @@ mod tests {
             },
             MergeSection::Resolved(b"footer\n".to_vec()),
         ]);
-        let rows = DiffViewer::compute_three_way_rows(&diff, &[Some(ConflictChoice::Ours)]);
+        let rows = DiffViewer::compute_three_way_rows(
+            &diff,
+            &[Some(ConflictChoice::Ours)],
+            &TextLook::default(),
+        )
+        .0;
         let numbers = rows
             .iter()
             .filter_map(|row| match row {
@@ -6547,17 +5831,20 @@ mod tests {
     fn test_file_diff(hunks: Vec<DiffHunk>, additions: usize, deletions: usize) -> FileDiff {
         FileDiff {
             path: std::path::PathBuf::from("foo.txt"),
+            old_path: None,
             hunks,
             additions,
             deletions,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 
     fn test_cache_key(diff: &FileDiff, staged: bool) -> DisplayCacheKey {
         DisplayCacheKey::new(
             diff.path.display().to_string(),
-            true,
+            0,
+            DiffContentOptions::default(),
             DiffSource::working_tree(staged),
         )
     }
@@ -6674,6 +5961,38 @@ mod tests {
                 !source.offers(DiffOperation::Stage) && !source.offers(DiffOperation::Unstage),
                 "{source:?} must offer neither staging operation"
             );
+        }
+    }
+
+    /// A review that runs on to a working tree shows content no pair of
+    /// commits holds. Offering apply or revert over it would generate the
+    /// patch from the commits and pick its hunks by the rows on screen: two
+    /// different diffs.
+    #[test]
+    fn a_checkout_s_uncommitted_work_offers_no_operation() {
+        let source = DiffSource::Checkout {
+            base: OID.to_string(),
+            checkout: PathBuf::from("/work/repo-agent"),
+        };
+        assert!(source.operations().is_empty());
+        assert!(source.patch_source().is_none());
+        assert!(source.is_historical());
+        assert_eq!(source.commit_id(), None);
+        assert_eq!(source.badge().0, "Compared");
+        assert_eq!(
+            source.revision_label().as_deref(),
+            Some("9f2c1ab...repo-agent")
+        );
+        for operation in [
+            DiffOperation::Stage,
+            DiffOperation::Unstage,
+            DiffOperation::Apply,
+            DiffOperation::Revert,
+        ] {
+            let reason = source
+                .reject_operation(operation)
+                .expect("every operation is refused");
+            assert!(reason.contains("repo-agent"), "{reason}");
         }
     }
 
@@ -6952,11 +6271,22 @@ mod tests {
         // share a stale badge or button set).
         let commit_key = DisplayCacheKey::new(
             "foo.txt".to_string(),
-            true,
+            0,
+            DiffContentOptions::default(),
             DiffSource::Commit(OID.to_string()),
         );
-        let worktree_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Worktree);
-        let index_key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Index);
+        let worktree_key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Worktree,
+        );
+        let index_key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Index,
+        );
         assert_ne!(commit_key, worktree_key);
         assert_ne!(commit_key, index_key);
         assert_ne!(worktree_key, index_key);
@@ -7063,7 +6393,12 @@ mod tests {
     #[test]
     fn display_cache_trusts_a_commit_to_name_its_content() {
         let diff = test_file_diff(vec![test_hunk(DiffLine::Addition("hello".into()))], 1, 0);
-        let key = DisplayCacheKey::new("foo.txt".to_string(), true, DiffSource::Commit(OID.into()));
+        let key = DisplayCacheKey::new(
+            "foo.txt".to_string(),
+            0,
+            DiffContentOptions::default(),
+            DiffSource::Commit(OID.into()),
+        );
         let mut cache = DisplayCache::default();
         cache.insert(key.clone(), test_cached_rows(&Arc::new(diff.clone())));
         // A commit's diff fetched again is another Arc with the same lines;
@@ -7076,6 +6411,7 @@ mod tests {
         let line = |seed: &str| format!("{}\n", seed.repeat(2 * 1024 * 1024 / seed.len()));
         FileDiff {
             path: "bundle.js".into(),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: 2,
@@ -7091,23 +6427,14 @@ mod tests {
             additions: 1,
             deletions: 1,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 
     #[test]
     fn a_two_megabyte_line_prepares_into_bounded_rows() {
         let diff = minified_diff();
-        let word_bg = HighlightStyle {
-            background_color: Some(gpui::red()),
-            ..HighlightStyle::default()
-        };
-        let prepared = DiffViewer::prepare_display_rows(
-            &diff,
-            "bundle.js",
-            Appearance::Dark,
-            word_bg,
-            word_bg,
-        );
+        let prepared = DiffViewer::prepare_display_rows(&diff, "bundle.js", &RowStyle::for_tests());
         let lines: Vec<&StyledLine> = prepared
             .display_rows
             .iter()
@@ -7151,13 +6478,7 @@ mod tests {
     #[test]
     fn split_rows_share_the_unified_rows_colours() {
         let diff = minified_diff();
-        let prepared = DiffViewer::prepare_display_rows(
-            &diff,
-            "bundle.js",
-            Appearance::Dark,
-            HighlightStyle::default(),
-            HighlightStyle::default(),
-        );
+        let prepared = DiffViewer::prepare_display_rows(&diff, "bundle.js", &RowStyle::for_tests());
         let unified: Vec<*const [crate::styled::Span]> = prepared
             .display_rows
             .iter()
@@ -7263,29 +6584,121 @@ mod tests {
         assert!(!file_diffs_render_equal(&a, &renamed));
     }
 
-    #[test]
-    fn syntax_for_path_maps_common_extension_fallbacks() {
-        let tsx = DiffViewer::syntax_for_path("src/app.tsx")
-            .expect("tsx fallback should resolve")
+    fn syntax_name(path: &str) -> &'static str {
+        DiffViewer::syntax_for_path(path)
+            .unwrap_or_else(|| panic!("{path} has no grammar"))
             .name
-            .as_str();
-        let jsonc = DiffViewer::syntax_for_path("config/biome.jsonc")
-            .expect("jsonc fallback should resolve")
-            .name
-            .as_str();
-        let env = DiffViewer::syntax_for_path(".env")
-            .expect("dot env fallback should resolve")
-            .name
-            .as_str();
-        let sql = DiffViewer::syntax_for_path("queries/migrate.sql")
-            .expect("sql fallback should resolve")
-            .name
-            .as_str();
+            .as_str()
+    }
 
-        assert_eq!(tsx, "JavaScript");
-        assert_eq!(jsonc, "JSON");
-        assert_eq!(env, "Bourne Again Shell (bash)");
-        assert_eq!(sql, "SQL");
+    #[test]
+    fn languages_have_their_own_grammars() {
+        for (path, grammar) in [
+            ("src/app.ts", "TypeScript"),
+            ("src/app.tsx", "TypeScriptReact"),
+            ("Cargo.toml", "TOML"),
+            ("build.gradle.kts", "Kotlin"),
+            ("App.swift", "Swift"),
+            ("main.dart", "Dart"),
+            ("build.zig", "Zig"),
+            ("api.proto", "Protocol Buffer"),
+            ("main.tf", "Terraform"),
+            ("config.hcl", "Terraform"),
+            ("schema.graphql", "GraphQL"),
+            ("Dockerfile", "Dockerfile"),
+            ("App.vue", "Vue Component"),
+            ("Button.svelte", "Svelte"),
+            ("flake.nix", "Nix"),
+            ("ci.yml", "YAML"),
+            ("style.css", "CSS"),
+            ("src/lib.rs", "Rust"),
+            // Claimed by GLSL too, but F# in the repositories that hold it.
+            ("src/Program.fs", "F#"),
+        ] {
+            assert_eq!(syntax_name(path), grammar, "{path}");
+        }
+    }
+
+    /// Each span as its start and end, to compare with literal pairs.
+    fn bounds(spans: &[Range<usize>]) -> Vec<(usize, usize)> {
+        spans.iter().map(|span| (span.start, span.end)).collect()
+    }
+
+    #[test]
+    fn a_character_diff_marks_only_the_characters_that_changed() {
+        let (old, new) = DiffViewer::compute_char_diff("let colour = 1;", "let color = 12;");
+        assert_eq!(bounds(&old), [(8, 9)], "the u");
+        assert_eq!(bounds(&new), [(13, 14)], "the 2");
+
+        // Neighbouring changed characters are one span, measured in bytes.
+        let (old, new) = DiffViewer::compute_char_diff("café", "cafés!");
+        assert!(old.is_empty());
+        assert_eq!(bounds(&new), [(5, 7)]);
+
+        assert_eq!(
+            DiffViewer::compute_char_diff("same", "same"),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_long_line_marks_the_stretch_between_its_common_ends() {
+        let old = format!("{}a{}", "x".repeat(300), "y".repeat(300));
+        let new = format!("{}b{}", "x".repeat(300), "y".repeat(300));
+        let (old_spans, new_spans) = DiffViewer::compute_char_diff(&old, &new);
+        assert_eq!(bounds(&old_spans), [(300, 301)]);
+        assert_eq!(bounds(&new_spans), [(300, 301)]);
+    }
+
+    #[test]
+    fn word_diff_off_marks_nothing_inside_a_line() {
+        assert_eq!(
+            DiffViewer::changed_spans("let a = 1;", "let b = 2;", WordDiff::Off),
+            (Vec::new(), Vec::new())
+        );
+        assert_ne!(
+            DiffViewer::changed_spans("let a = 1;", "let b = 2;", WordDiff::Words),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn prepared_rows_are_cached_apart_for_other_diff_options_and_styles() {
+        let default = DiffContentOptions::default();
+        let ignoring = DiffContentOptions {
+            ignore_whitespace: rgitui_settings::IgnoreWhitespace::All,
+            ..default
+        };
+        let key = |style, options| {
+            DisplayCacheKey::new(
+                "src/main.rs".to_string(),
+                style,
+                options,
+                DiffSource::Worktree,
+            )
+        };
+        assert_eq!(key(1, default), key(1, default));
+        assert_ne!(key(1, default), key(1, ignoring));
+        assert_ne!(key(1, default), key(2, default));
+    }
+
+    #[test]
+    fn variants_borrow_the_grammar_of_their_language() {
+        for (path, grammar) in [
+            ("src/app.jsx", "TypeScriptReact"),
+            ("server.mjs", "JavaScript"),
+            ("config/biome.jsonc", "JSON"),
+            ("page.astro", "HTML"),
+            (".editorconfig", "INI"),
+            ("Containerfile", "Dockerfile"),
+            ("Justfile", "Makefile"),
+            (".dockerignore", "Git Ignore"),
+            ("queries/migrate.pgsql", "SQL"),
+            // No PowerShell grammar builds with fancy-regex.
+            ("setup.ps1", "Bourne Again Shell (bash)"),
+        ] {
+            assert_eq!(syntax_name(path), grammar, "{path}");
+        }
     }
 
     #[test]
@@ -7338,34 +6751,6 @@ mod tests {
         // Non-hunk string returns as-is
         let header = "no markers here";
         assert_eq!(DiffViewer::extract_line_range(header), "no markers here");
-    }
-
-    #[test]
-    fn syntax_for_path_covers_rust_and_config_extensions() {
-        let rs = DiffViewer::syntax_for_path("src/lib.rs")
-            .expect("rust file should resolve")
-            .name
-            .as_str();
-        assert_eq!(rs, "Rust");
-
-        let toml = DiffViewer::syntax_for_path("workspace.toml")
-            .expect("toml file should resolve")
-            .name
-            .as_str();
-        // Fallback maps .toml → YAML (closest in structure for basic highlighting)
-        assert_eq!(toml, "YAML");
-
-        let yaml = DiffViewer::syntax_for_path("ci.yml")
-            .expect("yaml file should resolve")
-            .name
-            .as_str();
-        assert_eq!(yaml, "YAML");
-
-        let css = DiffViewer::syntax_for_path("style.css")
-            .expect("css file should resolve")
-            .name
-            .as_str();
-        assert_eq!(css, "CSS");
     }
 
     // --- Word-level diff tests ---
@@ -7568,6 +6953,121 @@ mod tests {
         assert!(add_spans.is_empty());
     }
 
+    #[test]
+    fn stripped_trailing_whitespace_is_marked() {
+        let (del_spans, add_spans) = DiffViewer::compute_word_diff("let x = 1;   ", "let x = 1;");
+        assert_eq!(del_spans, one_span(10..13));
+        assert!(add_spans.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_spacing_inside_a_line_is_marked() {
+        let (del_spans, add_spans) = DiffViewer::compute_word_diff("a  b", "a b");
+        assert_eq!((del_spans, add_spans), (one_span(2..3), Vec::new()));
+        let (del_spans, add_spans) = DiffViewer::compute_word_diff("\tkeep", "    keep");
+        assert_eq!((del_spans, add_spans), (one_span(0..1), one_span(0..4)));
+    }
+
+    #[test]
+    fn trailing_whitespace_beside_a_word_change_is_marked_too() {
+        let (del_spans, add_spans) = DiffViewer::compute_word_diff("call(a) ", "call(b)");
+        assert!(del_spans.contains(&(7..8)), "{del_spans:?}");
+        assert!(!add_spans.is_empty());
+    }
+
+    #[test]
+    fn identical_lines_mark_nothing() {
+        assert_eq!(
+            DiffViewer::compute_word_diff("same  ", "same  "),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    fn rows_of(lines: Vec<DiffLine>) -> Vec<DisplayRow> {
+        let diff = FileDiff {
+            path: "notes.txt".into(),
+            old_path: None,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                header: "@@ -1 +1 @@".to_string(),
+                lines,
+            }],
+            additions: 1,
+            deletions: 1,
+            kind: FileChangeKind::Modified,
+            against_first_parent: false,
+        };
+        DiffViewer::compute_display_rows(&diff, "notes.txt", &RowStyle::for_tests()).0
+    }
+
+    #[test]
+    fn a_missing_final_newline_is_a_row_after_its_line() {
+        let rows = rows_of(vec![
+            DiffLine::Deletion("end\n".to_string()),
+            DiffLine::Addition("end".to_string()),
+            DiffLine::NoNewline,
+        ]);
+        let shapes: Vec<&str> = rows
+            .iter()
+            .map(|row| match row {
+                DisplayRow::HunkHeader { .. } => "header",
+                DisplayRow::Line {
+                    kind: DisplayLineKind::Deletion,
+                    ..
+                } => "-",
+                DisplayRow::Line {
+                    kind: DisplayLineKind::Addition,
+                    ..
+                } => "+",
+                DisplayRow::NoNewline {
+                    kind: DisplayLineKind::Addition,
+                } => "no newline after +",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(shapes, vec!["header", "-", "+", "no newline after +"]);
+        let split = DiffViewer::compute_sbs_rows(&rows);
+        assert!(matches!(
+            split.last(),
+            Some(SideBySideRow::NoNewline {
+                left: false,
+                right: true
+            })
+        ));
+    }
+
+    #[test]
+    fn a_line_ending_change_is_noted_on_both_lines() {
+        let rows = rows_of(vec![
+            DiffLine::Deletion("same\r\n".to_string()),
+            DiffLine::Addition("same\n".to_string()),
+        ]);
+        let endings: Vec<Option<LineEnding>> = rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Line { styled, .. } => Some(styled.eol),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(endings, vec![Some(LineEnding::CrLf), Some(LineEnding::Lf)]);
+        // The text drawn keeps everything but the terminator.
+        let rows = rows_of(vec![
+            DiffLine::Deletion("pad  \n".to_string()),
+            DiffLine::Addition("pad\n".to_string()),
+        ]);
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Line { styled, .. } => Some(styled.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["pad  ", "pad"]);
+    }
+
     // --- apply_word_highlights tests ---
 
     /// A span list holding just `range`.
@@ -7654,6 +7154,7 @@ mod tests {
             clip: None,
             text: "hello world".into(),
             highlights: vec![(0..5, syn_style_a), (5..11, syn_style_b)],
+            eol: None,
         };
         line.apply_word_highlights(one_span(0..5), vec![], word_bg, word_bg);
 
@@ -7689,6 +7190,7 @@ mod tests {
             clip: None,
             text: "hello world!".into(),
             highlights: vec![(0..12, syn)],
+            eol: None,
         };
         line.apply_word_highlights(one_span(6..11), vec![], word_bg, word_bg);
 
@@ -7728,6 +7230,7 @@ mod tests {
             clip: None,
             text: "hello world!".into(),
             highlights: vec![(0..5, syn_a), (5..12, syn_b)],
+            eol: None,
         };
         line.apply_word_highlights(one_span(3..7), vec![], word_bg, word_bg);
 
@@ -7762,6 +7265,8 @@ mod tests {
 /// working tree — staging unrelated uncommitted edits.
 #[cfg(test)]
 mod view_tests {
+    use std::path::PathBuf;
+
     use gpui::prelude::*;
     use gpui::{div, Context, Entity, Render, Window};
     use rgitui_git::{
@@ -7770,9 +7275,11 @@ mod view_tests {
     };
     use rgitui_test_support::ViewTest;
 
+    use rgitui_ui::{TextKey, TextPoint};
+
     use super::{
-        ConflictChoice, ConflictResolution, DiffOperation, DiffSource, DiffViewer, DiffViewerEvent,
-        NothingToActOn, WorktreePatchScope,
+        ConflictChoice, ConflictResolution, CopyKind, DiffDisplayMode, DiffOperation, DiffSource,
+        DiffViewer, DiffViewerEvent, NothingToActOn, SelectionStep, WorktreePatchScope,
     };
 
     const OID: &str = "9f2c1ab4d5e6f708192a3b4c5d6e7f8091a2b3c4";
@@ -7855,6 +7362,7 @@ mod view_tests {
     fn one_hunk_diff() -> FileDiff {
         FileDiff {
             path: std::path::PathBuf::from(PATH),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: 2,
@@ -7870,6 +7378,7 @@ mod view_tests {
             additions: 1,
             deletions: 0,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 
@@ -7936,6 +7445,7 @@ mod view_tests {
         let long = "x".repeat(super::styled::MAX_LINE_BYTES * 4);
         let diff = FileDiff {
             path: std::path::PathBuf::from(PATH),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: 1,
@@ -7950,6 +7460,7 @@ mod view_tests {
             additions: 1,
             deletions: 1,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         };
         let mut probe = ViewTest::open(StagingProbe::new);
         show(&mut probe, diff, DiffSource::Worktree);
@@ -8630,6 +8141,7 @@ mod view_tests {
     fn tall_diff(lines: usize) -> FileDiff {
         FileDiff {
             path: std::path::PathBuf::from(PATH),
+            old_path: None,
             hunks: vec![DiffHunk {
                 old_start: 1,
                 old_lines: lines as u32,
@@ -8643,6 +8155,7 @@ mod view_tests {
             additions: 0,
             deletions: 0,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 
@@ -8753,6 +8266,7 @@ mod view_tests {
     fn many_hunk_diff(hunks: usize) -> FileDiff {
         FileDiff {
             path: std::path::PathBuf::from(PATH),
+            old_path: None,
             hunks: (0..hunks)
                 .map(|i| {
                     let line = (i * 10 + 1) as u32;
@@ -8772,6 +8286,7 @@ mod view_tests {
             additions: hunks,
             deletions: hunks,
             kind: FileChangeKind::Modified,
+            against_first_parent: false,
         }
     }
 
@@ -8915,5 +8430,460 @@ mod view_tests {
                 );
             });
         }
+    }
+
+    /// One hunk that keeps a line and replaces the two after it. Its unified
+    /// rows: 0 the header, 1 "keep", 2-3 the old lines, 4-5 the new ones.
+    fn substitution_diff() -> FileDiff {
+        FileDiff {
+            path: std::path::PathBuf::from(PATH),
+            old_path: None,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 3,
+                new_start: 1,
+                new_lines: 3,
+                header: "@@ -1,3 +1,3 @@".to_string(),
+                lines: vec![
+                    DiffLine::Context("keep\n".to_string()),
+                    DiffLine::Deletion("old one\n".to_string()),
+                    DiffLine::Deletion("old two\n".to_string()),
+                    DiffLine::Addition("new one\n".to_string()),
+                    DiffLine::Addition("new two\n".to_string()),
+                ],
+            }],
+            additions: 2,
+            deletions: 2,
+            kind: FileChangeKind::Modified,
+            against_first_parent: false,
+        }
+    }
+
+    fn at(scope: u64, row: u32, offset: usize) -> TextPoint {
+        TextPoint::new(TextKey::new(scope, row), offset)
+    }
+
+    fn select_text(probe: &mut ViewTest<StagingProbe>, from: TextPoint, to: TextPoint) {
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, _| viewer.text_selection.set(from, to));
+        });
+    }
+
+    fn stage_and_collect(probe: &mut ViewTest<StagingProbe>) -> Vec<String> {
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.stage_selection(cx));
+        });
+        probe.read(|probe, _| probe.requests())
+    }
+
+    #[test]
+    fn a_changed_block_lists_every_deletion_before_its_additions() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        let kinds = probe.read(|probe, cx| {
+            probe
+                .viewer
+                .read(cx)
+                .display_rows
+                .iter()
+                .filter_map(|row| match row {
+                    super::DisplayRow::Line { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        use super::DisplayLineKind::*;
+        assert_eq!(kinds, vec![Context, Deletion, Deletion, Addition, Addition]);
+    }
+
+    #[test]
+    fn selected_text_is_what_the_stage_key_acts_on() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        // From inside "old two" to inside "new one".
+        select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
+        assert_eq!(stage_and_collect(&mut probe), vec!["HunkStageRequested(0)"]);
+
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.toggle_partial_mode(cx));
+        });
+        select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
+        assert_eq!(
+            stage_and_collect(&mut probe),
+            vec!["LineStageRequested([(Some(3), None), (None, Some(2))])"]
+        );
+    }
+
+    #[test]
+    fn text_selected_on_one_side_stages_only_that_sides_lines() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.show_changes(DiffDisplayMode::SideBySide, cx);
+                viewer.toggle_partial_mode(cx);
+            });
+        });
+        // Split rows: 0 the header, 1 "keep", 2 and 3 the two pairs.
+        select_text(&mut probe, at(1, 2, 0), at(1, 3, 3));
+        assert_eq!(
+            stage_and_collect(&mut probe),
+            vec!["LineStageRequested([(Some(2), None), (Some(3), None)])"],
+            "the old side's selection stages its deletions alone"
+        );
+        select_text(&mut probe, at(2, 3, 0), at(2, 3, 3));
+        assert_eq!(
+            stage_and_collect(&mut probe),
+            vec!["LineStageRequested([(None, Some(3))])"]
+        );
+    }
+
+    #[test]
+    fn the_gutter_and_the_code_each_end_the_others_selection() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        select_text(&mut probe, at(0, 2, 0), at(0, 2, 3));
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                // A press in the gutter selects the row.
+                viewer.begin_mouse_selection(4, false, cx);
+                assert!(!viewer.text_selection.has_selection());
+                assert_eq!(viewer.selected_lines, Some(4..5));
+                // A press on the code starts a text selection there.
+                viewer.text_selection.set(at(0, 2, 0), at(0, 2, 2));
+                viewer.text_pressed(TextKey::new(0, 2), cx);
+                assert_eq!(viewer.selected_lines, None);
+                assert_eq!(viewer.highlighted_row, Some(2));
+                assert!(viewer.text_selection.has_selection());
+            });
+        });
+    }
+
+    #[test]
+    fn escape_clears_the_text_selection_then_the_rows_then_nothing() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.begin_mouse_selection(2, false, cx);
+                viewer.text_selection.set(at(0, 4, 0), at(0, 4, 3));
+                assert!(viewer.clear_selection(cx));
+                assert!(!viewer.text_selection.has_selection());
+                assert!(viewer.selected_lines.is_some());
+                assert!(viewer.clear_selection(cx));
+                assert!(viewer.selected_lines.is_none());
+                assert!(!viewer.clear_selection(cx));
+            });
+        });
+    }
+
+    fn clipboard(probe: &ViewTest<StagingProbe>) -> Option<String> {
+        probe.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    #[test]
+    fn copy_takes_the_selected_text_and_select_all_takes_every_line() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        select_text(&mut probe, at(0, 2, 4), at(0, 4, 3));
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.copy_selection(cx));
+        });
+        assert_eq!(clipboard(&probe).as_deref(), Some("one\nold two\nnew"));
+
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.select_all_lines(cx);
+                viewer.copy_selection(cx);
+            });
+        });
+        assert_eq!(
+            clipboard(&probe).as_deref(),
+            Some("keep\nold one\nold two\nnew one\nnew two"),
+            "the hunk header is not text of the file"
+        );
+    }
+
+    /// Change the diff settings as the View popover does.
+    fn set_diff_settings(
+        probe: &mut ViewTest<StagingProbe>,
+        change: impl FnOnce(&mut rgitui_settings::DiffSettings),
+    ) {
+        probe.update(|_, _, cx| {
+            cx.update_global::<rgitui_settings::SettingsState, _>(|state, _| {
+                change(&mut state.settings_mut().diff)
+            });
+        });
+    }
+
+    fn tabbed_diff() -> FileDiff {
+        FileDiff {
+            path: std::path::PathBuf::from(PATH),
+            old_path: None,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                header: "@@ -1,2 +1,2 @@".to_string(),
+                lines: vec![
+                    DiffLine::Context("\tlet é = 1; \n".to_string()),
+                    DiffLine::Deletion("a  b\n".to_string()),
+                    DiffLine::Addition("a\tb\n".to_string()),
+                ],
+            }],
+            additions: 1,
+            deletions: 1,
+            kind: FileChangeKind::Modified,
+            against_first_parent: false,
+        }
+    }
+
+    /// The text drawn for row `row` of the unified rows.
+    fn drawn(probe: &ViewTest<StagingProbe>, row: usize) -> String {
+        probe.read(|probe, cx| match &probe.viewer.read(cx).display_rows[row] {
+            super::DisplayRow::Line { styled, .. } => styled.drawn().to_string(),
+            _ => panic!("row {row} is not a line"),
+        })
+    }
+
+    fn copy(probe: &mut ViewTest<StagingProbe>) -> Option<String> {
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.copy_selection(cx));
+        });
+        clipboard(probe)
+    }
+
+    #[test]
+    fn whitespace_marks_and_expanded_tabs_copy_as_the_lines_own_characters() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        set_diff_settings(&mut probe, |diff| {
+            diff.show_whitespace = rgitui_settings::WhitespaceDisplay::All;
+        });
+        show(&mut probe, tabbed_diff(), DiffSource::Worktree);
+        let context = drawn(&probe, 1);
+        assert_eq!(
+            context, "→   let·é·=·1;·",
+            "drawn with its tab and spaces marked"
+        );
+
+        // The whole of what is drawn copies the line itself.
+        select_text(&mut probe, at(0, 1, 0), at(0, 1, context.len()));
+        assert_eq!(copy(&mut probe).as_deref(), Some("\tlet é = 1; "));
+
+        // A selection from inside the drawn text maps its ends back.
+        let start = context.find("let").expect("drawn");
+        let end = context.find('1').expect("drawn") + 1;
+        select_text(&mut probe, at(0, 1, start), at(0, 1, end));
+        assert_eq!(copy(&mut probe).as_deref(), Some("let é = 1"));
+
+        // Across lines, each copies its own text.
+        let added = drawn(&probe, 3);
+        assert_eq!(added, "a→  b");
+        select_text(&mut probe, at(0, 2, 0), at(0, 3, added.len()));
+        assert_eq!(copy(&mut probe).as_deref(), Some("a  b\na\tb"));
+    }
+
+    #[test]
+    fn a_new_tab_width_redraws_the_rows_without_asking_for_the_diff_again() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, tabbed_diff(), DiffSource::Worktree);
+        assert_eq!(drawn(&probe, 3), "a   b");
+        set_diff_settings(&mut probe, |diff| {
+            diff.tab_width = rgitui_settings::TabWidth::Eight;
+        });
+        assert_eq!(drawn(&probe, 3), "a       b");
+        let reloads = probe.read(|probe, _| {
+            probe
+                .events
+                .iter()
+                .filter(|event| matches!(event, DiffViewerEvent::ReloadRequested { .. }))
+                .count()
+        });
+        assert_eq!(reloads, 0, "drawing alone does not change the diff");
+    }
+
+    #[test]
+    fn new_diff_options_ask_for_the_diff_again_and_hold_staging_until_it_comes() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        set_diff_settings(&mut probe, |diff| {
+            diff.context_lines = rgitui_settings::ContextLines::Ten;
+        });
+        let reload = probe.read(|probe, _| {
+            probe.events.iter().find_map(|event| match event {
+                DiffViewerEvent::ReloadRequested {
+                    path,
+                    source,
+                    generation,
+                } => Some((path.clone(), source.clone(), *generation)),
+                _ => None,
+            })
+        });
+        let (path, source, generation) = reload.expect("a reload is asked for");
+        assert_eq!((path.as_str(), &source), (PATH, &DiffSource::Worktree));
+        assert_eq!(
+            probe.read(|probe, cx| probe.viewer.read(cx).generation()),
+            generation
+        );
+        // Until the diff under the new options arrives, nothing is staged
+        // from rows that may name other hunks.
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+            });
+        });
+        assert!(probe.read(|probe, _| probe.requests()).is_empty());
+
+        // The diff arrives: its hunk goes as its lines, since a hunk patch is
+        // built from git's own hunks.
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+            });
+        });
+        let requests = probe.read(|probe, _| probe.request_events());
+        assert_eq!(
+            requests,
+            vec![DiffViewerEvent::LineStageRequested(vec![
+                (Some(2), None),
+                (Some(3), None),
+                (None, Some(2)),
+                (None, Some(3)),
+            ])]
+        );
+    }
+
+    /// A review is a diff like any other: the options on its menu are the
+    /// ones it is shown under, so changing one asks for it again.
+    #[test]
+    fn new_diff_options_ask_for_a_review_again() {
+        for source in [
+            DiffSource::Compare {
+                from: OID.to_string(),
+                to: OID.to_string(),
+            },
+            DiffSource::Checkout {
+                base: OID.to_string(),
+                checkout: PathBuf::from("/work/repo-agent"),
+            },
+        ] {
+            let mut probe = ViewTest::open(StagingProbe::new);
+            show(&mut probe, substitution_diff(), source.clone());
+            set_diff_settings(&mut probe, |diff| {
+                diff.context_lines = rgitui_settings::ContextLines::Ten;
+            });
+            let asked = probe.read(|probe, _| {
+                probe.events.iter().find_map(|event| match event {
+                    DiffViewerEvent::ReloadRequested { source, .. } => Some(source.clone()),
+                    _ => None,
+                })
+            });
+            assert_eq!(asked, Some(source));
+        }
+    }
+
+    #[test]
+    fn staging_is_refused_while_whitespace_is_ignored() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        set_diff_settings(&mut probe, |diff| {
+            diff.ignore_whitespace = rgitui_settings::IgnoreWhitespace::Amount;
+        });
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.events.clear();
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(0);
+                viewer.stage_current_hunk(cx);
+                viewer.toggle_partial_mode(cx);
+                viewer.select_all_lines(cx);
+                viewer.stage_selection(cx);
+            });
+        });
+        let requests = probe.read(|probe, _| probe.request_events());
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|event| matches!(
+                event,
+                DiffViewerEvent::NothingToActOn(NothingToActOn::WhitespaceIgnored)
+            )),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn shift_arrows_grow_a_selection_from_the_cursor() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.highlighted_row = Some(2);
+                for _ in 0..3 {
+                    viewer.extend_text_selection(SelectionStep::Right, cx);
+                }
+                assert_eq!(
+                    viewer.text_selection.range(),
+                    Some((at(0, 2, 0), at(0, 2, 3)))
+                );
+                viewer.extend_text_selection(SelectionStep::Down, cx);
+                assert_eq!(
+                    viewer.text_selection.range(),
+                    Some((at(0, 2, 0), at(0, 3, 3)))
+                );
+                viewer.extend_text_selection(SelectionStep::WordRight, cx);
+                assert_eq!(
+                    viewer.text_selection.range(),
+                    Some((at(0, 2, 0), at(0, 3, 7)))
+                );
+                assert_eq!(
+                    viewer.highlighted_row,
+                    Some(3),
+                    "the cursor follows the head"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn the_context_menu_copies_the_selected_rows_as_a_patch() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                // The second deletion and the first addition.
+                viewer.begin_mouse_selection(3, false, cx);
+                viewer.extend_mouse_selection(4, cx);
+                viewer.copy_as(CopyKind::Patch, cx);
+            });
+        });
+        assert_eq!(
+            clipboard(&probe).as_deref(),
+            Some(
+                "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n\
+                 @@ -1,3 +1,3 @@\n keep\n old one\n-old two\n+new one\n"
+            )
+        );
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.copy_as(CopyKind::NewLines, cx));
+        });
+        assert_eq!(clipboard(&probe).as_deref(), Some("new one\n"));
     }
 }

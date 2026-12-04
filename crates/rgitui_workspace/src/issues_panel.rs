@@ -1022,7 +1022,7 @@ impl IssuesPanel {
         div()
             .h_flex()
             .w_full()
-            .h(px(32.))
+            .h(rgitui_theme::rems_from_px(32.))
             .px(px(12.))
             .gap(px(6.))
             .items_center()
@@ -1054,8 +1054,8 @@ impl IssuesPanel {
                     div()
                         .h_flex()
                         .flex_none()
-                        .h(px(22.))
-                        .rounded(px(6.))
+                        .h(rgitui_theme::rems_from_px(22.))
+                        .rounded_medium()
                         .border_1()
                         .border_color(colors.border_variant)
                         .overflow_hidden()
@@ -1101,7 +1101,7 @@ impl IssuesPanel {
                 el.child(
                     div()
                         .id("issues-search-input-container")
-                        .h(px(24.))
+                        .h(rgitui_theme::rems_from_px(24.))
                         .flex_1()
                         .max_w(px(200.))
                         .child(self.query_input.clone()),
@@ -1206,7 +1206,7 @@ impl IssuesPanel {
         div()
             .h_flex()
             .w_full()
-            .h(px(32.))
+            .h(rgitui_theme::rems_from_px(32.))
             .px_1p5()
             .gap_1()
             .bg(colors.surface_background)
@@ -1503,7 +1503,7 @@ impl Render for IssuesPanel {
                                 author: &issue.author,
                                 created: issue.created,
                                 labels: &issue.labels,
-                                comments: issue.comments_count,
+                                comments: Some(issue.comments_count),
                                 selected: selected_index == Some(ix),
                                 list_focused,
                             }

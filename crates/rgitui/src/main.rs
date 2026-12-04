@@ -30,8 +30,91 @@ struct AppRoot {
     splash: Option<Entity<rgitui_workspace::SplashScreen>>,
     workspace: Option<Entity<rgitui_workspace::Workspace>>,
     transitioning: bool,
+    /// Whether the window grows from the splash to fill the screen when the
+    /// workspace takes over: on a first run, and when it was maximised last
+    /// time. A window restored to saved bounds opens at them instead.
+    maximize_on_show: bool,
     needs_maximize: bool,
+    /// Records the window's placement as it moves, once the workspace shows.
+    bounds_subscription: Option<Subscription>,
+    /// Records the placement once the window settles; replaced, and so
+    /// cancelled, by each move.
+    placement_save: Option<Task<()>>,
     focus: FocusHandle,
+}
+
+/// How the main window opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MainWindowPlacement {
+    /// At the bounds it had, which are still on a connected display.
+    Restored(Bounds<Pixels>),
+    /// As a small splash, maximised once the workspace shows, on this display
+    /// if it is still connected.
+    Maximized(Option<u64>),
+}
+
+/// Where the main window opens, from where it was last time and the displays
+/// connected now (each an id and its bounds). Bounds whose top-left corner is
+/// on no display, from a monitor since unplugged, fall back to maximising on
+/// the main display.
+fn main_window_placement(
+    saved: Option<rgitui_settings::SavedMainWindow>,
+    displays: &[(u64, Bounds<Pixels>)],
+) -> MainWindowPlacement {
+    let Some(saved) = saved else {
+        return MainWindowPlacement::Maximized(None);
+    };
+    let connected = |id: u64| displays.iter().any(|(display, _)| *display == id);
+    let display = saved.display_id.filter(|id| connected(*id));
+    let bounds = Bounds {
+        origin: point(px(saved.bounds.x), px(saved.bounds.y)),
+        size: size(px(saved.bounds.width), px(saved.bounds.height)),
+    };
+    let on_screen = saved.bounds.width >= 320.0
+        && saved.bounds.height >= 420.0
+        && displays
+            .iter()
+            .any(|(_, display)| display.contains(&bounds.origin));
+    if saved.maximized || !on_screen {
+        MainWindowPlacement::Maximized(display)
+    } else {
+        MainWindowPlacement::Restored(bounds)
+    }
+}
+
+/// How long the window has to stay put before its placement is recorded.
+/// Moving or resizing reports bounds many times a second, and every change
+/// to the settings redraws every window.
+const PLACEMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Where the main window is and whether it is maximised.
+fn main_window_snapshot(window: &Window, cx: &App) -> rgitui_settings::SavedMainWindow {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+    };
+    rgitui_settings::SavedMainWindow {
+        bounds: rgitui_settings::SavedWindowBounds {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+        },
+        maximized,
+        display_id: window.display(cx).map(|display| u64::from(display.id())),
+    }
+}
+
+/// Keeps the window's placement in the settings, which write it out with
+/// their next save and at the latest when the app quits.
+fn store_main_window(placement: rgitui_settings::SavedMainWindow, cx: &mut App) {
+    let Some(settings) = cx.try_global::<rgitui_settings::SettingsState>() else {
+        return;
+    };
+    if settings.main_window() != Some(placement) {
+        cx.global_mut::<rgitui_settings::SettingsState>()
+            .set_main_window(placement);
+    }
 }
 
 impl AppRoot {
@@ -170,7 +253,7 @@ impl AppRoot {
         });
 
         self.splash = None;
-        self.needs_maximize = true;
+        self.needs_maximize = self.maximize_on_show;
         cx.notify();
     }
 
@@ -208,6 +291,19 @@ impl Render for AppRoot {
                 self.needs_maximize = false;
                 window.set_window_title("rgitui");
                 window.zoom_window();
+            }
+            if self.bounds_subscription.is_none() {
+                store_main_window(main_window_snapshot(window, cx), cx);
+                self.bounds_subscription =
+                    Some(cx.observe_window_bounds(window, |root, window, cx| {
+                        let placement = main_window_snapshot(window, cx);
+                        root.placement_save = Some(cx.spawn(
+                            async move |_: WeakEntity<AppRoot>, cx: &mut gpui::AsyncApp| {
+                                cx.background_executor().timer(PLACEMENT_SETTLE).await;
+                                cx.update(|cx| store_main_window(placement, cx));
+                            },
+                        ));
+                    }));
             }
             div()
                 .id("app-root-workspace")
@@ -427,14 +523,9 @@ fn main() {
         // menu reads its keystrokes and labels from.
         rgitui_workspace::app::init(cx);
 
-        // Apply saved theme from settings
-        let saved_theme = cx
-            .try_global::<rgitui_settings::SettingsState>()
-            .map(|s| s.settings().theme.clone())
-            .unwrap_or_default();
-        if !saved_theme.is_empty() {
-            rgitui_theme::set_theme(&saved_theme, cx);
-        }
+        // Show the configured theme and code font, and keep following the
+        // settings as they change.
+        rgitui_theme::follow_settings(cx);
 
         // Determine which repos to open
         let cli_path = std::env::args().nth(1).map(PathBuf::from);
@@ -490,7 +581,34 @@ fn main() {
             was_clean_exit
         );
 
-        // Small centered window for the splash, maximizes on workspace transition.
+        // Where the window was last time, if that is still on a screen;
+        // otherwise a small centred splash that is maximised when the
+        // workspace takes over.
+        let displays: Vec<(u64, Bounds<Pixels>)> = cx
+            .displays()
+            .iter()
+            .map(|display| (u64::from(display.id()), display.bounds()))
+            .collect();
+        let placement = main_window_placement(
+            cx.try_global::<rgitui_settings::SettingsState>()
+                .and_then(|settings| settings.main_window()),
+            &displays,
+        );
+        let (window_bounds, display_id, maximize_on_show) = match placement {
+            MainWindowPlacement::Restored(bounds) => (bounds, None, false),
+            MainWindowPlacement::Maximized(display) => {
+                let display = display.map(DisplayId::from);
+                let splash = Bounds::centered(
+                    display,
+                    Size {
+                        width: px(320.0),
+                        height: px(420.0),
+                    },
+                    cx,
+                );
+                (splash, display, true)
+            }
+        };
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("rgitui".into()),
@@ -504,14 +622,8 @@ fn main() {
                 height: px(420.0),
             }),
             window_decorations: Some(gpui::WindowDecorations::Server),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                Size {
-                    width: px(320.0),
-                    height: px(420.0),
-                },
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+            display_id,
             focus: true,
             show: true,
             app_id: Some("rgitui".to_string()),
@@ -529,11 +641,16 @@ fn main() {
         // for the splash to reach the screen.
         let window = cx
             .open_window(options, |window, cx| {
+                // Auto appearance switches theme when the system does.
+                rgitui_theme::follow_window_appearance(window, cx);
                 let root = cx.new(|cx| AppRoot {
                     splash: Some(cx.new(rgitui_workspace::SplashScreen::new)),
                     workspace: None,
                     transitioning: false,
+                    maximize_on_show,
                     needs_maximize: false,
+                    bounds_subscription: None,
+                    placement_save: None,
                     focus: cx.focus_handle(),
                 });
                 AppRoot::open_workspace_after_first_frame(root.downgrade(), init, window);
@@ -581,8 +698,74 @@ fn start_perf_harness(
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in `gpui::test`, which shadows `#[test]`.
-    use super::{should_hand_over, SPLASH_MAX, SPLASH_MIN};
+    use super::{
+        main_window_placement, should_hand_over, MainWindowPlacement, SPLASH_MAX, SPLASH_MIN,
+    };
+    use gpui::{point, px, size, Bounds};
+    use rgitui_settings::{SavedMainWindow, SavedWindowBounds};
     use std::time::Duration;
+
+    fn saved(x: f32, maximized: bool, display_id: Option<u64>) -> SavedMainWindow {
+        SavedMainWindow {
+            bounds: SavedWindowBounds {
+                x,
+                y: 100.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            maximized,
+            display_id,
+        }
+    }
+
+    fn displays() -> Vec<(u64, Bounds<gpui::Pixels>)> {
+        vec![
+            (
+                1,
+                Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))),
+            ),
+            (
+                2,
+                Bounds::new(point(px(1920.), px(0.)), size(px(2560.), px(1440.))),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_first_run_opens_maximised() {
+        assert_eq!(
+            main_window_placement(None, &displays()),
+            MainWindowPlacement::Maximized(None)
+        );
+    }
+
+    #[test]
+    fn a_window_reopens_where_it_was() {
+        assert_eq!(
+            main_window_placement(Some(saved(2000.0, false, Some(2))), &displays()),
+            MainWindowPlacement::Restored(Bounds::new(
+                point(px(2000.), px(100.)),
+                size(px(1200.), px(800.))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_maximised_window_reopens_maximised_on_its_display() {
+        assert_eq!(
+            main_window_placement(Some(saved(2000.0, true, Some(2))), &displays()),
+            MainWindowPlacement::Maximized(Some(2))
+        );
+    }
+
+    /// The monitor it was on has been unplugged: not somewhere off-screen.
+    #[test]
+    fn a_window_on_a_missing_display_opens_maximised_on_the_main_one() {
+        assert_eq!(
+            main_window_placement(Some(saved(5000.0, false, Some(3))), &displays()),
+            MainWindowPlacement::Maximized(None)
+        );
+    }
 
     #[test]
     fn splash_plays_its_whole_animation_even_when_ready() {

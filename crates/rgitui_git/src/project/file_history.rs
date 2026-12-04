@@ -29,6 +29,9 @@ pub fn compute_file_history(
 ///
 /// Every field comes from `git log`'s own output, in the format the commit
 /// list uses, rather than from looking each commit up again.
+///
+/// The history follows the file across renames (`--follow`), so a file that
+/// was moved still shows the commits from before the move.
 pub fn compute_file_history_at(
     repo_path: &Path,
     file_path: &Path,
@@ -40,6 +43,7 @@ pub fn compute_file_history_at(
 
     let mut args = vec![
         "log".to_string(),
+        "--follow".to_string(),
         format!("--format={}", commit_log_format()),
         format!("-{}", limit),
     ];
@@ -195,6 +199,27 @@ mod tests {
         let entries =
             compute_file_history(repo.path(), Path::new("does_not_exist.txt"), 100).unwrap();
         assert!(entries.is_empty(), "unknown file should yield 0 entries");
+    }
+
+    #[test]
+    fn file_history_follows_a_rename() {
+        let repo = TempRepo::init();
+        let body = "a line long enough for git to see the same file\n".repeat(8);
+        repo.commit_file("old_name.txt", &body, "add old_name.txt");
+        std::fs::rename(
+            repo.path().join("old_name.txt"),
+            repo.path().join("new_name.txt"),
+        )
+        .unwrap();
+        let mut index = repo.repo().index().unwrap();
+        index.remove_path(Path::new("old_name.txt")).unwrap();
+        index.add_path(Path::new("new_name.txt")).unwrap();
+        index.write().unwrap();
+        repo.commit("rename to new_name.txt");
+
+        let entries = compute_file_history(repo.path(), Path::new("new_name.txt"), 100).unwrap();
+        let summaries: Vec<&str> = entries.iter().map(|entry| entry.summary.as_str()).collect();
+        assert_eq!(summaries, ["rename to new_name.txt", "add old_name.txt"]);
     }
 
     #[test]

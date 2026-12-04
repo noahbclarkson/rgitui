@@ -6,7 +6,6 @@ use gpui::{
     SharedString, Window,
 };
 use rgitui_i18n::{key, t};
-use rgitui_theme::Color;
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, IconName, Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
@@ -286,8 +285,7 @@ impl Render for RepoCloneDialog {
             .button(
                 Button::new("clone", t!("common.clone"))
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_clone || self.cloning)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.clone_repo(cx);

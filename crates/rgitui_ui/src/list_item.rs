@@ -154,7 +154,7 @@ impl RenderOnce for ListItem {
             .w_full()
             .px_1p5()
             .gap_1()
-            .rounded_sm()
+            .rounded_medium()
             .bg(bg)
             .border_1()
             .border_color(border_color);

@@ -61,8 +61,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | _unbound_ | — | `rgitui::CreateTag` | Create a tag. |
 | _unbound_ | — | `rgitui::CreateWorktree` | Create a linked worktree. |
 | _unbound_ | — | `rgitui::CreatePr` | Open a pull request for the current branch. |
-| _unbound_ | — | `rgitui::CherryPick` | Cherry-pick a commit onto the current branch. |
-| _unbound_ | — | `rgitui::RevertCommit` | Revert a commit. |
+| _unbound_ | — | `rgitui::CherryPick` | Cherry-pick the commit selected in the graph onto the current branch. |
+| _unbound_ | — | `rgitui::RevertCommit` | Revert the commit selected in the graph with a new commit. |
 | _unbound_ | — | `rgitui::InteractiveRebase` | Start an interactive rebase. |
 | _unbound_ | — | `rgitui::DiscardAll` | Discard every uncommitted change. |
 | _unbound_ | — | `rgitui::CleanUntracked` | Delete untracked files. |
@@ -78,16 +78,27 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `f5` | `Workspace && !modal` | `rgitui::Refresh` | Reload the repository state from disk. |
 | `secondary-,` | `Workspace` | `rgitui::Settings` | Open the settings window. |
 | `secondary-o` | `Workspace` | `rgitui::OpenRepo` | Open the repository picker. |
-| `ctrl-h` | `Workspace && !modal` | `rgitui::WorkspaceHome` | Close every tab and return to the workspace home screen. |
+| `ctrl-h` | `Workspace && !modal` | `rgitui::WorkspaceHome` | Show the workspace home screen, or go back to the open tabs. |
 | _unbound_ | — | `rgitui::RestoreLastWorkspace` | Reopen the most recently saved workspace. |
+| `secondary-shift-o` | `Workspace && !modal` | `rgitui::SwitchWorkspace` | Switch to another workspace or a recent repository. |
+| _unbound_ | — | `rgitui::NewWorkspace` | Start a new, empty workspace. |
+| _unbound_ | — | `rgitui::RenameWorkspace` | Rename the open workspace. |
+| _unbound_ | — | `rgitui::DeleteWorkspace` | Delete the open workspace. |
+| _unbound_ | — | `rgitui::DuplicateWorkspace` | Copy the open workspace under a new name. |
+| `secondary-alt-b` | `Workspace && !modal && !TextInput` | `rgitui::ToggleSidebar` | Show or hide the sidebar. |
+| `secondary-alt-d` | `Workspace && !modal && !TextInput` | `rgitui::ToggleRightPanel` | Show or hide the right column: details, issues and the commit panel. |
+| `secondary-alt-f` | `Workspace && !modal && !TextInput` | `rgitui::ToggleFocusMode` | Hide everything but the diff, or bring back what was hidden. |
 | `?` | `Workspace && !TextInput` | `rgitui::Shortcuts` | Show the keyboard shortcut reference. |
-| `secondary-shift-b` | `Workspace && !modal` | `rgitui::SwitchBranch` | Focus the sidebar to switch branches. |
+| `secondary-shift-b` | `Workspace && !modal` | `rgitui::SwitchBranch` | Pick a branch or tag to check out. |
 | _unbound_ | — | `rgitui::SwitchToPreviousBranch` | Check out the branch HEAD was on before, like `git switch -`. |
 | _unbound_ | — | `rgitui::Blame` | Blame the selected file. |
 | _unbound_ | — | `rgitui::Undo` | Undo the last git operation. |
 | _unbound_ | — | `rgitui::FileHistory` | Show the commit history of the selected file. |
 | _unbound_ | — | `rgitui::Reflog` | Show the reflog. |
 | _unbound_ | — | `rgitui::Submodules` | Show the submodule list. |
+| _unbound_ | — | `rgitui::WorktreesOverview` | Show every worktree: branch, drift from the trunk, changes, last edit. |
+| _unbound_ | — | `rgitui::ReviewChanges` | Review what the checkout in view changed since it forked from the trunk. |
+| _unbound_ | — | `rgitui::PruneWorktrees` | Forget the worktrees whose folders are gone. |
 | _unbound_ | — | `rgitui::Bisect` | Show the bisect log. |
 | _unbound_ | — | `rgitui::BisectStart` | Start a bisect session. |
 | _unbound_ | — | `rgitui::BisectGood` | Mark the current bisect commit as good. |
@@ -171,6 +182,20 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `alt-r` | `DiffViewer && !modal && !TextInput` | `diff::RevertFile` | Revert the whole file in the working tree. |
 | `secondary-c` | `DiffViewer && !modal && !TextInput` | `diff::CopyDiffSelection` | Copy the selected diff lines to the clipboard. |
 | `secondary-a` | `DiffViewer && !modal && !TextInput` | `diff::SelectAllDiffLines` | Select every line in the diff. |
+| `escape` | `DiffViewer && !modal && !TextInput` | `diff::DiffClearSelection` | Clear the diff's text selection, then its selected rows. |
+| `shift-left` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionLeft` | Extend the diff's text selection one character to the left. |
+| `shift-right` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionRight` | Extend the diff's text selection one character to the right. |
+| `shift-up` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionUp` | Extend the diff's text selection one line up. |
+| `shift-down` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionDown` | Extend the diff's text selection one line down. |
+| `secondary-shift-left` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionWordLeft` | Extend the diff's text selection to the start of the word on the left. |
+| `secondary-shift-right` | `DiffViewer && !modal && !TextInput` | `diff::DiffExtendSelectionWordRight` | Extend the diff's text selection to the end of the word on the right. |
+| _unbound_ | — | `diff::CopyDiffAsPatch` | Copy the selected diff lines as a patch that `git apply` accepts. |
+| _unbound_ | — | `diff::CopyDiffNewLines` | Copy only the new side of the selected diff lines. |
+| _unbound_ | — | `diff::CopyDiffOldLines` | Copy only the old side of the selected diff lines. |
+| _unbound_ | — | `diff::CopyDiffWithLineNumbers` | Copy the selected diff lines with their line numbers. |
+| _unbound_ | — | `diff::DiffViewOptions` | Open the diff's View options: wrapping, whitespace, context lines and more. |
+| _unbound_ | — | `diff::DiffToggleWrap` | Wrap long lines in the diff, or stop wrapping them. |
+| _unbound_ | — | `diff::DiffToggleWhitespace` | Mark whitespace in the diff, or stop marking it. |
 | `1` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseCurrent` | Put Current into the selected conflict's Result. |
 | `3` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseIncoming` | Put Incoming into the selected conflict's Result. |
 | `b` | `ConflictResolver && !modal && !TextInput` | `diff::ConflictUseBoth` | Put Current followed by Incoming into the selected conflict's Result. |
@@ -277,5 +302,6 @@ The deepest match wins, so a few of the shortcuts above cannot be reached while 
 | `escape` | `graph::GraphCancel` | the commit graph | `menu::Cancel` |
 | `/` | `detail::FileSearch` | the commit detail panel | `rgitui::Search` |
 | `secondary-f` | `detail::FileSearch` | the commit detail panel | `rgitui::Search` |
+| `escape` | `diff::DiffClearSelection` | the diff viewer | `menu::Cancel` |
 | `escape` | `blame::BlameShowDiff` | the blame view | `menu::Cancel` |
 | `escape` | `history::HistoryShowDiff` | the file history | `menu::Cancel` |

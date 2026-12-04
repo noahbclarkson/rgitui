@@ -17,6 +17,7 @@ anyhow.workspace = true
 futures.workspace = true
 rgitui_git.workspace = true
 log.workspace = true
+rgitui_i18n.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

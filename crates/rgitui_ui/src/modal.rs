@@ -1,15 +1,12 @@
 use gpui::prelude::*;
-use gpui::{
-    div, px, relative, AnyElement, App, Div, ElementId, Hsla, MouseButton, SharedString, Stateful,
-    Window,
-};
+use gpui::{div, px, AnyElement, App, Div, ElementId, MouseButton, SharedString, Stateful, Window};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
 use crate::{
-    scrollable, ButtonSize, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    MotionExt,
+    overlay, overlay_card, scrollable, ButtonSize, IconButton, IconName, OverlayHeader,
+    OverlayPlacement,
 };
 
 type DismissHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -138,24 +135,12 @@ impl Modal {
 impl RenderOnce for Modal {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let backdrop_color = Hsla {
-            a: 0.5,
-            ..colors.background
-        };
 
         // The card occludes the backdrop, so a press inside the card never
-        // reaches the backdrop's dismiss handler.
-        let mut card = div()
-            .id("modal-card")
-            .occlude()
-            .v_flex()
-            .w(px(self.width))
-            // Never taller or wider than the window: the body scrolls instead,
-            // so a dialog stays usable in a small window.
-            .max_h(relative(0.85))
-            .max_w(relative(0.95))
-            .elevation_3(cx)
-            .overflow_hidden();
+        // reaches the backdrop's dismiss handler. It is never taller or wider
+        // than the window: the body scrolls instead, so a dialog stays usable
+        // in a small window.
+        let mut card = overlay_card("modal-card", cx).w(px(self.width));
 
         let close = if self.dismiss_button {
             self.on_dismiss.clone().map(|on_dismiss| {
@@ -170,47 +155,17 @@ impl RenderOnce for Modal {
         };
 
         if self.title.is_some() || self.icon.is_some() || close.is_some() {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_start()
-                    .gap_2()
-                    .px_4()
-                    .pt_3()
-                    .pb_1()
-                    .when_some(self.icon, |row, icon| {
-                        // Nudge the icon onto the title's first line.
-                        row.child(
-                            div()
-                                .pt_0p5()
-                                .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .when_some(self.title, |col, title| {
-                                col.child(
-                                    Label::new(title)
-                                        .size(LabelSize::Default)
-                                        .weight(gpui::FontWeight::MEDIUM),
-                                )
-                            })
-                            .when_some(self.description, |col, description| {
-                                col.child(
-                                    Label::new(description)
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                )
-                            }),
-                    )
-                    .children(close),
-            );
+            let mut header = OverlayHeader::new(self.title.unwrap_or_default());
+            if let Some(icon) = self.icon {
+                header = header.icon(icon);
+            }
+            if let Some(description) = self.description {
+                header = header.description(description);
+            }
+            if let Some(close) = close {
+                header = header.end(close);
+            }
+            card = card.child(header);
         }
 
         let mut body = div()
@@ -234,7 +189,7 @@ impl RenderOnce for Modal {
                     .px_4()
                     .py_2()
                     .border_t_1()
-                    .border_color(colors.border_variant)
+                    .border_color(colors.border)
                     .child(
                         div()
                             .h_flex()
@@ -256,24 +211,13 @@ impl RenderOnce for Modal {
         // Fade in and rise into place: short enough not to delay typing, and
         // the motion says a new layer arrived. No exit animation, so a
         // dismissed dialog never lingers over the content it covered.
-        let card = card.enter_from("modal-entrance", EnterFrom::Below);
-
-        div()
-            .id(self.id)
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(backdrop_color)
-            .when_some(self.on_dismiss, |backdrop, on_dismiss| {
+        overlay(self.id, OverlayPlacement::Center, card).when_some(
+            self.on_dismiss,
+            |backdrop, on_dismiss| {
                 backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_dismiss(window, cx)
                 })
-            })
-            .child(card)
+            },
+        )
     }
 }

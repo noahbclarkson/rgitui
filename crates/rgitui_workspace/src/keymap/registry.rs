@@ -112,9 +112,9 @@ commands! {
         CreateWorktree unbound;
         /// Open a pull request for the current branch.
         CreatePr unbound if has_github_token;
-        /// Cherry-pick a commit onto the current branch.
+        /// Cherry-pick the commit selected in the graph onto the current branch.
         CherryPick unbound if worktree_clean;
-        /// Revert a commit.
+        /// Revert the commit selected in the graph with a new commit.
         RevertCommit unbound if worktree_clean;
         /// Start an interactive rebase.
         InteractiveRebase unbound if worktree_clean;
@@ -148,13 +148,29 @@ commands! {
         OpenRepo "secondary-o" in "Workspace";
         // Control rather than the primary modifier: macOS reserves Cmd+H for
         // Hide Application, so a `secondary-` binding would never fire there.
-        /// Close every tab and return to the workspace home screen.
+        /// Show the workspace home screen, or go back to the open tabs.
         WorkspaceHome "ctrl-h";
         /// Reopen the most recently saved workspace.
         RestoreLastWorkspace unbound;
+        /// Switch to another workspace or a recent repository.
+        SwitchWorkspace "secondary-shift-o";
+        /// Start a new, empty workspace.
+        NewWorkspace unbound;
+        /// Rename the open workspace.
+        RenameWorkspace unbound;
+        /// Delete the open workspace.
+        DeleteWorkspace unbound;
+        /// Copy the open workspace under a new name.
+        DuplicateWorkspace unbound;
+        /// Show or hide the sidebar.
+        ToggleSidebar "secondary-alt-b" in "Workspace && !modal && !TextInput";
+        /// Show or hide the right column: details, issues and the commit panel.
+        ToggleRightPanel "secondary-alt-d" in "Workspace && !modal && !TextInput";
+        /// Hide everything but the diff, or bring back what was hidden.
+        ToggleFocusMode "secondary-alt-f" in "Workspace && !modal && !TextInput";
         /// Show the keyboard shortcut reference.
         Shortcuts "?" in "Workspace && !TextInput";
-        /// Focus the sidebar to switch branches.
+        /// Pick a branch or tag to check out.
         SwitchBranch "secondary-shift-b";
         /// Check out the branch HEAD was on before, like `git switch -`.
         SwitchToPreviousBranch unbound if has_previous_branch;
@@ -168,6 +184,12 @@ commands! {
         Reflog unbound;
         /// Show the submodule list.
         Submodules unbound;
+        /// Show every worktree: branch, drift from the trunk, changes, last edit.
+        WorktreesOverview unbound;
+        /// Review what the checkout in view changed since it forked from the trunk.
+        ReviewChanges unbound;
+        /// Forget the worktrees whose folders are gone.
+        PruneWorktrees unbound;
         /// Show the bisect log.
         Bisect unbound if is_bisecting;
         /// Start a bisect session.
@@ -341,6 +363,34 @@ commands! {
         CopyDiffSelection "secondary-c" [hidden];
         /// Select every line in the diff.
         SelectAllDiffLines "secondary-a" [hidden];
+        /// Clear the diff's text selection, then its selected rows.
+        DiffClearSelection "escape" [hidden];
+        /// Extend the diff's text selection one character to the left.
+        DiffExtendSelectionLeft "shift-left" [hidden];
+        /// Extend the diff's text selection one character to the right.
+        DiffExtendSelectionRight "shift-right" [hidden];
+        /// Extend the diff's text selection one line up.
+        DiffExtendSelectionUp "shift-up" [hidden];
+        /// Extend the diff's text selection one line down.
+        DiffExtendSelectionDown "shift-down" [hidden];
+        /// Extend the diff's text selection to the start of the word on the left.
+        DiffExtendSelectionWordLeft "secondary-shift-left" [hidden];
+        /// Extend the diff's text selection to the end of the word on the right.
+        DiffExtendSelectionWordRight "secondary-shift-right" [hidden];
+        /// Copy the selected diff lines as a patch that `git apply` accepts.
+        CopyDiffAsPatch unbound;
+        /// Copy only the new side of the selected diff lines.
+        CopyDiffNewLines unbound;
+        /// Copy only the old side of the selected diff lines.
+        CopyDiffOldLines unbound;
+        /// Copy the selected diff lines with their line numbers.
+        CopyDiffWithLineNumbers unbound;
+        /// Open the diff's View options: wrapping, whitespace, context lines and more.
+        DiffViewOptions unbound;
+        /// Wrap long lines in the diff, or stop wrapping them.
+        DiffToggleWrap unbound;
+        /// Mark whitespace in the diff, or stop marking it.
+        DiffToggleWhitespace unbound;
         /// Put Current into the selected conflict's Result.
         ConflictUseCurrent "1" in "ConflictResolver && !modal && !TextInput" [hidden];
         /// Put Incoming into the selected conflict's Result.
@@ -570,6 +620,12 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         modal: false,
         label: "the pull requests panel",
     },
+    KeyContextNode {
+        context: "WorkspaceHome List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the home screen",
+    },
     // Rendered Markdown sits inside the detail, issues and pull-request panels;
     // the tree holds one parent per node, and the panels add no binding of
     // their own for these keys, so the workspace stands in for all three.
@@ -600,6 +656,24 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         parent: Some("Workspace"),
         modal: true,
         label: "the repository picker",
+    },
+    KeyContextNode {
+        context: "WorkspaceSwitcher",
+        parent: Some("Workspace"),
+        modal: true,
+        label: "the workspace switcher",
+    },
+    KeyContextNode {
+        context: "RefPicker",
+        parent: Some("Workspace"),
+        modal: true,
+        label: "the branch picker",
+    },
+    KeyContextNode {
+        context: "WorkspaceDialog",
+        parent: Some("Workspace"),
+        modal: true,
+        label: "the workspace dialog",
     },
     KeyContextNode {
         context: "ShortcutsHelp",

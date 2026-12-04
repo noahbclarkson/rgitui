@@ -12,6 +12,7 @@ pub struct Tab {
     label: SharedString,
     active: bool,
     dirty: bool,
+    unseen: bool,
     closeable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<crate::ClickHandler>,
@@ -25,6 +26,7 @@ impl Tab {
             label: label.into(),
             active: false,
             dirty: false,
+            unseen: false,
             closeable: true,
             tooltip: None,
             on_click: None,
@@ -39,6 +41,13 @@ impl Tab {
 
     pub fn dirty(mut self, dirty: bool) -> Self {
         self.dirty = dirty;
+        self
+    }
+
+    /// Something in the tab changed since the user last looked at it, such
+    /// as a worktree an agent is working in.
+    pub fn unseen(mut self, unseen: bool) -> Self {
+        self.unseen = unseen;
         self
     }
 
@@ -141,6 +150,17 @@ impl RenderOnce for Tab {
                 .truncate(),
         );
 
+        if self.unseen {
+            tab = tab.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(cx.status().info),
+            );
+        }
+
         // Close button (visible on hover or when active)
         if self.closeable {
             let is_active = self.active;
@@ -214,7 +234,7 @@ impl RenderOnce for TabBar {
         let mut bar = div()
             .h_flex()
             .w_full()
-            .h(px(30.))
+            .h(rgitui_theme::rems_from_px(30.))
             .bg(colors.tab_bar_background)
             .border_b_1()
             .border_color(colors.border_variant)

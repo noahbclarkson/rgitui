@@ -3,11 +3,11 @@
 //!
 //! * [`parse`] turns source into a small block tree, cached per source text.
 //! * [`render`] lays the tree out with explicit colours and a type scale.
-//! * [`selection`] makes the rendered text selectable and copyable.
+//! * [`markdown_selection`] makes the rendered text selectable and copyable.
 
+mod markdown_selection;
 mod parse;
 mod render;
-mod selection;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -20,8 +20,8 @@ use gpui::{div, AnyElement, App, ElementId};
 use parse::Document;
 use render::Renderer;
 
+pub use markdown_selection::{MarkdownSelection, SelectionScope};
 pub use render::{GithubRepoRef, ImageResolver, MarkdownOptions, MarkdownScale};
-pub use selection::{MarkdownSelection, SelectionScope};
 
 const MARKDOWN_CACHE_MAX_ENTRIES: usize = 128;
 const MARKDOWN_CACHE_MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;

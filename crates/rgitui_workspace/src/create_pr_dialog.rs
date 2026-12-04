@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::AsyncReadExt;
@@ -5,14 +6,15 @@ use gpui::http_client::AsyncBody;
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Window,
+    SharedString, Task, Window,
 };
 use http_client::HttpClient;
-use rgitui_i18n::{key, t};
+use rgitui_ai::{AiEvent, AiGenerator, AiOutput, AiRequest, AiTask, GenerationId, PullRequestTask};
+use rgitui_i18n::{key, msg, t, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconName, Label, LabelSize, Spinner,
-    SpinnerSize, TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconButton, IconName, Label, LabelSize,
+    Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
 
 use crate::dialog_frame::{context_line, field, field_note, Dialog, DIALOG_WIDTH_WIDE};
@@ -50,12 +52,123 @@ impl PrError {
     }
 }
 
+/// Where drafting the title and description with AI stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AiDraft {
+    Idle,
+    /// Reading the branch, then waiting on the model.
+    Drafting {
+        progress: Option<Message>,
+    },
+    Failed(Message),
+}
+
+/// Why drafting cannot start, or `None` when it can. Pure.
+fn ai_draft_blocker(enabled: bool, credentials_ready: bool, has_repo: bool) -> Option<Message> {
+    if !enabled {
+        Some(msg!("create_pr.ai.disabled"))
+    } else if !credentials_ready {
+        Some(msg!("create_pr.ai.no_key"))
+    } else if !has_repo {
+        Some(msg!("create_pr.ai.no_repo"))
+    } else {
+        None
+    }
+}
+
+/// The largest pull request template read, in bytes. A template is a page of
+/// headings and checkboxes; anything far larger is not one.
+const MAX_TEMPLATE_BYTES: u64 = 64 * 1024;
+
+/// Which of `files` — paths relative to the worktree, with `/` separators —
+/// is the repository's pull request template, looked for where GitHub looks
+/// and in its order: `.github/`, the root, `docs/`, then the single file in
+/// `.github/PULL_REQUEST_TEMPLATE/`. Names match in any case. A template
+/// directory holding several files offers a choice GitHub asks about in its
+/// URL, so none of them is taken. Pure.
+pub(crate) fn pick_pr_template(files: &[String]) -> Option<&str> {
+    const SINGLE_FILES: [&str; 3] = [
+        ".github/pull_request_template.md",
+        "pull_request_template.md",
+        "docs/pull_request_template.md",
+    ];
+    let lower: Vec<String> = files.iter().map(|file| file.to_lowercase()).collect();
+    for wanted in SINGLE_FILES {
+        if let Some(index) = lower.iter().position(|file| file == wanted) {
+            return Some(&files[index]);
+        }
+    }
+    let mut in_directory = lower.iter().enumerate().filter(|(_, file)| {
+        file.strip_prefix(".github/pull_request_template/")
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    });
+    match (in_directory.next(), in_directory.next()) {
+        (Some((index, _)), None) => Some(&files[index]),
+        _ => None,
+    }
+}
+
+/// The files in the places a pull request template can be, relative to
+/// `worktree`. Reads the disk: call it off the UI thread.
+fn pr_template_candidates(worktree: &std::path::Path) -> Vec<String> {
+    fn files_in(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                out.push(format!("{prefix}{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    files_in(worktree, "", &mut files);
+    for dir in [".github", "docs"] {
+        files_in(&worktree.join(dir), &format!("{dir}/"), &mut files);
+    }
+    if let Ok(entries) = std::fs::read_dir(worktree.join(".github")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && name.eq_ignore_ascii_case("pull_request_template")
+            {
+                files_in(&entry.path(), &format!(".github/{name}/"), &mut files);
+            }
+        }
+    }
+    files
+}
+
+/// The text of the repository's pull request template, if it has one. Reads
+/// the disk: call it off the UI thread.
+fn read_pr_template(worktree: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let files = pr_template_candidates(worktree);
+    let path = worktree.join(pick_pr_template(&files)?);
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TEMPLATE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim_end().to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// A modal dialog for creating a GitHub pull request.
 pub struct CreatePrDialog {
     title_input: Entity<TextInput>,
     body_input: Entity<TextInput>,
     head_branch: String,
     base_branch: String,
+    /// The checkout the branches belong to, read when drafting with AI.
+    repo_path: Option<PathBuf>,
+    /// The dialog's own generator, so a draft never competes with the commit
+    /// panel's and its events need no routing.
+    ai: Entity<AiGenerator>,
+    ai_draft: AiDraft,
+    /// The generation this dialog is waiting on.
+    ai_generation: Option<GenerationId>,
     draft: bool,
     visible: bool,
     /// True while the request is in flight. The dialog stays open, says so in
@@ -71,6 +184,8 @@ pub struct CreatePrDialog {
     /// dialog that never focuses cannot receive `menu::Cancel` (Esc).
     pending_focus: bool,
     focus_handle: FocusHandle,
+    /// Reading the pull request template for the branch the dialog shows.
+    template_task: Option<Task<()>>,
 }
 
 impl EventEmitter<CreatePrDialogEvent> for CreatePrDialog {}
@@ -105,11 +220,21 @@ impl CreatePrDialog {
         )
         .detach();
 
+        let ai = cx.new(|_cx| AiGenerator::new());
+        cx.subscribe(&ai, |this: &mut Self, _, event: &AiEvent, cx| {
+            this.on_ai_event(event, cx);
+        })
+        .detach();
+
         Self {
             title_input,
             body_input,
             head_branch: String::new(),
             base_branch: String::new(),
+            repo_path: None,
+            ai,
+            ai_draft: AiDraft::Idle,
+            ai_generation: None,
             draft: false,
             visible: false,
             pending_focus: false,
@@ -119,6 +244,7 @@ impl CreatePrDialog {
             github_owner: String::new(),
             github_repo: String::new(),
             focus_handle: cx.focus_handle(),
+            template_task: None,
         }
     }
 
@@ -142,18 +268,51 @@ impl CreatePrDialog {
         &mut self,
         head_branch: String,
         base_branch: String,
+        repo_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
         self.visible = true;
         self.pending_focus = true;
         self.head_branch = head_branch;
         self.base_branch = base_branch;
+        self.repo_path = Some(repo_path);
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
+        self.ai_draft = AiDraft::Idle;
+        self.ai_generation = None;
         self.is_loading = false;
         self.error = None;
         self.title_input.update(cx, |e, cx| e.clear(cx));
         self.body_input.update(cx, |e, cx| e.clear(cx));
         self.draft = false;
+        self.load_template(cx);
         cx.notify();
+    }
+
+    /// Starts the description with the repository's pull request template,
+    /// read off the UI thread. Anything typed before it arrives is kept.
+    fn load_template(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.repo_path.clone() else {
+            self.template_task = None;
+            return;
+        };
+        self.template_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let read_path = repo_path.clone();
+            let template = cx
+                .background_executor()
+                .spawn(async move { read_pr_template(&read_path) })
+                .await;
+            let Some(template) = template else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let same_dialog = this.visible && this.repo_path.as_ref() == Some(&repo_path);
+                if same_dialog && this.body_input.read(cx).text().is_empty() {
+                    this.body_input
+                        .update(cx, |input, cx| input.set_text(template, cx));
+                }
+            })
+            .ok();
+        }));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -162,8 +321,204 @@ impl CreatePrDialog {
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        // A draft nobody will see is not worth paying for.
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
         cx.emit(CreatePrDialogEvent::Dismissed);
         cx.notify();
+    }
+
+    /// Draft the title and description from the branch's commits and diff.
+    fn draft_with_ai(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.ai_draft, AiDraft::Drafting { .. }) {
+            return;
+        }
+        let (enabled, credentials_ready) = cx
+            .try_global::<rgitui_settings::SettingsState>()
+            .map(|state| {
+                let ai = &state.settings().ai;
+                (
+                    ai.enabled,
+                    rgitui_ai::ai_credentials_ready(ai, state.has_ai_api_key()),
+                )
+            })
+            .unwrap_or((false, false));
+        if let Some(reason) = ai_draft_blocker(enabled, credentials_ready, self.repo_path.is_some())
+        {
+            self.ai_draft = AiDraft::Failed(reason);
+            cx.notify();
+            return;
+        }
+        let Some(repo_path) = self.repo_path.clone() else {
+            return;
+        };
+        self.ai_draft = AiDraft::Drafting { progress: None };
+        cx.notify();
+
+        let base = self.base_branch.clone();
+        let head = self.head_branch.clone();
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let range_repo = repo_path.clone();
+            let range_base = base.clone();
+            let range_head = head.clone();
+            let range = cx
+                .background_executor()
+                .spawn(async move {
+                    rgitui_git::compute_range_prompt(&range_repo, &range_base, &range_head)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // Closed, or reopened for other branches, while the branch
+                // was being read.
+                if this.ai_draft != (AiDraft::Drafting { progress: None })
+                    || this.head_branch != head
+                    || this.base_branch != base
+                {
+                    return;
+                }
+                let range = match range {
+                    Ok(range) => range,
+                    Err(error) => {
+                        this.ai_draft = AiDraft::Failed(msg!(
+                            "create_pr.ai.range_failed",
+                            error = error.to_string()
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let started = this.ai.update(cx, |ai, cx| {
+                    ai.generate(
+                        AiRequest {
+                            task: AiTask::PullRequest(PullRequestTask { base, head, range }),
+                            repo_path,
+                            use_tools: false,
+                            bypass_cooldown: true,
+                        },
+                        cx,
+                    )
+                });
+                if started.is_none() {
+                    this.ai_draft = AiDraft::Idle;
+                }
+                this.ai_generation = started;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn cancel_ai_draft(&mut self, cx: &mut Context<Self>) {
+        self.ai.update(cx, |ai, cx| ai.cancel(cx));
+        self.ai_draft = AiDraft::Idle;
+        cx.notify();
+    }
+
+    fn on_ai_event(&mut self, event: &AiEvent, cx: &mut Context<Self>) {
+        let id = match event {
+            AiEvent::GenerationStarted(id)
+            | AiEvent::ToolCallStarted(id, _)
+            | AiEvent::GenerationCompleted(id, _)
+            | AiEvent::GenerationFailed(id, _)
+            | AiEvent::GenerationCancelled(id) => id,
+            AiEvent::RateLimited { .. } => return,
+        };
+        if self.ai_generation.as_ref() != Some(id) {
+            return;
+        }
+        match event {
+            AiEvent::ToolCallStarted(_, progress) => {
+                self.ai_draft = AiDraft::Drafting {
+                    progress: Some(progress.clone()),
+                };
+            }
+            AiEvent::GenerationCompleted(_, result) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Idle;
+                if let AiOutput::PullRequest { title, body } = &result.output {
+                    let (title, body) = (title.clone(), body.clone());
+                    // Undoable, so Ctrl+Z gets back whatever was typed.
+                    self.title_input
+                        .update(cx, |input, cx| input.set_text_undoable(title, cx));
+                    self.body_input
+                        .update(cx, |input, cx| input.set_text_undoable(body, cx));
+                    if self.error == Some(PrError::TitleMissing) {
+                        self.error = None;
+                    }
+                }
+            }
+            AiEvent::GenerationFailed(_, failure) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Failed(failure.message.clone());
+            }
+            AiEvent::GenerationCancelled(_) => {
+                self.ai_generation = None;
+                self.ai_draft = AiDraft::Idle;
+            }
+            AiEvent::GenerationStarted(_) | AiEvent::RateLimited { .. } => {}
+        }
+        cx.notify();
+    }
+
+    /// The "Draft with AI" row: the button, or progress and a way to stop,
+    /// or what went wrong.
+    fn render_ai_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let status: Option<gpui::AnyElement> = match &self.ai_draft {
+            AiDraft::Idle => None,
+            AiDraft::Drafting { progress } => Some(
+                Spinner::new()
+                    .size(SpinnerSize::Small)
+                    .label(match progress {
+                        Some(progress) => progress.translated(),
+                        None => t!("create_pr.ai.drafting"),
+                    })
+                    .into_any_element(),
+            ),
+            AiDraft::Failed(message) => Some(
+                Label::new(message.translated())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error)
+                    .into_any_element(),
+            ),
+        };
+        let drafting = matches!(self.ai_draft, AiDraft::Drafting { .. });
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(
+                Button::new("create-pr-ai-draft", t!("create_pr.ai.draft"))
+                    .icon(IconName::Sparkle)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Outlined)
+                    .color(Color::Accent)
+                    .disabled(drafting)
+                    .tooltip(t!("create_pr.ai.draft.tooltip"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.draft_with_ai(cx);
+                    })),
+            )
+            .when_some(status, |el, status| {
+                el.child(div().flex_1().min_w_0().overflow_hidden().child(status))
+            })
+            .when(drafting, |el| {
+                el.child(
+                    IconButton::new("create-pr-ai-cancel", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("commit.ai.stop.tooltip"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_ai_draft(cx);
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -274,6 +629,7 @@ impl Render for CreatePrDialog {
             self.body_input.focus_handle(cx),
         ];
         let can_submit = !self.is_loading && !self.title_input.read(cx).text().trim().is_empty();
+        let ai_row = self.render_ai_row(cx);
 
         let draft = div()
             .flex()
@@ -329,6 +685,7 @@ impl Render for CreatePrDialog {
                     base = self.base_branch.clone()
                 ),
             ))
+            .child(ai_row)
             .child(field(t!("create_pr.pr_title"), self.title_input.clone()))
             .child(field(
                 t!("common.description"),
@@ -348,8 +705,7 @@ impl Render for CreatePrDialog {
                 Button::new("create-pr-submit", t!("create_pr.submit"))
                     .icon(IconName::GitPullRequest)
                     .size(ButtonSize::Default)
-                    .style(ButtonStyle::Filled)
-                    .color(Color::Accent)
+                    .style(ButtonStyle::Primary)
                     .disabled(!can_submit)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.submit(cx);
@@ -445,7 +801,103 @@ async fn create_github_pr(req: CreatePrRequest<'_>) -> Result<(u64, String), Str
 }
 
 #[cfg(test)]
+mod template_tests {
+    use super::{pick_pr_template, read_pr_template};
+    use rgitui_test_support::TempRepo;
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn the_github_folder_comes_first_then_the_root_then_docs() {
+        let all = files(&[
+            "docs/pull_request_template.md",
+            "PULL_REQUEST_TEMPLATE.md",
+            ".github/pull_request_template.md",
+        ]);
+        assert_eq!(
+            pick_pr_template(&all),
+            Some(".github/pull_request_template.md")
+        );
+        assert_eq!(
+            pick_pr_template(&all[..2]),
+            Some("PULL_REQUEST_TEMPLATE.md")
+        );
+        assert_eq!(
+            pick_pr_template(&all[..1]),
+            Some("docs/pull_request_template.md")
+        );
+    }
+
+    #[test]
+    fn names_match_in_any_case() {
+        assert_eq!(
+            pick_pr_template(&files(&["Docs/Pull_Request_Template.MD"])),
+            Some("Docs/Pull_Request_Template.MD")
+        );
+    }
+
+    #[test]
+    fn a_template_folder_counts_only_when_it_holds_one_file() {
+        assert_eq!(
+            pick_pr_template(&files(&[".github/PULL_REQUEST_TEMPLATE/feature.md"])),
+            Some(".github/PULL_REQUEST_TEMPLATE/feature.md")
+        );
+        assert_eq!(
+            pick_pr_template(&files(&[
+                ".github/PULL_REQUEST_TEMPLATE/feature.md",
+                ".github/PULL_REQUEST_TEMPLATE/bugfix.md",
+            ])),
+            None
+        );
+        assert_eq!(
+            pick_pr_template(&files(&["README.md", ".github/CODEOWNERS"])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_template_is_read_from_the_worktree() {
+        let repo = TempRepo::init();
+        assert_eq!(read_pr_template(repo.path()), None);
+        repo.write_file(
+            ".github/PULL_REQUEST_TEMPLATE/only.md",
+            "## Summary\n\n- [ ] Tests\n\n",
+        );
+        assert_eq!(
+            read_pr_template(repo.path()).as_deref(),
+            Some("## Summary\n\n- [ ] Tests")
+        );
+        repo.write_file("docs/pull_request_template.md", "From docs\n");
+        assert_eq!(read_pr_template(repo.path()).as_deref(), Some("From docs"));
+        repo.write_file(".github/pull_request_template.md", "   \n");
+        assert_eq!(
+            read_pr_template(repo.path()),
+            None,
+            "a blank template starts nothing"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::ai_draft_blocker;
+
+    #[test]
+    fn drafting_says_what_is_missing_before_spending_anything() {
+        assert_eq!(
+            ai_draft_blocker(false, true, true).map(|m| m.english()),
+            Some(rgitui_i18n::msg!("create_pr.ai.disabled").english())
+        );
+        assert_eq!(
+            ai_draft_blocker(true, false, true).map(|m| m.english()),
+            Some(rgitui_i18n::msg!("create_pr.ai.no_key").english())
+        );
+        assert!(ai_draft_blocker(true, true, false).is_some());
+        assert_eq!(ai_draft_blocker(true, true, true), None);
+    }
+
     #[test]
     fn create_pr_request_body_with_title_only() {
         // When body is None, only title/head/base/draft should be in JSON

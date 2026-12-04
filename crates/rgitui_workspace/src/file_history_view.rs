@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    div, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
     ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
     Window,
 };
 use rgitui_git::CommitInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::{ActiveTheme, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, StyledExt};
 use rgitui_ui::{EmptyState, Scrollbar, Tooltip};
 
 use crate::keymap;
@@ -165,7 +165,7 @@ impl FileHistoryView {
 }
 
 impl Render for FileHistoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.commits.is_empty() {
             return self.render_empty_state(cx);
         }
@@ -184,14 +184,15 @@ impl Render for FileHistoryView {
         let highlight_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
-        let row_height = compactness.spacing(24.0);
+        let row_height = scaled_px(compactness.spacing(24.0), window.rem_size());
+        let author_width = scaled_px(150., window.rem_size());
         let highlighted_row = self.highlighted_row;
         let selected_row = self.selected_row;
 
         let list = uniform_list(
             "file-history-commits",
             count,
-            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let commit = &commits[i];
@@ -213,7 +214,7 @@ impl Render for FileHistoryView {
                                 i as u64,
                             ))
                             .h_flex()
-                            .h(px(row_height))
+                            .h(row_height)
                             .w_full()
                             .px_2()
                             .gap_3()
@@ -239,7 +240,7 @@ impl Render for FileHistoryView {
                                         i as u64,
                                     ))
                                     .flex_shrink_0()
-                                    .font_family("Lilex")
+                                    .code_font_family(cx)
                                     .text_color(text_muted)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(text_color).underline())
@@ -265,7 +266,7 @@ impl Render for FileHistoryView {
                             )
                             .child(
                                 div()
-                                    .w(px(150.))
+                                    .w(author_width)
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -275,7 +276,7 @@ impl Render for FileHistoryView {
                             )
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(rems_from_px(64.))
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_end()

@@ -10,7 +10,7 @@ use gpui::{
 use rgitui_git::ReflogEntryInfo;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     ButtonSize, EmptyState, IconButton, IconName, Label, LabelSize, Scrollbar, Tooltip,
 };
@@ -231,14 +231,14 @@ impl ReflogView {
         div()
             .h_flex()
             .w_full()
-            .h(px(34.))
+            .h(rems_from_px(34.))
             .px_3()
             .gap_2()
             .flex_shrink_0()
             .bg(colors.toolbar_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(Label::new(t!("reflog.title")).size(LabelSize::Small))
+            .child(Label::new(t!("reflog.title")).title())
             .child(
                 Label::new(SharedString::new_static("HEAD"))
                     .size(LabelSize::XSmall)
@@ -257,7 +257,7 @@ impl ReflogView {
 }
 
 impl Render for ReflogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
 
         if self.entries.is_empty() {
@@ -274,7 +274,7 @@ impl Render for ReflogView {
         let active_bg = colors.ghost_element_active;
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
-        let row_height = compactness.spacing(24.0);
+        let row_height = scaled_px(compactness.spacing(24.0), window.rem_size());
         let highlighted_row = self.highlighted_row;
         let selected_row = self.selected_row;
 
@@ -284,7 +284,7 @@ impl Render for ReflogView {
         let list = uniform_list(
             "reflog-entries",
             count,
-            move |range: Range<usize>, _window: &mut Window, _cx: &mut App| {
+            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
                         let entry = &entries[i];
@@ -402,7 +402,7 @@ impl Render for ReflogView {
                             .group(REFLOG_ROW_GROUP)
                             .relative()
                             .h_flex()
-                            .h(px(row_height))
+                            .h(row_height)
                             .w_full()
                             .px_3()
                             .gap_3()
@@ -429,15 +429,15 @@ impl Render for ReflogView {
                             })
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(rems_from_px(64.))
                                     .flex_shrink_0()
-                                    .font_family("Lilex")
+                                    .code_font_family(cx)
                                     .text_xs()
                                     .text_color(text_muted)
                                     .child(new_sha_display),
                             )
                             .child(
-                                div().w(px(112.)).flex_shrink_0().min_w_0().child(
+                                div().w(rems_from_px(112.)).flex_shrink_0().min_w_0().child(
                                     Label::new(action_display)
                                         .size(LabelSize::XSmall)
                                         .color(Color::Muted)
@@ -453,7 +453,7 @@ impl Render for ReflogView {
                                 ),
                             )
                             .child(
-                                div().w(px(120.)).flex_shrink_0().min_w_0().child(
+                                div().w(rems_from_px(120.)).flex_shrink_0().min_w_0().child(
                                     Label::new(committer_display)
                                         .size(LabelSize::XSmall)
                                         .color(Color::Muted)
@@ -461,11 +461,16 @@ impl Render for ReflogView {
                                 ),
                             )
                             .child(
-                                div().w(px(72.)).flex_shrink_0().flex().justify_end().child(
-                                    Label::new(time_display)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
+                                div()
+                                    .w(rems_from_px(72.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        Label::new(time_display)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
                             )
                             .child(hover_actions)
                             .into_any_element()

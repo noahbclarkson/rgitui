@@ -21,10 +21,10 @@ use gpui::{
 use rgitui_ai::catalog::{CatalogSource, ModelInfo};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
-    config_dir, AiProvider, AppearanceMode, AutoFetchInterval, Compactness, DiffViewMode,
-    GitProviderSettings, GraphNodeStyle, GraphStyle, PullLocalChanges, SettingsState,
+    config_dir, AiProvider, AutoFetchInterval, Compactness, GraphNodeStyle, GraphStyle,
+    PullLocalChanges, SettingsState,
 };
-use rgitui_theme::{ActiveTheme, Color, StyledExt, ThemeState};
+use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Icon,
     IconName, IconSize, Label, LabelSize, Picker, Scrollbar, TextInput, TextInputEvent,
@@ -33,7 +33,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::events::SettingsViewEvent;
 use super::{SettingsWindowAction, SettingsWindowActionGlobal};
-use crate::github_device_flow::{self, DeviceFlowStatus};
 use crate::CommandId;
 
 /// The commands the General section shows a keystroke for, each with the
@@ -154,6 +153,7 @@ pub(super) fn credential_store_name() -> SharedString {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     Theme,
+    EditorDiff,
     Ai,
     Auth,
     General,
@@ -165,6 +165,7 @@ impl SettingsSection {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Theme => "appearance",
+            Self::EditorDiff => "editor",
             Self::Ai => "ai",
             Self::Auth => "auth",
             Self::General => "general",
@@ -172,9 +173,15 @@ impl SettingsSection {
     }
 
     pub(super) fn from_id(id: &str) -> Option<Self> {
-        [Self::Theme, Self::Ai, Self::Auth, Self::General]
-            .into_iter()
-            .find(|section| section.id() == id)
+        [
+            Self::Theme,
+            Self::EditorDiff,
+            Self::Ai,
+            Self::Auth,
+            Self::General,
+        ]
+        .into_iter()
+        .find(|section| section.id() == id)
     }
 }
 
@@ -182,20 +189,6 @@ impl SettingsSection {
 pub(super) enum MaskedField {
     /// Each provider owns its own key field, so the variant carries which.
     AiApiKey(AiProvider),
-    GitHttpsToken,
-    ProviderToken,
-}
-
-#[derive(Debug, Clone)]
-struct EditableGitProvider {
-    id: String,
-    kind: String,
-    display_name: String,
-    host: String,
-    username: String,
-    token: String,
-    has_token: bool,
-    use_for_https: bool,
 }
 
 /// A detected application available on the system.
@@ -368,9 +361,8 @@ fn detect_available_editors() -> Vec<DetectedApp> {
 pub struct SettingsView {
     pub(super) active_section: SettingsSection,
 
-    // Theme state
-    selected_theme: String,
-    available_themes: Vec<String>,
+    /// The Appearance page's controls.
+    pub(super) appearance: super::appearance::AppearanceState,
 
     // AI state
     pub(super) ai_provider: AiProvider,
@@ -379,8 +371,10 @@ pub struct SettingsView {
     pub(super) ai_enabled: bool,
     pub(super) ai_inject_project_context: bool,
     pub(super) ai_use_tools: bool,
-    pub(super) ai_base_url_override: String,
     pub(super) ai_openrouter_attribution: bool,
+    /// The message language and custom instructions on the AI page.
+    pub(super) ai_language_editor: Entity<TextInput>,
+    pub(super) ai_instructions_editor: Entity<TextInput>,
 
     /// One key editor per provider. A single shared field is what let
     /// switching provider overwrite the previous provider's key.
@@ -398,7 +392,6 @@ pub struct SettingsView {
     /// Result of the last connection test, per provider.
     pub(super) ai_connection: BTreeMap<AiProvider, ConnectionState>,
     pub(super) ai_connection_error: BTreeMap<AiProvider, String>,
-    pub(super) ai_verified_at: BTreeMap<AiProvider, std::time::Instant>,
     /// The running connection test per provider. A single slot dropped — and
     /// so cancelled — the test another row was still showing as in progress.
     pub(super) ai_test_tasks: BTreeMap<AiProvider, Task<()>>,
@@ -438,39 +431,22 @@ pub struct SettingsView {
     /// rather than once per keystroke.
     pub(super) pending_secret_save: Option<Task<()>>,
 
-    // Git state
-    git_sign_commits: bool,
-    git_providers: Vec<EditableGitProvider>,
-    selected_provider_index: usize,
-    expanded_provider_kind: Option<String>,
-    pending_browser_auth_provider_id: Option<String>,
-    show_git_https_token: bool,
-    show_provider_token: bool,
+    /// The Accounts page's state.
+    pub(super) accounts: super::accounts_section::AccountsState,
 
-    // Git text editors
-    git_https_token_editor: Entity<TextInput>,
-    git_ssh_key_path_editor: Entity<TextInput>,
-    git_gpg_key_id_editor: Entity<TextInput>,
-
-    // Provider text editors (slot editors for the currently selected provider)
-    provider_display_name_editor: Entity<TextInput>,
-    provider_host_editor: Entity<TextInput>,
-    provider_username_editor: Entity<TextInput>,
-    provider_token_editor: Entity<TextInput>,
+    /// The Editor & Diff page's controls.
+    pub(super) diff_page: super::diff_section::DiffPageState,
 
     // General state
     /// Auto-fetch interval, chosen from a dropdown rather than a pill row.
     auto_fetch_select: Entity<rgitui_ui::Select>,
     max_recent_repos: usize,
-    compactness: Compactness,
-    font_size: u32,
-    show_line_numbers_in_diff: bool,
-    diff_view_mode: DiffViewMode,
-    diff_wrap_lines: bool,
-    graph_style: GraphStyle,
-    graph_node_style: GraphNodeStyle,
-    reduce_motion: bool,
-    show_subject_column: bool,
+    pub(super) compactness: Compactness,
+    pub(super) font_size: u32,
+    pub(super) graph_style: GraphStyle,
+    pub(super) graph_node_style: GraphNodeStyle,
+    pub(super) reduce_motion: bool,
+    pub(super) show_subject_column: bool,
     auto_fetch_interval: AutoFetchInterval,
     pull_local_changes: PullLocalChanges,
     confirm_destructive_operations: bool,
@@ -491,13 +467,6 @@ pub struct SettingsView {
     /// dismissed by an older timer.
     feedback_generation: u64,
 
-    // GitHub Device Flow
-    device_flow_status: DeviceFlowStatus,
-    device_flow_task: Option<Task<()>>,
-    /// When the in-flight GitHub device code expires. Used to show the
-    /// remaining validity time in the waiting card.
-    device_flow_expires_at: Option<std::time::Instant>,
-
     /// Scroll position for the single scrollable content pane. Reset to the
     /// top whenever the user navigates to a different section so they always
     /// land on the section header rather than wherever a focused `TextInput`
@@ -508,75 +477,9 @@ pub struct SettingsView {
 impl EventEmitter<SettingsViewEvent> for SettingsView {}
 
 impl SettingsView {
-    fn provider_kind_title(kind: &str) -> &'static str {
-        match kind {
-            "github" => "GitHub",
-            "gitlab" => "GitLab",
-            "custom" => "Custom",
-            _ => "Provider",
-        }
-    }
-
-    fn default_provider_username(kind: &str) -> &'static str {
-        match kind {
-            "github" => "x-access-token",
-            "gitlab" => "oauth2",
-            _ => "git",
-        }
-    }
-
-    fn detected_default_ssh_key_path() -> Option<String> {
-        let home = dirs::home_dir()?.to_string_lossy().to_string();
-        for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
-            let candidate = std::path::PathBuf::from(&home).join(".ssh").join(key_name);
-            if candidate.exists() {
-                return Some(candidate.display().to_string());
-            }
-        }
-        None
-    }
-
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (settings, available_themes) = cx.read_global::<SettingsState, _>(|state, cx| {
-            let settings = state.settings().clone();
-            let themes: Vec<String> = cx
-                .global::<ThemeState>()
-                .themes_for_appearance(settings.appearance_mode)
-                .iter()
-                .map(|t| t.name.clone())
-                .collect();
-            (settings, themes)
-        });
-
-        let git_https_token_val = cx
-            .global::<SettingsState>()
-            .git_https_token()
-            .unwrap_or_default();
-        let git_ssh_key_path_val = settings.git.ssh_key_path.clone().unwrap_or_default();
-        let git_gpg_key_id_val = settings.git.gpg_key_id.clone().unwrap_or_default();
-
-        let git_providers: Vec<EditableGitProvider> = settings
-            .git
-            .providers
-            .iter()
-            .map(|provider| EditableGitProvider {
-                id: provider.id.clone(),
-                kind: provider.kind.clone(),
-                display_name: provider.display_name.clone(),
-                host: provider.host.clone(),
-                username: if provider.username == Self::default_provider_username(&provider.kind) {
-                    String::new()
-                } else {
-                    provider.username.clone()
-                },
-                token: cx
-                    .global::<SettingsState>()
-                    .provider_token(&provider.id)
-                    .unwrap_or_default(),
-                has_token: provider.has_token,
-                use_for_https: provider.use_for_https,
-            })
-            .collect();
+        let settings = cx.global::<SettingsState>().settings().clone();
+        let appearance = super::appearance::AppearanceState::new(&settings, cx);
 
         // One editor per provider, each populated from that provider's own
         // keychain slot. Sharing a single field is what made a provider switch
@@ -630,11 +533,11 @@ impl SettingsView {
         let ai_base_url_editor = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_placeholder("https://my-gateway.example.com/v1");
-            if !settings.ai.base_url_override.is_empty() {
-                input.set_text(&settings.ai.base_url_override, cx);
-            }
+            input.set_text(settings.ai.endpoint_for(settings.ai.provider).base_url, cx);
             input
         });
+        let (ai_language_editor, ai_instructions_editor) =
+            Self::new_ai_message_editors(&settings.ai, cx);
         cx.subscribe(
             &ai_base_url_editor,
             |this: &mut Self, _, event: &TextInputEvent, cx| {
@@ -709,73 +612,6 @@ impl SettingsView {
         )
         .detach();
 
-        let git_https_token_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder_message(key!("settings.auth.https_token.placeholder"));
-            ti.set_masked(true);
-            if !git_https_token_val.is_empty() {
-                ti.set_text(&git_https_token_val, cx);
-            }
-            ti
-        });
-
-        let git_ssh_key_path_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder("~/.ssh/id_ed25519 (default)");
-            if !git_ssh_key_path_val.is_empty() {
-                ti.set_text(&git_ssh_key_path_val, cx);
-            }
-            ti
-        });
-
-        let git_gpg_key_id_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder_message(key!("settings.auth.gpg_key.placeholder"));
-            if !git_gpg_key_id_val.is_empty() {
-                ti.set_text(&git_gpg_key_id_val, cx);
-            }
-            ti
-        });
-
-        let first_provider = git_providers.first();
-
-        let provider_display_name_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder("Work / Personal / Client");
-            if let Some(p) = first_provider {
-                ti.set_text(&p.display_name, cx);
-            }
-            ti
-        });
-
-        let provider_host_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder("github.com");
-            if let Some(p) = first_provider {
-                ti.set_text(&p.host, cx);
-            }
-            ti
-        });
-
-        let provider_username_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder_message(key!("settings.auth.usually_empty"));
-            if let Some(p) = first_provider {
-                ti.set_text(&p.username, cx);
-            }
-            ti
-        });
-
-        let provider_token_editor = cx.new(|cx| {
-            let mut ti = TextInput::new(cx);
-            ti.set_placeholder_message(key!("settings.auth.account_token.placeholder"));
-            ti.set_masked(true);
-            if let Some(p) = first_provider {
-                ti.set_text(&p.token, cx);
-            }
-            ti
-        });
-
         let terminal_command_editor = cx.new(|cx| {
             let mut ti = TextInput::new(cx);
             ti.set_placeholder_message(key!("settings.custom_command.placeholder"));
@@ -824,111 +660,6 @@ impl SettingsView {
                 .ok();
             });
         })
-        .detach();
-
-        cx.subscribe(
-            &git_https_token_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submit = event {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &git_ssh_key_path_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submit = event {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &git_gpg_key_id_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submit = event {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &provider_display_name_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) => {
-                    if let Some(provider) = this.git_providers.get_mut(this.selected_provider_index)
-                    {
-                        provider.display_name = text.clone();
-                    }
-                }
-                // Blur commits as well as Enter: the page autosaved every
-                // checkbox but discarded typed text on close, so the same
-                // value persisted or vanished depending on how it arrived.
-                TextInputEvent::Submit | TextInputEvent::Blurred => {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &provider_host_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) => {
-                    if let Some(provider) = this.git_providers.get_mut(this.selected_provider_index)
-                    {
-                        provider.host = text.clone();
-                    }
-                }
-                // Blur commits as well as Enter: the page autosaved every
-                // checkbox but discarded typed text on close, so the same
-                // value persisted or vanished depending on how it arrived.
-                TextInputEvent::Submit | TextInputEvent::Blurred => {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &provider_username_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) => {
-                    if let Some(provider) = this.git_providers.get_mut(this.selected_provider_index)
-                    {
-                        provider.username = text.clone();
-                    }
-                }
-                // Blur commits as well as Enter: the page autosaved every
-                // checkbox but discarded typed text on close, so the same
-                // value persisted or vanished depending on how it arrived.
-                TextInputEvent::Submit | TextInputEvent::Blurred => {
-                    this.save_settings(cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe(
-            &provider_token_editor,
-            |this: &mut Self, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) => {
-                    if let Some(provider) = this.git_providers.get_mut(this.selected_provider_index)
-                    {
-                        provider.token = text.clone();
-                        provider.has_token = !provider.token.is_empty();
-                    }
-                }
-                TextInputEvent::Submit | TextInputEvent::Blurred => {
-                    this.complete_browser_onboarding_for_current_provider();
-                    this.save_settings(cx);
-                }
-            },
-        )
         .detach();
 
         cx.subscribe(
@@ -1014,16 +745,16 @@ impl SettingsView {
                 .as_deref()
                 .and_then(SettingsSection::from_id)
                 .unwrap_or(SettingsSection::Theme),
-            selected_theme: settings.theme.clone(),
-            available_themes,
+            appearance,
             ai_provider: settings.ai.provider,
             ai_model: settings.ai.model.clone(),
             ai_commit_style: settings.ai.commit_style.clone(),
             ai_enabled: settings.ai.enabled,
             ai_inject_project_context: settings.ai.inject_project_context,
             ai_use_tools: settings.ai.use_tools,
-            ai_base_url_override: settings.ai.base_url_override.clone(),
             ai_openrouter_attribution: settings.ai.openrouter_attribution,
+            ai_language_editor,
+            ai_instructions_editor,
             ai_key_editors,
             ai_keys_loaded,
             ai_keys_unmasked: BTreeMap::new(),
@@ -1032,7 +763,6 @@ impl SettingsView {
             ai_base_url_editor,
             ai_connection: BTreeMap::new(),
             ai_connection_error: BTreeMap::new(),
-            ai_verified_at: BTreeMap::new(),
             ai_test_tasks: BTreeMap::new(),
             ai_test_generation: 0,
             ai_test_in_flight: BTreeMap::new(),
@@ -1046,26 +776,11 @@ impl SettingsView {
             ai_model_picker,
             ai_model_picker_provider: None,
             pending_secret_save: None,
-            git_sign_commits: settings.git.sign_commits,
-            git_providers,
-            selected_provider_index: 0,
-            expanded_provider_kind: None,
-            pending_browser_auth_provider_id: None,
-            show_git_https_token: false,
-            show_provider_token: false,
-            git_https_token_editor,
-            git_ssh_key_path_editor,
-            git_gpg_key_id_editor,
-            provider_display_name_editor,
-            provider_host_editor,
-            provider_username_editor,
-            provider_token_editor,
+            accounts: super::accounts_section::AccountsState::new(cx),
+            diff_page: super::diff_section::DiffPageState::new(&settings, cx),
             max_recent_repos: settings.max_recent_repos,
             compactness: settings.compactness,
             font_size: settings.font_size,
-            show_line_numbers_in_diff: settings.show_line_numbers_in_diff,
-            diff_view_mode: settings.diff_view_mode,
-            diff_wrap_lines: settings.diff_wrap_lines,
             graph_style: settings.graph_style,
             graph_node_style: settings.graph_node_style,
             reduce_motion: settings.reduce_motion,
@@ -1086,88 +801,46 @@ impl SettingsView {
             feedback_message: None,
             feedback_is_error: false,
             feedback_generation: 0,
-            device_flow_status: DeviceFlowStatus::Idle,
-            device_flow_task: None,
-            device_flow_expires_at: None,
             content_scroll: ScrollHandle::new(),
         }
     }
 
     pub(super) fn reload_from_settings(&mut self, cx: &mut Context<Self>) {
         let mut ai_keys: BTreeMap<AiProvider, String> = BTreeMap::new();
-        let (git_https_token_val, git_ssh_key_path_val, git_gpg_key_id_val) = cx
-            .read_global::<SettingsState, _>(|state, _cx| {
-                let s = state.settings();
-                self.selected_theme = s.theme.clone();
-                self.ai_provider = s.ai.provider;
-                self.ai_model = s.ai.model.clone();
-                self.ai_commit_style = s.ai.commit_style.clone();
-                self.ai_enabled = s.ai.enabled;
-                self.ai_inject_project_context = s.ai.inject_project_context;
-                self.ai_use_tools = s.ai.use_tools;
-                self.ai_base_url_override = s.ai.base_url_override.clone();
-                self.ai_openrouter_attribution = s.ai.openrouter_attribution;
-                for provider in AiProvider::ALL {
-                    ai_keys.insert(
-                        *provider,
-                        state.ai_api_key_for(*provider).unwrap_or_default(),
-                    );
-                }
-                self.git_sign_commits = s.git.sign_commits;
-                self.git_providers = s
-                    .git
-                    .providers
-                    .iter()
-                    .map(|provider| EditableGitProvider {
-                        id: provider.id.clone(),
-                        kind: provider.kind.clone(),
-                        display_name: provider.display_name.clone(),
-                        host: provider.host.clone(),
-                        username: if provider.username
-                            == Self::default_provider_username(&provider.kind)
-                        {
-                            String::new()
-                        } else {
-                            provider.username.clone()
-                        },
-                        token: state.provider_token(&provider.id).unwrap_or_default(),
-                        has_token: provider.has_token,
-                        use_for_https: provider.use_for_https,
-                    })
-                    .collect();
-                self.selected_provider_index = self
-                    .selected_provider_index
-                    .min(self.git_providers.len().saturating_sub(1));
-                self.expanded_provider_kind = None;
-                self.expanded_ai_provider = None;
-                self.pending_browser_auth_provider_id = None;
-                self.ai_keys_unmasked.clear();
-                self.show_git_https_token = false;
-                self.show_provider_token = false;
-                self.max_recent_repos = s.max_recent_repos;
-                self.compactness = s.compactness;
-                self.font_size = s.font_size;
-                self.show_line_numbers_in_diff = s.show_line_numbers_in_diff;
-                self.diff_view_mode = s.diff_view_mode;
-                self.diff_wrap_lines = s.diff_wrap_lines;
-                self.graph_style = s.graph_style;
-                self.graph_node_style = s.graph_node_style;
-                self.reduce_motion = s.reduce_motion;
-                self.show_subject_column = s.show_subject_column;
-                self.auto_fetch_interval = s.auto_fetch_interval;
-                self.pull_local_changes = s.pull_local_changes;
-                self.confirm_destructive_operations = s.confirm_destructive_operations;
-                self.auto_check_updates = s.auto_check_updates;
-                self.watch_all_worktrees = s.watch_all_worktrees;
-                self.feedback_generation = self.feedback_generation.wrapping_add(1);
-                self.feedback_message = None;
-                self.feedback_is_error = false;
-                (
-                    state.git_https_token().unwrap_or_default(),
-                    s.git.ssh_key_path.clone().unwrap_or_default(),
-                    s.git.gpg_key_id.clone().unwrap_or_default(),
-                )
-            });
+        cx.read_global::<SettingsState, _>(|state, _cx| {
+            let s = state.settings();
+            self.ai_provider = s.ai.provider;
+            self.ai_model = s.ai.model.clone();
+            self.ai_commit_style = s.ai.commit_style.clone();
+            self.ai_enabled = s.ai.enabled;
+            self.ai_inject_project_context = s.ai.inject_project_context;
+            self.ai_use_tools = s.ai.use_tools;
+            self.ai_openrouter_attribution = s.ai.openrouter_attribution;
+            for provider in AiProvider::ALL {
+                ai_keys.insert(
+                    *provider,
+                    state.ai_api_key_for(*provider).unwrap_or_default(),
+                );
+            }
+            self.expanded_ai_provider = None;
+            self.ai_keys_unmasked.clear();
+            self.max_recent_repos = s.max_recent_repos;
+            self.compactness = s.compactness;
+            self.font_size = s.font_size;
+            self.graph_style = s.graph_style;
+            self.graph_node_style = s.graph_node_style;
+            self.reduce_motion = s.reduce_motion;
+            self.show_subject_column = s.show_subject_column;
+            self.auto_fetch_interval = s.auto_fetch_interval;
+            self.pull_local_changes = s.pull_local_changes;
+            self.confirm_destructive_operations = s.confirm_destructive_operations;
+            self.auto_check_updates = s.auto_check_updates;
+            self.watch_all_worktrees = s.watch_all_worktrees;
+            self.feedback_generation = self.feedback_generation.wrapping_add(1);
+            self.feedback_message = None;
+            self.feedback_is_error = false;
+        });
+        self.reload_accounts(cx);
 
         let terminal_cmd = cx.read_global::<SettingsState, _>(|state, _cx| {
             state.settings().terminal_command.clone()
@@ -1187,21 +860,16 @@ impl SettingsView {
             }
             self.ai_keys_loaded.insert(provider, key);
         }
-        let base_url = self.ai_base_url_override.clone();
-        self.ai_base_url_editor
-            .update(cx, |e, cx| e.set_text(base_url, cx));
+        self.reload_ai_message_editors(cx);
         let interval = self.auto_fetch_interval.to_string();
         self.auto_fetch_select.update(cx, |select, cx| {
             select.set_selected(Some(interval.into()), cx)
         });
-        self.git_https_token_editor
-            .update(cx, |e, cx| e.set_text(git_https_token_val, cx));
-        self.git_ssh_key_path_editor
-            .update(cx, |e, cx| e.set_text(git_ssh_key_path_val, cx));
-        self.git_gpg_key_id_editor
-            .update(cx, |e, cx| e.set_text(git_gpg_key_id_val, cx));
-
-        self.sync_provider_editors(cx);
+        // A window reopened on the AI page shows it as navigating there does,
+        // with a provider open; the accounts page does the same above.
+        if self.active_section == SettingsSection::Ai {
+            self.ai_page_opened(cx);
+        }
     }
 
     fn recompute_selected_indices(&mut self, terminal_cmd: &str, editor_cmd: &str) {
@@ -1228,42 +896,6 @@ impl SettingsView {
                 .iter()
                 .position(|app| app.command == editor_cmd)
         };
-    }
-
-    fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
-        cx.update_global::<SettingsState, _>(|state, _cx| {
-            state.settings_mut().appearance_mode = mode;
-            if let Err(e) = state.save() {
-                log::error!("Failed to save settings: {}", e);
-            }
-        });
-
-        let available_themes = cx.global::<ThemeState>().themes_for_appearance(mode);
-        self.available_themes = available_themes.iter().map(|t| t.name.clone()).collect();
-
-        if !self.available_themes.contains(&self.selected_theme) {
-            if let Some(first_theme) = available_themes.first() {
-                let name = first_theme.name.clone();
-                self.apply_theme(name, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn apply_theme(&mut self, theme_name: String, cx: &mut Context<Self>) {
-        self.selected_theme = theme_name.clone();
-        cx.update_global::<ThemeState, _>(|state, _cx| {
-            state.set_theme_by_name(&theme_name);
-        });
-        cx.update_global::<SettingsState, _>(|state, _cx| {
-            state.settings_mut().theme = theme_name.clone();
-            if let Err(e) = state.save() {
-                log::error!("Failed to save settings: {}", e);
-            }
-        });
-        cx.emit(SettingsViewEvent::ThemeChanged(theme_name.clone()));
-        SettingsWindowActionGlobal::try_send(cx, SettingsWindowAction::ThemeChanged(theme_name));
-        cx.notify();
     }
 
     /// Switch the UI language. `selection` is `rgitui_i18n::SYSTEM_LANGUAGE` or
@@ -1341,20 +973,10 @@ impl SettingsView {
     /// persist all settings. The standalone settings window invokes this on
     /// close so a pasted secret is not silently discarded.
     pub(super) fn commit_pending_edits(&mut self, cx: &mut Context<Self>) {
-        self.complete_browser_onboarding_for_current_provider();
+        self.commit_advanced(cx);
         if self.save_settings(cx) {
-            self.set_feedback("Settings saved.", false, cx);
+            self.set_feedback(t!("settings.saved_feedback").to_string(), false, cx);
         }
-    }
-
-    /// Cancel an in-flight GitHub device-flow login, dropping the polling task
-    /// and returning the view to its idle state.
-    fn cancel_github_device_flow(&mut self, cx: &mut Context<Self>) {
-        self.device_flow_task = None;
-        self.device_flow_expires_at = None;
-        self.device_flow_status = DeviceFlowStatus::Idle;
-        self.pending_browser_auth_provider_id = None;
-        self.set_feedback("GitHub login cancelled.", false, cx);
     }
 
     /// Persist all settings. Returns `true` when the save succeeded so callers
@@ -1373,9 +995,6 @@ impl SettingsView {
                 (loaded != Some(text.as_str())).then_some((*provider, text))
             })
             .collect();
-        let git_https_token = self.git_https_token_editor.read(cx).text().to_string();
-        let git_ssh_key_path = self.git_ssh_key_path_editor.read(cx).text().to_string();
-        let git_gpg_key_id = self.git_gpg_key_id_editor.read(cx).text().to_string();
         let terminal_command = self.terminal_command_editor.read(cx).text().to_string();
         let editor_command = self.editor_command_editor.read(cx).text().to_string();
 
@@ -1389,7 +1008,6 @@ impl SettingsView {
                 state
                     .set_ai_api_key_for(*provider, Some(key.as_str()).filter(|k| !k.is_empty()))?;
             }
-            state.set_git_https_token(Some(git_https_token.trim()).filter(|v| !v.is_empty()))?;
 
             {
                 let ai = &mut state.settings_mut().ai;
@@ -1402,7 +1020,6 @@ impl SettingsView {
                 ai.enabled = self.ai_enabled;
                 ai.inject_project_context = self.ai_inject_project_context;
                 ai.use_tools = self.ai_use_tools;
-                ai.base_url_override = self.ai_base_url_override.trim().to_string();
                 ai.openrouter_attribution = self.ai_openrouter_attribution;
                 // `has_api_key` mirrors the active provider's flag, which
                 // `set_ai_api_key_for` has already recorded from what the
@@ -1412,9 +1029,6 @@ impl SettingsView {
             state.settings_mut().max_recent_repos = self.max_recent_repos;
             state.settings_mut().compactness = self.compactness;
             state.settings_mut().font_size = self.font_size;
-            state.settings_mut().show_line_numbers_in_diff = self.show_line_numbers_in_diff;
-            state.settings_mut().diff_view_mode = self.diff_view_mode;
-            state.settings_mut().diff_wrap_lines = self.diff_wrap_lines;
             state.settings_mut().graph_style = self.graph_style;
             state.settings_mut().graph_node_style = self.graph_node_style;
             state.settings_mut().reduce_motion = self.reduce_motion;
@@ -1427,54 +1041,6 @@ impl SettingsView {
             state.settings_mut().watch_all_worktrees = self.watch_all_worktrees;
             state.settings_mut().terminal_command = terminal_command.trim().to_string();
             state.settings_mut().editor_command = editor_command.trim().to_string();
-            {
-                let git = state.settings_mut();
-                git.git.legacy_https_token = None;
-                git.git.has_https_token = !git_https_token.trim().is_empty();
-                git.git.ssh_key_path = if git_ssh_key_path.trim().is_empty() {
-                    None
-                } else {
-                    Some(git_ssh_key_path.trim().to_string())
-                };
-                git.git.gpg_key_id = if git_gpg_key_id.trim().is_empty() {
-                    None
-                } else {
-                    Some(git_gpg_key_id.trim().to_string())
-                };
-                git.git.sign_commits = self.git_sign_commits;
-            }
-
-            // Write provider tokens to keychain BEFORE replacing providers,
-            // so that the auth runtime rebuilt inside replace_git_providers
-            // resolves the tokens immediately.
-            for provider in &self.git_providers {
-                if !provider.host.trim().is_empty() {
-                    state.set_git_provider_token(
-                        &provider.id,
-                        Some(provider.token.trim()).filter(|v| !v.is_empty()),
-                    )?;
-                }
-            }
-            state.replace_git_providers(
-                self.git_providers
-                    .iter()
-                    .filter(|provider| !provider.host.trim().is_empty())
-                    .map(|provider| GitProviderSettings {
-                        id: provider.id.clone(),
-                        kind: provider.kind.clone(),
-                        display_name: if provider.display_name.trim().is_empty() {
-                            provider.host.clone()
-                        } else {
-                            provider.display_name.clone()
-                        },
-                        host: provider.host.trim().to_string(),
-                        username: provider.username.trim().to_string(),
-                        legacy_token: None,
-                        has_token: !provider.token.trim().is_empty(),
-                        use_for_https: provider.use_for_https,
-                    })
-                    .collect(),
-            );
             state.save()?;
             Ok(())
         });
@@ -1501,221 +1067,6 @@ impl SettingsView {
         succeeded
     }
 
-    fn sync_provider_editors(&self, cx: &mut Context<Self>) {
-        if let Some(provider) = self.current_provider() {
-            let dn = provider.display_name.clone();
-            let host = provider.host.clone();
-            let uname = provider.username.clone();
-            let token = provider.token.clone();
-            self.provider_display_name_editor
-                .update(cx, |e, cx| e.set_text(dn, cx));
-            self.provider_host_editor
-                .update(cx, |e, cx| e.set_text(host, cx));
-            self.provider_username_editor
-                .update(cx, |e, cx| e.set_text(uname, cx));
-            self.provider_token_editor
-                .update(cx, |e, cx| e.set_text(token, cx));
-        } else {
-            self.provider_display_name_editor
-                .update(cx, |e, cx| e.clear(cx));
-            self.provider_host_editor.update(cx, |e, cx| e.clear(cx));
-            self.provider_username_editor
-                .update(cx, |e, cx| e.clear(cx));
-            self.provider_token_editor.update(cx, |e, cx| e.clear(cx));
-        }
-    }
-
-    fn current_provider(&self) -> Option<&EditableGitProvider> {
-        self.git_providers.get(self.selected_provider_index)
-    }
-
-    fn current_provider_mut(&mut self) -> Option<&mut EditableGitProvider> {
-        self.git_providers.get_mut(self.selected_provider_index)
-    }
-
-    fn provider_has_token(&self, index: usize) -> bool {
-        // "Connected" reflects an actually-resolved token — loaded from the
-        // keyring when the window opened, or freshly entered — not the persisted
-        // `has_token` flag, which can read true while the keyring is empty.
-        self.git_providers
-            .get(index)
-            .map(|provider| !provider.token.trim().is_empty())
-            .unwrap_or(false)
-    }
-
-    fn focus_provider_token_for_kind(
-        &mut self,
-        kind: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.provider_indices_for_kind(kind).is_empty() {
-            self.add_provider(kind, cx);
-        } else {
-            self.select_provider_kind(kind, cx);
-        }
-        self.sync_provider_editors(cx);
-        self.provider_token_editor
-            .update(cx, |e, cx| e.focus(window, cx));
-        self.set_feedback(
-            "Paste the token into the selected profile. It will be saved to your OS keychain.",
-            false,
-            cx,
-        );
-    }
-
-    fn paste_provider_token_for_kind(
-        &mut self,
-        kind: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.provider_indices_for_kind(kind).is_empty() {
-            self.add_provider(kind, cx);
-        } else {
-            self.select_provider_kind(kind, cx);
-        }
-
-        let clipboard_text = cx
-            .read_from_clipboard()
-            .and_then(|clipboard| clipboard.text())
-            .map(|text| text.lines().next().unwrap_or("").trim().to_string())
-            .filter(|text| !text.is_empty());
-
-        if let Some(token) = clipboard_text {
-            if let Some(provider) = self.current_provider_mut() {
-                provider.token = token.clone();
-                provider.has_token = !provider.token.is_empty();
-            }
-            self.provider_token_editor
-                .update(cx, |e, cx| e.set_text(token, cx));
-            self.complete_browser_onboarding_for_current_provider();
-            self.save_settings(cx);
-        } else {
-            self.focus_provider_token_for_kind(kind, window, cx);
-        }
-    }
-
-    fn complete_browser_onboarding_for_current_provider(&mut self) {
-        let current_provider_id = self.current_provider().map(|provider| provider.id.clone());
-        if let Some(provider_id) = current_provider_id {
-            let token_present = self
-                .current_provider()
-                .map(|provider| !provider.token.trim().is_empty())
-                .unwrap_or(false);
-            if token_present {
-                if self.pending_browser_auth_provider_id.as_deref() == Some(provider_id.as_str()) {
-                    self.pending_browser_auth_provider_id = None;
-                    self.feedback_generation = self.feedback_generation.wrapping_add(1);
-                    self.feedback_message =
-                        Some("Saved token to keychain for the selected profile.".into());
-                    self.feedback_is_error = false;
-                }
-                if let Some(provider) = self.current_provider_mut() {
-                    provider.has_token = true;
-                }
-            } else if let Some(provider) = self.current_provider_mut() {
-                provider.has_token = false;
-            }
-        }
-    }
-
-    fn provider_indices_for_kind(&self, kind: &str) -> Vec<usize> {
-        self.git_providers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, provider)| (provider.kind == kind).then_some(index))
-            .collect()
-    }
-
-    fn select_provider_kind(&mut self, kind: &str, cx: &mut Context<Self>) {
-        self.expanded_provider_kind = Some(kind.to_string());
-        if let Some(index) = self.provider_indices_for_kind(kind).first().copied() {
-            self.selected_provider_index = index;
-        }
-        self.sync_provider_editors(cx);
-        cx.notify();
-    }
-
-    fn add_provider(&mut self, kind: &str, cx: &mut Context<Self>) {
-        let next_sequence = self
-            .git_providers
-            .iter()
-            .filter(|provider| provider.kind == kind)
-            .filter_map(|provider| provider.id.rsplit('-').next()?.parse::<usize>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let (display_name, host, username) = match kind {
-            "github" => (
-                format!("GitHub Account {}", next_sequence),
-                "github.com".to_string(),
-                String::new(),
-            ),
-            "gitlab" => (
-                format!("GitLab Account {}", next_sequence),
-                "gitlab.com".to_string(),
-                String::new(),
-            ),
-            _ => (
-                format!("Custom Provider {}", next_sequence),
-                String::new(),
-                String::new(),
-            ),
-        };
-
-        self.git_providers.push(EditableGitProvider {
-            id: format!("{}-{}", kind, next_sequence),
-            kind: kind.to_string(),
-            display_name,
-            host,
-            username,
-            token: String::new(),
-            has_token: false,
-            use_for_https: true,
-        });
-        self.selected_provider_index = self.git_providers.len().saturating_sub(1);
-        self.expanded_provider_kind = Some(kind.to_string());
-        self.sync_provider_editors(cx);
-        self.feedback_generation = self.feedback_generation.wrapping_add(1);
-        self.feedback_message = Some("Added a new auth profile.".into());
-        self.feedback_is_error = false;
-        self.save_settings(cx);
-    }
-
-    fn selected_provider_index_for_kind(&self, kind: &str) -> Option<usize> {
-        if self
-            .current_provider()
-            .map(|provider| provider.kind.as_str() == kind)
-            .unwrap_or(false)
-        {
-            Some(self.selected_provider_index)
-        } else {
-            self.provider_indices_for_kind(kind).first().copied()
-        }
-    }
-
-    fn remove_current_provider(&mut self, cx: &mut Context<Self>) {
-        if self.git_providers.is_empty() {
-            return;
-        }
-
-        let provider = self.git_providers.remove(self.selected_provider_index);
-        if self.pending_browser_auth_provider_id.as_deref() == Some(provider.id.as_str()) {
-            self.pending_browser_auth_provider_id = None;
-            self.device_flow_status = DeviceFlowStatus::Idle;
-            self.device_flow_task = None;
-        }
-        self.selected_provider_index = self
-            .selected_provider_index
-            .min(self.git_providers.len().saturating_sub(1));
-        self.sync_provider_editors(cx);
-        self.feedback_generation = self.feedback_generation.wrapping_add(1);
-        self.feedback_message = Some(format!("Removed provider '{}'.", provider.display_name));
-        self.feedback_is_error = false;
-        self.save_settings(cx);
-    }
-
     pub(super) fn is_field_unmasked(&self, field: MaskedField) -> bool {
         match field {
             MaskedField::AiApiKey(provider) => self
@@ -1723,8 +1074,6 @@ impl SettingsView {
                 .get(&provider)
                 .copied()
                 .unwrap_or(false),
-            MaskedField::GitHttpsToken => self.show_git_https_token,
-            MaskedField::ProviderToken => self.show_provider_token,
         }
     }
 
@@ -1736,18 +1085,6 @@ impl SettingsView {
                 if let Some(editor) = self.ai_key_editors.get(&provider).cloned() {
                     editor.update(cx, |e, _cx| e.set_masked(!unmasked));
                 }
-            }
-            MaskedField::GitHttpsToken => {
-                self.show_git_https_token = !self.show_git_https_token;
-                let masked = !self.show_git_https_token;
-                self.git_https_token_editor
-                    .update(cx, |e, _cx| e.set_masked(masked));
-            }
-            MaskedField::ProviderToken => {
-                self.show_provider_token = !self.show_provider_token;
-                let masked = !self.show_provider_token;
-                self.provider_token_editor
-                    .update(cx, |e, _cx| e.set_masked(masked));
             }
         }
         cx.notify();
@@ -1780,222 +1117,12 @@ impl SettingsView {
                     editor.update(cx, |e, cx| e.set_text(&imported, cx));
                 }
             }
-            MaskedField::GitHttpsToken => {
-                self.git_https_token_editor
-                    .update(cx, |e, cx| e.set_text(&imported, cx));
-            }
-            MaskedField::ProviderToken => {
-                if let Some(provider) = self.current_provider_mut() {
-                    provider.token = imported.clone();
-                    provider.has_token = !provider.token.is_empty();
-                }
-                self.provider_token_editor
-                    .update(cx, |e, cx| e.set_text(&imported, cx));
-                self.complete_browser_onboarding_for_current_provider();
-            }
         }
 
         self.feedback_generation = self.feedback_generation.wrapping_add(1);
         self.feedback_message = Some("Imported secret from clipboard.".into());
         self.feedback_is_error = false;
         self.save_settings(cx);
-    }
-
-    fn provider_connect_url(&self, kind: &str, host_override: Option<&str>) -> Option<String> {
-        match kind {
-            "github" => Some("https://github.com/settings/personal-access-tokens/new".to_string()),
-            "gitlab" => {
-                let host = host_override
-                    .filter(|host| !host.trim().is_empty())
-                    .unwrap_or("gitlab.com");
-                Some(format!(
-                    "https://{host}/-/user_settings/personal_access_tokens?name=rgitui&scopes=read_repository,write_repository"
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    fn connect_provider_in_browser(
-        &mut self,
-        kind: &str,
-        create_new_account: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let index = if create_new_account || self.provider_indices_for_kind(kind).is_empty() {
-            self.add_provider(kind, cx);
-            self.selected_provider_index
-        } else if let Some(index) = self.selected_provider_index_for_kind(kind) {
-            index
-        } else {
-            self.add_provider(kind, cx);
-            self.selected_provider_index
-        };
-        self.selected_provider_index = index;
-        self.expanded_provider_kind = Some(kind.to_string());
-        self.pending_browser_auth_provider_id = self
-            .git_providers
-            .get(index)
-            .map(|provider| provider.id.clone());
-
-        if kind == "github" {
-            self.start_github_device_flow(cx);
-            return;
-        }
-
-        let host = self
-            .git_providers
-            .get(index)
-            .map(|provider| provider.host.as_str());
-        if let Some(url) = self.provider_connect_url(kind, host) {
-            cx.open_url(&url);
-            self.set_feedback(
-                "Browser login started. Finish in the browser, then use Paste Token if the token is not captured automatically.",
-                false,
-                cx,
-            );
-        } else {
-            self.set_feedback(
-                "Custom providers do not have a standard browser onboarding flow. Add the host details in Custom Settings and paste a token there.",
-                false,
-                cx,
-            );
-        }
-    }
-
-    fn start_github_device_flow(&mut self, cx: &mut Context<Self>) {
-        self.device_flow_status = DeviceFlowStatus::WaitingForUser {
-            user_code: "Loading...".into(),
-            verification_uri: String::new(),
-        };
-        self.device_flow_expires_at = None;
-        self.set_feedback("Starting GitHub login...", false, cx);
-
-        let http = cx.http_client();
-        // Held on the entity so the polling future is dropped (and cancelled
-        // at its next .await) when the settings window closes.
-        let task = cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let device_code_result = github_device_flow::request_device_code(http.clone()).await;
-
-            let device_resp = match device_code_result {
-                Ok(resp) => resp,
-                Err(e) => {
-                    cx.update(|cx| {
-                        this.update(cx, |modal, cx| {
-                            modal.device_flow_status = DeviceFlowStatus::Error(e.clone());
-                            modal.device_flow_expires_at = None;
-                            modal.set_feedback(format!("Device flow failed: {e}"), true, cx);
-                        })
-                        .ok();
-                    });
-                    return;
-                }
-            };
-
-            let user_code = device_resp.user_code.clone();
-            let verification_uri = device_resp.verification_uri.clone();
-            let device_code = device_resp.device_code.clone();
-            let mut interval = std::time::Duration::from_secs(device_resp.interval.max(5));
-            let expires_at =
-                std::time::Instant::now() + std::time::Duration::from_secs(device_resp.expires_in);
-
-            cx.update(|cx| {
-                this.update(cx, |modal, cx| {
-                    modal.device_flow_status = DeviceFlowStatus::WaitingForUser {
-                        user_code: user_code.clone(),
-                        verification_uri: verification_uri.clone(),
-                    };
-                    modal.device_flow_expires_at = Some(expires_at);
-                    modal.set_feedback(
-                        format!("Enter code {} at {}", user_code, verification_uri),
-                        false,
-                        cx,
-                    );
-                    cx.open_url(&verification_uri);
-                })
-                .ok();
-            });
-
-            loop {
-                smol::Timer::after(interval).await;
-
-                if std::time::Instant::now() > expires_at {
-                    cx.update(|cx| {
-                        this.update(cx, |modal, cx| {
-                            modal.device_flow_status = DeviceFlowStatus::Error(
-                                "Device code expired. Please try again.".into(),
-                            );
-                            modal.device_flow_expires_at = None;
-                            modal.pending_browser_auth_provider_id = None;
-                            modal.set_feedback("Device code expired. Please try again.", true, cx);
-                        })
-                        .ok();
-                    });
-                    return;
-                }
-
-                match github_device_flow::poll_for_token(http.clone(), &device_code).await {
-                    Ok(github_device_flow::PollResult::Pending) => continue,
-                    Ok(github_device_flow::PollResult::SlowDown) => {
-                        interval += std::time::Duration::from_secs(5);
-                        continue;
-                    }
-                    Ok(github_device_flow::PollResult::Token(token)) => {
-                        cx.update(|cx| {
-                            this.update(cx, |modal, cx| {
-                                // Find the provider that initiated this flow by its ID,
-                                // not by selected_provider_index (which may have changed).
-                                let target_id = modal.pending_browser_auth_provider_id.clone();
-                                let target_index = target_id.as_ref().and_then(|id| {
-                                    modal.git_providers.iter().position(|p| &p.id == id)
-                                });
-                                if let Some(index) = target_index {
-                                    modal.git_providers[index].token = token.clone();
-                                    modal.git_providers[index].has_token = true;
-                                    // Update editor if this provider is currently selected
-                                    if modal.selected_provider_index == index {
-                                        modal.provider_token_editor.update(cx, |e, cx| {
-                                            e.set_text(&token, cx);
-                                        });
-                                    }
-                                } else if let Some(provider) = modal.current_provider_mut() {
-                                    // Fallback: use current provider if ID tracking lost
-                                    provider.token = token.clone();
-                                    provider.has_token = true;
-                                    modal.provider_token_editor.update(cx, |e, cx| {
-                                        e.set_text(&token, cx);
-                                    });
-                                }
-                                modal.device_flow_status = DeviceFlowStatus::Success;
-                                modal.device_flow_expires_at = None;
-                                modal.pending_browser_auth_provider_id = None;
-                                modal.save_settings(cx);
-                                modal.set_feedback(
-                                    "GitHub account connected successfully!",
-                                    false,
-                                    cx,
-                                );
-                            })
-                            .ok();
-                        });
-                        return;
-                    }
-                    Err(e) => {
-                        cx.update(|cx| {
-                            this.update(cx, |modal, cx| {
-                                modal.device_flow_status = DeviceFlowStatus::Error(e.clone());
-                                modal.device_flow_expires_at = None;
-                                modal.pending_browser_auth_provider_id = None;
-                                modal.set_feedback(e, true, cx);
-                            })
-                            .ok();
-                        });
-                        return;
-                    }
-                }
-            }
-        });
-        self.device_flow_task = Some(task);
     }
 
     // ── Helper: section header with icon ────────────────────────────────
@@ -2011,7 +1138,7 @@ impl SettingsView {
             .overflow_hidden()
             .p(px(16.))
             .gap(px(12.))
-            .rounded(px(8.))
+            .rounded_large()
             .bg(colors.surface_background)
             .border_1()
             .border_color(colors.border_variant)
@@ -2030,16 +1157,8 @@ impl SettingsView {
         div()
             .v_flex()
             .gap(px(2.))
-            .child(
-                Label::new(title)
-                    .size(LabelSize::Small)
-                    .weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new(description)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            )
+            .child(Label::new(title).title())
+            .child(Label::new(description).caption().color(Color::Muted))
     }
 
     // ── Helper: pill toggle group ───────────────────────────────────────
@@ -2082,7 +1201,7 @@ impl SettingsView {
             .items_start()
             .gap(px(4.))
             .p(px(3.))
-            .rounded(px(8.))
+            .rounded_medium()
             .bg(colors.element_background)
             .tab_index(0)
             .focus_visible({
@@ -2115,11 +1234,11 @@ impl SettingsView {
                         idx as u64,
                     ))
                     .h_flex()
-                    .h(px(28.))
+                    .h(rgitui_theme::rems_from_px(28.))
                     .px(px(12.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded_small()
                     .cursor_pointer()
                     .when(is_selected, |el| {
                         el.bg(colors.elevated_surface_background)
@@ -2152,64 +1271,6 @@ impl SettingsView {
         row
     }
 
-    fn masked_editor_row(
-        &self,
-        id: &'static str,
-        editor: &Entity<TextInput>,
-        masked_field: MaskedField,
-        icon: IconName,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let show_unmasked = self.is_field_unmasked(masked_field);
-        div()
-            .h_flex()
-            .w_full()
-            .gap(px(8.))
-            .items_center()
-            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-            .child(div().flex_1().min_w_0().child(editor.clone()))
-            .child(
-                Button::new(
-                    ElementId::Name(SharedString::from(format!("{id}-import"))),
-                    "Paste",
-                )
-                .style(ButtonStyle::Subtle)
-                .size(ButtonSize::Compact)
-                .icon(IconName::Copy)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.import_from_clipboard(masked_field, cx);
-                })),
-            )
-            .child(
-                Button::new(
-                    ElementId::Name(SharedString::from(format!("{id}-toggle-mask"))),
-                    if show_unmasked { "Hide" } else { "Show" },
-                )
-                .style(ButtonStyle::Subtle)
-                .size(ButtonSize::Compact)
-                .icon(if show_unmasked {
-                    IconName::EyeOff
-                } else {
-                    IconName::Eye
-                })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_mask_visibility(masked_field, cx);
-                })),
-            )
-    }
-
-    fn icon_editor_row(&self, editor: &Entity<TextInput>, icon: IconName) -> gpui::Div {
-        div()
-            .h_flex()
-            .w_full()
-            .gap(px(8.))
-            .items_center()
-            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-            .child(div().flex_1().min_w_0().child(editor.clone()))
-    }
-
     // ── Sidebar navigation ──────────────────────────────────────────────
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors();
@@ -2217,11 +1278,16 @@ impl SettingsView {
         // The element id is derived from the section, not the label: a
         // localized label would give the same nav item a different id per
         // language and reset its interaction state on a language switch.
-        let sections: [(SettingsSection, IconName, SharedString); 4] = [
+        let sections: [(SettingsSection, IconName, SharedString); 5] = [
             (
                 SettingsSection::Theme,
                 IconName::Eye,
                 t!("settings.nav.appearance"),
+            ),
+            (
+                SettingsSection::EditorDiff,
+                IconName::Edit,
+                t!("settings.nav.editor"),
             ),
             (
                 SettingsSection::Ai,
@@ -2230,8 +1296,8 @@ impl SettingsView {
             ),
             (
                 SettingsSection::Auth,
-                IconName::GitBranch,
-                t!("settings.nav.auth"),
+                IconName::User,
+                t!("settings.nav.accounts"),
             ),
             (
                 SettingsSection::General,
@@ -2286,11 +1352,11 @@ impl SettingsView {
                     ))))
                     .h_flex()
                     .w_full()
-                    .h(px(36.))
+                    .h(rgitui_theme::rems_from_px(36.))
                     .px(px(10.))
                     .gap(px(8.))
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded_medium()
                     .cursor_pointer()
                     // The nav comes before the page body in the tab order, so
                     // Tab from the top reaches the sections first.
@@ -2310,6 +1376,12 @@ impl SettingsView {
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.active_section = section;
+                        if section == SettingsSection::Ai {
+                            this.ai_page_opened(cx);
+                        }
+                        if section == SettingsSection::Auth {
+                            this.on_accounts_shown(cx);
+                        }
                         cx.update_global::<SettingsState, _>(|state, _| {
                             state.settings_mut().settings_window_page =
                                 Some(section.id().to_string());
@@ -2349,181 +1421,10 @@ impl SettingsView {
     }
 
     // ── Theme section ───────────────────────────────────────────────────
-    fn render_theme_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors().clone();
-
-        let mut section = div().v_flex().w_full().gap(px(16.));
-
-        // Appearance Mode (Auto/Light/Dark)
-        let mut app_card = Self::setting_card(cx);
-        app_card = app_card.child(Self::setting_label(
-            t!("settings.appearance.mode.label"),
-            t!("settings.appearance.mode.description"),
-        ));
-
-        let appearance_mode = cx.global::<SettingsState>().settings().appearance_mode;
-        let app_options = self.pill_group(
-            "appearance-mode",
-            &[
-                (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
-                (AppearanceMode::Light, t!("settings.appearance.mode.light")),
-                (AppearanceMode::Dark, t!("settings.appearance.mode.dark")),
-            ],
-            appearance_mode,
-            |this, mode, cx| this.set_appearance_mode(mode, cx),
-            cx,
-        );
-        app_card = app_card.child(app_options);
-        section = section.child(app_card);
-
-        // Theme grid
-        let mut card = Self::setting_card(cx);
-        card = card.child(Self::setting_label(
-            t!("settings.appearance.theme.label"),
-            t!("settings.appearance.theme.description"),
-        ));
-
-        let mut theme_grid = div().v_flex().w_full().gap_0p5();
-
-        let themes = cx.global::<ThemeState>().available_themes().to_vec();
-        for (idx, theme_name) in self.available_themes.iter().enumerate() {
-            let is_selected = *theme_name == self.selected_theme;
-            let name: SharedString = theme_name.clone().into();
-            let theme_name_owned = theme_name.clone();
-            // A preview of the theme itself — its background, text and
-            // accent — so the list can be compared without applying each.
-            let swatch = themes
-                .iter()
-                .find(|theme| theme.name == *theme_name)
-                .map(|theme| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_none()
-                        .gap_0p5()
-                        .px_1()
-                        .h(px(18.))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .bg(theme.colors.background)
-                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.text))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(theme.colors.text_accent),
-                        )
-                        .child(div().size(px(6.)).rounded_full().bg(theme.colors.vc_added))
-                });
-
-            theme_grid = theme_grid.child(
-                div()
-                    .id(ElementId::NamedInteger("theme-option".into(), idx as u64))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .h(px(32.))
-                    .px_2()
-                    .gap_3()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(is_selected, |el| el.bg(colors.ghost_element_selected))
-                    .when(!is_selected, |el| {
-                        el.hover(|s| s.bg(colors.ghost_element_hover))
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.apply_theme(theme_name_owned.clone(), cx);
-                    }))
-                    .children(swatch)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Label::new(name).size(LabelSize::Small).truncate()),
-                    )
-                    .when(is_selected, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(IconSize::Small)
-                                        .color(Color::Accent),
-                                )
-                                .child(
-                                    Label::new(t!("settings.appearance.theme.active"))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                    }),
-            );
-        }
-
-        card = card.child(theme_grid);
-        section = section.child(card);
-
-        // Edit theme button
-        section = section.child({
-            let mut card = Self::setting_card(cx);
-            card = card.child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.appearance.theme_editor.label"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.appearance.theme_editor.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Button::new(
-                            "open-theme-editor",
-                            t!("settings.appearance.theme_editor.button"),
-                        )
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Subtle)
-                        .icon(IconName::Edit)
-                        .on_click(cx.listener(
-                            |_, _: &ClickEvent, _, cx| {
-                                SettingsWindowActionGlobal::try_send(
-                                    cx,
-                                    SettingsWindowAction::OpenThemeEditor,
-                                );
-                            },
-                        )),
-                    ),
-            );
-            card
-        });
-
-        section = section.child(self.render_language_card(cx));
-
-        section
-    }
-
     /// Language picker. Lists "Match system language" plus every locale
     /// `rgitui_i18n` found, labelled in its own language so a user who cannot
     /// read the current UI language can still find theirs.
-    fn render_language_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_language_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = Self::setting_card(cx);
         card = card.child(Self::setting_label(
             t!("settings.language.label"),
@@ -2598,7 +1499,7 @@ impl SettingsView {
             .py(px(8.))
             .gap(px(10.))
             .items_center()
-            .rounded(px(8.))
+            .rounded_medium()
             .cursor_pointer()
             .when(is_selected, |el| {
                 el.bg(colors.ghost_element_selected)
@@ -2644,782 +1545,6 @@ impl SettingsView {
     }
 
     // ── Git section ──────────────────────────────────────────────────────
-    fn render_git_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors().clone();
-        let mut section = div().v_flex().w_full().min_w_0().gap(px(16.));
-
-        let mut quick_setup = Self::setting_card(cx);
-        quick_setup = quick_setup
-            .child(Self::setting_label(
-                t!("settings.quick_setup.title"),
-                t!("settings.quick_setup.description"),
-            ))
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("add-github-account", t!("settings.sign_in_github"))
-                            .style(ButtonStyle::Filled)
-                            .size(ButtonSize::Compact)
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.connect_provider_in_browser("github", true, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("add-gitlab-account", t!("settings.add_gitlab"))
-                            .style(ButtonStyle::Outlined)
-                            .size(ButtonSize::Compact)
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.add_provider("gitlab", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("add-custom-account", t!("settings.manual_custom"))
-                            .style(ButtonStyle::Outlined)
-                            .size(ButtonSize::Compact)
-                            .icon(IconName::ExternalLink)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.add_provider("custom", cx);
-                            })),
-                    ),
-            );
-        section = section.child(quick_setup);
-
-        if let DeviceFlowStatus::WaitingForUser {
-            ref user_code,
-            ref verification_uri,
-        } = self.device_flow_status
-        {
-            let code = user_code.clone();
-            let uri: SharedString = verification_uri.clone().into();
-            let waiting_label: SharedString = match self.device_flow_expires_at {
-                Some(expires_at) => {
-                    let remaining = expires_at.saturating_duration_since(std::time::Instant::now());
-                    let minutes = remaining.as_secs() / 60;
-                    if minutes >= 1 {
-                        format!("Waiting for authorization — code expires in {minutes} min").into()
-                    } else {
-                        "Waiting for authorization — code expires in under a minute".into()
-                    }
-                }
-                None => "Waiting for authorization...".into(),
-            };
-            let mut device_card = Self::setting_card(cx);
-            device_card = device_card
-                .child(Self::setting_label(
-                    "GitHub Device Login",
-                    "A browser window has been opened. Enter the code below to authorize rgitui.",
-                ))
-                .child(
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .p(px(16.))
-                        .gap(px(12.))
-                        .rounded(px(8.))
-                        .bg(colors.element_background)
-                        .border_1()
-                        .border_color(colors.border_focused)
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    Icon::new(IconName::ExternalLink)
-                                        .size(IconSize::Small)
-                                        .color(Color::Accent),
-                                )
-                                .child(Label::new(uri).size(LabelSize::Small).color(Color::Accent)),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(
-                                    Label::new("Your code:")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .bg(colors.surface_background)
-                                        .border_1()
-                                        .border_color(colors.border_variant)
-                                        .child(
-                                            Label::new(code.clone())
-                                                .size(LabelSize::Large)
-                                                .weight(FontWeight::BOLD),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("copy-device-code", "Copy Code")
-                                        .style(ButtonStyle::Outlined)
-                                        .size(ButtonSize::Compact)
-                                        .icon(IconName::Copy)
-                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                code.clone(),
-                                            ));
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            Icon::new(IconName::Refresh)
-                                                .size(IconSize::XSmall)
-                                                .color(Color::Warning),
-                                        )
-                                        .child(
-                                            Label::new(waiting_label)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Warning),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("cancel-device-flow", "Cancel")
-                                        .style(ButtonStyle::Subtle)
-                                        .size(ButtonSize::Compact)
-                                        .icon(IconName::X)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.cancel_github_device_flow(cx);
-                                        })),
-                                ),
-                        ),
-                );
-            section = section.child(device_card);
-        }
-
-        if let DeviceFlowStatus::Error(ref err) = self.device_flow_status {
-            let err_text = err.to_string();
-            let mut err_card = Self::setting_card(cx);
-            err_card = err_card.child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(32.))
-                    .py(px(24.))
-                    .child(
-                        Icon::new(IconName::AlertTriangle)
-                            .size(IconSize::Large)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        Label::new(err_text.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        Button::new("retry-gh-login", "Retry")
-                            .icon(IconName::Refresh)
-                            .size(ButtonSize::Default)
-                            .style(ButtonStyle::Filled)
-                            .color(Color::Accent)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_github_device_flow(cx);
-                            })),
-                    ),
-            );
-            section = section.child(err_card);
-        }
-
-        let mut profiles_card = Self::setting_card(cx);
-        profiles_card = profiles_card.child(Self::setting_label(
-            t!("settings.auth.profiles.title"),
-            t!("settings.auth.profiles.description"),
-        ));
-
-        if self.git_providers.is_empty() {
-            profiles_card = profiles_card.child(
-                div()
-                    .v_flex()
-                    .w_full()
-                    .p(px(18.))
-                    .gap(px(6.))
-                    .rounded(px(8.))
-                    .bg(colors.element_background)
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Label::new(t!("settings.auth.profiles_empty.title"))
-                            .size(LabelSize::Small)
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new(t!("settings.auth.profiles_empty.description"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            );
-        } else {
-            let mut profiles_table = div()
-                .v_flex()
-                .w_full()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(colors.border_variant)
-                .overflow_hidden();
-
-            profiles_table = profiles_table.child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(12.))
-                    .bg(colors.element_background)
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(
-                        Label::new("Profile")
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(div().w(px(96.)))
-                    .child(
-                        Label::new("Host")
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new("Status")
-                            .size(LabelSize::XSmall)
-                            .weight(FontWeight::SEMIBOLD)
-                            .color(Color::Muted),
-                    ),
-            );
-
-            for (index, provider) in self.git_providers.iter().enumerate() {
-                let is_selected = index == self.selected_provider_index;
-                let has_token = self.provider_has_token(index);
-                let browser_login_pending =
-                    self.pending_browser_auth_provider_id.as_deref() == Some(provider.id.as_str());
-                let provider_kind = provider.kind.clone();
-                let connect_kind = provider.kind.clone();
-                let remove_index = index;
-                let title = Self::provider_kind_title(&provider.kind);
-                let label = if provider.display_name.trim().is_empty() {
-                    format!("{} Account {}", title, index + 1)
-                } else {
-                    provider.display_name.clone()
-                };
-                let status_label = if browser_login_pending {
-                    "Browser login pending"
-                } else if has_token {
-                    "Connected"
-                } else {
-                    "Needs token"
-                };
-
-                profiles_table = profiles_table.child(
-                    div()
-                        .id(ElementId::NamedInteger(
-                            "provider-profile-row".into(),
-                            index as u64,
-                        ))
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .cursor_pointer()
-                        .when(is_selected, |el| {
-                            el.bg(colors.ghost_element_selected)
-                                .border_l_2()
-                                .border_color(colors.border_focused)
-                        })
-                        .when(!is_selected, |el| {
-                            el.hover(|s| s.bg(colors.ghost_element_hover))
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.selected_provider_index = index;
-                            this.sync_provider_editors(cx);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .w(px(210.))
-                                .min_w(px(140.))
-                                .gap(px(2.))
-                                .child(
-                                    Label::new(label)
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD)
-                                        .truncate(),
-                                )
-                                .child(
-                                    Label::new(Self::provider_kind_title(&provider_kind))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(999.))
-                                .bg(colors.surface_background)
-                                .child(
-                                    Label::new(title)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Label::new(provider.host.clone())
-                                    .size(LabelSize::Small)
-                                    .truncate()
-                                    .color(if provider.host.trim().is_empty() {
-                                        Color::Placeholder
-                                    } else {
-                                        Color::Default
-                                    }),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).bg(if has_token {
-                                    cx.status().success
-                                } else if browser_login_pending {
-                                    cx.status().warning
-                                } else {
-                                    cx.status().error
-                                }))
-                                .child(Label::new(status_label).size(LabelSize::XSmall).color(
-                                    if has_token {
-                                        Color::Success
-                                    } else {
-                                        Color::Warning
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new(
-                                        ElementId::Name(SharedString::from(format!(
-                                            "profile-connect-{index}"
-                                        ))),
-                                        if provider.kind == "custom" {
-                                            "Manual"
-                                        } else if has_token {
-                                            "Reconnect"
-                                        } else {
-                                            "Connect"
-                                        },
-                                    )
-                                    .style(if provider.kind == "custom" {
-                                        ButtonStyle::Outlined
-                                    } else {
-                                        ButtonStyle::Subtle
-                                    })
-                                    .size(ButtonSize::Compact)
-                                    .icon(if provider.kind == "custom" {
-                                        IconName::Edit
-                                    } else {
-                                        IconName::ExternalLink
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.selected_provider_index = remove_index;
-                                            this.sync_provider_editors(cx);
-                                            if connect_kind == "custom" {
-                                                this.provider_host_editor.update(cx, |e, cx| {
-                                                    e.focus(window, cx);
-                                                });
-                                            } else {
-                                                this.connect_provider_in_browser(
-                                                    &connect_kind,
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    Button::new(
-                                        ElementId::Name(SharedString::from(format!(
-                                            "profile-remove-{index}"
-                                        ))),
-                                        "Remove",
-                                    )
-                                    .style(ButtonStyle::Transparent)
-                                    .size(ButtonSize::Compact)
-                                    .icon(IconName::Trash)
-                                    .color(Color::Deleted)
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, _, cx| {
-                                            this.selected_provider_index = remove_index;
-                                            this.remove_current_provider(cx);
-                                        },
-                                    )),
-                                ),
-                        ),
-                );
-            }
-
-            profiles_card = profiles_card.child(profiles_table);
-        }
-        section = section.child(profiles_card);
-
-        if let Some(provider) = self.current_provider() {
-            let provider = provider.clone();
-            let kind = provider.kind.clone();
-            let connect_kind = kind.clone();
-            let paste_kind = kind.clone();
-            let default_host = match kind.as_str() {
-                "github" => "github.com",
-                "gitlab" => "gitlab.com",
-                _ => "git.example.com",
-            };
-            let browser_login_pending =
-                self.pending_browser_auth_provider_id.as_deref() == Some(provider.id.as_str());
-            let has_token = !provider.token.trim().is_empty();
-            let show_manual_username = kind == "custom"
-                || !provider.username.trim().is_empty()
-                || provider.host.trim() != default_host;
-
-            let mut selected_profile = Self::setting_card(cx);
-            selected_profile = selected_profile
-                .child(Self::setting_label(
-                    &format!("Selected Profile: {}", provider.display_name),
-                    if has_token {
-                        "This account has credentials stored in the keychain. Reconnect in the browser or replace the token manually if needed."
-                    } else if browser_login_pending {
-                        "The browser step has started. If the browser does not hand back a token automatically, use Paste Token below."
-                    } else if kind == "custom" {
-                        "Custom hosts use manual setup. Fill in the host and token, then enable HTTPS matching if you want it used automatically."
-                    } else {
-                        "Connect this account in the browser first. Manual token paste is the fallback."
-                    },
-                ))
-                .child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            Button::new(
-                                "selected-profile-connect",
-                                if kind == "custom" {
-                                    "Manual Setup"
-                                } else if kind == "github" {
-                                    "Sign in with GitHub"
-                                } else {
-                                    "Connect in Browser"
-                                },
-                            )
-                            .style(ButtonStyle::Filled)
-                            .size(ButtonSize::Compact)
-                            .icon(if kind == "custom" {
-                                IconName::Edit
-                            } else {
-                                IconName::ExternalLink
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                if connect_kind == "custom" {
-                                    this.provider_host_editor.update(cx, |e, cx| {
-                                        e.focus(window, cx);
-                                    });
-                                } else {
-                                    this.connect_provider_in_browser(&connect_kind, false, cx);
-                                }
-                            })),
-                        )
-                        .child(
-                            Button::new("selected-profile-paste", "Paste Token")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .icon(IconName::Copy)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.paste_provider_token_for_kind(&paste_kind, window, cx);
-                                })),
-                        ),
-                )
-                .child(Self::setting_label(
-                    "Account Label",
-                    "Use a clear label like Work, Personal, or Client so switching is obvious.",
-                ))
-                .child(self.icon_editor_row(
-                    &self.provider_display_name_editor,
-                    IconName::User,
-                ))
-                .child(Self::setting_label(
-                    "Host",
-                    if kind == "github" {
-                        "Leave this as github.com unless you are targeting GitHub Enterprise."
-                    } else if kind == "gitlab" {
-                        "Leave this as gitlab.com unless you are targeting a self-hosted GitLab."
-                    } else {
-                        "Hostname to match against remote URLs, for example git.example.com."
-                    },
-                ))
-                .child(self.icon_editor_row(
-                    &self.provider_host_editor,
-                    IconName::ExternalLink,
-                ))
-                .child(Self::setting_label(
-                    "Access Token",
-                    "Auto-filled when you sign in via browser. Stored securely in your OS keychain. You can also paste a Personal Access Token manually.",
-                ))
-                .child(self.masked_editor_row(
-                    "provider-token",
-                    &self.provider_token_editor,
-                    MaskedField::ProviderToken,
-                    IconName::Eye,
-                    cx,
-                ))
-                .when(show_manual_username, |el| {
-                    el.child(Self::setting_label(
-                        "Advanced HTTPS Username",
-                        "Leave this empty unless your server explicitly requires a custom username. Built-in providers infer the correct default automatically.",
-                    ))
-                    .child(self.icon_editor_row(
-                        &self.provider_username_editor,
-                        IconName::User,
-                    ))
-                })
-                .child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(Self::setting_label(
-                            "Use for HTTPS matching",
-                            "When enabled, this account's token is used for fetch/pull/push to remotes matching the host above. Also enables automatic SSH-to-HTTPS rewriting.",
-                        ))
-                        .child(
-                            Button::new(
-                                "provider-use-for-https-toggle",
-                                if provider.use_for_https { "Enabled" } else { "Disabled" },
-                            )
-                            .style(ButtonStyle::Outlined)
-                            .size(ButtonSize::Compact)
-                            .icon(if provider.use_for_https {
-                                IconName::Check
-                            } else {
-                                IconName::Minus
-                            })
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    if let Some(provider) = this.current_provider_mut() {
-                                        provider.use_for_https = !provider.use_for_https;
-                                    }
-                                    this.save_settings(cx);
-                                },
-                            )),
-                        ),
-                );
-            section = section.child(selected_profile);
-        }
-
-        // HTTPS Token card
-        let mut https_card = Self::setting_card(cx);
-        https_card = https_card
-            .child(Self::setting_label(
-                t!("settings.auth.https_fallback.title"),
-                t!("settings.auth.https_fallback.description"),
-            ))
-            .child(self.masked_editor_row(
-                "git-https-token-input",
-                &self.git_https_token_editor,
-                MaskedField::GitHttpsToken,
-                IconName::Eye,
-                cx,
-            ));
-        section = section.child(https_card);
-
-        // SSH Key Path card
-        let detected_ssh_key = Self::detected_default_ssh_key_path();
-        let ssh_path_val = self.git_ssh_key_path_editor.read(cx).text().to_string();
-        let has_ssh_key = !ssh_path_val.trim().is_empty();
-        let mut ssh_card = Self::setting_card(cx);
-        ssh_card = ssh_card
-            .child(Self::setting_label(
-                t!("settings.auth.ssh_override.title"),
-                t!("settings.auth.ssh_override.description"),
-            ))
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            self.icon_editor_row(&self.git_ssh_key_path_editor, IconName::File),
-                        ),
-                    )
-                    .when(has_ssh_key, |el| {
-                        el.child(
-                            Button::new("clear-ssh-key", "Clear")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.git_ssh_key_path_editor
-                                        .update(cx, |e, cx| e.set_text("", cx));
-                                    this.save_settings(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .when_some(detected_ssh_key, |el, key_path| {
-                let already_selected = ssh_path_val.trim() == key_path;
-                el.child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(colors.element_background)
-                        .border_1()
-                        .border_color(colors.border_variant)
-                        .child(
-                            div().v_flex().flex_1().min_w_0().gap(px(2.)).child(
-                                Label::new(format!("Detected: {}", key_path.clone()))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            ),
-                        )
-                        .when(!already_selected, |el| {
-                            el.child(
-                                Button::new("use-detected-ssh-key", "Use This Key")
-                                    .style(ButtonStyle::Outlined)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.git_ssh_key_path_editor
-                                            .update(cx, |e, cx| e.set_text(key_path.clone(), cx));
-                                        this.save_settings(cx);
-                                    })),
-                            )
-                        }),
-                )
-            });
-        section = section.child(ssh_card);
-
-        // GPG Signing card
-        let sign_commits = self.git_sign_commits;
-        let mut gpg_card = Self::setting_card(cx);
-        gpg_card = gpg_card
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.auth.sign_commits.title"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.auth.sign_commits.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "sign-commits-toggle",
-                            if sign_commits {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.git_sign_commits = !this.git_sign_commits;
-                                this.save_settings(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(Self::setting_label(
-                t!("settings.auth.gpg_key.title"),
-                t!("settings.auth.gpg_key.description"),
-            ))
-            .child(self.icon_editor_row(&self.git_gpg_key_id_editor, IconName::Eye));
-        section = section.child(gpg_card);
-
-        section = section.child(
-            Self::setting_card(cx).child(
-                div()
-                    .v_flex()
-                    .gap(px(6.))
-                    .child(Self::setting_label(
-                        t!("settings.auth.how.title"),
-                        t!("settings.auth.how.description"),
-                    ))
-                    .child(
-                        Label::new(t!("settings.auth.how.https"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("settings.auth.how.ssh_fallback"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t!("settings.auth.how.ssh_key"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            ),
-        );
-
-        section
-    }
-
     // ── General section ─────────────────────────────────────────────────
     fn render_general_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
@@ -3440,16 +1565,7 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.max_recent.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new(t!("settings.max_recent.description"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
+                        .child(Label::new(t!("settings.max_recent.title")).title()),
                 )
                 .child(
                     div()
@@ -3470,15 +1586,15 @@ impl SettingsView {
                         )
                         .child(
                             div()
-                                .w(px(40.))
-                                .h(px(28.))
+                                .w(rgitui_theme::rems_from_px(40.))
+                                .h(rgitui_theme::rems_from_px(28.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .bg(colors.editor_background)
                                 .border_1()
                                 .border_color(colors.border)
-                                .rounded(px(6.))
+                                .rounded_small()
                                 .child(
                                     Label::new(SharedString::from(current_max.to_string()))
                                         .size(LabelSize::Small)
@@ -3501,400 +1617,7 @@ impl SettingsView {
         );
         section = section.child(repos_card);
 
-        // UI density card
-        let current_compactness = self.compactness;
-        let mut density_card = Self::setting_card(cx);
-        density_card = density_card.child(
-            div()
-                .v_flex()
-                .gap(px(8.))
-                .child(Self::setting_label(
-                    t!("settings.ui_density.title"),
-                    t!("settings.ui_density.description"),
-                ))
-                .child({
-                    let options: [(&str, &'static str, Compactness); 3] = [
-                        (
-                            "compact",
-                            key!("settings.ui_density.compact"),
-                            Compactness::Compact,
-                        ),
-                        (
-                            "default",
-                            key!("settings.ui_density.default"),
-                            Compactness::Default,
-                        ),
-                        (
-                            "comfortable",
-                            key!("settings.ui_density.comfortable"),
-                            Compactness::Comfortable,
-                        ),
-                    ];
-                    let mut row = div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(colors.element_background);
-                    for (id, key, variant) in options {
-                        let label = rgitui_i18n::translate(key);
-                        let is_selected = current_compactness == variant;
-                        let hover_bg = colors.ghost_element_hover;
-                        let mut btn = div()
-                            .id(id)
-                            .h_flex()
-                            .h(px(28.))
-                            .px(px(12.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .cursor_pointer();
-                        if is_selected {
-                            btn = btn
-                                .bg(colors.elevated_surface_background)
-                                .border_1()
-                                .border_color(colors.border)
-                                .child(
-                                    Label::new(label)
-                                        .size(LabelSize::XSmall)
-                                        .weight(FontWeight::SEMIBOLD),
-                                );
-                        } else {
-                            btn = btn.hover(move |s| s.bg(hover_bg)).child(
-                                Label::new(label)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            );
-                        }
-                        btn = btn.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.compactness = variant;
-                            this.save_settings(cx);
-                        }));
-                        row = row.child(btn);
-                    }
-                    row
-                }),
-        );
-        section = section.child(density_card);
-
-        // Reduce motion card
-        let reduce_motion = self.reduce_motion;
-        let mut motion_card = Self::setting_card(cx);
-        motion_card = motion_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.reduce_motion.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new(t!("settings.reduce_motion.description"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    Checkbox::new(
-                        "reduce-motion-toggle",
-                        if reduce_motion {
-                            CheckState::Checked
-                        } else {
-                            CheckState::Unchecked
-                        },
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.reduce_motion = !this.reduce_motion;
-                            this.save_settings(cx);
-                        },
-                    )),
-                ),
-        );
-        section = section.child(motion_card);
-
-        // Font size card
-        let current_font_size = self.font_size;
-        let mut font_size_card = Self::setting_card(cx);
-        font_size_card = font_size_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.font_size.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new(t!("settings.font_size.description"))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .child(
-                            Button::new("font-size-dec", "-")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .disabled(current_font_size <= 8)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.font_size > 8 {
-                                        this.font_size -= 1;
-                                        this.save_settings(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(40.))
-                                .h(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(colors.editor_background)
-                                .border_1()
-                                .border_color(colors.border)
-                                .rounded(px(6.))
-                                .child(
-                                    Label::new(SharedString::from(current_font_size.to_string()))
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
-                        .child(
-                            Button::new("font-size-inc", "+")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .disabled(current_font_size >= 24)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.font_size < 24 {
-                                        this.font_size += 1;
-                                        this.save_settings(cx);
-                                    }
-                                })),
-                        ),
-                ),
-        );
-        section = section.child(font_size_card);
         section = section.child(Self::section_divider(cx));
-
-        // Diff settings card
-        let mut diff_card = Self::setting_card(cx);
-        let show_line_numbers = self.show_line_numbers_in_diff;
-        let wrap_lines = self.diff_wrap_lines;
-        diff_card = diff_card
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.show_line_numbers.title"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.show_line_numbers.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "show-line-numbers-toggle",
-                            if show_line_numbers {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.show_line_numbers_in_diff = !this.show_line_numbers_in_diff;
-                                this.save_settings(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                Label::new(t!("settings.wrap_lines.title"))
-                                    .size(LabelSize::Small)
-                                    .weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(t!("settings.wrap_lines.description"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new(
-                            "diff-wrap-lines-toggle",
-                            if wrap_lines {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.diff_wrap_lines = !this.diff_wrap_lines;
-                                this.save_settings(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(8.))
-                    .child(Self::setting_label(
-                        t!("settings.diff_mode.title"),
-                        t!("settings.diff_mode.description"),
-                    ))
-                    .child(self.pill_group(
-                        "diff-view-mode",
-                        &[
-                            (DiffViewMode::Unified, t!("settings.diff_mode.unified")),
-                            (
-                                DiffViewMode::SideBySide,
-                                t!("settings.diff_mode.side_by_side"),
-                            ),
-                        ],
-                        self.diff_view_mode,
-                        |this, value, cx| {
-                            this.diff_view_mode = value;
-                            this.save_settings(cx);
-                        },
-                        cx,
-                    )),
-            );
-        section = section.child(diff_card);
-
-        // Graph style card
-        let mut graph_card = Self::setting_card(cx);
-        graph_card = graph_card.child(
-            div()
-                .v_flex()
-                .gap(px(8.))
-                .child(Self::setting_label(
-                    t!("settings.graph.title"),
-                    t!("settings.graph.description"),
-                ))
-                .child(self.pill_group(
-                    "graph-style",
-                    &[
-                        (GraphStyle::Rails, t!("settings.graph.rails")),
-                        (GraphStyle::Curved, t!("settings.graph.curved")),
-                        (GraphStyle::Angular, t!("settings.graph.angular")),
-                    ],
-                    self.graph_style,
-                    |this, value, cx| {
-                        this.graph_style = value;
-                        this.save_settings(cx);
-                    },
-                    cx,
-                ))
-                .child(Self::setting_label(
-                    t!("settings.graph.nodes.title"),
-                    t!("settings.graph.nodes.description"),
-                ))
-                .child(self.pill_group(
-                    "graph-node-style",
-                    &[
-                        (
-                            GraphNodeStyle::Avatars,
-                            t!("graph.display.node_style.avatars"),
-                        ),
-                        (GraphNodeStyle::Dots, t!("graph.display.node_style.dots")),
-                    ],
-                    self.graph_node_style,
-                    |this, value, cx| {
-                        this.graph_node_style = value;
-                        this.save_settings(cx);
-                    },
-                    cx,
-                ))
-                .child({
-                    let show_subject = self.show_subject_column;
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    Label::new(t!("settings.show_subject.title"))
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    Label::new(t!("settings.show_subject.description"))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                        .child(
-                            Checkbox::new(
-                                "show-subject-column-toggle",
-                                if show_subject {
-                                    CheckState::Checked
-                                } else {
-                                    CheckState::Unchecked
-                                },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    this.show_subject_column = !this.show_subject_column;
-                                    this.save_settings(cx);
-                                },
-                            )),
-                        )
-                }),
-        );
-        section = section.child(graph_card);
 
         // Auto-fetch interval card
         let mut fetch_card = Self::setting_card(cx);
@@ -3963,14 +1686,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.confirm_destructive.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.confirm_destructive.title")).title())
                         .child(
                             Label::new(t!("settings.confirm_destructive.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -4008,14 +1727,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.check_updates.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.check_updates.title")).title())
                         .child(
                             Label::new(t!("settings.check_updates.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -4052,14 +1767,10 @@ impl SettingsView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            Label::new(t!("settings.watch_worktrees.title"))
-                                .size(LabelSize::Small)
-                                .weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(Label::new(t!("settings.watch_worktrees.title")).title())
                         .child(
                             Label::new(t!("settings.watch_worktrees.description"))
-                                .size(LabelSize::XSmall)
+                                .caption()
                                 .color(Color::Muted),
                         ),
                 )
@@ -4119,7 +1830,7 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .rounded(px(6.))
+                .rounded_medium()
                 .bg(colors.element_background);
 
             for (i, app) in self.detected_terminals.iter().enumerate() {
@@ -4140,7 +1851,7 @@ impl SettingsView {
                     .px(px(8.))
                     .py(px(4.))
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .cursor_pointer();
 
                 if is_selected {
@@ -4149,7 +1860,7 @@ impl SettingsView {
                     row = row.hover(move |s| s.bg(hover_bg));
                 }
 
-                let dot = div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_shrink_0();
+                let dot = div().w(px(8.)).h(px(8.)).rounded_full().flex_shrink_0();
                 let dot = if is_selected {
                     dot.bg(accent)
                 } else {
@@ -4216,7 +1927,7 @@ impl SettingsView {
                 .gap(px(2.))
                 .p(px(4.))
                 .max_h(px(180.))
-                .rounded(px(6.))
+                .rounded_medium()
                 .bg(colors.element_background);
 
             for (i, app) in self.detected_editors.iter().enumerate() {
@@ -4234,7 +1945,7 @@ impl SettingsView {
                     .px(px(8.))
                     .py(px(4.))
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded_medium()
                     .cursor_pointer();
 
                 if is_selected {
@@ -4243,7 +1954,7 @@ impl SettingsView {
                     row = row.hover(move |s| s.bg(hover_bg));
                 }
 
-                let dot = div().w(px(8.)).h(px(8.)).rounded(px(4.)).flex_shrink_0();
+                let dot = div().w(px(8.)).h(px(8.)).rounded_full().flex_shrink_0();
                 let dot = if is_selected {
                     dot.bg(accent)
                 } else {
@@ -4420,9 +2131,9 @@ impl SettingsView {
             .child(
                 div()
                     .h_flex()
-                    .h(px(22.))
+                    .h(rgitui_theme::rems_from_px(22.))
                     .px(px(8.))
-                    .rounded(px(4.))
+                    .rounded_small()
                     .bg(colors.hint_background)
                     .items_center()
                     .child(
@@ -4488,6 +2199,7 @@ impl SettingsView {
             );
             editor.update(cx, |ed, _| ed.set_placeholder(placeholder));
         }
+        self.refresh_font_options(cx);
     }
 
     /// Build the inner sidebar+content layout for the standalone
@@ -4505,9 +2217,10 @@ impl SettingsView {
         let mut content_container = div().v_flex().w(content_width).min_w_0().gap(px(16.));
 
         let content = match self.active_section {
-            SettingsSection::Theme => self.render_theme_section(cx).into_any_element(),
+            SettingsSection::Theme => self.render_appearance_section(cx).into_any_element(),
+            SettingsSection::EditorDiff => self.render_diff_section(cx).into_any_element(),
             SettingsSection::Ai => self.render_ai_section(cx).into_any_element(),
-            SettingsSection::Auth => self.render_git_section(cx).into_any_element(),
+            SettingsSection::Auth => self.render_accounts_section(cx).into_any_element(),
             SettingsSection::General => self.render_general_section(cx).into_any_element(),
         };
         content_container = content_container.child(content);
@@ -4521,6 +2234,10 @@ impl SettingsView {
             SettingsSection::Theme => (
                 t!("settings.nav.appearance"),
                 t!("settings.theme_page.description"),
+            ),
+            SettingsSection::EditorDiff => (
+                t!("settings.nav.editor"),
+                t!("settings.editor_page.description"),
             ),
             SettingsSection::Ai => (t!("settings.nav.ai"), t!("settings.ai_page.description")),
             SettingsSection::Auth => (
@@ -4545,13 +2262,9 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(
-                        Label::new(page_title)
-                            .size(LabelSize::Large)
-                            .weight(FontWeight::BOLD),
-                    )
-                    // Wraps rather than truncates: in the monospace UI font a
-                    // one-line description no longer fits beside the save
+                    .child(Label::new(page_title).heading())
+                    // Wraps rather than truncates, so a long description in a
+                    // narrow window never loses its end beside the save
                     // feedback slot.
                     .child(
                         Label::new(page_subtitle)
@@ -4559,9 +2272,10 @@ impl SettingsView {
                             .color(Color::Muted),
                     ),
             )
-            // A fixed-height slot, so the confirmation cannot shift the page.
-            // The old banner was injected into the header column and pushed
-            // the whole scroll body down on every save.
+            // The feedback slot sits beside the title, in the header outside
+            // the scroll body, so a message never pushes the page down. It
+            // shows the message itself — a sign-in code, a reason a paste was
+            // refused — and wraps rather than cutting it off.
             //
             // There is no Save button: every control on this page commits on
             // change, and text inputs now flush on Enter and on blur. A
@@ -4574,19 +2288,14 @@ impl SettingsView {
                     .items_center()
                     .justify_end()
                     .flex_shrink_0()
-                    .w(px(200.))
-                    .h(px(20.))
+                    .max_w(px(360.))
+                    .min_h(px(20.))
                     .when_some(self.feedback_message.clone(), |el, message| {
                         let is_error = self.feedback_is_error;
                         el.child(
-                            Label::new(if is_error {
-                                message
-                            } else {
-                                t!("settings.saved_feedback").to_string()
-                            })
-                            .size(LabelSize::XSmall)
-                            .color(if is_error { Color::Error } else { Color::Muted })
-                            .truncate(),
+                            Label::new(message)
+                                .size(LabelSize::XSmall)
+                                .color(if is_error { Color::Error } else { Color::Muted }),
                         )
                     }),
             );
@@ -4665,6 +2374,7 @@ mod tests {
     fn every_page_round_trips_through_its_stored_name() {
         for section in [
             SettingsSection::Theme,
+            SettingsSection::EditorDiff,
             SettingsSection::Ai,
             SettingsSection::Auth,
             SettingsSection::General,

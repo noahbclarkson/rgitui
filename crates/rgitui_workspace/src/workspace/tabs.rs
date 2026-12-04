@@ -2,7 +2,7 @@ use anyhow::Result;
 use gpui::prelude::*;
 use gpui::Context;
 use rgitui_git::GitProject;
-use rgitui_i18n::Message;
+use rgitui_i18n::{msg, t};
 use rgitui_settings::{LayoutSettings, StoredWorkspace};
 
 use crate::command_palette::CommandContext;
@@ -23,12 +23,16 @@ impl Workspace {
             .position(|t| t.project.read(cx).repo_path() == path)
         {
             log::debug!("open_repo: already open at tab {}", idx);
+            self.home_visible = false;
             self.set_active_tab(idx, cx);
             return Ok(());
         }
 
         if !path.exists() {
-            anyhow::bail!("Path does not exist: {}", path.display());
+            anyhow::bail!(
+                "{}",
+                t!("workspace.open.missing", path = path.display().to_string())
+            );
         }
 
         let commit_limit = cx
@@ -42,7 +46,8 @@ impl Workspace {
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("Failed to open git project at {}: {}", path.display(), e);
-                    open_error = Some(format!("Failed to open repository: {}", e));
+                    open_error =
+                        Some(t!("workspace.open.failed", error = e.to_string()).to_string());
                     GitProject::empty_at(path.clone())
                 }
             },
@@ -70,12 +75,6 @@ impl Workspace {
         let commit_panel = cx.new(crate::CommitPanel::new);
         let toolbar = cx.new(|_cx| crate::Toolbar::new());
         let global_search_view = cx.new(crate::GlobalSearchView::new);
-
-        // Set the repo name on the sidebar header
-        let repo_display_name = project.read(cx).repo_name().to_string();
-        sidebar.update(cx, |s, cx| {
-            s.set_repo_name(repo_display_name, cx);
-        });
 
         let caches = super::ViewCaches::new();
         let diff_prefetch = super::events::DiffPrefetchScheduler::new(caches.diff.clone());
@@ -170,7 +169,9 @@ impl Workspace {
                 g.set_worktree_statuses(worktree_graph_infos, cx);
             });
 
+            let sections = self.layout.sidebar_sections.clone();
             sidebar.update(cx, |s, cx| {
+                s.set_expanded_section_ids(sections.as_deref(), cx);
                 s.update_branches(branches, cx);
                 s.update_tags(tags, cx);
                 s.update_remotes(remotes, cx);
@@ -197,6 +198,7 @@ impl Workspace {
         let prs_workspace = workspace_weak.clone();
         let prs_panel =
             cx.new(move |cx| crate::PrsPanel::new(cx, prs_workspace, github_data.clone()));
+        Self::subscribe_prs_panel(&prs_panel, cx);
         let project_weak = project.downgrade();
         let branch_health_panel =
             cx.new(|cx| crate::BranchHealthPanel::new(cx, project_weak.clone()));
@@ -205,6 +207,15 @@ impl Workspace {
 
         // Configure issues and PRs panels with GitHub remote info and token.
         self.configure_github_panels(&project, &issues_panel, &prs_panel, cx);
+
+        let worktrees_panel = cx.new(crate::worktrees_panel::WorktreesPanel::new);
+        cx.subscribe(
+            &worktrees_panel,
+            |this, _, event: &crate::worktrees_panel::WorktreesPanelEvent, cx| {
+                this.handle_worktrees_panel_event(event, cx);
+            },
+        )
+        .detach();
 
         let name = project.read(cx).repo_name().to_string();
         self.tabs.push(ProjectTab {
@@ -226,14 +237,18 @@ impl Workspace {
             branch_health_panel,
             stashes_panel,
             global_search_view,
-            right_panel_mode: RightPanelMode::Details,
+            right_panel_mode: RightPanelMode::from_settings(self.layout.right_panel_tab),
             bottom_panel_mode: BottomPanelMode::Diff,
             caches,
             inspecting_worktree: None,
+            seen_worktrees: crate::worktree_seen::SeenWorktrees::default(),
+            unseen_worktrees: std::collections::HashSet::new(),
+            worktrees_panel,
         });
         // The initial sync above already showed the new tab's state, so only
         // which project is in front changes.
         self.active_tab = self.tabs.len() - 1;
+        self.home_visible = false;
         self.mark_active_project(cx);
         log::info!("open_repo: opened as tab {}", self.tabs.len() - 1);
         self.update_command_context(cx);
@@ -392,18 +407,11 @@ impl Workspace {
             let next = self.active_tab.min(self.tabs.len().saturating_sub(1));
             self.set_active_tab(next, cx);
             self.save_workspace_state(cx);
+            if self.tabs.is_empty() {
+                self.show_home(cx);
+            }
             cx.notify();
         }
-    }
-
-    pub fn go_home(&mut self, cx: &mut Context<Self>) {
-        // Mark clean exit before clearing workspace
-        self.mark_clean_exit(cx);
-        self.tabs.clear();
-        self.active_tab = 0;
-        self.save_layout(cx);
-        self.clear_active_workspace_state(cx);
-        cx.notify();
     }
 
     pub fn restore_workspace_snapshot(
@@ -438,10 +446,11 @@ impl Workspace {
         }
 
         if !opened_any {
-            self.go_home(cx);
+            self.active_workspace_id = None;
+            self.show_home(cx);
             anyhow::bail!(
-                "Workspace '{}' has no available repositories",
-                snapshot.name
+                "{}",
+                t!("workspace.restore.no_repositories", name = snapshot.name)
             );
         }
 
@@ -453,7 +462,7 @@ impl Workspace {
         self.refresh_all_tabs_prioritized(cx);
 
         self.set_status_message(
-            Message::verbatim(format!("Opened workspace '{}'", snapshot.name)),
+            msg!("workspace.status.opened", name = snapshot.name.clone()),
             cx,
         );
         self.persist_workspace_snapshot(cx);
@@ -461,36 +470,26 @@ impl Workspace {
         Ok(())
     }
 
+    /// Reopens the workspace used last: the active one, or the most recently
+    /// opened one when going home or closing every tab left none active.
     pub(super) fn restore_last_workspace(&mut self, cx: &mut Context<Self>) {
-        let snapshot = cx
+        let id = cx
             .try_global::<rgitui_settings::SettingsState>()
-            .and_then(|settings| settings.active_workspace().cloned());
+            .and_then(|settings| settings.most_recent_workspace())
+            .map(|workspace| workspace.id.clone());
 
-        if let Some(snapshot) = snapshot {
-            if let Err(error) = self.restore_workspace_snapshot(snapshot, cx) {
-                self.show_toast(error.to_string(), ToastKind::Error, cx);
-            }
-        } else {
-            self.show_toast("No saved workspace available.", ToastKind::Info, cx);
+        match id {
+            Some(id) => self.switch_workspace(&id, cx),
+            None => self.show_toast(t!("workspace.restore.none"), ToastKind::Info, cx),
         }
     }
 
     pub(super) fn current_layout_settings(&self) -> LayoutSettings {
-        LayoutSettings {
-            sidebar_width: self.layout.sidebar_width,
-            detail_panel_width: self.layout.detail_panel_width,
-            diff_viewer_height: self.layout.diff_viewer_height,
-            commit_input_height: self.layout.commit_input_height,
-            graph_hidden: self.layout.graph_hidden,
-        }
+        self.layout.to_settings()
     }
 
     pub(super) fn apply_layout_settings(&mut self, layout: &LayoutSettings) {
-        self.layout.sidebar_width = layout.sidebar_width;
-        self.layout.detail_panel_width = layout.detail_panel_width;
-        self.layout.diff_viewer_height = layout.diff_viewer_height;
-        self.layout.commit_input_height = layout.commit_input_height.max(300.0);
-        self.layout.graph_hidden = layout.graph_hidden;
+        self.layout.apply(layout);
     }
 
     pub(super) fn persist_workspace_snapshot(&mut self, cx: &mut Context<Self>) {

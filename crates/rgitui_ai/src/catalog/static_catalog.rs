@@ -188,6 +188,27 @@ const OPENROUTER: &[StaticModel] = &[
     ),
 ];
 
+/// Common models pulled into a local server. Which ones are installed is only
+/// known from the server's own `/models`, so these are starting points, and
+/// tool support depends on the build the user runs.
+const LOCAL: &[StaticModel] = &[
+    model(
+        "llama3.2",
+        "Llama 3.2",
+        131_072,
+        4_096,
+        ToolSupport::Unknown,
+    ),
+    model(
+        "qwen2.5-coder",
+        "Qwen2.5 Coder",
+        32_768,
+        8_192,
+        ToolSupport::Unknown,
+    ),
+    model("mistral", "Mistral", 32_768, 4_096, ToolSupport::Unknown),
+];
+
 pub(crate) fn static_models(provider: AiProvider) -> &'static [StaticModel] {
     match provider {
         AiProvider::Gemini => GEMINI,
@@ -195,6 +216,7 @@ pub(crate) fn static_models(provider: AiProvider) -> &'static [StaticModel] {
         AiProvider::Anthropic => ANTHROPIC,
         AiProvider::DeepSeek => DEEPSEEK,
         AiProvider::OpenRouter => OPENROUTER,
+        AiProvider::Local => LOCAL,
     }
 }
 

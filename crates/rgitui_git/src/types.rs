@@ -27,7 +27,7 @@ pub struct SearchResults {
 }
 
 /// Information about a Git signature (author or committer).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub name: String,
     pub email: String,
@@ -258,6 +258,12 @@ pub struct WorktreeInfo {
     /// lives under `.git/worktrees/<name>/`, so asking the main repository
     /// about it always answers `Clean`.
     pub state: RepoState,
+    /// When a file in this checkout was last edited, in Unix seconds: its
+    /// status's [`WorkingTreeStatus::last_modified`].
+    pub last_modified: Option<i64>,
+    /// The registry lists this worktree but its directory is gone, as after
+    /// deleting it by hand. `git worktree prune` forgets it.
+    pub is_missing: bool,
 }
 
 /// Information about a stash entry.
@@ -313,7 +319,61 @@ pub struct FileStatus {
 pub struct WorkingTreeStatus {
     pub staged: Vec<FileStatus>,
     pub unstaged: Vec<FileStatus>,
+    /// Newest modification time, in Unix seconds, among the changed files
+    /// that exist on disk, from at most [`LAST_MODIFIED_SAMPLE`] of them.
+    /// `None` for a clean checkout or one whose changed files are all gone.
+    pub last_modified: Option<i64>,
 }
+
+/// What a checkout's uncommitted changes add up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeSummary {
+    /// Distinct paths with a staged or unstaged change.
+    pub files: usize,
+    /// Lines added and removed, staged and unstaged together. Zero unless
+    /// line counts are being computed (the `show_change_line_stats` setting).
+    pub additions: usize,
+    pub deletions: usize,
+    /// Files with unresolved conflicts.
+    pub conflicted: usize,
+}
+
+impl WorkingTreeStatus {
+    /// The changes summed over the staged and unstaged lists, a file changed
+    /// in both counted once.
+    pub fn summary(&self) -> ChangeSummary {
+        let mut paths: Vec<&std::path::Path> = self
+            .staged
+            .iter()
+            .chain(&self.unstaged)
+            .map(|file| file.path.as_path())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let lines = |files: &[FileStatus]| {
+            files.iter().fold((0, 0), |(added, removed), file| {
+                (added + file.additions, removed + file.deletions)
+            })
+        };
+        let (staged_added, staged_removed) = lines(&self.staged);
+        let (unstaged_added, unstaged_removed) = lines(&self.unstaged);
+        ChangeSummary {
+            files: paths.len(),
+            additions: staged_added + unstaged_added,
+            deletions: staged_removed + unstaged_removed,
+            conflicted: self
+                .unstaged
+                .iter()
+                .filter(|file| file.kind == FileChangeKind::Conflicted)
+                .count(),
+        }
+    }
+}
+
+/// How many changed files the status pass stats for
+/// [`WorkingTreeStatus::last_modified`]. A checkout with thousands of new
+/// files would otherwise pay a `stat` per file on every walk.
+pub const LAST_MODIFIED_SAMPLE: usize = 200;
 
 /// A hunk in a diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,21 +387,79 @@ pub struct DiffHunk {
 }
 
 /// A single line in a diff hunk.
+///
+/// The text of a context, added or deleted line is the line as git gives it,
+/// terminator included, so a change to trailing whitespace or to the line
+/// ending is part of the line; [`DiffLine::content`] and
+/// [`DiffLine::ending`] read the two apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLine {
     Context(String),
     Addition(String),
     Deletion(String),
+    /// git's "\ No newline at end of file": the line before this one is the
+    /// last of its version and has no terminator.
+    NoNewline,
+}
+
+/// How a line of a diff ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineEnding {
+    /// `\n`.
+    Lf,
+    /// `\r\n`.
+    CrLf,
+    /// The last line of a file that does not end in a newline.
+    None,
+}
+
+impl DiffLine {
+    /// The line as git gives it, terminator included; `None` for the
+    /// no-newline marker, which is not a line of either version.
+    pub fn raw(&self) -> Option<&str> {
+        match self {
+            DiffLine::Context(text) | DiffLine::Addition(text) | DiffLine::Deletion(text) => {
+                Some(text)
+            }
+            DiffLine::NoNewline => None,
+        }
+    }
+
+    /// The line without its terminator, every other character kept.
+    pub fn content(&self) -> &str {
+        self.raw().map_or("", |raw| split_line_ending(raw).0)
+    }
+
+    /// How the line ends.
+    pub fn ending(&self) -> LineEnding {
+        self.raw()
+            .map_or(LineEnding::None, |raw| split_line_ending(raw).1)
+    }
+}
+
+/// `line` without its terminator, and the terminator it had.
+pub fn split_line_ending(line: &str) -> (&str, LineEnding) {
+    match line.strip_suffix('\n') {
+        Some(rest) => match rest.strip_suffix('\r') {
+            Some(content) => (content, LineEnding::CrLf),
+            None => (rest, LineEnding::Lf),
+        },
+        None => (line, LineEnding::None),
+    }
 }
 
 /// A complete file diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: PathBuf,
+    /// Where the file was before, when the change renamed or copied it.
+    pub old_path: Option<PathBuf>,
     pub hunks: Vec<DiffHunk>,
     pub additions: usize,
     pub deletions: usize,
     pub kind: FileChangeKind,
+    /// The diff is of a merge commit, taken against its first parent only.
+    pub against_first_parent: bool,
 }
 
 impl FileDiff {
@@ -360,6 +478,7 @@ impl FileDiff {
                         DiffLine::Context(text)
                         | DiffLine::Addition(text)
                         | DiffLine::Deletion(text) => text.capacity(),
+                        DiffLine::NoNewline => 0,
                     })
                     .sum();
                 hunk.header.capacity()
@@ -369,6 +488,10 @@ impl FileDiff {
             .sum();
         std::mem::size_of::<Self>()
             + self.path.as_os_str().len()
+            + self
+                .old_path
+                .as_ref()
+                .map_or(0, |path| path.as_os_str().len())
             + self.hunks.capacity() * std::mem::size_of::<DiffHunk>()
             + hunks
     }
@@ -708,6 +831,8 @@ pub enum GitOperationState {
     Running,
     Succeeded,
     Failed,
+    /// Stopped by the user before it finished.
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -731,6 +856,9 @@ pub struct GitOperationUpdate {
     pub retryable: bool,
     /// Set on the updates that finish a pull; `None` for everything else.
     pub pull: Option<PullAttempt>,
+    /// Why a failed operation failed, when the workspace can offer a way
+    /// forward for it.
+    pub failure: Option<crate::OperationFailure>,
 }
 
 /// What a finished pull was asked to do about uncommitted changes, and whether
@@ -747,6 +875,40 @@ pub struct PullAttempt {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_change_summary_counts_each_file_once_and_adds_its_lines() {
+        use super::{ChangeSummary, FileChangeKind, FileStatus, WorkingTreeStatus};
+        let file = |path: &str, kind, additions, deletions| FileStatus {
+            path: path.into(),
+            kind,
+            old_path: None,
+            additions,
+            deletions,
+        };
+        let status = WorkingTreeStatus {
+            staged: vec![file("a.rs", FileChangeKind::Modified, 3, 1)],
+            unstaged: vec![
+                file("a.rs", FileChangeKind::Modified, 2, 0),
+                file("b.rs", FileChangeKind::Untracked, 0, 0),
+                file("c.rs", FileChangeKind::Conflicted, 0, 0),
+            ],
+            last_modified: None,
+        };
+        assert_eq!(
+            status.summary(),
+            ChangeSummary {
+                files: 3,
+                additions: 5,
+                deletions: 1,
+                conflicted: 1,
+            }
+        );
+        assert_eq!(
+            WorkingTreeStatus::default().summary(),
+            ChangeSummary::default()
+        );
+    }
+
     #[test]
     fn every_in_progress_state_but_bisect_has_a_continue_subcommand() {
         for state in [

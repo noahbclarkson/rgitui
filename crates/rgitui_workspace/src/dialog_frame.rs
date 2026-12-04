@@ -13,7 +13,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, Context, Div, FocusHandle, Hsla, KeyDownEvent, SharedString, Window,
+    div, px, AnyElement, App, Context, Div, FocusHandle, KeyDownEvent, SharedString, Window,
 };
 use rgitui_theme::{Color, StyledExt};
 use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Modal};
@@ -224,27 +224,12 @@ pub(crate) fn step_focus_within(
     }
 }
 
-/// The dimming behind an overlay that is not a [`Dialog`] (the palette, the
-/// shortcuts sheet, the theme editor): the theme's own background, half
-/// opaque, matching [`Modal`], so it reads as "behind" in light and dark
-/// themes alike.
-pub(crate) fn backdrop(background: Hsla) -> Hsla {
-    Hsla {
-        a: 0.5,
-        ..background
-    }
-}
-
 /// A labelled field: the label above, the control below.
 pub(crate) fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .v_flex()
         .gap_1p5()
-        .child(
-            Label::new(label.into())
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
-        )
+        .child(Label::new(label.into()).caption().color(Color::Muted))
         .child(control)
 }
 
@@ -289,8 +274,8 @@ pub(crate) fn field_note(
     }
 }
 
-/// A read-only fact about what the dialog acts on, such as the commit a tag
-/// will point at: a muted label, then the value with its icon.
+/// A read-only fact about what the dialog acts on, such as the branch being
+/// renamed: a muted label, then the value with its icon.
 pub(crate) fn context_line(
     label: impl Into<SharedString>,
     icon: IconName,
@@ -302,17 +287,13 @@ pub(crate) fn context_line(
         .items_center()
         .gap_2()
         .min_w_0()
-        .child(
-            Label::new(label.into())
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
-        )
+        .child(Label::new(label.into()).caption().color(Color::Muted))
         .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Label::new(value.into()).size(LabelSize::Small).truncate()),
+                .child(Label::new(value.into()).body().truncate()),
         )
 }
 
@@ -328,18 +309,5 @@ mod tests {
         assert_eq!(next_field(Some(0), 3, true), None, "before the first field");
         assert_eq!(next_field(None, 3, false), None, "from a button");
         assert_eq!(next_field(None, 0, true), None);
-    }
-
-    #[test]
-    fn the_backdrop_keeps_the_theme_hue_at_half_opacity() {
-        let background = Hsla {
-            h: 0.6,
-            s: 0.2,
-            l: 0.1,
-            a: 1.0,
-        };
-        let dimmed = backdrop(background);
-        assert_eq!(dimmed.a, 0.5);
-        assert_eq!((dimmed.h, dimmed.s, dimmed.l), (0.6, 0.2, 0.1));
     }
 }
