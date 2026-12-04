@@ -395,24 +395,14 @@ mod tests {
     #[test]
     fn matches_left_out_of_a_file_are_reported() {
         let only: String = (1..=50)
-            .map(|line| {
-                format!(
-                    "generated.js {line} match
-"
-                )
-            })
+            .map(|line| format!("generated.js\x00{line}\x00match\n"))
             .collect();
         let results = collect_matches(lines(&only), 100, 3);
         assert_eq!(results.matches.len(), 3);
         assert_eq!(results.capped_files, 1);
 
         let exact: String = (1..=3)
-            .map(|line| {
-                format!(
-                    "small.rs {line} match
-"
-                )
-            })
+            .map(|line| format!("small.rs\x00{line}\x00match\n"))
             .collect();
         let results = collect_matches(lines(&exact), 100, 3);
         assert_eq!(results.matches.len(), 3);
@@ -420,14 +410,7 @@ mod tests {
 
         let two: String = ["a.js", "b.js"]
             .iter()
-            .flat_map(|file| {
-                (1..=9).map(move |line| {
-                    format!(
-                        "{file} {line} match
-"
-                    )
-                })
-            })
+            .flat_map(|file| (1..=9).map(move |line| format!("{file}\x00{line}\x00match\n")))
             .collect();
         assert_eq!(collect_matches(lines(&two), 100, 3).capped_files, 2);
     }
