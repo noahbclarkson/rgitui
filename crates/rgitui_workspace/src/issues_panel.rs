@@ -131,6 +131,15 @@ struct IssueListRequestKey {
     mode: IssueListMode,
 }
 
+/// The open issue as the refreshed `rows` have it, and whether its comments
+/// are to be asked for again: GitHub counts a different number of them than
+/// the copy on screen was opened with. `None` when the rows no longer list it,
+/// which leaves the copy on screen as it is.
+fn refreshed_open_issue(open: &Issue, rows: &[Issue]) -> Option<(Issue, bool)> {
+    let row = rows.iter().find(|row| row.number == open.number)?;
+    Some((row.clone(), row.comments_count != open.comments_count))
+}
+
 fn filter_change_requires_fetch(
     current_filter: &IssueFilter,
     next_filter: &IssueFilter,
@@ -567,21 +576,52 @@ impl IssuesPanel {
                 });
         self.fetched_at = Some(snapshot.fetched_at);
         self.loaded_list_key = Some(key.clone());
-        self.rebuild_rows();
+        self.rebuild_rows(cx);
         if !in_doubt.is_empty() {
             self.confirm_later_pages(in_doubt, cx);
         }
     }
 
     /// Rebuild the rows from the pages, keeping the selection on the issue it
-    /// was on wherever that has moved.
-    fn rebuild_rows(&mut self) {
+    /// was on wherever that has moved, and the open issue in step with its
+    /// row.
+    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected_index
             .and_then(|index| self.issues.get(index))
             .map(|issue| issue.number);
         self.issues = self.pages.rows(|issue| issue.number).into();
         self.selected_index = retained_selection(selected, &self.issues, |issue| issue.number);
+        self.follow_open_issue(cx);
+    }
+
+    /// The issue open in the detail view is a copy of its row from when it
+    /// was opened, and only the list is asked about again. Without this the
+    /// copy went stale: an issue opened with no comments kept saying so, and
+    /// since an issue nobody has commented on is never asked for comments,
+    /// its first comment could not arrive until it was opened again.
+    fn follow_open_issue(&mut self, cx: &mut Context<Self>) {
+        let Some((issue, comments_changed)) = self
+            .selected_issue
+            .as_ref()
+            .and_then(|open| refreshed_open_issue(open, &self.issues))
+        else {
+            return;
+        };
+        // A selection is offsets into the text that was on screen.
+        if self
+            .selected_issue
+            .as_ref()
+            .is_some_and(|open| open.title != issue.title || open.body != issue.body)
+        {
+            self.selection.clear();
+        }
+        self.selected_issue = Some(issue.clone());
+        // The count is GitHub saying the thread is not the one stored, so the
+        // stored copy's age does not excuse it from being asked about.
+        if comments_changed && self.view_mode == IssuesPanelView::Detail {
+            self.load_comments(&issue, true, cx);
+        }
     }
 
     fn clear_rows(&mut self) {
@@ -693,7 +733,7 @@ impl IssuesPanel {
                 if let Some(page) = unconfirmed {
                     if panel.loaded_list_key.as_ref() == Some(&key) {
                         panel.pages.drop_from(page);
-                        panel.rebuild_rows();
+                        panel.rebuild_rows(cx);
                     }
                 }
                 panel.loading_more = false;
@@ -716,7 +756,7 @@ impl IssuesPanel {
         match update {
             GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
                 self.pages.set_page(page, snapshot.items, snapshot.has_more);
-                self.rebuild_rows();
+                self.rebuild_rows(cx);
             }
             GithubUpdate::Paused { until } => self.paused_until = Some(until),
             GithubUpdate::Failed(error) => self.error = Some(LoadError::from_collection(&error)),
@@ -1654,6 +1694,53 @@ pub fn parse_github_owner_repo(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue(number: u64, title: &str, comments_count: u32) -> Issue {
+        Issue {
+            number,
+            title: title.into(),
+            body: None,
+            state: IssueState::Open,
+            author: "ada".into(),
+            author_avatar: None,
+            created: None,
+            labels: Vec::new(),
+            comments_count,
+        }
+    }
+
+    /// The issue open in the detail view follows its row. One opened with no
+    /// comments is never asked for any, so its first comment arrives only
+    /// because the refreshed row's count says there is one to fetch.
+    #[test]
+    fn the_open_issue_follows_its_refreshed_row() {
+        let open = issue(7, "Crash on open", 0);
+
+        let rows = [issue(3, "Other", 4), issue(7, "Crash on open", 1)];
+        let (refreshed, comments_changed) =
+            refreshed_open_issue(&open, &rows).expect("the row is listed");
+        assert_eq!(refreshed.comments_count, 1);
+        assert!(comments_changed, "the first comment is to be fetched");
+
+        // The same count is the same thread: a retitled issue is shown under
+        // its new title without asking for its comments again.
+        let rows = [issue(7, "Crash when opening a bare repository", 0)];
+        let (refreshed, comments_changed) =
+            refreshed_open_issue(&open, &rows).expect("the row is listed");
+        assert_eq!(refreshed.title, "Crash when opening a bare repository");
+        assert!(!comments_changed);
+
+        // A deleted comment changes the thread as well.
+        let (_, comments_changed) = refreshed_open_issue(
+            &issue(7, "Crash on open", 2),
+            &[issue(7, "Crash on open", 1)],
+        )
+        .expect("the row is listed");
+        assert!(comments_changed);
+
+        // An issue that left the list stays on screen as it was.
+        assert!(refreshed_open_issue(&open, &[issue(3, "Other", 4)]).is_none());
+    }
 
     #[test]
     fn test_issue_filter_api_value() {
