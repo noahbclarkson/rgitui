@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -10,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::github_api::page_url;
 use crate::github_data_service::{
     now_secs, token_fingerprint, GithubDataService, GithubLoad, GithubRequest, GithubSnapshot,
-    GithubUpdate, Pagination,
+    GithubUpdate, GithubUpdates, Pagination,
 };
 use crate::github_feed::{
-    feed_notice, load_more_footer, merge_pages, prefetch_candidates, retained_selection,
-    DetailPrefetcher, POLL_INTERVAL,
+    feed_notice, load_more_footer, prefetch_candidates, retained_selection, DetailPrefetcher,
+    PagedRows, POLL_INTERVAL,
 };
 use crate::github_view::{
     comment_thread, comments_loading, error_state, github_item_url, loading_rows,
@@ -143,9 +144,7 @@ pub struct IssuesPanel {
     /// The rows shown: the first page (every page, for open issues) followed
     /// by the pages fetched with Load more.
     issues: Arc<[Issue]>,
-    first_pages: Arc<[Issue]>,
-    /// One entry per page fetched with Load more, in order from page 2.
-    more_pages: Vec<Arc<[Issue]>>,
+    pages: PagedRows<Issue>,
     selected_index: Option<usize>,
     /// GitHub is being asked whether the list changed. The rows stay on
     /// screen meanwhile; only an empty list shows placeholders.
@@ -172,8 +171,6 @@ pub struct IssuesPanel {
     loaded_list_key: Option<IssueListRequestKey>,
     /// When GitHub last confirmed the rows, in seconds since the epoch.
     fetched_at: Option<u64>,
-    /// GitHub has another page after the last one shown.
-    has_more: bool,
     loading_more: bool,
     /// Requests are held back for the rate limit until then.
     paused_until: Option<u64>,
@@ -203,8 +200,7 @@ impl IssuesPanel {
         Self {
             github_data,
             issues: Vec::new().into(),
-            first_pages: Vec::new().into(),
-            more_pages: Vec::new(),
+            pages: PagedRows::new(),
             selected_index: None,
             list_loading: false,
             error: None,
@@ -224,7 +220,6 @@ impl IssuesPanel {
             comments_error: None,
             loaded_list_key: None,
             fetched_at: None,
-            has_more: false,
             loading_more: false,
             paused_until: None,
             visible: false,
@@ -534,13 +529,13 @@ impl IssuesPanel {
                         .fetched_at
                         .is_some_and(|fetched_at| fetched_at >= snapshot.fetched_at);
                 if !already_newer {
-                    self.show_first_pages(key, snapshot);
+                    self.show_first_pages(key, snapshot, cx);
                     self.queue_prefetch(None, cx);
                 }
             }
             GithubUpdate::Fresh(snapshot) => {
                 log::debug!("load_issues complete: {} rows", snapshot.items.len());
-                self.show_first_pages(key, snapshot);
+                self.show_first_pages(key, snapshot, cx);
                 self.error = None;
                 self.auth_required = false;
                 self.paused_until = None;
@@ -559,14 +554,23 @@ impl IssuesPanel {
         cx.notify();
     }
 
-    fn show_first_pages(&mut self, key: &IssueListRequestKey, snapshot: GithubSnapshot<Issue>) {
-        self.first_pages = snapshot.items;
-        if self.more_pages.is_empty() {
-            self.has_more = snapshot.has_more;
-        }
+    fn show_first_pages(
+        &mut self,
+        key: &IssueListRequestKey,
+        snapshot: GithubSnapshot<Issue>,
+        cx: &mut Context<Self>,
+    ) {
+        let in_doubt =
+            self.pages
+                .set_first(snapshot.items, snapshot.pages, snapshot.has_more, |issue| {
+                    issue.number
+                });
         self.fetched_at = Some(snapshot.fetched_at);
         self.loaded_list_key = Some(key.clone());
         self.rebuild_rows();
+        if !in_doubt.is_empty() {
+            self.confirm_later_pages(in_doubt, cx);
+        }
     }
 
     /// Rebuild the rows from the pages, keeping the selection on the issue it
@@ -576,41 +580,52 @@ impl IssuesPanel {
             .selected_index
             .and_then(|index| self.issues.get(index))
             .map(|issue| issue.number);
-        let mut rows = self.first_pages.to_vec();
-        for page in &self.more_pages {
-            rows = merge_pages(&rows, page, |issue| issue.number);
-        }
-        self.issues = rows.into();
+        self.issues = self.pages.rows(|issue| issue.number).into();
         self.selected_index = retained_selection(selected, &self.issues, |issue| issue.number);
     }
 
     fn clear_rows(&mut self) {
         self.issues = Vec::new().into();
-        self.first_pages = Vec::new().into();
-        self.more_pages.clear();
+        self.pages.clear();
         self.more_task = None;
         self.loading_more = false;
         self.selected_index = None;
         self.loaded_list_key = None;
         self.fetched_at = None;
-        self.has_more = false;
         self.prefetch.reset();
+    }
+
+    /// The updates for `page` of the current list, or `None` when the panel
+    /// may not ask: it is hidden, or has no repository to ask about.
+    fn page_updates(
+        &mut self,
+        page: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<GithubUpdates<Issue>> {
+        if !self.visible {
+            return None;
+        }
+        let request = self.list_request(page)?;
+        let http = cx.http_client();
+        let GithubLoad { updates, .. } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        Some(updates)
     }
 
     /// Fetch the page after the last one shown.
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.loading_more || !self.has_more || !self.visible {
+        if self.loading_more || !self.pages.has_more() {
             return;
         }
-        let page = self.more_pages.len() + 2;
-        let (Some(key), Some(request)) = (self.current_display_key(), self.list_request(page))
-        else {
+        let page = self.pages.next_page();
+        let (Some(key), Some(updates)) = (
+            self.current_display_key(),
+            self.page_updates(page, false, cx),
+        ) else {
             return;
         };
-        let http = cx.http_client();
-        let GithubLoad { updates, .. } = self
-            .github_data
-            .update(cx, |service, cx| service.load(request, false, http, cx));
         self.loading_more = true;
         cx.notify();
         self.more_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
@@ -632,6 +647,62 @@ impl IssuesPanel {
         }));
     }
 
+    /// Ask GitHub again for the later pages a changed first page put in
+    /// doubt, in order. The rows held stay on screen meanwhile. A page GitHub
+    /// does not answer for — the panel was hidden, the rate limit is nearly
+    /// spent, the request failed — is dropped with every page after it, and
+    /// Load more fetches it again.
+    fn confirm_later_pages(&mut self, pages: Range<usize>, cx: &mut Context<Self>) {
+        let Some(key) = self.current_display_key() else {
+            return;
+        };
+        self.loading_more = true;
+        self.more_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let mut unconfirmed = None;
+            for page in pages {
+                let Ok(updates) = this.update(cx, |panel, cx| {
+                    if panel.loaded_list_key.as_ref() != Some(&key)
+                        || !panel.pages.holds_later_page(page)
+                    {
+                        return None;
+                    }
+                    panel.page_updates(page, true, cx)
+                }) else {
+                    return;
+                };
+                let mut confirmed = false;
+                if let Some(updates) = updates {
+                    while let Some(update) = updates.next().await {
+                        confirmed |= matches!(update, GithubUpdate::Fresh(_));
+                        if this
+                            .update(cx, |panel, cx| {
+                                panel.apply_more_update(&key, page, update, cx)
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if !confirmed {
+                    unconfirmed = Some(page);
+                    break;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                if let Some(page) = unconfirmed {
+                    if panel.loaded_list_key.as_ref() == Some(&key) {
+                        panel.pages.drop_from(page);
+                        panel.rebuild_rows();
+                    }
+                }
+                panel.loading_more = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     fn apply_more_update(
         &mut self,
         key: &IssueListRequestKey,
@@ -644,15 +715,7 @@ impl IssuesPanel {
         }
         match update {
             GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
-                let index = page - 2;
-                if index < self.more_pages.len() {
-                    self.more_pages[index] = snapshot.items;
-                } else if index == self.more_pages.len() {
-                    self.more_pages.push(snapshot.items);
-                }
-                if index + 1 == self.more_pages.len() {
-                    self.has_more = snapshot.has_more;
-                }
+                self.pages.set_page(page, snapshot.items, snapshot.has_more);
                 self.rebuild_rows();
             }
             GithubUpdate::Paused { until } => self.paused_until = Some(until),
@@ -1426,7 +1489,7 @@ impl Render for IssuesPanel {
         );
         panel = panel
             .child(Scrollbar::vertical("issues-scrollbar", self.scroll_handle.clone()).overlay());
-        if self.has_more {
+        if self.pages.has_more() {
             panel = panel.child(load_more_footer(
                 "issues-load-more",
                 self.loading_more,

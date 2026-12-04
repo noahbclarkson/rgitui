@@ -96,7 +96,9 @@ pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<SearchResults> {
 
 /// Read `git grep -n -z` output lines into results, keeping at most
 /// `per_file` matches from any one file and stopping once `limit` are in.
-/// Stopping is reported as `truncated`; so is any match left unread after it.
+/// Neither is silent: stopping is reported as `truncated`, and each file with
+/// matches left out counts towards `capped_files`, so a list that is missing
+/// matches always says so.
 fn collect_matches(
     lines: impl Iterator<Item = String>,
     limit: usize,
@@ -117,6 +119,9 @@ fn collect_matches(
         }
         in_current_file += 1;
         if in_current_file > per_file {
+            if in_current_file == per_file + 1 {
+                results.capped_files += 1;
+            }
             continue;
         }
         if results.matches.len() == limit {
@@ -380,6 +385,51 @@ mod tests {
             .matches
             .iter()
             .any(|found| found.path == Path::new("other.rs")));
+        assert_eq!(results.capped_files, 1);
+        assert!(!results.truncated, "the search itself ran to the end");
+    }
+
+    /// A file's matches past the cap are left out, and the results say so
+    /// even when nothing else was: 47 missing matches must not read as a
+    /// complete search.
+    #[test]
+    fn matches_left_out_of_a_file_are_reported() {
+        let only: String = (1..=50)
+            .map(|line| {
+                format!(
+                    "generated.js {line} match
+"
+                )
+            })
+            .collect();
+        let results = collect_matches(lines(&only), 100, 3);
+        assert_eq!(results.matches.len(), 3);
+        assert_eq!(results.capped_files, 1);
+
+        let exact: String = (1..=3)
+            .map(|line| {
+                format!(
+                    "small.rs {line} match
+"
+                )
+            })
+            .collect();
+        let results = collect_matches(lines(&exact), 100, 3);
+        assert_eq!(results.matches.len(), 3);
+        assert_eq!(results.capped_files, 0, "a file at the cap lost nothing");
+
+        let two: String = ["a.js", "b.js"]
+            .iter()
+            .flat_map(|file| {
+                (1..=9).map(move |line| {
+                    format!(
+                        "{file} {line} match
+"
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(collect_matches(lines(&two), 100, 3).capped_files, 2);
     }
 
     #[test]

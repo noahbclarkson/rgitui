@@ -147,6 +147,8 @@ pub struct GlobalSearchView {
     file_count: usize,
     /// Whether the search stopped at its match limit.
     truncated: bool,
+    /// How many files have more matches than the list shows for them.
+    capped_files: usize,
     /// The highlighted result, as an index into `results`.
     highlighted_result: Option<usize>,
     /// Whether a search is currently in-flight.
@@ -250,6 +252,7 @@ impl GlobalSearchView {
             result_rows: Vec::new(),
             file_count: 0,
             truncated: false,
+            capped_files: 0,
             highlighted_result: None,
             loading: false,
             error: None,
@@ -267,6 +270,7 @@ impl GlobalSearchView {
         self.result_rows.clear();
         self.file_count = 0;
         self.truncated = false;
+        self.capped_files = 0;
         self.highlighted_result = None;
     }
 
@@ -331,8 +335,10 @@ impl GlobalSearchView {
         let SearchResults {
             matches: results,
             truncated,
+            capped_files,
         } = found;
         self.truncated = truncated;
+        self.capped_files = capped_files;
         let (rows, result_rows) = group_results(&results);
         self.file_count = rows.len() - result_rows.len();
         self.rows = Arc::new(rows);
@@ -505,6 +511,13 @@ impl GlobalSearchView {
                 .when(self.truncated, |summary| {
                     summary.child(
                         Label::new(tp!("search.truncated", self.results.len()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    )
+                })
+                .when(self.capped_files > 0, |summary| {
+                    summary.child(
+                        Label::new(tp!("search.capped_files", self.capped_files))
                             .size(LabelSize::XSmall)
                             .color(Color::Warning),
                     )

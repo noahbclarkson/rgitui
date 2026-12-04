@@ -138,6 +138,9 @@ pub(crate) struct GithubSnapshot<T> {
     pub fetched_at: u64,
     /// A further page exists that was not fetched.
     pub has_more: bool,
+    /// How many of GitHub's pages `items` holds, so the page after them can
+    /// be asked for by number.
+    pub pages: usize,
 }
 
 /// What a load reports, in order: at most one `Cached`, then at most one of
@@ -188,6 +191,7 @@ impl<T: Clone> StoredCollection<T> {
             items: self.items.clone(),
             fetched_at: self.fetched_at,
             has_more: self.has_more,
+            pages: self.pages.len().max(1),
         }
     }
 }

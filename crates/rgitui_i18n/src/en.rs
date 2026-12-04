@@ -1235,6 +1235,8 @@ english_messages! {
     "review.title.other" => "{subject} against {base}, {count} commits",
     "review.title_uncommitted.one" => "{subject} against {base}, {count} commit, includes uncommitted changes",
     "review.title_uncommitted.other" => "{subject} against {base}, {count} commits, includes uncommitted changes",
+    "search.capped_files.one" => "{count} file has more matches than are listed",
+    "search.capped_files.other" => "{count} files have more matches than are listed",
     "search.empty" => "Type to search across all files",
     "search.files.one" => "in {count} file",
     "search.files.other" => "in {count} files",
