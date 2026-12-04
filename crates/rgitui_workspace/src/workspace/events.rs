@@ -2934,10 +2934,62 @@ fn reload_diff(
             })
             .detach();
         }
-        // A comparison is read by the review that opened it, which asks for
-        // it again with the options it reads then.
-        DiffSource::Compare { .. } => {}
+        // A review is read again from what its source names: the two
+        // commits it compared, or the commit it started at and the checkout
+        // whose working tree it ran on to.
+        DiffSource::Compare { ref from, ref to } => {
+            let (from, to) = (from.clone(), to.clone());
+            reload_review(cx, detail_panel, kind.clone(), wanted, show, move || {
+                rgitui_git::compute_compare_diff(&repo_path, &from, &to, options)
+            });
+        }
+        DiffSource::Checkout {
+            ref base,
+            ref checkout,
+        } => {
+            let (base, checkout) = (base.clone(), checkout.clone());
+            reload_review(cx, detail_panel, kind.clone(), wanted, show, move || {
+                rgitui_git::compute_checkout_diff(&checkout, &base, options)
+            });
+        }
     }
+}
+
+/// Read the review `source` names again with `read`, off the UI thread. Its
+/// file list in the detail panel is swapped for the one just read, so the
+/// next file picked there is under the same options, and `show` is handed
+/// the file `wanted`.
+fn reload_review(
+    cx: &mut Context<Workspace>,
+    detail_panel: Entity<DetailPanel>,
+    source: DiffSource,
+    wanted: String,
+    show: impl FnOnce(anyhow::Result<Arc<rgitui_git::FileDiff>>, &mut gpui::App) + 'static,
+    read: impl FnOnce() -> anyhow::Result<rgitui_git::CommitDiff> + Send + 'static,
+) {
+    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+        let result = cx.background_executor().spawn(async move { read() }).await;
+        cx.update(|cx| {
+            let diff = match result {
+                Ok(diff) => Arc::new(diff),
+                Err(error) => return show(Err(error), cx),
+            };
+            let file = diff
+                .files
+                .iter()
+                .find(|file| file.path.to_string_lossy() == wanted.as_str())
+                .cloned();
+            detail_panel.update(cx, |panel, cx| panel.replace_review_diff(&source, diff, cx));
+            match file {
+                Some(file) => show(Ok(file), cx),
+                None => show(
+                    Err(anyhow::anyhow!("This file is not part of the change.")),
+                    cx,
+                ),
+            }
+        });
+    })
+    .detach();
 }
 
 pub(super) fn subscribe_diff_viewer(
@@ -2990,15 +3042,17 @@ pub(super) fn subscribe_diff_viewer(
                 return;
             }
             if let DiffViewerEvent::ContentRequested(request) = event {
-                // Read from the worktree of the tab that owns this viewer:
-                // "the file on disk" and "the staged blob" differ between
-                // linked worktrees of one repository.
-                let repo_path = this
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.diff_viewer == diff_viewer_ref)
-                    .map(|tab| tab.effective_repo_path(cx))
-                    .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf());
+                // Read from the checkout the content names, or else the
+                // worktree of the tab that owns this viewer: "the file on
+                // disk" and "the staged blob" differ between linked worktrees
+                // of one repository.
+                let repo_path = request.checkout.clone().unwrap_or_else(|| {
+                    this.tabs
+                        .iter()
+                        .find(|tab| tab.diff_viewer == diff_viewer_ref)
+                        .map(|tab| tab.effective_repo_path(cx))
+                        .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf())
+                });
                 let request = request.clone();
                 let viewer = diff_viewer_ref.downgrade();
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {

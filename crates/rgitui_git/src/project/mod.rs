@@ -162,7 +162,10 @@ pub use prompt_diff::{
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub use refresh::gather_refresh_data;
 pub use refresh::{enrich_commit_info, extract_co_authors};
-pub use review::{compute_review_diff, trunk_branch, ReviewDiff, ReviewSummary};
+pub use review::{
+    compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
+    ReviewSummary,
+};
 pub use search::git_grep;
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,

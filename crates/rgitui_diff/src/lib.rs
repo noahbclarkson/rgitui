@@ -33,7 +33,7 @@ pub use views::ContentView;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use similar::{capture_diff_slices, Algorithm};
@@ -305,6 +305,16 @@ pub enum DiffSource {
     /// identified by OID for caching and blame; both resolve to a tree pair in
     /// [`Self::patch_source`], so apply and revert treat them identically.
     Compare { from: String, to: String },
+    /// What the checkout at `checkout` holds that `base` does not, the
+    /// uncommitted work in its working tree included: `base` → the files on
+    /// disk there.
+    ///
+    /// One end is a working tree, which no revision names, so there is no
+    /// tree pair to generate a patch from. A patch made from `base` and the
+    /// checkout's `HEAD` would be of other content than the rows on screen,
+    /// and a hunk picked from those rows would land on the wrong lines of it:
+    /// this content is read, not applied or reverted.
+    Checkout { base: String, checkout: PathBuf },
 }
 
 impl DiffSource {
@@ -325,6 +335,7 @@ impl DiffSource {
             DiffSource::Commit(_) | DiffSource::Stash(_) | DiffSource::Compare { .. } => {
                 &[DiffOperation::Apply, DiffOperation::Revert]
             }
+            DiffSource::Checkout { .. } => &[],
         }
     }
 
@@ -356,7 +367,10 @@ impl DiffSource {
     /// treated like working-tree content by the blame/history prefetch.
     pub fn commit_id(&self) -> Option<&str> {
         match self {
-            DiffSource::Worktree | DiffSource::Index | DiffSource::Compare { .. } => None,
+            DiffSource::Worktree
+            | DiffSource::Index
+            | DiffSource::Compare { .. }
+            | DiffSource::Checkout { .. } => None,
             DiffSource::Commit(oid) | DiffSource::Stash(oid) => Some(oid),
         }
     }
@@ -371,14 +385,20 @@ impl DiffSource {
                 Some(oid[..7.min(oid.len())].to_string())
             }
             DiffSource::Compare { from, to } => Some(format!("{from}...{to}")),
+            DiffSource::Checkout { base, checkout } => Some(format!(
+                "{}...{}",
+                &base[..7.min(base.len())],
+                checkout_name(checkout)
+            )),
         }
     }
 
     /// The tree pair an apply or revert should be generated from, or `None` for
-    /// working-tree content, which supports staging instead.
+    /// content with a working tree at one end: the mutable sources, which
+    /// support staging instead, and a checkout's uncommitted work.
     pub fn patch_source(&self) -> Option<WorktreePatchSource> {
         match self {
-            DiffSource::Worktree | DiffSource::Index => None,
+            DiffSource::Worktree | DiffSource::Index | DiffSource::Checkout { .. } => None,
             DiffSource::Commit(oid) | DiffSource::Stash(oid) => git2::Oid::from_str(oid)
                 .ok()
                 .map(WorktreePatchSource::Commit),
@@ -428,6 +448,11 @@ impl DiffSource {
                 "{from}...{to} is a comparison of two revisions and cannot be staged — press a \
                  to apply its changes to your working tree instead."
             )),
+            (DiffSource::Checkout { checkout, .. }, _) => Some(format!(
+                "This review includes uncommitted changes in {}, which can be read here but \
+                 not staged, applied or reverted — commit them there, then review it again.",
+                checkout_name(checkout)
+            )),
         }
     }
 
@@ -440,9 +465,20 @@ impl DiffSource {
             DiffSource::Index => (t!("diff.badge.staged"), Color::Added),
             DiffSource::Commit(_) => (t!("diff.badge.committed"), Color::Muted),
             DiffSource::Stash(_) => (t!("diff.badge.stashed"), Color::Muted),
-            DiffSource::Compare { .. } => (t!("diff.badge.compared"), Color::Muted),
+            DiffSource::Compare { .. } | DiffSource::Checkout { .. } => {
+                (t!("diff.badge.compared"), Color::Muted)
+            }
         }
     }
+}
+
+/// A checkout as a message names it: its directory, or the whole path when
+/// it has no last component.
+fn checkout_name(checkout: &Path) -> String {
+    checkout.file_name().map_or_else(
+        || checkout.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 #[derive(Clone)]
@@ -1495,12 +1531,8 @@ impl DiffViewer {
     /// once it arrives.
     fn request_reload(&mut self, cx: &mut Context<Self>) {
         // A conflict's regions come from git's merge, which these options do
-        // not apply to: its result is what gets written. A comparison is read
-        // again by the review that opened it.
-        if self.three_way_diff.is_some()
-            || self.display_mode == DiffDisplayMode::ThreeWay
-            || matches!(self.source, DiffSource::Compare { .. })
-        {
+        // not apply to: its result is what gets written.
+        if self.three_way_diff.is_some() || self.display_mode == DiffDisplayMode::ThreeWay {
             return;
         }
         let (Some(path), Some(_)) = (self.file_path.clone(), self.diff.as_ref()) else {
@@ -5008,7 +5040,12 @@ impl DiffViewer {
                     ),
                 );
             }
-            if show_controls && presentation == views::Presentation::Changes {
+            // Picking lines is for acting on them: content that offers no
+            // operation has nothing to pick them for.
+            if show_controls
+                && presentation == views::Presentation::Changes
+                && !self.source.operations().is_empty()
+            {
                 let line_keys = self
                     .source
                     .operations()
@@ -5924,6 +5961,38 @@ mod tests {
                 !source.offers(DiffOperation::Stage) && !source.offers(DiffOperation::Unstage),
                 "{source:?} must offer neither staging operation"
             );
+        }
+    }
+
+    /// A review that runs on to a working tree shows content no pair of
+    /// commits holds. Offering apply or revert over it would generate the
+    /// patch from the commits and pick its hunks by the rows on screen: two
+    /// different diffs.
+    #[test]
+    fn a_checkout_s_uncommitted_work_offers_no_operation() {
+        let source = DiffSource::Checkout {
+            base: OID.to_string(),
+            checkout: PathBuf::from("/work/repo-agent"),
+        };
+        assert!(source.operations().is_empty());
+        assert!(source.patch_source().is_none());
+        assert!(source.is_historical());
+        assert_eq!(source.commit_id(), None);
+        assert_eq!(source.badge().0, "Compared");
+        assert_eq!(
+            source.revision_label().as_deref(),
+            Some("9f2c1ab...repo-agent")
+        );
+        for operation in [
+            DiffOperation::Stage,
+            DiffOperation::Unstage,
+            DiffOperation::Apply,
+            DiffOperation::Revert,
+        ] {
+            let reason = source
+                .reject_operation(operation)
+                .expect("every operation is refused");
+            assert!(reason.contains("repo-agent"), "{reason}");
         }
     }
 
@@ -7196,6 +7265,8 @@ mod tests {
 /// working tree — staging unrelated uncommitted edits.
 #[cfg(test)]
 mod view_tests {
+    use std::path::PathBuf;
+
     use gpui::prelude::*;
     use gpui::{div, Context, Entity, Render, Window};
     use rgitui_git::{
@@ -8697,6 +8768,35 @@ mod view_tests {
                 (None, Some(3)),
             ])]
         );
+    }
+
+    /// A review is a diff like any other: the options on its menu are the
+    /// ones it is shown under, so changing one asks for it again.
+    #[test]
+    fn new_diff_options_ask_for_a_review_again() {
+        for source in [
+            DiffSource::Compare {
+                from: OID.to_string(),
+                to: OID.to_string(),
+            },
+            DiffSource::Checkout {
+                base: OID.to_string(),
+                checkout: PathBuf::from("/work/repo-agent"),
+            },
+        ] {
+            let mut probe = ViewTest::open(StagingProbe::new);
+            show(&mut probe, substitution_diff(), source.clone());
+            set_diff_settings(&mut probe, |diff| {
+                diff.context_lines = rgitui_settings::ContextLines::Ten;
+            });
+            let asked = probe.read(|probe, _| {
+                probe.events.iter().find_map(|event| match event {
+                    DiffViewerEvent::ReloadRequested { source, .. } => Some(source.clone()),
+                    _ => None,
+                })
+            });
+            assert_eq!(asked, Some(source));
+        }
     }
 
     #[test]

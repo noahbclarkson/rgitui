@@ -34,6 +34,25 @@ pub(super) fn review_title(subject: &str, summary: &ReviewSummary) -> SharedStri
     }
 }
 
+/// Where a review's content came from, which decides what can be done with
+/// it. Committed work is the difference between two commits, and its hunks
+/// can be applied and reverted. Work that runs on to `checkout`'s working
+/// tree ends at files no commit holds, so the source has to name them: a
+/// commit pair would describe other content than the rows on screen.
+pub(super) fn review_source(summary: &ReviewSummary, checkout: PathBuf) -> DiffSource {
+    if summary.includes_uncommitted {
+        DiffSource::Checkout {
+            base: summary.merge_base.to_string(),
+            checkout,
+        }
+    } else {
+        DiffSource::Compare {
+            from: summary.merge_base.to_string(),
+            to: summary.head.to_string(),
+        }
+    }
+}
+
 /// A review as the UI thread asks for it.
 struct ReviewRequest {
     /// The checkout or repository the refs are resolved in, and whose working
@@ -147,11 +166,12 @@ impl Workspace {
         } = request;
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let (base_for_job, head_for_job) = (base.clone(), head.clone());
+            let checkout_for_job = checkout.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     rgitui_git::compute_review_diff(
-                        &checkout,
+                        &checkout_for_job,
                         &base_for_job,
                         &head_for_job,
                         include_uncommitted,
@@ -178,10 +198,7 @@ impl Workspace {
                 if diff_viewer.read(cx).generation() != request_generation {
                     return;
                 }
-                let source = DiffSource::Compare {
-                    from: review.summary.merge_base.to_string(),
-                    to: review.summary.head.to_string(),
-                };
+                let source = review_source(&review.summary, checkout);
                 match review.diff.files.first() {
                     Some(first) => {
                         let path = first.path.display().to_string();
@@ -508,5 +525,33 @@ mod tests {
             review_title("feature", &summary(1, false)),
             "feature against main, 1 commit"
         );
+    }
+
+    /// Committed work is two commits, and can be applied and reverted. Work
+    /// that includes a working tree names the checkout it was read in: the
+    /// same two commits would stand for a diff that is not the one shown.
+    #[test]
+    fn a_review_s_source_names_the_working_tree_it_ran_on_to() {
+        let checkout = PathBuf::from("/work/repo-agent");
+        let committed = review_source(&summary(2, false), checkout.clone());
+        assert_eq!(
+            committed,
+            DiffSource::Compare {
+                from: "0101010101010101010101010101010101010101".into(),
+                to: "0202020202020202020202020202020202020202".into(),
+            }
+        );
+        assert!(committed.patch_source().is_some());
+
+        let uncommitted = review_source(&summary(2, true), checkout.clone());
+        assert_eq!(
+            uncommitted,
+            DiffSource::Checkout {
+                base: "0101010101010101010101010101010101010101".into(),
+                checkout: checkout.clone(),
+            }
+        );
+        assert!(uncommitted.operations().is_empty());
+        assert_eq!(uncommitted.content_checkout(), Some(checkout.as_path()));
     }
 }

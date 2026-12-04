@@ -875,6 +875,27 @@ impl DetailPanel {
         if self.commit.as_ref().map(|commit| commit.oid) != Some(oid) {
             return;
         }
+        self.swap_diff(diff, cx);
+    }
+
+    /// Swap in `diff` — the same review read again under other diff options —
+    /// for the file list of the review `source` names. Does nothing when the
+    /// panel has moved on to something else.
+    pub(crate) fn replace_review_diff(
+        &mut self,
+        source: &DiffSource,
+        diff: Arc<CommitDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff_source.as_ref() != Some(source) {
+            return;
+        }
+        self.swap_diff(diff, cx);
+    }
+
+    /// Show `diff` in place of the file list on screen, keeping the selection
+    /// and the scroll.
+    fn swap_diff(&mut self, diff: Arc<CommitDiff>, cx: &mut Context<Self>) {
         if self
             .selected_file_index
             .is_some_and(|index| index >= diff.files.len())

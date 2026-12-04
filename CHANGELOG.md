@@ -54,7 +54,9 @@
   lists every worktree with how far it is from the main branch, its changes
   and its last commit, and marks the ones that changed since you last looked.
   *Review changes* shows everything a worktree or branch has that the main
-  branch does not, uncommitted work included. A worktree whose folder is gone
+  branch does not, uncommitted work included. Committed changes can be
+  applied to or reverted in your working tree a hunk at a time; a review
+  that includes uncommitted work is for reading. A worktree whose folder is gone
   is marked, with *Prune* beside it, and a worktree can be removed together
   with its branch.
 - **Commits written with an AI agent are marked** in the graph, from their

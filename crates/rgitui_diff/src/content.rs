@@ -8,7 +8,7 @@
 //! decoded images — is prepared off the UI thread and dropped when the viewer
 //! moves to another file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::SharedString;
 use rgitui_git::{FileChangeKind, FileRevision};
@@ -109,6 +109,10 @@ pub struct ContentRequest {
     pub new: FileRevision,
     /// Versions larger than this are measured but not read.
     pub max_bytes: u64,
+    /// The checkout to read in, when the content belongs to one named by its
+    /// source rather than to the one the tab shows: "the file on disk" is a
+    /// different file in each linked worktree.
+    pub checkout: Option<PathBuf>,
 }
 
 impl DiffSource {
@@ -132,6 +136,22 @@ impl DiffSource {
                 let to = git2::Oid::from_str(to).ok()?;
                 Some((Some(FileRevision::Commit(from)), FileRevision::Commit(to)))
             }
+            DiffSource::Checkout { base, .. } => {
+                let base = git2::Oid::from_str(base).ok()?;
+                Some((Some(FileRevision::Commit(base)), FileRevision::Worktree))
+            }
+        }
+    }
+
+    /// The checkout this source's content is read in, when it names one.
+    pub fn content_checkout(&self) -> Option<&Path> {
+        match self {
+            DiffSource::Checkout { checkout, .. } => Some(checkout),
+            DiffSource::Worktree
+            | DiffSource::Index
+            | DiffSource::Commit(_)
+            | DiffSource::Stash(_)
+            | DiffSource::Compare { .. } => None,
         }
     }
 }
@@ -209,6 +229,37 @@ mod tests {
             DiffSource::Stash(hex.into()).content_revisions(),
             DiffSource::Commit(hex.into()).content_revisions()
         );
+    }
+
+    /// A checkout's uncommitted work ends at its files on disk, and those are
+    /// its own: the request says which checkout to read them in.
+    #[test]
+    fn a_checkout_s_review_reads_its_own_working_tree() {
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        let oid = git2::Oid::from_str(hex).expect("oid");
+        let source = DiffSource::Checkout {
+            base: hex.into(),
+            checkout: PathBuf::from("/work/repo-agent"),
+        };
+        assert_eq!(
+            source.content_revisions(),
+            Some((Some(FileRevision::Commit(oid)), FileRevision::Worktree))
+        );
+        assert_eq!(
+            source.content_checkout(),
+            Some(Path::new("/work/repo-agent"))
+        );
+        for elsewhere in [
+            DiffSource::Worktree,
+            DiffSource::Index,
+            DiffSource::Commit(hex.into()),
+            DiffSource::Compare {
+                from: hex.into(),
+                to: hex.into(),
+            },
+        ] {
+            assert_eq!(elsewhere.content_checkout(), None, "{elsewhere:?}");
+        }
     }
 
     #[test]

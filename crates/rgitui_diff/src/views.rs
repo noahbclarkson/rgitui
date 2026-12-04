@@ -2,6 +2,7 @@
 //! whole file, a rendered document or an image — and the content behind the
 //! ones that need more than the diff.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -431,6 +432,7 @@ impl DiffViewer {
             old,
             new,
             max_bytes: kind.max_bytes(),
+            checkout: self.source.content_checkout().map(Path::to_path_buf),
         }));
     }
 

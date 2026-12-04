@@ -43,7 +43,9 @@ pub struct ReviewSummary {
     pub head: git2::Oid,
     /// Commits on the work's side since the fork point.
     pub commits: usize,
-    /// Whether the working tree's changes are part of the diff.
+    /// Whether the diff shows more than `head` holds: it ran on to the
+    /// working tree, and the working tree differs from `head`. Then no pair
+    /// of commits describes it.
     pub includes_uncommitted: bool,
 }
 
@@ -91,29 +93,99 @@ pub fn compute_review_diff(
     let commits = walk.count();
 
     let base_tree = repo.find_commit(merge_base)?.tree()?;
-    let mut diff_opts = DiffOptions::new();
-    apply_content_options(&mut diff_opts, options);
-    let mut diff = if include_uncommitted {
-        diff_opts
-            .include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
-        repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts))?
+    let head_tree = repo.find_commit(head_oid)?.tree()?;
+    let includes_uncommitted = include_uncommitted && working_tree_differs(&repo, &head_tree)?;
+    let diff = if includes_uncommitted {
+        tree_to_working_tree(&repo, &base_tree, options)?
     } else {
-        let head_tree = repo.find_commit(head_oid)?.tree()?;
-        repo.diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut diff_opts))?
+        tree_to_tree(&repo, &base_tree, &head_tree, options)?
     };
-    detect_renames(&mut diff)?;
     Ok(ReviewDiff {
-        diff: parse_multi_file_diff(&diff)?,
+        diff,
         summary: ReviewSummary {
             base: base.to_string(),
             merge_base,
             head: head_oid,
             commits,
-            includes_uncommitted: include_uncommitted,
+            includes_uncommitted,
         },
     })
+}
+
+/// The difference between two revisions, `from` → `to`, in the repository at
+/// `repo_path`: a review of committed work, read again from the two commits
+/// it compared.
+pub fn compute_compare_diff(
+    repo_path: &Path,
+    from: &str,
+    to: &str,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open the repository at {}", repo_path.display()))?;
+    let from_tree = revision_tree(&repo, from)?;
+    let to_tree = revision_tree(&repo, to)?;
+    tree_to_tree(&repo, &from_tree, &to_tree, options)
+}
+
+/// What the checkout at `checkout` holds that `base` does not, its staged,
+/// unstaged and untracked files included: a review of a worktree with
+/// uncommitted work, read again from the commit it started at.
+pub fn compute_checkout_diff(
+    checkout: &Path,
+    base: &str,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
+    let repo = Repository::open(checkout)
+        .with_context(|| format!("Could not open the checkout at {}", checkout.display()))?;
+    let base_tree = revision_tree(&repo, base)?;
+    tree_to_working_tree(&repo, &base_tree, options)
+}
+
+fn revision_tree<'repo>(repo: &'repo Repository, spec: &str) -> Result<git2::Tree<'repo>> {
+    repo.revparse_single(spec)
+        .and_then(|object| object.peel_to_tree())
+        .with_context(|| format!("'{spec}' does not name a commit in this repository"))
+}
+
+fn tree_to_tree(
+    repo: &Repository,
+    from: &git2::Tree<'_>,
+    to: &git2::Tree<'_>,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
+    let mut diff_opts = DiffOptions::new();
+    apply_content_options(&mut diff_opts, options);
+    let mut diff = repo.diff_tree_to_tree(Some(from), Some(to), Some(&mut diff_opts))?;
+    detect_renames(&mut diff)?;
+    parse_multi_file_diff(&diff)
+}
+
+fn tree_to_working_tree(
+    repo: &Repository,
+    from: &git2::Tree<'_>,
+    options: DiffContentOptions,
+) -> Result<CommitDiff> {
+    let mut diff_opts = DiffOptions::new();
+    apply_content_options(&mut diff_opts, options);
+    diff_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true);
+    let mut diff = repo.diff_tree_to_workdir_with_index(Some(from), Some(&mut diff_opts))?;
+    detect_renames(&mut diff)?;
+    parse_multi_file_diff(&diff)
+}
+
+/// Whether the working tree holds anything `head` does not: a staged or
+/// unstaged change, or a file git does not track yet.
+fn working_tree_differs(repo: &Repository, head: &git2::Tree<'_>) -> Result<bool> {
+    let mut diff_opts = DiffOptions::new();
+    diff_opts
+        .include_untracked(true)
+        .recurse_untracked_dirs(true);
+    let diff = repo.diff_tree_to_workdir_with_index(Some(head), Some(&mut diff_opts))?;
+    Ok(diff.deltas().len() > 0)
 }
 
 /// How far each worktree has drifted from the trunk, as
@@ -306,6 +378,86 @@ mod tests {
         .unwrap();
         assert_eq!(paths(&with), vec!["draft.txt", "one.txt", "two.txt"]);
         assert!(with.summary.includes_uncommitted);
+    }
+
+    /// With nothing uncommitted the review is of the commits alone, and says
+    /// so: two commits describe it exactly, which is what lets its hunks be
+    /// applied and reverted.
+    #[test]
+    fn a_clean_worktree_s_review_holds_only_its_commits() {
+        let (_fixture, worktree) = forked();
+        let review = compute_review_diff(
+            &worktree,
+            "main",
+            "HEAD",
+            true,
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(paths(&review), vec!["one.txt", "two.txt"]);
+        assert!(!review.summary.includes_uncommitted);
+
+        // A staged change alone is uncommitted work too.
+        std::fs::write(worktree.join("staged.txt"), "staged").unwrap();
+        let repo = Repository::open(&worktree).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+        let review = compute_review_diff(
+            &worktree,
+            "main",
+            "HEAD",
+            true,
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        assert!(review.summary.includes_uncommitted);
+        assert_eq!(paths(&review), vec!["one.txt", "staged.txt", "two.txt"]);
+    }
+
+    /// A review is read again from what its source names, and matches what it
+    /// showed when it opened.
+    #[test]
+    fn a_review_read_again_from_its_ends_is_the_same_review() {
+        let (fixture, worktree) = forked();
+        let committed = compute_review_diff(
+            &worktree,
+            "main",
+            "HEAD",
+            true,
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        let again = compute_compare_diff(
+            fixture.path(),
+            &committed.summary.merge_base.to_string(),
+            &committed.summary.head.to_string(),
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(again.files, committed.diff.files);
+
+        std::fs::write(worktree.join("one.txt"), "first, edited").unwrap();
+        std::fs::write(worktree.join("draft.txt"), "untracked").unwrap();
+        let uncommitted = compute_review_diff(
+            &worktree,
+            "main",
+            "HEAD",
+            true,
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        let again = compute_checkout_diff(
+            &worktree,
+            &uncommitted.summary.merge_base.to_string(),
+            DiffContentOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(again.files, uncommitted.diff.files);
+
+        let error =
+            compute_checkout_diff(&worktree, "no-such-commit", Default::default()).unwrap_err();
+        assert!(error.to_string().contains("no-such-commit"), "{error}");
     }
 
     #[test]

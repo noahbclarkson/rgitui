@@ -320,6 +320,7 @@ impl HeapSize for DiffSource {
             DiffSource::Worktree | DiffSource::Index => 0,
             DiffSource::Commit(oid) | DiffSource::Stash(oid) => oid.heap_size(census),
             DiffSource::Compare { from, to } => from.heap_size(census) + to.heap_size(census),
+            DiffSource::Checkout { base, checkout } => base.heap_size(census) + checkout.capacity(),
         }
     }
 }

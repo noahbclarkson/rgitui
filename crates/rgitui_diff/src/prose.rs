@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -739,6 +740,7 @@ impl DiffViewer {
                 old: None,
                 new: revision.clone(),
                 max_bytes: MAX_EMBEDDED_IMAGE_BYTES,
+                checkout: self.source.content_checkout().map(Path::to_path_buf),
             }));
         }
     }
