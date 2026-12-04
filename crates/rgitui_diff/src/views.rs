@@ -142,7 +142,7 @@ pub(crate) fn split_row_for_line(rows: &[SideBySideRow], line: usize) -> Option<
 pub(crate) fn line_of_unified_row(rows: &[DisplayRow], row: usize) -> Option<usize> {
     rows.get(row..)?.iter().find_map(|row| match row {
         DisplayRow::Line { new_num, .. } => *new_num,
-        DisplayRow::HunkHeader { .. } => None,
+        DisplayRow::HunkHeader { .. } | DisplayRow::Continuation { .. } => None,
     })
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn line_of_unified_row(rows: &[DisplayRow], row: usize) -> Option<usi
 pub(crate) fn line_of_split_row(rows: &[SideBySideRow], row: usize) -> Option<usize> {
     rows.get(row..)?.iter().find_map(|row| match row {
         SideBySideRow::Pair { right_num, .. } => *right_num,
-        SideBySideRow::HunkHeader { .. } => None,
+        SideBySideRow::HunkHeader { .. } | SideBySideRow::Continuation { .. } => None,
     })
 }
 
@@ -381,7 +381,7 @@ impl DiffViewer {
     }
 
     /// Whether the current presentation needs the file's bytes.
-    fn content_wanted(&self) -> bool {
+    pub(crate) fn content_wanted(&self) -> bool {
         let Some(diff) = &self.diff else {
             return false;
         };

@@ -868,6 +868,8 @@ pub struct SettingsState {
     pub settings: AppSettings,
     config_path: PathBuf,
     load_warnings: Vec<String>,
+    /// Credentials as last read from or written to the keychain.
+    secrets: SecretCache,
 }
 
 impl Global for SettingsState {}
@@ -899,19 +901,24 @@ impl SettingsState {
 
     /// Persist the current settings to disk.
     ///
-    /// The JSON is serialized synchronously on the calling thread so the write
+    /// A copy of the settings is taken on the calling thread, so the write
     /// reflects the state at the moment of the call, then handed to a single
-    /// dedicated writer thread. Because that thread drains its queue in
-    /// FIFO order, the on-disk file always reflects the most recent `save`,
-    /// eliminating the race where two concurrent writers could land in the
-    /// wrong order.
+    /// dedicated writer thread that serializes and writes it. Because that
+    /// thread drains its queue in FIFO order, the on-disk file always reflects
+    /// the most recent `save`, eliminating the race where two concurrent
+    /// writers could land in the wrong order. A serialization failure is
+    /// logged by the writer.
+    ///
+    /// Also brings the auth runtime in line with the non-secret settings it
+    /// carries (SSH key, signing, providers). Secrets come from memory: the
+    /// keychain is read only at startup and written only by the setters that
+    /// change a credential, never here.
     pub fn save(&self) -> Result<()> {
-        sync_auth_runtime(&self.settings);
+        self.sync_auth_runtime();
         sync_change_line_stats(&self.settings);
-        let json = serde_json::to_string_pretty(&self.settings)?;
         enqueue_write(WriteRequest {
             config_path: self.config_path.clone(),
-            json,
+            settings: Box::new(self.settings.clone()),
             ack: None,
         });
         Ok(())
@@ -922,12 +929,11 @@ impl SettingsState {
     /// guaranteed to reach disk before the process exits, rather than racing a
     /// detached writer thread that may be killed mid-write.
     pub fn save_blocking(&self) -> Result<()> {
-        sync_auth_runtime(&self.settings);
-        let json = serde_json::to_string_pretty(&self.settings)?;
+        self.sync_auth_runtime();
         let (ack_tx, ack_rx) = sync_channel::<()>(1);
         enqueue_write(WriteRequest {
             config_path: self.config_path.clone(),
-            json,
+            settings: Box::new(self.settings.clone()),
             ack: Some(ack_tx),
         });
         // The writer always sends the ack, even on write failure, so this only
@@ -1226,17 +1232,17 @@ impl SettingsState {
     /// write leaves the recorded flags and the resolved runtime key agreeing
     /// with what is actually in the keychain.
     pub fn set_ai_api_key_for(&mut self, provider: AiProvider, value: Option<&str>) -> Result<()> {
-        let has_key = write_secret(&ai_provider_account(provider.id()), value)?;
+        let has_key = self.store_secret(&ai_provider_account(provider.id()), value)?;
         self.settings.ai.legacy_api_key = None;
         self.settings.ai.set_has_key_for(provider, has_key);
-        sync_auth_runtime(&self.settings);
+        self.sync_auth_runtime();
         Ok(())
     }
 
     pub fn set_git_https_token(&mut self, value: Option<&str>) -> Result<()> {
         self.settings.git.legacy_https_token = None;
-        self.settings.git.has_https_token = write_secret(GIT_DEFAULT_HTTPS_ACCOUNT, value)?;
-        sync_auth_runtime(&self.settings);
+        self.settings.git.has_https_token = self.store_secret(GIT_DEFAULT_HTTPS_ACCOUNT, value)?;
+        self.sync_auth_runtime();
         Ok(())
     }
 
@@ -1252,9 +1258,11 @@ impl SettingsState {
 
         self.settings.git.providers = providers;
         for provider_id in removed_ids {
-            let _ = delete_secret(&git_provider_account(&provider_id));
+            let account = git_provider_account(&provider_id);
+            let _ = delete_secret(&account);
+            self.secrets.record(&account, None);
         }
-        sync_auth_runtime(&self.settings);
+        self.sync_auth_runtime();
     }
 
     pub fn set_git_provider_token(&mut self, provider_id: &str, value: Option<&str>) -> Result<()> {
@@ -1263,7 +1271,7 @@ impl SettingsState {
         // `self.settings.git.providers` (it only arrives via
         // `replace_git_providers`), so guarding the keyring write on its presence
         // here would silently drop the token on first save.
-        let has_token = write_secret(&git_provider_account(provider_id), value)?;
+        let has_token = self.store_secret(&git_provider_account(provider_id), value)?;
         if let Some(provider) = self
             .settings
             .git
@@ -1274,11 +1282,44 @@ impl SettingsState {
             provider.legacy_token = None;
             provider.has_token = has_token;
         }
-        sync_auth_runtime(&self.settings);
+        self.sync_auth_runtime();
         Ok(())
     }
 
-    pub fn migrate_legacy_secrets(&mut self) -> Result<bool> {
+    /// Writes `value` to the keychain under `account` (or deletes it when
+    /// absent or blank) and records the outcome in memory. Returns whether a
+    /// secret is now stored.
+    fn store_secret(&mut self, account: &str, value: Option<&str>) -> Result<bool> {
+        let stored = write_secret(account, value)?;
+        self.secrets
+            .record(account, value.filter(|_| stored).map(str::to_string));
+        Ok(stored)
+    }
+
+    /// Reads from the keychain every credential the current settings can
+    /// resolve, replacing what was held in memory.
+    fn load_secrets(&mut self) {
+        let mut secrets = SecretCache::default();
+        for account in secret_accounts(&self.settings) {
+            secrets.record(&account, read_secret(&account));
+        }
+        self.secrets = secrets;
+    }
+
+    /// Rebuilds the process-wide auth runtime from the settings and the
+    /// credentials held in memory. Does not touch the keychain.
+    fn sync_auth_runtime(&self) {
+        let runtime = build_auth_runtime(&self.settings, &self.secrets);
+        *auth_runtime().write().expect(
+            "git auth runtime RwLock poisoned - a previous thread panicked while holding the lock",
+        ) = runtime;
+    }
+
+    /// Moves credentials still held in the settings file into the keychain.
+    ///
+    /// Run once at startup, before [`Self::load_secrets`] reads the keychain
+    /// into memory, so its writes need not be recorded there.
+    fn migrate_legacy_secrets(&mut self) -> Result<bool> {
         let mut migrated = false;
 
         if let Some(api_key) = self.settings.ai.legacy_api_key.clone() {
@@ -1344,7 +1385,6 @@ impl SettingsState {
             }
         }
 
-        sync_auth_runtime(&self.settings);
         Ok(migrated)
     }
 }
@@ -1416,13 +1456,49 @@ pub fn keymap_path() -> PathBuf {
     config_dir().join(KEYMAP_FILE_NAME)
 }
 
-/// A single queued settings write. `json` is pre-serialized on the caller's
-/// thread so the snapshot reflects state at call time; `ack`, when present,
-/// is fired after the write attempt completes so a blocking caller can wait.
+/// A single queued settings write. `settings` is copied on the caller's thread
+/// so the snapshot reflects state at call time, and serialized on the writer
+/// thread; `ack`, when present, is fired once a write at least as recent has
+/// been attempted, so a blocking caller can wait.
 struct WriteRequest {
     config_path: PathBuf,
-    json: String,
+    settings: Box<AppSettings>,
     ack: Option<SyncSender<()>>,
+}
+
+/// For each queued write to the file at `paths[i]`, whether the write right
+/// after it is to the same file and so makes it redundant: that later write
+/// carries newer settings and replaces the whole file.
+fn superseded_writes(paths: &[&Path]) -> Vec<bool> {
+    (0..paths.len())
+        .map(|index| paths.get(index + 1) == Some(&paths[index]))
+        .collect()
+}
+
+/// Writes a batch of queued requests in order, skipping any that the next one
+/// replaces. Every ack fires, after the write that covers its request.
+fn perform_writes(batch: Vec<WriteRequest>) {
+    let paths: Vec<&Path> = batch
+        .iter()
+        .map(|request| request.config_path.as_path())
+        .collect();
+    let superseded = superseded_writes(&paths);
+    let mut acks = Vec::new();
+    for (request, superseded) in batch.into_iter().zip(superseded) {
+        acks.extend(request.ack);
+        if superseded {
+            continue;
+        }
+        match serde_json::to_string_pretty(&request.settings) {
+            Ok(json) => write_settings_file(&request.config_path, &json),
+            Err(error) => log::error!("Failed to serialize settings: {}", error),
+        }
+        // Fire the ack on every path (including write failure) so a
+        // `save_blocking` caller never deadlocks on a failed write.
+        for ack in acks.drain(..) {
+            let _ = ack.send(());
+        }
+    }
 }
 
 /// Sender for the dedicated settings writer thread. Wrapped in a `Mutex`
@@ -1436,14 +1512,13 @@ fn write_sender() -> &'static Mutex<Sender<WriteRequest>> {
             .name("rgitui-settings-writer".to_string())
             .spawn(move || {
                 // A single writer drains the queue in FIFO order, so on-disk
-                // state always matches the order saves were requested.
+                // state always matches the order saves were requested. Saves
+                // that queued up while it was writing are taken together, so a
+                // burst of them costs one write rather than one each.
                 while let Ok(request) = rx.recv() {
-                    write_settings_file(&request.config_path, &request.json);
-                    // Fire the ack on every path (including write failure) so a
-                    // `save_blocking` caller never deadlocks on a failed write.
-                    if let Some(ack) = request.ack {
-                        let _ = ack.send(());
-                    }
+                    let mut batch = vec![request];
+                    batch.extend(rx.try_iter());
+                    perform_writes(batch);
                 }
             })
             .expect("failed to spawn settings writer thread");
@@ -1561,6 +1636,7 @@ pub fn init(cx: &mut App) {
         settings,
         config_path,
         load_warnings,
+        secrets: SecretCache::default(),
     };
 
     // Run version-based migrations first
@@ -1572,10 +1648,10 @@ pub fn init(cx: &mut App) {
         log::warn!("Failed to migrate secrets into keychain: {}", error);
     }
 
-    // Resolve secrets from the keyring into the auth runtime on every startup —
-    // not only when migration failed. (`save()` below also syncs, but doing it
-    // here keeps the runtime correct even if the save is skipped or fails.)
-    sync_auth_runtime(state.settings());
+    // The one time the keychain is read: from here on the credentials are
+    // held in memory and updated by the setters that change them.
+    state.load_secrets();
+    state.sync_auth_runtime();
     sync_change_line_stats(state.settings());
 
     if let Err(error) = state.save() {
@@ -1620,6 +1696,7 @@ pub fn init_test(cx: &mut App) {
         settings: AppSettings::default(),
         config_path: std::env::temp_dir().join("rgitui-test-settings.json"),
         load_warnings: Vec::new(),
+        secrets: SecretCache::default(),
     });
 }
 
@@ -1744,11 +1821,66 @@ fn auth_runtime() -> &'static RwLock<AuthRuntimeState> {
     AUTH_RUNTIME.get_or_init(|| RwLock::new(AuthRuntimeState::default()))
 }
 
-fn sync_auth_runtime(settings: &AppSettings) {
-    let runtime = AuthRuntimeState {
-        ai_api_keys: resolve_ai_api_keys(&settings.ai),
+/// Keychain credentials held in memory, by keychain account.
+///
+/// Reading the keychain is slow and can prompt the user, so it is read once at
+/// startup and kept here; the setters that write a credential update it, and
+/// everything else resolves credentials from it.
+#[derive(Debug, Clone, Default)]
+struct SecretCache {
+    secrets: BTreeMap<String, String>,
+}
+
+impl SecretCache {
+    fn get(&self, account: &str) -> Option<&str> {
+        self.secrets.get(account).map(String::as_str)
+    }
+
+    /// Records what the keychain holds for `account`; `None` means nothing.
+    fn record(&mut self, account: &str, secret: Option<String>) {
+        match secret {
+            Some(secret) => {
+                self.secrets.insert(account.to_string(), secret);
+            }
+            None => {
+                self.secrets.remove(account);
+            }
+        }
+    }
+}
+
+/// The keychain accounts [`build_auth_runtime`] can resolve for `settings`:
+/// one per credential the settings say is stored, and none for the rest.
+fn secret_accounts(settings: &AppSettings) -> Vec<String> {
+    let mut accounts: Vec<String> = AiProvider::ALL
+        .iter()
+        .filter(|provider| settings.ai.has_key_for(**provider))
+        .map(|provider| ai_provider_account(provider.id()))
+        .collect();
+    if settings.ai.has_api_key {
+        accounts.push(AI_SECRET_ACCOUNT.to_string());
+    }
+    if settings.git.has_https_token {
+        accounts.push(GIT_DEFAULT_HTTPS_ACCOUNT.to_string());
+    }
+    accounts.extend(
+        settings
+            .git
+            .providers
+            .iter()
+            .filter(|provider| provider.has_token)
+            .map(|provider| git_provider_account(&provider.id)),
+    );
+    accounts
+}
+
+/// The credentials and auth settings git and AI requests run with, from the
+/// settings and the credentials held in memory.
+fn build_auth_runtime(settings: &AppSettings, secrets: &SecretCache) -> AuthRuntimeState {
+    AuthRuntimeState {
+        ai_api_keys: resolve_ai_api_keys(&settings.ai, secrets),
         git: GitAuthRuntime {
-            default_https_token: resolve_git_https_token(&settings.git),
+            default_https_token: resolve_git_https_token(&settings.git, secrets),
             ssh_key_path: settings.git.ssh_key_path.as_ref().map(PathBuf::from),
             gpg_key_id: settings.git.gpg_key_id.clone(),
             sign_commits: settings.git.sign_commits,
@@ -1762,31 +1894,23 @@ fn sync_auth_runtime(settings: &AppSettings) {
                     display_name: provider.display_name.clone(),
                     host: provider.host.clone(),
                     username: provider.username.clone(),
-                    token: resolve_provider_token(provider),
+                    token: resolve_provider_token(provider, secrets),
                     use_for_https: provider.use_for_https,
                 })
                 .collect(),
         },
-    };
-
-    *auth_runtime().write().expect(
-        "git auth runtime RwLock poisoned - a previous thread panicked while holding the lock",
-    ) = runtime;
+    }
 }
 
-/// Resolve every provider's key from the keychain in one pass.
-///
-/// Mirrors the git-provider loop: one read per provider that claims a key, and
-/// none for the rest, so adding a provider does not multiply the cost of an
-/// unrelated save.
-fn resolve_ai_api_keys(settings: &AiSettings) -> BTreeMap<String, String> {
+/// Every provider's key, for the providers that claim one.
+fn resolve_ai_api_keys(settings: &AiSettings, secrets: &SecretCache) -> BTreeMap<String, String> {
     let mut keys = BTreeMap::new();
     for provider in AiProvider::ALL {
         if !settings.has_key_for(*provider) {
             continue;
         }
-        if let Some(secret) = read_secret(&ai_provider_account(provider.id())) {
-            keys.insert(provider.id().to_string(), secret);
+        if let Some(secret) = secrets.get(&ai_provider_account(provider.id())) {
+            keys.insert(provider.id().to_string(), secret.to_string());
         }
     }
 
@@ -1794,7 +1918,10 @@ fn resolve_ai_api_keys(settings: &AiSettings) -> BTreeMap<String, String> {
     // keychain, still resolve through the shared slot for the active provider.
     if !keys.contains_key(settings.provider.id()) {
         let legacy = if settings.has_api_key {
-            read_secret(AI_SECRET_ACCOUNT).or_else(|| settings.legacy_api_key.clone())
+            secrets
+                .get(AI_SECRET_ACCOUNT)
+                .map(str::to_string)
+                .or_else(|| settings.legacy_api_key.clone())
         } else {
             settings.legacy_api_key.clone()
         };
@@ -1806,17 +1933,23 @@ fn resolve_ai_api_keys(settings: &AiSettings) -> BTreeMap<String, String> {
     keys
 }
 
-fn resolve_git_https_token(settings: &GitSettings) -> Option<String> {
+fn resolve_git_https_token(settings: &GitSettings, secrets: &SecretCache) -> Option<String> {
     if settings.has_https_token {
-        read_secret(GIT_DEFAULT_HTTPS_ACCOUNT).or_else(|| settings.legacy_https_token.clone())
+        secrets
+            .get(GIT_DEFAULT_HTTPS_ACCOUNT)
+            .map(str::to_string)
+            .or_else(|| settings.legacy_https_token.clone())
     } else {
         settings.legacy_https_token.clone()
     }
 }
 
-fn resolve_provider_token(provider: &GitProviderSettings) -> Option<String> {
+fn resolve_provider_token(provider: &GitProviderSettings, secrets: &SecretCache) -> Option<String> {
     if provider.has_token {
-        read_secret(&git_provider_account(&provider.id)).or_else(|| provider.legacy_token.clone())
+        secrets
+            .get(&git_provider_account(&provider.id))
+            .map(str::to_string)
+            .or_else(|| provider.legacy_token.clone())
     } else {
         provider.legacy_token.clone()
     }
@@ -1873,7 +2006,160 @@ mod tests {
             settings: AppSettings::default(),
             config_path: PathBuf::from("/tmp/rgitui-test-settings.json"),
             load_warnings: Vec::new(),
+            secrets: SecretCache::default(),
         }
+    }
+
+    // ── Credentials ───────────────────────────────────────────────
+
+    fn cache_with(entries: &[(&str, &str)]) -> SecretCache {
+        let mut cache = SecretCache::default();
+        for (account, secret) in entries {
+            cache.record(account, Some(secret.to_string()));
+        }
+        cache
+    }
+
+    fn provider(id: &str, has_token: bool) -> GitProviderSettings {
+        GitProviderSettings {
+            id: id.to_string(),
+            kind: "github".to_string(),
+            display_name: id.to_string(),
+            host: format!("{id}.example"),
+            username: "user".to_string(),
+            legacy_token: None,
+            has_token,
+            use_for_https: true,
+        }
+    }
+
+    #[test]
+    fn secret_cache_forgets_a_removed_secret() {
+        let mut cache = cache_with(&[("git/default-https", "token")]);
+        assert_eq!(cache.get("git/default-https"), Some("token"));
+        cache.record("git/default-https", None);
+        assert_eq!(cache.get("git/default-https"), None);
+    }
+
+    #[test]
+    fn secret_accounts_lists_only_stored_credentials() {
+        let mut settings = AppSettings::default();
+        assert!(secret_accounts(&settings).is_empty());
+
+        settings.git.has_https_token = true;
+        settings.git.providers = vec![provider("with", true), provider("without", false)];
+        settings.ai.set_has_key_for(AiProvider::ALL[0], true);
+
+        let accounts = secret_accounts(&settings);
+        assert!(accounts.contains(&ai_provider_account(AiProvider::ALL[0].id())));
+        assert!(accounts.contains(&GIT_DEFAULT_HTTPS_ACCOUNT.to_string()));
+        assert!(accounts.contains(&git_provider_account("with")));
+        assert!(!accounts.contains(&git_provider_account("without")));
+    }
+
+    #[test]
+    fn auth_runtime_resolves_credentials_from_memory() {
+        let mut settings = AppSettings::default();
+        settings.git.has_https_token = true;
+        settings.git.ssh_key_path = Some("/keys/id".to_string());
+        settings.git.providers = vec![provider("forge", true), provider("other", false)];
+        let ai_provider = AiProvider::ALL[0];
+        settings.ai.set_has_key_for(ai_provider, true);
+
+        let cache = cache_with(&[
+            (GIT_DEFAULT_HTTPS_ACCOUNT, "https-token"),
+            (&git_provider_account("forge"), "forge-token"),
+            (&git_provider_account("other"), "ignored"),
+            (&ai_provider_account(ai_provider.id()), "ai-key"),
+        ]);
+        let runtime = build_auth_runtime(&settings, &cache);
+
+        assert_eq!(
+            runtime.git.default_https_token.as_deref(),
+            Some("https-token")
+        );
+        assert_eq!(runtime.git.ssh_key_path, Some(PathBuf::from("/keys/id")));
+        assert_eq!(
+            runtime.git.providers[0].token.as_deref(),
+            Some("forge-token")
+        );
+        // A provider whose settings say it has no token gets none, whatever
+        // memory holds under its account.
+        assert_eq!(runtime.git.providers[1].token, None);
+        assert_eq!(
+            runtime
+                .ai_api_keys
+                .get(ai_provider.id())
+                .map(String::as_str),
+            Some("ai-key")
+        );
+    }
+
+    #[test]
+    fn auth_runtime_falls_back_to_legacy_values() {
+        let mut settings = AppSettings::default();
+        settings.git.has_https_token = true;
+        settings.git.legacy_https_token = Some("legacy".to_string());
+        let runtime = build_auth_runtime(&settings, &SecretCache::default());
+        assert_eq!(runtime.git.default_https_token.as_deref(), Some("legacy"));
+    }
+
+    #[test]
+    fn auth_runtime_resolves_the_shared_ai_slot_for_the_active_provider() {
+        let mut settings = AppSettings::default();
+        settings.ai.has_api_key = true;
+        let cache = cache_with(&[(AI_SECRET_ACCOUNT, "shared-key")]);
+        let runtime = build_auth_runtime(&settings, &cache);
+        assert_eq!(
+            runtime
+                .ai_api_keys
+                .get(settings.ai.provider.id())
+                .map(String::as_str),
+            Some("shared-key")
+        );
+    }
+
+    // ── Settings writer ───────────────────────────────────────────
+
+    #[test]
+    fn only_a_write_followed_by_one_to_the_same_file_is_superseded() {
+        let a = Path::new("a.json");
+        let b = Path::new("b.json");
+        assert_eq!(superseded_writes(&[]), Vec::<bool>::new());
+        assert_eq!(superseded_writes(&[a]), vec![false]);
+        assert_eq!(superseded_writes(&[a, a, a]), vec![true, true, false]);
+        assert_eq!(superseded_writes(&[a, b, a]), vec![false, false, false]);
+    }
+
+    #[test]
+    fn every_ack_fires_once_the_covering_write_is_done() {
+        let dir = std::env::temp_dir().join(format!("rgitui-settings-writer-{}", Uuid::new_v4()));
+        let path = dir.join("settings.json");
+        let mut receivers = Vec::new();
+        let batch = (0..3)
+            .map(|index| {
+                let (ack, received) = sync_channel(1);
+                receivers.push(received);
+                WriteRequest {
+                    config_path: path.clone(),
+                    settings: Box::new(AppSettings {
+                        max_recent_repos: index,
+                        ..AppSettings::default()
+                    }),
+                    ack: Some(ack),
+                }
+            })
+            .collect();
+
+        perform_writes(batch);
+
+        for received in receivers {
+            assert!(received.try_recv().is_ok());
+        }
+        let written: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.max_recent_repos, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── Layout ────────────────────────────────────────────────────

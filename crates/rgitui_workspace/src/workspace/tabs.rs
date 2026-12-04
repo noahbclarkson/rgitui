@@ -23,21 +23,13 @@ impl Workspace {
             .position(|t| t.project.read(cx).repo_path() == path)
         {
             log::debug!("open_repo: already open at tab {}", idx);
-            self.active_tab = idx;
-            self.update_command_context(cx);
-            cx.notify();
+            self.set_active_tab(idx, cx);
             return Ok(());
         }
 
-        // Validate that path exists and can be opened as a git repository.
-        // Use Repository::open (not discover) to match what GitProject::open calls internally,
-        // preventing false positives when a non-repo path is inside a parent repo.
         if !path.exists() {
             anyhow::bail!("Path does not exist: {}", path.display());
         }
-        git2::Repository::open(&path).map_err(|e| {
-            anyhow::anyhow!("Failed to open repository at {}: {}", path.display(), e)
-        })?;
 
         let commit_limit = cx
             .try_global::<rgitui_settings::SettingsState>()
@@ -239,13 +231,54 @@ impl Workspace {
             caches,
             inspecting_worktree: None,
         });
+        // The initial sync above already showed the new tab's state, so only
+        // which project is in front changes.
         self.active_tab = self.tabs.len() - 1;
+        self.mark_active_project(cx);
         log::info!("open_repo: opened as tab {}", self.tabs.len() - 1);
         self.update_command_context(cx);
         self.persist_workspace_snapshot(cx);
 
         cx.notify();
         Ok(())
+    }
+
+    /// Bring tab `index` to the front.
+    ///
+    /// Every tab switch goes through here. The project in front refreshes on
+    /// filesystem events and the rest only note them; the tab coming forward
+    /// is brought up to date with whatever arrived while it was behind, and
+    /// the command palette's conditions are rebuilt for it.
+    pub fn set_active_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let previous = self.active_tab;
+        self.active_tab = index;
+        if previous != index {
+            if let Some(tab) = self.tabs.get(previous) {
+                tab.diff_viewer
+                    .update(cx, |viewer, cx| viewer.release_background_memory(cx));
+            }
+        }
+        self.mark_active_project(cx);
+        // Refreshes that landed while the tab was behind were not shown
+        // (`subscribe_project` skips them); replaying the event shows the
+        // project as it is now.
+        self.tabs[index].project.update(cx, |_, cx| {
+            cx.emit(rgitui_git::GitProjectEvent::StatusChanged)
+        });
+        self.update_command_context(cx);
+        cx.notify();
+    }
+
+    /// Tell each project whether its tab is the one in front.
+    fn mark_active_project(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_tab;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            tab.project
+                .update(cx, |project, _| project.set_active(index == active));
+        }
     }
 
     /// Build the current command context from the active tab's project state.
@@ -283,6 +316,24 @@ impl Workspace {
         self.overlays.command_palette.update(cx, |cp, _cx| {
             cp.set_context(ctx);
         });
+    }
+
+    /// Refresh the tab in front: what opening one more repository needs,
+    /// without reloading every tab that was already open.
+    pub fn refresh_active_tab(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let task = tab.project.update(cx, |project, cx| project.refresh(cx));
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            if let Err(e) = task.await {
+                log::error!("Active tab refresh failed: {}", e);
+            }
+            if let Some(ws) = this.upgrade() {
+                cx.update(|cx| ws.update(cx, |ws, cx| ws.update_command_context(cx)));
+            }
+        })
+        .detach();
     }
 
     /// Refresh all tabs, active tab first. Once the active tab completes,
@@ -337,9 +388,9 @@ impl Workspace {
         log::info!("close_tab: index={}", index);
         if index < self.tabs.len() {
             self.tabs.remove(index);
-            if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
-                self.active_tab = self.tabs.len() - 1;
-            }
+            // The tab in front is the one at the same position, or the last.
+            let next = self.active_tab.min(self.tabs.len().saturating_sub(1));
+            self.set_active_tab(next, cx);
             self.save_workspace_state(cx);
             cx.notify();
         }
@@ -397,6 +448,7 @@ impl Workspace {
         self.active_tab = snapshot
             .active_repo_index
             .min(self.tabs.len().saturating_sub(1));
+        self.mark_active_project(cx);
 
         self.refresh_all_tabs_prioritized(cx);
 

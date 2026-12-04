@@ -1,15 +1,21 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, Render,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::github_api::GithubCollectionError;
+use crate::github_api::page_url;
 use crate::github_data_service::{
-    GithubCollectionPayload, GithubDataKey, GithubDataService, GithubFetchPolicy,
+    now_secs, token_fingerprint, GithubDataService, GithubLoad, GithubRequest, GithubSnapshot,
+    GithubUpdate, GithubUpdates, Pagination,
+};
+use crate::github_feed::{
+    feed_notice, load_more_footer, prefetch_candidates, retained_selection, DetailPrefetcher,
+    PagedRows, POLL_INTERVAL,
 };
 use crate::github_view::{
     comment_thread, comments_loading, error_state, github_item_url, loading_rows,
@@ -24,13 +30,13 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
-    Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
+    Label, LabelSize, Scrollbar, Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
 
 use crate::keymap;
 use crate::CommandId;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Issue {
     pub number: u64,
     pub title: String,
@@ -53,13 +59,13 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IssueState {
     Open,
     Closed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IssueComment {
     pub author: String,
     pub author_avatar: Option<String>,
@@ -125,23 +131,13 @@ struct IssueListRequestKey {
     mode: IssueListMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct IssueCommentsRequestKey {
-    identity: GithubRequestIdentity,
-    issue_number: u64,
-}
-
-fn issue_list_key_is_loaded(
-    loaded: Option<&IssueListRequestKey>,
-    current: Option<&IssueListRequestKey>,
-) -> bool {
-    loaded.is_some() && loaded == current
-}
-
-fn request_is_current<K: PartialEq>(active: Option<&(u64, K)>, generation: u64, key: &K) -> bool {
-    active.is_some_and(|(active_generation, active_key)| {
-        *active_generation == generation && active_key == key
-    })
+/// The open issue as the refreshed `rows` have it, and whether its comments
+/// are to be asked for again: GitHub counts a different number of them than
+/// the copy on screen was opened with. `None` when the rows no longer list it,
+/// which leaves the copy on screen as it is.
+fn refreshed_open_issue(open: &Issue, rows: &[Issue]) -> Option<(Issue, bool)> {
+    let row = rows.iter().find(|row| row.number == open.number)?;
+    Some((row.clone(), row.comments_count != open.comments_count))
 }
 
 fn filter_change_requires_fetch(
@@ -154,9 +150,14 @@ fn filter_change_requires_fetch(
 
 pub struct IssuesPanel {
     github_data: Entity<GithubDataService>,
+    /// The rows shown: the first page (every page, for open issues) followed
+    /// by the pages fetched with Load more.
     issues: Arc<[Issue]>,
+    pages: PagedRows<Issue>,
     selected_index: Option<usize>,
-    is_loading: bool,
+    /// GitHub is being asked whether the list changed. The rows stay on
+    /// screen meanwhile; only an empty list shows placeholders.
+    list_loading: bool,
     error: Option<LoadError>,
     /// Set when a fetch failed with 401/403/404 and no token is configured —
     /// drives a "sign in" empty state instead of a raw error.
@@ -175,12 +176,25 @@ pub struct IssuesPanel {
     /// separate from `error` so a transient comment-fetch failure
     /// renders inside the detail view instead of leaking into the list view.
     comments_error: Option<String>,
-    last_fetched: Option<std::time::Instant>,
+    /// The list the rows belong to.
     loaded_list_key: Option<IssueListRequestKey>,
-    active_list_request: Option<(u64, IssueListRequestKey)>,
-    list_request_generation: u64,
-    active_comments_request: Option<(u64, IssueCommentsRequestKey)>,
-    comments_request_generation: u64,
+    /// When GitHub last confirmed the rows, in seconds since the epoch.
+    fetched_at: Option<u64>,
+    loading_more: bool,
+    /// Requests are held back for the rate limit until then.
+    paused_until: Option<u64>,
+    /// The active tab's right panel is showing this panel. Only then does it
+    /// talk to GitHub.
+    visible: bool,
+    window_active: bool,
+    /// Something happened while the panel was hidden that makes the rows
+    /// worth asking about the moment it shows.
+    revalidate_on_show: bool,
+    list_task: Option<Task<()>>,
+    more_task: Option<Task<()>>,
+    comments_task: Option<Task<()>>,
+    poll_task: Option<Task<()>>,
+    prefetch: DetailPrefetcher,
     search_query: Option<String>,
     is_searching: bool,
     query_input: Entity<TextInput>,
@@ -195,8 +209,9 @@ impl IssuesPanel {
         Self {
             github_data,
             issues: Vec::new().into(),
+            pages: PagedRows::new(),
             selected_index: None,
-            is_loading: false,
+            list_loading: false,
             error: None,
             selection: MarkdownSelection::new(cx),
             body_copied_at: None,
@@ -212,12 +227,18 @@ impl IssuesPanel {
             selected_comments: Vec::new(),
             comments_loading: false,
             comments_error: None,
-            last_fetched: None,
             loaded_list_key: None,
-            active_list_request: None,
-            list_request_generation: 0,
-            active_comments_request: None,
-            comments_request_generation: 0,
+            fetched_at: None,
+            loading_more: false,
+            paused_until: None,
+            visible: false,
+            window_active: true,
+            revalidate_on_show: false,
+            list_task: None,
+            more_task: None,
+            comments_task: None,
+            poll_task: None,
+            prefetch: DetailPrefetcher::default(),
             search_query: None,
             is_searching: false,
             query_input: {
@@ -244,15 +265,6 @@ impl IssuesPanel {
         }
     }
 
-    pub fn has_issues_loaded(&self) -> bool {
-        let current = self.current_display_key();
-        issue_list_key_is_loaded(self.loaded_list_key.as_ref(), current.as_ref())
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.active_list_request.is_some()
-    }
-
     fn request_identity(&self) -> Option<GithubRequestIdentity> {
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
             return None;
@@ -275,16 +287,12 @@ impl IssuesPanel {
     }
 
     fn invalidate_requests_and_data(&mut self, cx: &mut Context<Self>) {
-        self.list_request_generation = self.list_request_generation.wrapping_add(1);
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        self.active_list_request = None;
-        self.active_comments_request = None;
-        self.is_loading = false;
+        self.list_task = None;
+        self.comments_task = None;
+        self.list_loading = false;
         self.comments_loading = false;
-        self.issues = Vec::new().into();
-        self.loaded_list_key = None;
-        self.last_fetched = None;
-        self.selected_index = None;
+        self.clear_rows();
+        self.paused_until = None;
         self.selected_issue = None;
         self.selected_comments.clear();
         self.comments_error = None;
@@ -328,142 +336,559 @@ impl IssuesPanel {
         self.github_owner = owner;
         self.github_repo = repo;
         // Clear an error from the previous remote once a valid one is known
-        // (it loads asynchronously after the tab opens). The panel fetches
-        // lazily when next viewed.
+        // (it loads asynchronously after the tab opens).
         if now_configured {
             self.error = None;
             self.auth_required = false;
+            self.load_list(false, cx);
         }
         cx.notify();
     }
 
-    pub fn fetch_issues(&mut self, cx: &mut Context<Self>) {
-        self.fetch_issues_with_policy(false, cx);
+    /// Shows or hides the panel. Only a panel on screen talks to GitHub: it
+    /// paints what is stored the moment it shows, and asks whether that
+    /// changed once it is older than the freshness window.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            let force = std::mem::take(&mut self.revalidate_on_show);
+            self.revalidate(force, cx);
+        } else {
+            self.prefetch.reset();
+        }
+        self.update_polling(cx);
+    }
+
+    /// The window came to the front, or went behind another.
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active && self.visible {
+            self.revalidate(false, cx);
+        }
+        self.update_polling(cx);
     }
 
     fn force_fetch_issues(&mut self, cx: &mut Context<Self>) {
-        self.fetch_issues_with_policy(true, cx);
+        self.revalidate(true, cx);
     }
 
     fn retry_current_request(&mut self, cx: &mut Context<Self>) {
-        if let Some(query) = self.search_query.clone() {
-            self.do_search(query, cx);
-        } else {
-            self.force_fetch_issues(cx);
+        self.force_fetch_issues(cx);
+    }
+
+    /// The list, and the open issue's comments, revalidated when older than
+    /// the freshness window or when `force` is set.
+    fn revalidate(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.load_list(force, cx);
+        if self.view_mode == IssuesPanelView::Detail {
+            if let Some(issue) = self.selected_issue.clone() {
+                self.load_comments(&issue, force, cx);
+            }
         }
     }
 
-    fn fetch_issues_with_policy(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Ask again every few minutes, while the panel is on screen and the
+    /// window is in front.
+    fn update_polling(&mut self, cx: &mut Context<Self>) {
+        if !(self.visible && self.window_active) {
+            self.poll_task = None;
+            return;
+        }
+        if self.poll_task.is_some() {
+            return;
+        }
+        self.poll_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| loop {
+            cx.background_executor().timer(POLL_INTERVAL).await;
+            if this
+                .update(cx, |panel, cx| panel.revalidate(false, cx))
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+
+    fn selected_number(&self) -> Option<u64> {
+        self.selected_issue.as_ref().map(|issue| issue.number)
+    }
+
+    /// Public repositories are readable without a token, so requests go out
+    /// unauthenticated when none is configured; auth failures are reported
+    /// through `auth_required`.
+    fn request_token(&self) -> Option<String> {
+        self.github_token.clone().filter(|token| !token.is_empty())
+    }
+
+    /// Page `page` of the current list or search. Open issues are few enough
+    /// to fetch whole; closed ones and search results come a page at a time.
+    fn list_request(&self, page: usize) -> Option<GithubRequest<Issue>> {
+        self.request_identity()?;
+        let owner = self.github_owner.clone();
+        let repo = self.github_repo.clone();
+        let request = match &self.search_query {
+            Some(query) => GithubRequest {
+                url: page_url(&github_issue_search_url(&owner, &repo, query), page),
+                pagination: Pagination::FirstPage,
+                parse: parse_github_issue_search,
+                token: self.request_token(),
+                owner,
+                repo,
+            },
+            None => GithubRequest {
+                url: page_url(
+                    &github_issues_url(&owner, &repo, self.filter.api_value()),
+                    page,
+                ),
+                pagination: if self.filter == IssueFilter::Open && page == 1 {
+                    Pagination::All
+                } else {
+                    Pagination::FirstPage
+                },
+                parse: parse_github_issues,
+                token: self.request_token(),
+                owner,
+                repo,
+            },
+        };
+        Some(request)
+    }
+
+    fn comments_request(&self, number: u64) -> Option<GithubRequest<IssueComment>> {
+        self.request_identity()?;
+        Some(GithubRequest {
+            owner: self.github_owner.clone(),
+            repo: self.github_repo.clone(),
+            url: github_comments_url(&self.github_owner, &self.github_repo, number),
+            token: self.request_token(),
+            pagination: Pagination::All,
+            parse: parse_github_comments,
+        })
+    }
+
+    fn load_list(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.revalidate_on_show |= force;
+            return;
+        }
         // Without a GitHub remote there is nothing to ask for; the panel says
         // so as an empty state rather than as an error with a Retry that
         // cannot help.
-        if self.github_owner.is_empty() || self.github_repo.is_empty() {
+        let (Some(key), Some(request)) = (self.current_display_key(), self.list_request(1)) else {
             cx.notify();
             return;
-        }
-
-        // Public repositories are readable without a token, so attempt the
-        // fetch unauthenticated when none is configured; auth failures are
-        // reported through `auth_required` below.
-        let token = self.github_token.clone().filter(|t| !t.is_empty());
-        let key = IssueListRequestKey {
-            identity: self.request_identity().expect("configured GitHub identity"),
-            mode: IssueListMode::Filter(self.filter.clone()),
         };
-
-        if self
-            .active_list_request
-            .as_ref()
-            .is_some_and(|(_, active_key)| active_key == &key)
-        {
-            return;
+        if self.loaded_list_key.as_ref() != Some(&key) {
+            // Another filter's or search's rows must not stand in for these.
+            self.clear_rows();
+            self.error = None;
+            self.auth_required = false;
         }
-
-        // Skip refetch if data was loaded recently (within 60 seconds).
-        if !force && self.loaded_list_key.as_ref() == Some(&key) {
-            if let Some(last) = self.last_fetched {
-                if last.elapsed() < std::time::Duration::from_secs(60) {
-                    log::debug!(
-                        "fetch_issues: cached, skipping (loaded {:.0}s ago)",
-                        last.elapsed().as_secs_f32()
-                    );
+        log::debug!(
+            "load_issues: {}/{} mode={:?} force={}",
+            self.github_owner,
+            self.github_repo,
+            key.mode,
+            force
+        );
+        let http = cx.http_client();
+        let GithubLoad {
+            updates,
+            requesting,
+        } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        self.list_loading = requesting;
+        cx.notify();
+        self.list_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| panel.apply_list_update(&key, update, cx))
+                    .is_err()
+                {
                     return;
                 }
             }
+            this.update(cx, |panel, cx| {
+                panel.list_loading = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_list_update(
+        &mut self,
+        key: &IssueListRequestKey,
+        update: GithubUpdate<Issue>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_display_key().as_ref() != Some(key) {
+            return;
         }
-
-        self.is_loading = true;
-        self.error = None;
-        self.auth_required = false;
-        cx.notify();
-
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let state = self.filter.api_value().to_string();
-        log::info!("fetch_issues: {}/{} filter={}", owner, repo, state);
-        let http = cx.http_client();
-        let url = github_issues_url(&owner, &repo, &state);
-        let data_key = GithubDataKey::new(&owner, &repo, &url, token.as_deref());
-        let fetch_task = self.github_data.update(cx, |service, cx| {
-            service.fetch_collection(
-                data_key,
-                url,
-                token,
-                http,
-                if force {
-                    GithubFetchPolicy::Revalidate
-                } else {
-                    GithubFetchPolicy::UseFresh
-                },
-                cx,
-            )
-        });
-        self.list_request_generation = self.list_request_generation.wrapping_add(1);
-        let request_generation = self.list_request_generation;
-        self.active_list_request = Some((request_generation, key.clone()));
-
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result = match fetch_task.await {
-                Ok(payload) => {
-                    log_payload_metadata("issues", &payload);
-                    let bodies = payload.bodies;
-                    cx.background_executor()
-                        .spawn(async move { parse_github_issues(&bodies) })
-                        .await
+        match update {
+            GithubUpdate::Cached(snapshot) => {
+                let already_newer = self.loaded_list_key.as_ref() == Some(key)
+                    && self
+                        .fetched_at
+                        .is_some_and(|fetched_at| fetched_at >= snapshot.fetched_at);
+                if !already_newer {
+                    self.show_first_pages(key, snapshot, cx);
+                    self.queue_prefetch(None, cx);
                 }
-                Err(error) => Err(error),
-            };
-            cx.update(|cx| {
-                this.update(cx, |panel, cx| {
-                    if !request_is_current(
-                        panel.active_list_request.as_ref(),
-                        request_generation,
-                        &key,
-                    ) {
-                        return;
+            }
+            GithubUpdate::Fresh(snapshot) => {
+                log::debug!("load_issues complete: {} rows", snapshot.items.len());
+                self.show_first_pages(key, snapshot, cx);
+                self.error = None;
+                self.auth_required = false;
+                self.paused_until = None;
+                self.prefetch.reset();
+                self.queue_prefetch(None, cx);
+            }
+            GithubUpdate::Paused { until } => self.paused_until = Some(until),
+            GithubUpdate::Failed(error) => {
+                self.auth_required = error.auth_required && !self.has_token();
+                if error.invalidates_cache() || self.auth_required {
+                    self.clear_rows();
+                }
+                self.error = Some(LoadError::from_collection(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_first_pages(
+        &mut self,
+        key: &IssueListRequestKey,
+        snapshot: GithubSnapshot<Issue>,
+        cx: &mut Context<Self>,
+    ) {
+        let in_doubt =
+            self.pages
+                .set_first(snapshot.items, snapshot.pages, snapshot.has_more, |issue| {
+                    issue.number
+                });
+        self.fetched_at = Some(snapshot.fetched_at);
+        self.loaded_list_key = Some(key.clone());
+        self.rebuild_rows(cx);
+        if !in_doubt.is_empty() {
+            self.confirm_later_pages(in_doubt, cx);
+        }
+    }
+
+    /// Rebuild the rows from the pages, keeping the selection on the issue it
+    /// was on wherever that has moved, and the open issue in step with its
+    /// row.
+    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        let selected = self
+            .selected_index
+            .and_then(|index| self.issues.get(index))
+            .map(|issue| issue.number);
+        self.issues = self.pages.rows(|issue| issue.number).into();
+        self.selected_index = retained_selection(selected, &self.issues, |issue| issue.number);
+        self.follow_open_issue(cx);
+    }
+
+    /// The issue open in the detail view is a copy of its row from when it
+    /// was opened, and only the list is asked about again. Without this the
+    /// copy went stale: an issue opened with no comments kept saying so, and
+    /// since an issue nobody has commented on is never asked for comments,
+    /// its first comment could not arrive until it was opened again.
+    fn follow_open_issue(&mut self, cx: &mut Context<Self>) {
+        let Some((issue, comments_changed)) = self
+            .selected_issue
+            .as_ref()
+            .and_then(|open| refreshed_open_issue(open, &self.issues))
+        else {
+            return;
+        };
+        // A selection is offsets into the text that was on screen.
+        if self
+            .selected_issue
+            .as_ref()
+            .is_some_and(|open| open.title != issue.title || open.body != issue.body)
+        {
+            self.selection.clear();
+        }
+        self.selected_issue = Some(issue.clone());
+        // The count is GitHub saying the thread is not the one stored, so the
+        // stored copy's age does not excuse it from being asked about.
+        if comments_changed && self.view_mode == IssuesPanelView::Detail {
+            self.load_comments(&issue, true, cx);
+        }
+    }
+
+    fn clear_rows(&mut self) {
+        self.issues = Vec::new().into();
+        self.pages.clear();
+        self.more_task = None;
+        self.loading_more = false;
+        self.selected_index = None;
+        self.loaded_list_key = None;
+        self.fetched_at = None;
+        self.prefetch.reset();
+    }
+
+    /// The updates for `page` of the current list, or `None` when the panel
+    /// may not ask: it is hidden, or has no repository to ask about.
+    fn page_updates(
+        &mut self,
+        page: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<GithubUpdates<Issue>> {
+        if !self.visible {
+            return None;
+        }
+        let request = self.list_request(page)?;
+        let http = cx.http_client();
+        let GithubLoad { updates, .. } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        Some(updates)
+    }
+
+    /// Fetch the page after the last one shown.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading_more || !self.pages.has_more() {
+            return;
+        }
+        let page = self.pages.next_page();
+        let (Some(key), Some(updates)) = (
+            self.current_display_key(),
+            self.page_updates(page, false, cx),
+        ) else {
+            return;
+        };
+        self.loading_more = true;
+        cx.notify();
+        self.more_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.apply_more_update(&key, page, update, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                panel.loading_more = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Ask GitHub again for the later pages a changed first page put in
+    /// doubt, in order. The rows held stay on screen meanwhile. A page GitHub
+    /// does not answer for — the panel was hidden, the rate limit is nearly
+    /// spent, the request failed — is dropped with every page after it, and
+    /// Load more fetches it again.
+    fn confirm_later_pages(&mut self, pages: Range<usize>, cx: &mut Context<Self>) {
+        let Some(key) = self.current_display_key() else {
+            return;
+        };
+        self.loading_more = true;
+        self.more_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let mut unconfirmed = None;
+            for page in pages {
+                let Ok(updates) = this.update(cx, |panel, cx| {
+                    if panel.loaded_list_key.as_ref() != Some(&key)
+                        || !panel.pages.holds_later_page(page)
+                    {
+                        return None;
                     }
-                    panel.is_loading = false;
-                    panel.active_list_request = None;
-                    match result {
-                        Ok(issues) => {
-                            panel.issues = issues.into();
-                            panel.selected_index = None;
-                            panel.last_fetched = Some(std::time::Instant::now());
-                            panel.loaded_list_key = Some(key);
-                            log::info!("fetch_issues complete: {} issues", panel.issues.len());
-                        }
-                        Err(e) => {
-                            let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
-                            panel.auth_required = e.auth_required && no_token;
-                            panel.error = Some(LoadError::from_collection(&e));
+                    panel.page_updates(page, true, cx)
+                }) else {
+                    return;
+                };
+                let mut confirmed = false;
+                if let Some(updates) = updates {
+                    while let Some(update) = updates.next().await {
+                        confirmed |= matches!(update, GithubUpdate::Fresh(_));
+                        if this
+                            .update(cx, |panel, cx| {
+                                panel.apply_more_update(&key, page, update, cx)
+                            })
+                            .is_err()
+                        {
+                            return;
                         }
                     }
+                }
+                if !confirmed {
+                    unconfirmed = Some(page);
+                    break;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                if let Some(page) = unconfirmed {
+                    if panel.loaded_list_key.as_ref() == Some(&key) {
+                        panel.pages.drop_from(page);
+                        panel.rebuild_rows(cx);
+                    }
+                }
+                panel.loading_more = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_more_update(
+        &mut self,
+        key: &IssueListRequestKey,
+        page: usize,
+        update: GithubUpdate<Issue>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loaded_list_key.as_ref() != Some(key) {
+            return;
+        }
+        match update {
+            GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
+                self.pages.set_page(page, snapshot.items, snapshot.has_more);
+                self.rebuild_rows(cx);
+            }
+            GithubUpdate::Paused { until } => self.paused_until = Some(until),
+            GithubUpdate::Failed(error) => self.error = Some(LoadError::from_collection(&error)),
+        }
+        cx.notify();
+    }
+
+    /// Load `issue`'s comments. An issue the list says nobody has commented
+    /// on needs no request at all.
+    fn load_comments(&mut self, issue: &Issue, force: bool, cx: &mut Context<Self>) {
+        if issue.comments_count == 0 && !force {
+            self.comments_task = None;
+            self.comments_loading = false;
+            return;
+        }
+        let number = issue.number;
+        let Some(request) = self.comments_request(number) else {
+            return;
+        };
+        let http = cx.http_client();
+        let GithubLoad { updates, .. } = self
+            .github_data
+            .update(cx, |service, cx| service.load(request, force, http, cx));
+        if self.selected_comments.is_empty() {
+            self.comments_loading = true;
+        }
+        self.comments_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            while let Some(update) = updates.next().await {
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.apply_comments_update(number, update, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            this.update(cx, |panel, cx| {
+                if panel.selected_number() == Some(number) {
+                    panel.comments_loading = false;
                     cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_comments_update(
+        &mut self,
+        number: u64,
+        update: GithubUpdate<IssueComment>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_number() != Some(number) {
+            return;
+        }
+        match update {
+            GithubUpdate::Cached(snapshot) | GithubUpdate::Fresh(snapshot) => {
+                self.selected_comments = snapshot.items.to_vec();
+                self.comments_loading = false;
+                self.comments_error = None;
+                if let Some(issue) = self.selected_issue.clone() {
+                    cx.emit(IssuesPanelEvent::IssueSelected(
+                        issue,
+                        self.selected_comments.clone(),
+                    ));
+                }
+            }
+            GithubUpdate::Paused { until } => {
+                self.paused_until = Some(until);
+                self.comments_loading = false;
+            }
+            GithubUpdate::Failed(error) => {
+                self.comments_loading = false;
+                if self.selected_comments.is_empty() {
+                    self.comments_error = Some(error.message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Fetch ahead the comments of the first rows and of the row under the
+    /// keyboard, so opening one shows them at once. Only with a token: an
+    /// authenticated request for something unchanged is free, an anonymous
+    /// one spends a sixtieth of the hour's allowance. Issues nobody has
+    /// commented on are skipped; there is nothing to fetch.
+    fn queue_prefetch(&mut self, focused: Option<u64>, cx: &mut Context<Self>) {
+        let paused = self
+            .github_data
+            .read(cx)
+            .paused_until(self.github_token.as_deref(), "core", now_secs())
+            .is_some();
+        if !self.visible || !self.has_token() || paused {
+            return;
+        }
+        let commented = |number: &u64| {
+            self.issues
+                .iter()
+                .any(|issue| issue.number == *number && issue.comments_count > 0)
+        };
+        let candidates: Vec<u64> =
+            prefetch_candidates(self.issues.iter().map(|issue| issue.number), focused)
+                .into_iter()
+                .filter(commented)
+                .collect();
+        self.prefetch.enqueue(candidates);
+        self.pump_prefetch(cx);
+    }
+
+    fn pump_prefetch(&mut self, cx: &mut Context<Self>) {
+        while let Some((number, generation)) = self.prefetch.start_next() {
+            let Some(request) = self.comments_request(number) else {
+                self.prefetch.finished(generation);
+                continue;
+            };
+            let http = cx.http_client();
+            let GithubLoad { updates, .. } = self
+                .github_data
+                .update(cx, |service, cx| service.load(request, false, http, cx));
+            cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+                while updates.next().await.is_some() {}
+                this.update(cx, |panel, cx| {
+                    panel.prefetch.finished(generation);
+                    if panel.visible {
+                        panel.pump_prefetch(cx);
+                    }
                 })
                 .ok();
-            });
-        })
-        .detach();
+            })
+            .detach();
+        }
     }
 
     fn select_issue(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -476,86 +901,15 @@ impl IssuesPanel {
         self.body_copied_at = None;
         self.selected_comments = Vec::new();
         self.comments_error = None;
-        self.comments_loading = true;
         self.view_mode = IssuesPanelView::Detail;
+        self.load_comments(&issue, false, cx);
         cx.notify();
-
-        let token = self.github_token.clone().filter(|t| !t.is_empty());
-
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let issue_number = issue.number;
-        let Some(identity) = self.request_identity() else {
-            return;
-        };
-        let request_key = IssueCommentsRequestKey {
-            identity,
-            issue_number,
-        };
-        if self
-            .active_comments_request
-            .as_ref()
-            .is_some_and(|(_, active_key)| active_key == &request_key)
-        {
-            return;
-        }
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        let request_generation = self.comments_request_generation;
-        self.active_comments_request = Some((request_generation, request_key.clone()));
-        let http = cx.http_client();
-        let url = github_comments_url(&owner, &repo, issue_number);
-        let data_key = GithubDataKey::new(&owner, &repo, &url, token.as_deref());
-        let fetch_task = self.github_data.update(cx, |service, cx| {
-            service.fetch_collection(data_key, url, token, http, GithubFetchPolicy::UseFresh, cx)
-        });
-        let issue_for_event = issue;
-
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result = match fetch_task.await {
-                Ok(payload) => {
-                    log_payload_metadata("issue comments", &payload);
-                    let bodies = payload.bodies;
-                    cx.background_executor()
-                        .spawn(async move { parse_github_comments(&bodies) })
-                        .await
-                }
-                Err(error) => Err(error.message),
-            };
-            cx.update(|cx| {
-                this.update(cx, |panel, cx| {
-                    let is_current = request_is_current(
-                        panel.active_comments_request.as_ref(),
-                        request_generation,
-                        &request_key,
-                    ) && panel.selected_issue.as_ref().map(|issue| issue.number)
-                        == Some(issue_number);
-                    if !is_current {
-                        return;
-                    }
-                    panel.active_comments_request = None;
-                    panel.comments_loading = false;
-                    match result {
-                        Ok(comments) => {
-                            panel.selected_comments = comments.clone();
-                            cx.emit(IssuesPanelEvent::IssueSelected(issue_for_event, comments));
-                        }
-                        Err(e) => {
-                            panel.comments_error = Some(e);
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            });
-        })
-        .detach();
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         self.selection.clear();
-        self.comments_request_generation = self.comments_request_generation.wrapping_add(1);
-        self.active_comments_request = None;
+        self.comments_task = None;
         self.comments_loading = false;
         self.view_mode = IssuesPanelView::List;
         self.selected_issue = None;
@@ -573,7 +927,7 @@ impl IssuesPanel {
         }
         if filter_change_requires_fetch(&self.filter, &filter, had_search) {
             self.filter = filter;
-            self.force_fetch_issues(cx);
+            self.load_list(false, cx);
         }
     }
 
@@ -582,13 +936,9 @@ impl IssuesPanel {
         self.is_searching = !self.is_searching;
         if !self.is_searching {
             self.search_query = None;
-            // Exiting search must restore the normal filtered list. Search
-            // results may have replaced `issues`, so force a refetch by
-            // clearing the cache timestamp rather than relying on the list
-            // being empty.
+            // Leaving a search restores the filtered list it replaced.
             if had_query || self.issues.is_empty() {
-                self.last_fetched = None;
-                self.fetch_issues(cx);
+                self.load_list(false, cx);
             }
         }
         cx.notify();
@@ -596,102 +946,9 @@ impl IssuesPanel {
 
     fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim();
-        if query.is_empty() {
-            self.is_searching = false;
-            self.search_query = None;
-            self.force_fetch_issues(cx);
-            return;
-        }
-        self.search_query = Some(query.to_string());
         self.is_searching = false;
-        self.do_search(query.to_string(), cx);
-    }
-
-    fn do_search(&mut self, query: String, cx: &mut Context<Self>) {
-        // Without a GitHub remote there is nothing to ask for; the panel says
-        // so as an empty state rather than as an error with a Retry that
-        // cannot help.
-        if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            cx.notify();
-            return;
-        }
-        let token = self.github_token.clone().filter(|t| !t.is_empty());
-        let request_key = IssueListRequestKey {
-            identity: self.request_identity().expect("configured GitHub identity"),
-            mode: IssueListMode::Search(query.clone()),
-        };
-        if self
-            .active_list_request
-            .as_ref()
-            .is_some_and(|(_, active_key)| active_key == &request_key)
-        {
-            return;
-        }
-        self.is_loading = true;
-        self.error = None;
-        self.auth_required = false;
-        cx.notify();
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let http = cx.http_client();
-        let url = github_issue_search_url(&owner, &repo, &query);
-        let data_key = GithubDataKey::new(&owner, &repo, &url, token.as_deref());
-        let fetch_task = self.github_data.update(cx, |service, cx| {
-            service.fetch_collection(
-                data_key,
-                url,
-                token,
-                http,
-                GithubFetchPolicy::Revalidate,
-                cx,
-            )
-        });
-        self.list_request_generation = self.list_request_generation.wrapping_add(1);
-        let request_generation = self.list_request_generation;
-        self.active_list_request = Some((request_generation, request_key.clone()));
-        log::info!("search_issues: {}/{} query='{}'", owner, repo, query);
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result = match fetch_task.await {
-                Ok(payload) => {
-                    log_payload_metadata("issue search", &payload);
-                    let bodies = payload.bodies;
-                    cx.background_executor()
-                        .spawn(async move { parse_github_issue_search(&bodies) })
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            cx.update(|cx| {
-                let _ = this.update(cx, |panel, cx| {
-                    let is_current = request_is_current(
-                        panel.active_list_request.as_ref(),
-                        request_generation,
-                        &request_key,
-                    );
-                    if !is_current {
-                        return;
-                    }
-                    panel.active_list_request = None;
-                    panel.is_loading = false;
-                    match result {
-                        Ok(issues) => {
-                            panel.issues = issues.into();
-                            panel.selected_index = None;
-                            panel.last_fetched = Some(std::time::Instant::now());
-                            panel.loaded_list_key = Some(request_key);
-                            log::info!("search_issues complete: {} results", panel.issues.len());
-                        }
-                        Err(e) => {
-                            let no_token = panel.github_token.as_deref().unwrap_or("").is_empty();
-                            panel.auth_required = e.auth_required && no_token;
-                            panel.error = Some(LoadError::from_collection(&e));
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        self.search_query = (!query.is_empty()).then(|| query.to_string());
+        self.load_list(false, cx);
     }
 
     /// Runs a keyboard command scoped to the shared `List` group.
@@ -742,6 +999,9 @@ impl IssuesPanel {
         self.selected_index = Some(row);
         self.scroll_handle
             .scroll_to_item(row, ScrollStrategy::Nearest);
+        if let Some(number) = self.issues.get(row).map(|issue| issue.number) {
+            self.queue_prefetch(Some(number), cx);
+        }
         cx.notify();
     }
 
@@ -856,20 +1116,33 @@ impl IssuesPanel {
                         this.toggle_search(cx);
                     })),
             )
-            .child(
+            .child(if self.list_loading && !self.issues.is_empty() {
+                // The rows stay put while GitHub is asked whether they
+                // changed; the refresh button turning is all that says so.
+                div()
+                    .flex_none()
+                    .px_1()
+                    .child(
+                        Spinner::new()
+                            .size(SpinnerSize::Small)
+                            .delayed_from(IconName::Refresh, Color::Muted),
+                    )
+                    .into_any_element()
+            } else {
                 IconButton::new("issues-refresh", IconName::Refresh)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
                     .tooltip(t!("common.refresh"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        // Force a fresh fetch even within the cache window, and
-                        // discard any active search so Refresh always restores
-                        // the normal filtered list.
+                        // Ask GitHub even within the freshness window, and
+                        // discard any active search so Refresh always
+                        // restores the normal filtered list.
                         this.is_searching = false;
                         this.search_query = None;
                         this.force_fetch_issues(cx);
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -1156,24 +1429,44 @@ impl Render for IssuesPanel {
                 .into_any_element();
         }
 
-        if self.is_loading {
+        let paused_until = self.paused_until.filter(|until| *until > now_secs());
+        // Placeholders only while there is nothing at all to show: a stored
+        // list, even an empty one, is shown while GitHub is asked about it.
+        if self.loaded_list_key.is_none() && !self.list_loading {
+            if let Some(error) = &self.error {
+                return panel
+                    .child(error_state(
+                        t!("github.load_failed.issues"),
+                        error.description(self.has_token()),
+                        "retry-issues",
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.retry_current_request(cx)),
+                    ))
+                    .into_any_element();
+            }
+        }
+        if self.loaded_list_key.is_none() && paused_until.is_none() {
             return panel
                 .child(loading_rows("issues-loading", cx))
                 .into_any_element();
         }
 
-        if let Some(error) = &self.error {
-            return panel
-                .child(error_state(
-                    t!("github.load_failed.issues"),
-                    error.description(self.has_token()),
-                    "retry-issues",
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.retry_current_request(cx)),
-                ))
-                .into_any_element();
+        if let Some(notice) = feed_notice(
+            paused_until,
+            self.error.as_ref(),
+            self.has_token(),
+            "issues-notice-retry",
+            cx.listener(|this, _: &ClickEvent, _, cx| this.retry_current_request(cx)),
+            cx,
+        ) {
+            panel = panel.child(notice);
         }
 
         if self.issues.is_empty() {
+            // Paused before anything was ever stored: the notice says why the
+            // list is blank, and "nothing found" would not be true.
+            if self.loaded_list_key.is_none() {
+                return panel.into_any_element();
+            }
             let empty_msg = match &self.filter {
                 IssueFilter::Open => t!("issues.empty.open"),
                 IssueFilter::Closed => t!("issues.empty.closed"),
@@ -1236,6 +1529,14 @@ impl Render for IssuesPanel {
         );
         panel = panel
             .child(Scrollbar::vertical("issues-scrollbar", self.scroll_handle.clone()).overlay());
+        if self.pages.has_more() {
+            panel = panel.child(load_more_footer(
+                "issues-load-more",
+                self.loading_more,
+                cx.listener(|this, _: &ClickEvent, _, cx| this.load_more(cx)),
+                cx,
+            ));
+        }
 
         panel.into_any_element()
     }
@@ -1310,17 +1611,11 @@ fn parse_issue_item(item: &serde_json::Value) -> Option<Issue> {
     })
 }
 
-fn parse_github_issues(bodies: &[String]) -> Result<Vec<Issue>, GithubCollectionError> {
-    let mut issues = Vec::new();
-    for body in bodies {
-        let json: serde_json::Value = serde_json::from_str(body)
-            .map_err(|e| GithubCollectionError::transport(e.to_string()))?;
-        let items = json
-            .as_array()
-            .ok_or_else(|| GithubCollectionError::transport("Expected JSON array".into()))?;
-        issues.extend(items.iter().filter_map(parse_issue_item));
-    }
-    Ok(issues)
+/// One page of the issue list, read into the fields the panel shows.
+fn parse_github_issues(body: &str) -> Result<Vec<Issue>, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = json.as_array().ok_or("Expected JSON array")?;
+    Ok(items.iter().filter_map(parse_issue_item).collect())
 }
 
 fn github_issue_search_url(owner: &str, repo: &str, query: &str) -> String {
@@ -1332,20 +1627,14 @@ fn github_issue_search_url(owner: &str, repo: &str, query: &str) -> String {
     )
 }
 
-fn parse_github_issue_search(bodies: &[String]) -> Result<Vec<Issue>, GithubCollectionError> {
-    let mut issues = Vec::new();
-    for body in bodies {
-        let json: serde_json::Value = serde_json::from_str(body)
-            .map_err(|e| GithubCollectionError::transport(e.to_string()))?;
-        let items = json
-            .get("items")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                GithubCollectionError::transport("Expected 'items' array in search response".into())
-            })?;
-        issues.extend(items.iter().filter_map(parse_issue_item));
-    }
-    Ok(issues)
+/// One page of issue search results.
+fn parse_github_issue_search(body: &str) -> Result<Vec<Issue>, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or("Expected 'items' array in search response")?;
+    Ok(items.iter().filter_map(parse_issue_item).collect())
 }
 
 pub(crate) fn github_comments_url(owner: &str, repo: &str, issue_number: u64) -> String {
@@ -1355,61 +1644,22 @@ pub(crate) fn github_comments_url(owner: &str, repo: &str, issue_number: u64) ->
     )
 }
 
-fn parse_github_comments(bodies: &[String]) -> Result<Vec<IssueComment>, String> {
-    let mut comments = Vec::new();
-    for body in bodies {
-        let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-        let items = json.as_array().ok_or("Expected JSON array")?;
-
-        for item in items {
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let author_avatar = item
-                .get("user")
-                .and_then(|u| u.get("avatar_url"))
-                .and_then(|v| v.as_str())
-                .map(small_avatar_url);
-            let body_text = item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let created = item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .and_then(parse_github_timestamp);
-
-            comments.push(IssueComment {
-                author,
-                author_avatar,
-                body: body_text,
-                created,
-            });
-        }
-    }
-
-    Ok(comments)
-}
-
-fn log_payload_metadata(resource: &str, payload: &GithubCollectionPayload) {
-    log::debug!(
-        "GitHub {resource} response: cache={}, remaining={:?}, reset={:?}",
-        payload.from_cache,
-        payload.rate_limit.remaining,
-        payload.rate_limit.reset_epoch_seconds
-    );
-}
-
-fn token_fingerprint(token: Option<&str>) -> Option<u64> {
-    token.filter(|token| !token.is_empty()).map(|token| {
-        let mut hasher = DefaultHasher::new();
-        token.hash(&mut hasher);
-        hasher.finish()
-    })
+/// One page of an issue's comments.
+fn parse_github_comments(body: &str) -> Result<Vec<IssueComment>, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let items = json.as_array().ok_or("Expected JSON array")?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let text = |pointer: &str| item.pointer(pointer).and_then(|v| v.as_str());
+            IssueComment {
+                author: text("/user/login").unwrap_or("unknown").to_string(),
+                author_avatar: text("/user/avatar_url").map(small_avatar_url),
+                body: text("/body").unwrap_or("").to_string(),
+                created: text("/created_at").and_then(parse_github_timestamp),
+            }
+        })
+        .collect())
 }
 
 /// Parse GitHub owner/repo from a remote URL.
@@ -1444,6 +1694,53 @@ pub fn parse_github_owner_repo(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue(number: u64, title: &str, comments_count: u32) -> Issue {
+        Issue {
+            number,
+            title: title.into(),
+            body: None,
+            state: IssueState::Open,
+            author: "ada".into(),
+            author_avatar: None,
+            created: None,
+            labels: Vec::new(),
+            comments_count,
+        }
+    }
+
+    /// The issue open in the detail view follows its row. One opened with no
+    /// comments is never asked for any, so its first comment arrives only
+    /// because the refreshed row's count says there is one to fetch.
+    #[test]
+    fn the_open_issue_follows_its_refreshed_row() {
+        let open = issue(7, "Crash on open", 0);
+
+        let rows = [issue(3, "Other", 4), issue(7, "Crash on open", 1)];
+        let (refreshed, comments_changed) =
+            refreshed_open_issue(&open, &rows).expect("the row is listed");
+        assert_eq!(refreshed.comments_count, 1);
+        assert!(comments_changed, "the first comment is to be fetched");
+
+        // The same count is the same thread: a retitled issue is shown under
+        // its new title without asking for its comments again.
+        let rows = [issue(7, "Crash when opening a bare repository", 0)];
+        let (refreshed, comments_changed) =
+            refreshed_open_issue(&open, &rows).expect("the row is listed");
+        assert_eq!(refreshed.title, "Crash when opening a bare repository");
+        assert!(!comments_changed);
+
+        // A deleted comment changes the thread as well.
+        let (_, comments_changed) = refreshed_open_issue(
+            &issue(7, "Crash on open", 2),
+            &[issue(7, "Crash on open", 1)],
+        )
+        .expect("the row is listed");
+        assert!(comments_changed);
+
+        // An issue that left the list stays on screen as it was.
+        assert!(refreshed_open_issue(&open, &[issue(3, "Other", 4)]).is_none());
+    }
 
     #[test]
     fn test_issue_filter_api_value() {
@@ -1502,40 +1799,29 @@ mod tests {
     }
 
     #[test]
-    fn loaded_state_depends_on_request_key_not_row_count() {
-        let key = IssueListRequestKey {
-            identity: GithubRequestIdentity {
-                owner: "owner".into(),
-                repo: "empty-repo".into(),
-                auth_fingerprint: None,
-            },
-            mode: IssueListMode::Filter(IssueFilter::Open),
-        };
-
-        assert!(issue_list_key_is_loaded(Some(&key), Some(&key)));
-        assert!(!issue_list_key_is_loaded(None, Some(&key)));
+    fn search_results_read_from_the_items_array() {
+        let body = r#"{"total_count": 1, "items": [
+            {"number": 3, "title": "Found", "state": "closed", "comments": 1}
+        ]}"#;
+        let issues = parse_github_issue_search(body).expect("parses");
+        assert_eq!(issues[0].number, 3);
+        assert_eq!(issues[0].state, IssueState::Closed);
+        assert!(parse_github_issue_search("[]").is_err());
     }
 
     #[test]
-    fn current_request_requires_matching_generation_and_key() {
-        let key = IssueListRequestKey {
-            identity: GithubRequestIdentity {
-                owner: "owner".into(),
-                repo: "repo".into(),
-                auth_fingerprint: None,
-            },
-            mode: IssueListMode::Filter(IssueFilter::Open),
-        };
-        let other_key = IssueListRequestKey {
-            mode: IssueListMode::Filter(IssueFilter::Closed),
-            ..key.clone()
-        };
-        let active = (7, key.clone());
-
-        assert!(request_is_current(Some(&active), 7, &key));
-        assert!(!request_is_current(Some(&active), 6, &key));
-        assert!(!request_is_current(Some(&active), 7, &other_key));
-        assert!(!request_is_current(None, 7, &key));
+    fn issue_comments_read_author_body_and_time() {
+        let comments = parse_github_comments(
+            r#"[{"user": {"login": "ada", "avatar_url": "https://a/u/1"}, "body": "Same here",
+                 "created_at": "2026-10-15T09:34:31Z"}]"#,
+        )
+        .unwrap();
+        assert_eq!(comments[0].author, "ada");
+        assert_eq!(
+            comments[0].author_avatar.as_deref(),
+            Some("https://a/u/1?s=48")
+        );
+        assert_eq!(comments[0].body, "Same here");
     }
 
     #[test]
@@ -1566,7 +1852,7 @@ mod tests {
              "labels": [{"name": "bug", "color": "d73a4a"}]},
             {"number": 8, "title": "A PR", "state": "open", "pull_request": {}}
         ]"#;
-        let issues = parse_github_issues(&[body.to_string()]).expect("parses");
+        let issues = parse_github_issues(body).expect("parses");
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
         assert_eq!(issue.number, 7);

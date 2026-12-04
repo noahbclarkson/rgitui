@@ -5,6 +5,7 @@ mod events;
 mod focus;
 mod key_handler;
 mod layout;
+mod network_activity;
 mod operations;
 mod state;
 mod tabs;
@@ -139,12 +140,60 @@ pub(super) struct ViewCaches {
     >,
 }
 
+/// The most the commit-diff cache of one tab may hold, in bytes.
+///
+/// It holds the commits the cursor visited and the few either side of it that
+/// are fetched ahead. A typical commit's diff is tens to a few hundred
+/// kilobytes, so 64 MiB keeps a long walk through history warm; a vendored
+/// dependency bump can be tens of megabytes alone, and the budget is what stops
+/// two hundred of those from staying resident.
+const COMMIT_DIFF_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most the file-history cache of one tab may hold, in bytes. An entry is
+/// at most fifty commits, a few kilobytes each even with long messages, so
+/// this holds every entry the count allows unless messages run to pages.
+const FILE_HISTORY_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Roughly what a file history entry holds on the heap.
+fn file_history_bytes(entry: &ViewCacheEntry<Vec<rgitui_git::CommitInfo>>) -> usize {
+    let signature =
+        |signature: &rgitui_git::Signature| signature.name.capacity() + signature.email.capacity();
+    match entry {
+        ViewCacheEntry::Loading => 0,
+        ViewCacheEntry::Unavailable(reason) => reason.capacity(),
+        ViewCacheEntry::Ready(commits) => commits
+            .iter()
+            .map(|commit| {
+                std::mem::size_of::<rgitui_git::CommitInfo>()
+                    + commit.short_id.capacity()
+                    + commit.summary.capacity()
+                    + commit.message.capacity()
+                    + signature(&commit.author)
+                    + signature(&commit.committer)
+                    + commit.co_authors.iter().map(signature).sum::<usize>()
+                    + commit.parent_oids.capacity() * std::mem::size_of::<git2::Oid>()
+                    + commit.refs.capacity() * std::mem::size_of::<rgitui_git::RefLabel>()
+            })
+            .sum(),
+    }
+}
+
 impl ViewCaches {
     fn new() -> Self {
         Self {
             blame: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::LruCache::new(24))),
-            history: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::LruCache::new(24))),
-            diff: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::LruCache::new(200))),
+            history: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::cache::LruCache::with_budget(
+                    24,
+                    FILE_HISTORY_CACHE_BYTES,
+                    file_history_bytes,
+                ),
+            )),
+            diff: std::sync::Arc::new(std::sync::Mutex::new(crate::cache::LruCache::with_budget(
+                200,
+                COMMIT_DIFF_CACHE_BYTES,
+                |diff: &std::sync::Arc<rgitui_git::CommitDiff>| diff.approx_heap_bytes(),
+            ))),
         }
     }
 
@@ -358,6 +407,8 @@ pub struct Workspace {
     /// compactness, graph style — so a change to either refreshes the windows,
     /// which is the one thing that bypasses every cache.
     pub(super) _appearance_subscriptions: [gpui::Subscription; 2],
+    /// GitHub panel visibility, window focus and the automatic fetch.
+    pub(super) network: network_activity::NetworkActivity,
 }
 
 /// Smallest width the left sidebar may take, whether reached by dragging the
@@ -520,6 +571,7 @@ impl Workspace {
                 cx.observe_global::<rgitui_theme::ThemeState>(|_, cx| cx.refresh_windows()),
                 cx.observe_global::<rgitui_settings::SettingsState>(|_, cx| cx.refresh_windows()),
             ],
+            network: Default::default(),
         }
     }
 
@@ -693,13 +745,17 @@ impl Workspace {
         for tab in &self.tabs {
             self.configure_github_panels(&tab.project, &tab.issues_panel, &tab.prs_panel, cx);
         }
+        self.network_credentials_changed();
         cx.notify();
     }
 
     /// Resolve the GitHub token for `project`'s origin remote from the auth
     /// runtime and (re)configure its Issues/PRs panels. Shared by tab creation
-    /// (`open_repo`) and `on_settings_changed` so both stay in sync and read the
-    /// token from one place.
+    /// (`open_repo`), repository refreshes and `on_settings_changed` so all
+    /// read the token from one place.
+    ///
+    /// Configures only: it never fetches. A panel fetches when it is shown,
+    /// so a refresh of a repository whose panels are closed costs nothing.
     pub(super) fn configure_github_panels(
         &self,
         project: &Entity<GitProject>,
@@ -726,19 +782,12 @@ impl Workspace {
             prs_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
             return;
         };
-        let token = rgitui_settings::current_auth_runtime()
-            .git
-            .providers
-            .iter()
-            .find(|p| p.host.eq_ignore_ascii_case("github.com"))
-            .and_then(|p| p.token.clone());
+        let token = crate::github_api::configured_github_token();
         issues_panel.update(cx, |ip, cx| {
             ip.configure(token.clone(), owner.clone(), repo.clone(), cx);
-            ip.fetch_issues(cx);
         });
         prs_panel.update(cx, |pp, cx| {
-            pp.configure(token.clone(), owner.clone(), repo.clone(), cx);
-            pp.fetch_prs(cx);
+            pp.configure(token, owner, repo, cx);
         });
     }
 

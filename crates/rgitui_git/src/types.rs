@@ -15,6 +15,17 @@ pub struct SearchResult {
     pub content: String,
 }
 
+/// What a global content search found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchResults {
+    pub matches: Vec<SearchResult>,
+    /// Whether the search stopped at its match limit, so that more matches
+    /// exist than are listed.
+    pub truncated: bool,
+    /// How many files matched on more lines than are listed for them.
+    pub capped_files: usize,
+}
+
 /// Information about a Git signature (author or committer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Signature {
@@ -239,8 +250,9 @@ pub struct WorktreeInfo {
     pub head_detached: bool,
     /// OID of the HEAD commit in this worktree.
     pub head_oid: Option<git2::Oid>,
-    /// Cached pending-change status for this worktree, if available.
-    pub status: Option<WorkingTreeStatus>,
+    /// Cached pending-change status for this worktree, if available. Shared
+    /// with the refresh cache and the project's own status, never copied.
+    pub status: Option<std::sync::Arc<WorkingTreeStatus>>,
     /// Whether this checkout is mid-merge, mid-rebase, mid-cherry-pick and so
     /// on. Each worktree keeps its own — `MERGE_HEAD` for a linked worktree
     /// lives under `.git/worktrees/<name>/`, so asking the main repository
@@ -332,12 +344,59 @@ pub struct FileDiff {
     pub kind: FileChangeKind,
 }
 
+impl FileDiff {
+    /// Roughly what the diff holds on the heap: its lines' text and the
+    /// vectors and strings around them. Cheap enough to weigh a cache entry
+    /// with, and close enough to bound one in bytes.
+    pub fn approx_heap_bytes(&self) -> usize {
+        let hunks: usize = self
+            .hunks
+            .iter()
+            .map(|hunk| {
+                let lines: usize = hunk
+                    .lines
+                    .iter()
+                    .map(|line| match line {
+                        DiffLine::Context(text)
+                        | DiffLine::Addition(text)
+                        | DiffLine::Deletion(text) => text.capacity(),
+                    })
+                    .sum();
+                hunk.header.capacity()
+                    + hunk.lines.capacity() * std::mem::size_of::<DiffLine>()
+                    + lines
+            })
+            .sum();
+        std::mem::size_of::<Self>()
+            + self.path.as_os_str().len()
+            + self.hunks.capacity() * std::mem::size_of::<DiffHunk>()
+            + hunks
+    }
+}
+
 /// A complete commit diff (all files).
+///
+/// Files are shared: the viewer shows a file by holding the same `Arc`, so
+/// selecting a commit copies no lines.
 #[derive(Debug, Clone)]
 pub struct CommitDiff {
-    pub files: Vec<FileDiff>,
+    pub files: Vec<std::sync::Arc<FileDiff>>,
     pub total_additions: usize,
     pub total_deletions: usize,
+}
+
+impl CommitDiff {
+    /// Roughly what the diff holds on the heap; see
+    /// [`FileDiff::approx_heap_bytes`].
+    pub fn approx_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.files.capacity() * std::mem::size_of::<std::sync::Arc<FileDiff>>()
+            + self
+                .files
+                .iter()
+                .map(|file| file.approx_heap_bytes())
+                .sum::<usize>()
+    }
 }
 
 /// One lossless section of Git's three-way merge result.

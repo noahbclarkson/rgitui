@@ -94,7 +94,10 @@ pub(super) fn active_branch_ahead_behind(
 fn active_worktree_status(
     tab: &super::ProjectTab,
     proj: &GitProject,
-) -> (rgitui_git::WorkingTreeStatus, std::path::PathBuf) {
+) -> (
+    std::sync::Arc<rgitui_git::WorkingTreeStatus>,
+    std::path::PathBuf,
+) {
     if let Some(inspecting) = &tab.inspecting_worktree {
         let status = proj
             .worktree_at(&inspecting.path)
@@ -102,7 +105,7 @@ fn active_worktree_status(
             .unwrap_or_default();
         (status, inspecting.path.clone())
     } else {
-        (proj.status().clone(), proj.repo_path().to_path_buf())
+        (proj.status_arc(), proj.repo_path().to_path_buf())
     }
 }
 
@@ -849,7 +852,7 @@ pub(super) fn subscribe_repo_opener(cx: &mut Context<Workspace>, repo_opener: &E
                 if let Err(e) = this.open_repo(path.clone(), cx) {
                     this.show_toast(format!("Failed to open: {}", e), ToastKind::Error, cx);
                 } else {
-                    this.refresh_all_tabs_prioritized(cx);
+                    this.refresh_active_tab(cx);
                 }
             }
             RepoOpenerEvent::Dismissed => {}
@@ -1033,6 +1036,10 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
     let diff_cache = subs.diff_cache;
     let diff_prefetch = subs.diff_prefetch;
     let has_prewarmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The commit list whose authors were last handed to the avatar resolver.
+    // Most refreshes reuse the list, and then there is nobody new to look up.
+    let mut authors_resolved_for: std::sync::Weak<Vec<rgitui_git::CommitInfo>> =
+        std::sync::Weak::new();
 
     cx.subscribe(project, {
         move |this, project, event: &GitProjectEvent, cx| match event {
@@ -1066,6 +1073,18 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             | GitProjectEvent::StatusChanged
             | GitProjectEvent::HeadChanged
             | GitProjectEvent::RefsChanged => {
+                // A tab in the background needs only its tab-bar mark redrawn,
+                // and that reads the project directly. Everything else waits
+                // until the tab is brought forward: `set_active_tab` replays
+                // this event then.
+                if !this
+                    .tabs
+                    .get(this.active_tab)
+                    .is_some_and(|tab| tab.project == project)
+                {
+                    cx.notify();
+                    return;
+                }
                 let (commits, has_more, branches, tags, remotes, stashes, worktrees, authors) = {
                     let proj = project.read(cx);
                     let commits = proj.recent_commits_arc();
@@ -1074,19 +1093,24 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                     let tags = proj.tags().to_vec();
                     let remotes = proj.remotes().to_vec();
                     let stashes = proj.stashes().to_vec();
+                    // Cheap: each worktree's status is a shared `Arc`.
                     let worktrees = proj.worktrees().to_vec();
-                    // Deduplicated by borrowed email, not an owned copy of one.
-                    // This runs over every loaded commit on every refresh, and
-                    // cloning the key to test membership allocated once per
-                    // commit — a thousand allocations on the main thread to
-                    // discover a handful of distinct authors.
-                    let mut seen: std::collections::HashSet<&str> =
-                        std::collections::HashSet::new();
-                    let authors: Vec<String> = commits
-                        .iter()
-                        .filter(|c| seen.insert(c.author.email.as_str()))
-                        .map(|c| c.author.email.clone())
-                        .collect();
+                    // Deduplicated by borrowed email, not an owned copy of one,
+                    // and only for a commit list not already looked at.
+                    let fresh_list =
+                        !std::sync::Weak::ptr_eq(&authors_resolved_for, &Arc::downgrade(&commits));
+                    let authors: Vec<String> = if fresh_list {
+                        authors_resolved_for = Arc::downgrade(&commits);
+                        let mut seen: std::collections::HashSet<&str> =
+                            std::collections::HashSet::new();
+                        commits
+                            .iter()
+                            .filter(|c| seen.insert(c.author.email.as_str()))
+                            .map(|c| c.author.email.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     (
                         commits, has_more, branches, tags, remotes, stashes, worktrees, authors,
                     )
@@ -1305,6 +1329,9 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             GitProjectEvent::OperationUpdated(update) => {
                 let is_running = update.state == GitOperationState::Running;
                 let operation_id = update.id;
+                // An automatic fetch stays quiet when it works and reports a
+                // failure once, not on every interval.
+                let announce = this.observe_network_operation(&project, update, cx);
                 // Everything kept past this event holds the `Message` and
                 // translates it when drawn; only the toasts, which are gone in
                 // seconds, are translated here.
@@ -1353,7 +1380,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                         if let Some(details) = update
                             .details
                             .as_ref()
-                            .filter(|details| !details.translated().is_empty())
+                            .filter(|details| announce && !details.translated().is_empty())
                         {
                             let now = Instant::now();
                             this.operations.last_operation_output = Some(OperationOutput {
@@ -1365,7 +1392,9 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                             });
                             this.schedule_operation_output_auto_hide(now, cx);
                         }
-                        this.show_toast(update.summary.translated(), ToastKind::Success, cx);
+                        if announce {
+                            this.show_toast(update.summary.translated(), ToastKind::Success, cx);
+                        }
                     }
                     GitOperationState::Failed => {
                         this.operations
@@ -1380,17 +1409,19 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                             this.operations.active_git_operation = None;
                         }
                         this.operations.last_failed_git_operation = Some(update.clone());
-                        this.set_status_message(failure.clone(), cx);
-                        let error_output =
-                            update.details.clone().unwrap_or_else(|| failure.clone());
-                        this.operations.last_operation_output = Some(OperationOutput {
-                            operation: update.kind.name(),
-                            output: error_output,
-                            is_error: true,
-                            timestamp: Instant::now(),
-                            expanded: true,
-                        });
-                        this.show_toast(failure.translated(), ToastKind::Error, cx);
+                        if announce {
+                            this.set_status_message(failure.clone(), cx);
+                            let error_output =
+                                update.details.clone().unwrap_or_else(|| failure.clone());
+                            this.operations.last_operation_output = Some(OperationOutput {
+                                operation: update.kind.name(),
+                                output: error_output,
+                                is_error: true,
+                                timestamp: Instant::now(),
+                                expanded: true,
+                            });
+                            this.show_toast(failure.translated(), ToastKind::Error, cx);
+                        }
                     }
                 }
 
@@ -1843,9 +1874,21 @@ fn diff_prefetch_concurrency() -> usize {
 
 const DIFF_PREFETCH_BATCH_SIZE: usize = 32;
 
+/// How many commits either side of a selected one have their diffs fetched
+/// ahead.
+///
+/// It only has to stay ahead of the cursor. Held down, an arrow key repeats
+/// about 30 times a second, and a speculative diff takes up to ~25 ms at p95
+/// on one of the few cores the prefetch may use, so a round of prefetching
+/// finishes before the cursor has moved more than a few rows; eight either
+/// side is twice that. A page jump lands beyond any radius worth fetching, and
+/// each diff fetched here stays in the tab's commit-diff cache, so a wider
+/// radius would mostly fill memory with commits no one opens.
+const PREFETCH_WINDOW: usize = 8;
+
 /// Hard ceiling on queued speculative diffs.
 ///
-/// Every selection offers its 50 nearest neighbours, so holding a key down
+/// Every selection offers its 16 nearest neighbours, so holding a key down
 /// offers tens of thousands. Deduplication alone does not bound that — it only
 /// stops the same commit being queued twice — and an unbounded queue drained
 /// oldest-first spends its time on neighbourhoods the cursor left long ago.
@@ -2008,7 +2051,6 @@ pub(super) fn subscribe_graph(
                         let info = commits.iter().find(|c| c.oid == commit_oid).cloned();
                         let path = proj.repo_path().to_path_buf();
 
-                        const PREFETCH_WINDOW: usize = 25;
                         let mut oids = Vec::new();
                         if let Some(idx) = commits.iter().position(|c| c.oid == commit_oid) {
                             for delta in 1..=PREFETCH_WINDOW {
@@ -3536,7 +3578,7 @@ pub(super) fn subscribe_repo_clone_dialog(
                             .update(|cx| {
                                 this.update(cx, |this, cx| {
                                     this.open_repo(path.clone(), cx)?;
-                                    this.refresh_all_tabs_prioritized(cx);
+                                    this.refresh_active_tab(cx);
                                     Ok::<(), anyhow::Error>(())
                                 })
                             })

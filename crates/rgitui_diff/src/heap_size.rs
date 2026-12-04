@@ -2,53 +2,66 @@
 //!
 //! This is the view where a naive measurement misleads. Every source line is
 //! stored twice — once as a unified row, once as a side-by-side row — but the
-//! two rows hold clones of one [`gpui::SharedString`], so the text is on the
-//! heap once while the highlight spans painted over it are on it twice.
-//! Charging text at both sites would report roughly double what the app holds
-//! and send someone deduplicating storage that is already deduplicated;
-//! charging highlights at one site would hide duplication that is really
-//! there. Every row population is therefore split into a `text` node,
-//! deduplicated by buffer address, and a `highlights` node that is not.
+//! two rows hold clones of one [`gpui::SharedString`] and of one shared run
+//! list, so the line's text and colours are on the heap once. Charging them at
+//! both sites would report roughly double what the app holds and send someone
+//! deduplicating storage that is already deduplicated. Every row population
+//! is split into a `text` node and a `highlights` node, each deduplicated by
+//! buffer address, so a report still shows which of the two a view's memory
+//! is.
 //!
 //! The other half of the story is retention. A [`crate::DisplayCache`] entry
 //! keeps the rendered rows *and* the [`FileDiff`] they were rendered from, so
-//! the cache's bound of fifty entries is really a bound on two populations
-//! that scale differently: the source lines, and the spans syntect produced
-//! for them. The walk names them separately for the same reason.
+//! the cache's byte budget covers two populations that scale differently: the
+//! source lines, and the colour runs syntect produced for them. The walk names
+//! them separately for the same reason.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use gpui::HighlightStyle;
 use rgitui_git::FileDiff;
 use rgitui_perf::{Census, HeapSize};
 
 use crate::file_view::FileRow;
+use crate::styled::{Clipped, FullLine};
 use crate::views::ContentState;
 use crate::{
     CachedDisplayRows, DiffSource, DiffViewer, DisplayCache, DisplayCacheKey, DisplayRow,
     SideBySideRow, StyledLine, ThreeWayRow,
 };
 
-/// Bytes a line's highlight spans occupy.
-///
-/// The vector is priced arithmetically rather than by walking its elements
-/// because [`HighlightStyle`] belongs to `gpui`: the orphan rule puts a
-/// `HeapSize` impl for it out of reach of this crate, and of the type's own
-/// crate too. Arithmetic is exact here rather than a concession — every field
-/// of a `HighlightStyle` is an `Option` of `Copy` plain data (colours as four
-/// `f32`s, a font weight, a thickness, a flag), so a span owns nothing beyond
-/// the inline bytes the vector's buffer already accounts for.
-fn highlight_bytes(line: &StyledLine) -> usize {
-    line.highlights.capacity() * size_of::<(Range<usize>, HighlightStyle)>()
+/// Bytes a line's colour runs occupy, charged to the first row that reaches
+/// them: every row showing the line shares one allocation.
+fn highlight_bytes(line: &StyledLine, census: &mut Census) -> usize {
+    line.spans.shared().map_or(0, |spans| {
+        let id = Arc::as_ptr(spans) as *const () as usize;
+        census
+            .visit_shared(id, &())
+            .map_or(0, |_| line.spans.heap_bytes())
+    })
 }
 
-/// A styled line is a shared text handle plus a private span vector, and
-/// telling those apart is what this module exists for: the text is charged to
-/// the first row that reaches it, the spans to every row holding a copy.
+/// Bytes the record of a cut-short line holds, with the whole text it keeps
+/// when no diff holds it, charged to the first row that reaches it.
+fn clip_bytes(line: &StyledLine, census: &mut Census) -> usize {
+    line.clip.as_ref().map_or(0, |clip| {
+        let id = Arc::as_ptr(clip) as *const () as usize;
+        if census.visit_shared(id, &()).is_none() {
+            return 0;
+        }
+        let text = match &clip.full {
+            FullLine::Text { text, .. } => text.heap_size(census),
+            FullLine::Diff { .. } => 0,
+        };
+        2 * size_of::<usize>() + size_of::<Clipped>() + text
+    })
+}
+
+/// A styled line is a shared text handle, a shared run list and, for a line
+/// cut short, a shared record of what was cut; each is charged to the first
+/// row that reaches it.
 impl HeapSize for StyledLine {
     fn heap_size(&self, census: &mut Census) -> usize {
-        self.text.heap_size(census) + highlight_bytes(self)
+        self.text.heap_size(census) + highlight_bytes(self, census) + clip_bytes(self, census)
     }
 }
 
@@ -60,7 +73,7 @@ impl HeapSize for StyledLine {
 trait StyledRow {
     /// Bytes owned by fields that are not styled lines: the hunk header and
     /// the enclosing context name, which are `String`s of their own rather
-    /// than handles into shared text.
+    /// than handles into shared text, and the pieces of a line shown whole.
     fn header_bytes(&self, census: &mut Census) -> usize;
 
     /// The row's styled lines — one for a unified row, two for a side-by-side
@@ -77,12 +90,13 @@ impl StyledRow for DisplayRow {
                 ..
             } => header.heap_size(census) + context_name.heap_size(census),
             DisplayRow::Line { .. } => 0,
+            DisplayRow::Continuation { text, .. } => text.heap_size(census),
         }
     }
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
         match self {
-            DisplayRow::HunkHeader { .. } => [None, None, None],
+            DisplayRow::HunkHeader { .. } | DisplayRow::Continuation { .. } => [None, None, None],
             DisplayRow::Line { styled, .. } => [Some(styled), None, None],
         }
     }
@@ -97,12 +111,17 @@ impl StyledRow for SideBySideRow {
                 ..
             } => header.heap_size(census) + context_name.heap_size(census),
             SideBySideRow::Pair { .. } => 0,
+            SideBySideRow::Continuation { left, right, .. } => {
+                left.heap_size(census) + right.heap_size(census)
+            }
         }
     }
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
         match self {
-            SideBySideRow::HunkHeader { .. } => [None, None, None],
+            SideBySideRow::HunkHeader { .. } | SideBySideRow::Continuation { .. } => {
+                [None, None, None]
+            }
             SideBySideRow::Pair {
                 left_styled,
                 right_styled,
@@ -114,13 +133,18 @@ impl StyledRow for SideBySideRow {
 
 impl StyledRow for ThreeWayRow {
     /// A conflict header owns no strings: its text is built when drawn.
-    fn header_bytes(&self, _census: &mut Census) -> usize {
-        0
+    fn header_bytes(&self, census: &mut Census) -> usize {
+        match self {
+            ThreeWayRow::Continuation { texts, .. } => {
+                texts.iter().map(|text| text.heap_size(census)).sum()
+            }
+            ThreeWayRow::HunkHeader { .. } | ThreeWayRow::Triple { .. } => 0,
+        }
     }
 
     fn styled_lines(&self) -> [Option<&StyledLine>; 3] {
         match self {
-            ThreeWayRow::HunkHeader { .. } => [None, None, None],
+            ThreeWayRow::HunkHeader { .. } | ThreeWayRow::Continuation { .. } => [None, None, None],
             ThreeWayRow::Triple {
                 left_styled,
                 mid_styled,
@@ -181,9 +205,8 @@ impl HeapSize for DisplayRow {
     }
 }
 
-/// A side-by-side row is where the duplication shows up: both of its styled
-/// lines are clones of unified rows, so its text costs nothing extra and its
-/// highlight vectors cost their full size again.
+/// A side-by-side row's styled lines are clones of unified rows' handles, so
+/// next to its unified twin it costs only its own struct.
 impl HeapSize for SideBySideRow {
     fn heap_size(&self, census: &mut Census) -> usize {
         row_bytes(self, census)
@@ -199,9 +222,10 @@ impl HeapSize for ThreeWayRow {
 /// Which half of a set of [`StyledLine`]s a node is measuring.
 #[derive(Clone, Copy)]
 enum LinePart {
-    /// The text, whose buffer every display mode shares.
+    /// The text, whose buffer every display mode shares, with what a
+    /// cut-short line keeps of its whole text.
     Text,
-    /// The highlight spans, which every display mode allocates for itself.
+    /// The colour runs, which every display mode shares too.
     Highlights,
 }
 
@@ -215,8 +239,8 @@ impl<R: StyledRow> HeapSize for RowPart<'_, R> {
             for row in rows.iter() {
                 for line in row.styled_lines().into_iter().flatten() {
                     bytes += match self.1 {
-                        LinePart::Text => line.text.heap_size(census),
-                        LinePart::Highlights => highlight_bytes(line),
+                        LinePart::Text => line.text.heap_size(census) + clip_bytes(line, census),
+                        LinePart::Highlights => highlight_bytes(line, census),
                     };
                 }
             }
@@ -226,15 +250,11 @@ impl<R: StyledRow> HeapSize for RowPart<'_, R> {
 }
 
 /// A set of `Arc`-shared row collections measured as one population, split
-/// into the text they share and the highlights they do not.
+/// into the text and the colour runs they hold.
 ///
-/// The deduplication has to happen before that split rather than inside it.
 /// The viewer's live rows are `Arc` clones of a cache entry's, so a collection
-/// reached twice would have its text correctly charged once — the
-/// `SharedString` impl sees to that — but its highlight vectors charged twice,
-/// because those really are separate allocations and the census has no way to
-/// tell a genuine second copy from a second visit to the first one. Skipping
-/// an already-charged collection whole is what keeps both halves honest.
+/// reached twice is skipped whole: its row structs are one allocation, charged
+/// once, and its lines' text and runs would be found already charged anyway.
 struct RowPopulation<'a, R>(Vec<&'a Arc<Vec<R>>>);
 
 impl<R: StyledRow> HeapSize for RowPopulation<'_, R> {
@@ -295,13 +315,14 @@ impl HeapSize for DisplayCacheKey {
 /// measure for anyone asking what a single entry costs.
 impl HeapSize for CachedDisplayRows {
     fn heap_size(&self, census: &mut Census) -> usize {
-        self.display_rows.heap_size(census)
-            + self.sbs_rows.heap_size(census)
+        self.rows.display_rows.heap_size(census)
+            + self.rows.sbs_rows.heap_size(census)
+            + size_of_val(&*self.rows.palette)
             + self.source_diff.heap_size(census)
     }
 
     fn heap_count(&self) -> Option<usize> {
-        Some(self.display_rows.len() + self.sbs_rows.len())
+        Some(self.rows.display_rows.len() + self.rows.sbs_rows.len())
     }
 }
 
@@ -332,10 +353,11 @@ impl HeapSize for CacheKeys<'_> {
 
 /// The source diffs the cache retains alongside the rows it rendered.
 ///
-/// They are kept so a fingerprint collision is a miss rather than stale
-/// content, which means every cached file's lines are held twice: once as
-/// `String`s here and again as rendered text. Naming this separately is what
-/// lets someone see that trade rather than infer it.
+/// They are kept so changed working-tree content is a miss rather than stale
+/// rows, and so a cut-short line can be read back whole, which means every
+/// cached file's lines are held as `String`s here and again, up to the length
+/// a row draws, as rendered text. Naming this separately is what lets someone
+/// see that trade rather than infer it.
 struct CachedSourceDiffs<'a>(&'a DisplayCache);
 
 impl HeapSize for CachedSourceDiffs<'_> {
@@ -369,10 +391,13 @@ impl HeapSize for DisplayCache {
         let unified: Vec<&Arc<Vec<DisplayRow>>> = self
             .entries
             .values()
-            .map(|entry| &entry.display_rows)
+            .map(|entry| &entry.rows.display_rows)
             .collect();
-        let side_by_side: Vec<&Arc<Vec<SideBySideRow>>> =
-            self.entries.values().map(|entry| &entry.sbs_rows).collect();
+        let side_by_side: Vec<&Arc<Vec<SideBySideRow>>> = self
+            .entries
+            .values()
+            .map(|entry| &entry.rows.sbs_rows)
+            .collect();
 
         census.enter("keys", &CacheKeys(self))
             + census.enter("source_diffs", &CachedSourceDiffs(self))
@@ -516,44 +541,45 @@ mod tests {
     /// that was never allocated.
     const LONG_LINE: &str = "let total = values.iter().copied().sum::<usize>();";
 
-    use gpui::SharedString;
+    use gpui::{HighlightStyle, SharedString};
     use rgitui_git::{DiffHunk, DiffLine, FileChangeKind};
 
     use super::*;
+    use crate::styled::{PaletteBuilder, Span};
     use crate::{DisplayLineKind, SideBySideLineKind};
 
-    /// Bytes one highlight span occupies inside its vector.
+    /// Bytes one line's run list of one span occupies.
     fn span_bytes() -> usize {
-        size_of::<(Range<usize>, HighlightStyle)>()
+        2 * size_of::<usize>() + size_of::<Span>()
     }
 
-    /// A line with exactly one highlight span, so its vector's capacity is
-    /// known rather than left to the allocator.
+    /// A line with exactly one colour run.
     fn styled(text: &SharedString) -> StyledLine {
         StyledLine {
             text: text.clone(),
-            highlights: vec![(0..2, HighlightStyle::default())],
+            spans: PaletteBuilder::default().spans(&[(0..2, HighlightStyle::default())]),
+            clip: None,
         }
     }
 
-    fn unified_row(text: &SharedString) -> DisplayRow {
+    fn unified_row(line: &StyledLine) -> DisplayRow {
         DisplayRow::Line {
             old_num: Some(1),
             new_num: Some(1),
-            styled: styled(text),
+            styled: line.clone(),
             kind: DisplayLineKind::Context,
         }
     }
 
     /// The side-by-side twin of [`unified_row`]: both halves show the same
     /// context line, exactly as the real renderer builds them.
-    fn side_by_side_row(text: &SharedString) -> SideBySideRow {
+    fn side_by_side_row(line: &StyledLine) -> SideBySideRow {
         SideBySideRow::Pair {
             left_num: Some(1),
-            left_styled: styled(text),
+            left_styled: line.clone(),
             left_kind: SideBySideLineKind::Context,
             right_num: Some(1),
-            right_styled: styled(text),
+            right_styled: line.clone(),
             right_kind: SideBySideLineKind::Context,
         }
     }
@@ -576,12 +602,7 @@ mod tests {
     }
 
     fn cache_key(diff: &FileDiff) -> DisplayCacheKey {
-        DisplayCacheKey::new(
-            diff.path.display().to_string(),
-            true,
-            DiffSource::Worktree,
-            diff,
-        )
+        DisplayCacheKey::new(diff.path.display().to_string(), true, DiffSource::Worktree)
     }
 
     /// A cache holding one entry whose rows are the same allocations the
@@ -595,9 +616,13 @@ mod tests {
         cache.insert(
             cache_key(diff),
             CachedDisplayRows {
-                display_rows: Arc::clone(display_rows),
-                sbs_rows: Arc::clone(sbs_rows),
-                display_longest_row_ix: 0,
+                rows: crate::PreparedDisplayRows {
+                    display_rows: Arc::clone(display_rows),
+                    sbs_rows: Arc::clone(sbs_rows),
+                    palette: Default::default(),
+                    display_longest_row_ix: 0,
+                    heap_bytes: 0,
+                },
                 source_diff: Arc::clone(diff),
             },
         );
@@ -612,29 +637,19 @@ mod tests {
     }
 
     #[test]
-    fn a_styled_lines_highlights_are_charged_their_capacity() {
+    fn a_styled_lines_runs_are_charged_their_allocation() {
         let mut census = Census::new();
         let text = LONG_LINE;
-        let mut highlights = Vec::with_capacity(8);
-        highlights.push((0..3, HighlightStyle::default()));
+        let line = styled(&SharedString::from(text.to_string()));
 
-        let line = StyledLine {
-            text: SharedString::from(text.to_string()),
-            highlights,
-        };
-
-        assert_eq!(
-            line.heap_size(&mut census),
-            text.len() + 8 * span_bytes(),
-            "a vector that grew and was not filled is still holding its buffer"
-        );
+        assert_eq!(line.heap_size(&mut census), text.len() + span_bytes());
     }
 
     #[test]
-    fn shared_text_is_charged_once_while_duplicated_highlights_are_charged_twice() {
-        let text = SharedString::from(LONG_LINE.to_string());
-        let unified = unified_row(&text);
-        let side_by_side = side_by_side_row(&text);
+    fn shared_text_and_runs_are_charged_once() {
+        let line = styled(&SharedString::from(LONG_LINE.to_string()));
+        let unified = unified_row(&line);
+        let side_by_side = side_by_side_row(&line);
 
         let mut census = Census::new();
         let unified_bytes = unified.heap_size(&mut census);
@@ -642,27 +657,21 @@ mod tests {
 
         assert_eq!(
             unified_bytes,
-            text.len() + span_bytes(),
-            "the first row to reach the text is charged for it"
+            LONG_LINE.len() + span_bytes(),
+            "the first row to reach the line is charged for it"
         );
         assert_eq!(
-            side_by_side_bytes,
-            2 * span_bytes(),
-            "the twin shares the text buffer but owns both of its own span vectors"
-        );
-        assert_eq!(
-            unified_bytes + side_by_side_bytes,
-            text.len() + 3 * span_bytes(),
-            "three span vectors exist and one text buffer does"
+            side_by_side_bytes, 0,
+            "the twin shares the text buffer and the run list"
         );
     }
 
     #[test]
     fn a_populated_cache_reports_its_entries_and_a_non_zero_size() {
         let diff = Arc::new(file_diff());
-        let text = SharedString::from(LONG_LINE.to_string());
-        let display_rows = Arc::new(vec![unified_row(&text)]);
-        let sbs_rows = Arc::new(vec![side_by_side_row(&text)]);
+        let line = styled(&SharedString::from(LONG_LINE.to_string()));
+        let display_rows = Arc::new(vec![unified_row(&line)]);
+        let sbs_rows = Arc::new(vec![side_by_side_row(&line)]);
         let cache = populated_cache(&diff, &display_rows, &sbs_rows);
 
         let mut census = Census::new();
@@ -680,17 +689,17 @@ mod tests {
         );
         assert_eq!(
             node(&nodes, "display_cache/side_by_side_rows/highlights").bytes,
-            2 * span_bytes(),
-            "they do not clone its highlights"
+            0,
+            "nor its colour runs"
         );
     }
 
     #[test]
     fn rows_shared_with_the_cache_are_charged_to_the_cache_alone() {
         let diff = Arc::new(file_diff());
-        let text = SharedString::from(LONG_LINE.to_string());
-        let display_rows = Arc::new(vec![unified_row(&text)]);
-        let sbs_rows = Arc::new(vec![side_by_side_row(&text)]);
+        let line = styled(&SharedString::from(LONG_LINE.to_string()));
+        let display_rows = Arc::new(vec![unified_row(&line)]);
+        let sbs_rows = Arc::new(vec![side_by_side_row(&line)]);
         let cache = populated_cache(&diff, &display_rows, &sbs_rows);
 
         let viewer = DiffViewerCensus {
@@ -726,6 +735,7 @@ mod tests {
     #[test]
     fn rows_the_cache_refused_are_charged_to_the_viewer() {
         let text = SharedString::from(LONG_LINE.to_string());
+        // Three separately coloured copies of one text.
         let three_way_rows = Arc::new(vec![ThreeWayRow::Triple {
             left_num: Some(1),
             left_styled: styled(&text),

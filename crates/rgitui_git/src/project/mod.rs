@@ -143,10 +143,8 @@ pub use diff::{
     compute_three_way_conflict_diff,
 };
 pub use file_history::{compute_file_history, compute_file_history_at};
-pub use local_ops::branches_containing_commit;
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub use refresh::gather_refresh_data;
-pub use refresh::gather_refresh_data_lightweight;
 pub use refresh::{enrich_commit_info, extract_co_authors};
 pub use search::git_grep;
 pub use submodule::{
@@ -316,7 +314,9 @@ pub struct RefreshData {
     pub remotes: Vec<RemoteInfo>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<WorktreeInfo>,
-    pub status: WorkingTreeStatus,
+    /// The current checkout's status, the same `Arc` its entry in `worktrees`
+    /// holds.
+    pub status: Arc<WorkingTreeStatus>,
     /// Shared rather than owned: a refresh that finds the refs unchanged hands
     /// back the list it loaded last time instead of a copy.
     pub recent_commits: Arc<Vec<CommitInfo>>,
@@ -328,6 +328,9 @@ pub struct RefreshData {
     /// Current Git user email, read from repo config then global config.
     /// Used for "My Branches" / "My Commits" filtering.
     pub current_user_email: Option<String>,
+    /// The changes this refresh took responsibility for. A result that is
+    /// thrown away as stale hands them back, so the next refresh reads them.
+    covered: refresh::Dirty,
 }
 
 /// Events emitted by GitProject.
@@ -415,6 +418,12 @@ pub struct GitProject {
     /// `Drop`: a task cancelled by a newer refresh has to lower the count too,
     /// or anything waiting for the project to go quiet would wait forever.
     background_work: Arc<AtomicUsize>,
+    /// What the watcher loop reads about this project. The loop holds it
+    /// weakly and stops once the project is dropped.
+    watch: Arc<watcher::WatchState>,
+    /// The `watch_all_worktrees` setting, as last observed.
+    watch_all_worktrees: bool,
+    settings_observer: Option<gpui::Subscription>,
 }
 
 /// Keeps [`GitProject::has_background_work`] true for as long as it is alive.
@@ -463,10 +472,17 @@ impl GitProject {
             load_more_in_flight: false,
             inspected_worktree: None,
             background_work: Arc::new(AtomicUsize::new(0)),
+            watch: Arc::new(watcher::WatchState::new(watcher::WatchConfig::default())),
+            watch_all_worktrees: false,
+            settings_observer: None,
         }
     }
 
     /// Open a repository at the given path.
+    ///
+    /// The project starts empty. The history saved by the previous run is read
+    /// on a background thread and shown when it arrives, unless a refresh has
+    /// landed first.
     pub fn open(path: PathBuf, commit_limit: usize, cx: &mut Context<Self>) -> Result<Self> {
         // Normalise UNC paths on Windows so that libgit2 can open WSL2 repos.
         let path = normalize_repo_path(path);
@@ -475,49 +491,82 @@ impl GitProject {
 
         let repo_path = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
 
-        let mut project = Self {
-            repo_path,
-            head_branch: None,
-            head_detached: false,
-            previous_branch: None,
-            repo_state: RepoState::Clean,
-            branches: Vec::new(),
-            tags: Vec::new(),
-            remotes: Vec::new(),
-            stashes: Vec::new(),
-            worktrees: Vec::new(),
-            status: Arc::new(WorkingTreeStatus::default()),
-            recent_commits: Arc::new(Vec::new()),
-            has_more_commits: false,
-            commit_offset: 0,
-            next_operation_id: 1,
-            operation_worktrees: std::collections::HashMap::new(),
-            default_branch: None,
-            current_user_email: None,
-            commit_author_filter: None,
-            commit_limit: refresh::normalize_commit_limit(commit_limit),
-            refresh_caches: Arc::default(),
-            refresh_generation: 0,
-            commit_query_generation: 0,
-            load_more_in_flight: false,
-            inspected_worktree: None,
-            background_work: Arc::new(AtomicUsize::new(0)),
-        };
+        let mut project = Self::empty_at(repo_path);
+        project.commit_limit = refresh::normalize_commit_limit(commit_limit);
+        project.refresh_caches = Arc::new(refresh::RefreshCaches::saving_history_in(
+            history_cache::cache_root(),
+        ));
 
-        if let Some(cached) = history_cache::load(&project.repo_path, project.commit_limit) {
-            project.recent_commits = Arc::new(cached.commits);
-            project.commit_offset = project.recent_commits.len();
-            project.has_more_commits = cached.has_more_commits;
-            project.default_branch = cached.default_branch;
-            log::debug!(
-                "hydrated {} commits from persistent history cache",
-                project.recent_commits.len()
-            );
-        }
+        let caches = project.refresh_caches.clone();
+        let history_path = project.repo_path.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let restored = cx
+                .background_executor()
+                .spawn(async move { caches.restore_saved_history(&history_path) })
+                .await;
+            if let Some(restored) = restored {
+                cx.update(|cx| this.update(cx, |this, cx| this.show_saved_history(restored, cx)))
+                    .ok();
+            }
+        })
+        .detach();
 
         project.start_watcher(cx);
 
         Ok(project)
+    }
+
+    /// Show a history restored from the previous run, if nothing newer has
+    /// arrived meanwhile.
+    fn show_saved_history(&mut self, restored: refresh::RestoredHistory, cx: &mut Context<Self>) {
+        if self.has_loaded()
+            || !self.recent_commits.is_empty()
+            || self.commit_author_filter.is_some()
+        {
+            return;
+        }
+        log::debug!(
+            "showing {} commits from the saved history",
+            restored.commits.len()
+        );
+        self.recent_commits = restored.commits;
+        self.commit_offset = self.recent_commits.len();
+        self.has_more_commits = restored.has_more_commits;
+        self.default_branch = restored.default_branch;
+        self.sync_watch_state();
+        cx.emit(GitProjectEvent::StatusChanged);
+        cx.notify();
+    }
+
+    /// Tell the watcher loop what it needs to know about this project.
+    fn sync_watch_state(&self) {
+        self.watch.set_generation(self.refresh_generation);
+        self.watch.set_config(watcher::WatchConfig {
+            limit: self.window_limit(),
+            author_filter: self.commit_author_filter.clone(),
+            linked_roots: self
+                .worktrees
+                .iter()
+                .filter(|worktree| !worktree.is_current)
+                .map(|worktree| worktree.path.clone())
+                .collect(),
+            inspected: self.inspected_worktree.clone(),
+            watch_all: self.watch_all_worktrees,
+        });
+    }
+
+    /// Tell the project whether its tab is the one in front.
+    ///
+    /// A project in the background stops refreshing on filesystem events: it
+    /// notes what changed, looks at its git directories less often, and
+    /// refreshes once it is brought forward again.
+    pub fn set_active(&mut self, active: bool) {
+        self.watch.set_active(active);
+    }
+
+    /// Whether the project's tab is the one in front.
+    pub fn is_active(&self) -> bool {
+        self.watch.is_active()
     }
 
     pub(crate) fn begin_operation(
@@ -719,10 +768,7 @@ impl GitProject {
     /// setting. Pass `None` when the user leaves worktree inspection.
     pub fn set_inspected_worktree(&mut self, path: Option<PathBuf>) {
         self.inspected_worktree = path;
-    }
-
-    pub(crate) fn inspected_worktree(&self) -> Option<&Path> {
-        self.inspected_worktree.as_deref()
+        self.sync_watch_state();
     }
 
     /// The worktree in the current snapshot whose working directory is
@@ -908,7 +954,7 @@ impl GitProject {
         self.remotes = data.remotes;
         self.stashes = data.stashes;
         self.worktrees = data.worktrees;
-        self.status = Arc::new(data.status);
+        self.status = data.status;
         self.recent_commits = data.recent_commits;
         self.has_more_commits = data.has_more_commits;
         self.default_branch = data.default_branch;
@@ -916,8 +962,50 @@ impl GitProject {
         // Reset offset — the full refresh replaces all commits.
         self.commit_offset = self.recent_commits.len();
         // Advance the refresh generation so an in-flight watcher snapshot that
-        // started before this apply discards its now-stale lightweight result.
+        // started before this apply discards its now-stale result.
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.sync_watch_state();
+    }
+
+    /// The refresh every operation finishes with, built before the operation
+    /// starts and gathered on its background thread once the operation is done.
+    ///
+    /// It reads what the operation can have changed and reuses the rest: the
+    /// status of `worktree_path` (the checkout the operation ran in) and of
+    /// any checkout whose index or HEAD moved, the refs only if one moved, and
+    /// the commit list only if the refs did. It loads as many commits as are
+    /// on screen, so history the user paged in survives, and keeps the "My
+    /// Commits" filter. The git directories' state it records on the way is
+    /// what the watcher compares against, so the watcher does not refresh the
+    /// same change again.
+    fn operation_refresh(&self, worktree_path: &Path) -> refresh::RefreshRequest {
+        refresh::RefreshRequest {
+            repo_path: self.repo_path.clone(),
+            limit: self.window_limit(),
+            first_batch: None,
+            author_filter: self.commit_author_filter.clone(),
+            caches: self.refresh_caches.clone(),
+            rescan_all: false,
+            roots: vec![worktree_path.to_path_buf()],
+        }
+    }
+
+    /// Apply the refresh an operation finished with. Ahead/behind and the
+    /// merged flags carry over where nothing they depend on moved, and are
+    /// recomputed in the background where something did.
+    pub(super) fn apply_operation_refresh(&mut self, data: RefreshData, cx: &mut Context<Self>) {
+        self.apply_refresh_data(data);
+        if self.needs_graph_state_refresh() {
+            self.refresh_ahead_behind(cx);
+        }
+    }
+
+    /// Replace the commit list with a longer window of the same history.
+    pub(super) fn set_commit_window(&mut self, commits: Arc<Vec<CommitInfo>>, has_more: bool) {
+        self.recent_commits = commits;
+        self.commit_offset = self.recent_commits.len();
+        self.has_more_commits = has_more;
+        self.sync_watch_state();
     }
 
     /// The current refresh generation, bumped on every `apply_refresh_data`.
@@ -965,6 +1053,7 @@ impl GitProject {
             self.recent_commits = Arc::new(Vec::new());
             self.commit_offset = 0;
             self.has_more_commits = true;
+            self.sync_watch_state();
         }
     }
 
@@ -988,33 +1077,24 @@ impl GitProject {
         self.load_more_in_flight = true;
         let query_generation = self.commit_query_generation;
         let repo_path = self.repo_path.clone();
-        let already_loaded = self.commit_offset;
-        // Stable pagination cursor: the OID of the last loaded commit. Re-anchoring
-        // on it (rather than a raw `--skip`) avoids dropping a commit if refs change
-        // between pages.
-        let after_oid = self.recent_commits.last().map(|c| c.oid);
-        // Collect the branch/tag ref-map data we need for labelling
-        let branch_tips: Vec<(git2::Oid, bool, String)> = self
-            .branches
-            .iter()
-            .filter_map(|b| b.tip_oid.map(|oid| (oid, b.is_remote, b.name.clone())))
-            .collect();
-        let tag_tips: Vec<(git2::Oid, String)> =
-            self.tags.iter().map(|t| (t.oid, t.name.clone())).collect();
+        let caches = self.refresh_caches.clone();
+        // The page is appended after this list, anchored on its last commit.
+        let base = self.recent_commits.clone();
+        let labels = refresh::CommitLabels::new(&self.branches, &self.tags);
         let commit_limit = self.commit_limit;
         let author_filter = self.commit_author_filter.clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let page_base = base.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    refresh::load_more_commits_from_repo(
+                    refresh::extend_commit_window(
+                        &caches,
                         &repo_path,
-                        already_loaded,
-                        after_oid,
+                        &page_base,
                         commit_limit,
-                        &branch_tips,
-                        &tag_tips,
+                        &labels,
                         author_filter.as_deref(),
                     )
                 })
@@ -1026,19 +1106,14 @@ impl GitProject {
                         return Ok(());
                     }
                     this.load_more_in_flight = false;
-                    let (new_commits, has_more) = result?;
-                    // Append the new commits, deduplicated by OID.
-                    let existing_oids: std::collections::HashSet<git2::Oid> =
-                        this.recent_commits.iter().map(|c| c.oid).collect();
-                    // Append in place (no full-Vec clone) via Arc::make_mut.
-                    let combined = Arc::make_mut(&mut this.recent_commits);
-                    for commit in new_commits {
-                        if !existing_oids.contains(&commit.oid) {
-                            combined.push(commit);
-                        }
+                    let (combined, has_more) = result?;
+                    // A refresh replaced the list while the page loaded, and
+                    // the page continues a list no longer shown. The next
+                    // request pages from the new one.
+                    if !Arc::ptr_eq(&this.recent_commits, &base) {
+                        return Ok(());
                     }
-                    this.commit_offset = this.recent_commits.len();
-                    this.has_more_commits = has_more;
+                    this.set_commit_window(combined, has_more);
                     cx.emit(GitProjectEvent::StatusChanged);
                     cx.notify();
                     Ok(())
@@ -1074,18 +1149,8 @@ impl GitProject {
         let repo_path = self.repo_path.clone();
         let query_generation = self.commit_query_generation;
         let refresh_generation = self.refresh_generation;
-        let branch_tips: Vec<BranchTip> = self
-            .branches
-            .iter()
-            .map(|branch| {
-                (
-                    branch.name.clone(),
-                    branch.is_remote,
-                    branch.is_head,
-                    branch.tip_oid,
-                )
-            })
-            .collect();
+        let caches = self.refresh_caches.clone();
+        let branch_tips: Vec<BranchTip> = self.branches.iter().map(BranchTip::of).collect();
 
         let work = self.track_background_work();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1098,8 +1163,9 @@ impl GitProject {
                         Err(_) => return (Vec::new(), Vec::new()),
                     };
 
-                    let ahead_behind = ahead_behind_via_for_each_ref(&repo_path, &repo);
-                    let merged = merged_flags(&repo, &branch_tips);
+                    let ahead_behind =
+                        ahead_behind_cached(&repo_path, &repo, &branch_tips, &caches);
+                    let merged = merged_flags(&repo_path, &repo, &branch_tips, &caches);
                     (ahead_behind, merged)
                 })
                 .await;
@@ -1155,8 +1221,26 @@ impl GitProject {
     }
 }
 
-/// A branch as the merged-flag walk needs it: name, remote, checked-out, tip.
-type BranchTip = (String, bool, bool, Option<git2::Oid>);
+/// A branch as the graph-state pass needs it.
+#[derive(Debug, Clone)]
+struct BranchTip {
+    name: String,
+    is_remote: bool,
+    tip: Option<git2::Oid>,
+    /// The remote-tracking branch it follows, by name (`origin/main`).
+    upstream: Option<String>,
+}
+
+impl BranchTip {
+    fn of(branch: &BranchInfo) -> Self {
+        Self {
+            name: branch.name.clone(),
+            is_remote: branch.is_remote,
+            tip: branch.tip_oid,
+            upstream: branch.upstream.clone(),
+        }
+    }
+}
 
 /// One branch's answer: name, tip, merged-into-main, merged-into-HEAD. Each
 /// flag is `None` when the question could not be asked at all.
@@ -1164,21 +1248,31 @@ type MergedFlags = (String, Option<git2::Oid>, Option<bool>, Option<bool>);
 
 /// Whether each local branch is merged into main, and into HEAD.
 ///
-/// Two history walks for the whole repository, rather than one per branch: the
-/// question "is this tip an ancestor of that one" is a set-membership test once
-/// you have walked the target's history, and there are only two targets.
+/// Each target is one `git for-each-ref --merged`, which reads the
+/// commit-graph file, where libgit2 would walk the whole history object by
+/// object. The answers are remembered by `(branch tip, target tip)`, so a
+/// refresh in which neither moved asks git nothing at all — a commit in one
+/// worktree re-asks only for the target it moved.
 ///
 /// Returns `(name, tip, merged_into_main, merged_into_head)` for local branches
 /// only; a remote branch has neither flag. Each flag is `None` when the question
 /// could not be asked at all — no trunk to compare against, or an unborn HEAD —
-/// so that "unknown" never reaches the UI dressed as "not merged".
-fn merged_flags(repo: &Repository, branches: &[BranchTip]) -> Vec<MergedFlags> {
+/// so that "unknown" never reaches the UI dressed as "not merged". A repository
+/// whose trunk is `develop` has no `main` to ask about, and reporting every
+/// branch as unmerged there invites the user to delete branches that are fully
+/// merged.
+fn merged_flags(
+    repo_path: &Path,
+    repo: &Repository,
+    branches: &[BranchTip],
+    caches: &refresh::RefreshCaches,
+) -> Vec<MergedFlags> {
     // Priority: local main > local master > remote origin/main > remote origin/master
     let tip_named = |wanted: &str, remote: bool| {
         branches
             .iter()
-            .find(|(name, is_remote, _, _)| *is_remote == remote && name == wanted)
-            .and_then(|(_, _, _, tip)| *tip)
+            .find(|branch| branch.is_remote == remote && branch.name == wanted)
+            .and_then(|branch| branch.tip)
     };
     let main_tip = tip_named("main", false)
         .or_else(|| tip_named("master", false))
@@ -1186,48 +1280,154 @@ fn merged_flags(repo: &Repository, branches: &[BranchTip]) -> Vec<MergedFlags> {
         .or_else(|| tip_named("origin/master", true));
     let head_tip = repo.head().ok().and_then(|reference| reference.target());
 
-    let reachable_from_main = main_tip.map(|tip| refresh::reachable_set(repo, tip));
+    let locals: Vec<&BranchTip> = branches.iter().filter(|branch| !branch.is_remote).collect();
+    for target in [main_tip, head_tip].into_iter().flatten() {
+        let unanswered = {
+            let answers = caches.graph_answers();
+            locals.iter().any(|branch| {
+                branch
+                    .tip
+                    .is_some_and(|tip| !answers.merged.contains_key(&(tip, target)))
+            })
+        };
+        if !unanswered {
+            continue;
+        }
+        let Some(merged) = branches_merged_into(repo_path, target) else {
+            continue;
+        };
+        let mut answers = caches.graph_answers();
+        answers.bound();
+        for branch in &locals {
+            let Some(tip) = branch.tip else {
+                continue;
+            };
+            // Asked of the branch as it is now. A branch that moved since the
+            // snapshot answers for its new tip, which says nothing about the
+            // tip the snapshot shows.
+            let live_tip = repo
+                .refname_to_id(&format!("refs/heads/{}", branch.name))
+                .ok();
+            if live_tip == Some(tip) {
+                answers
+                    .merged
+                    .insert((tip, target), merged.contains(&branch.name));
+            }
+        }
+    }
 
-    // When HEAD is the same commit as main the second walk would rebuild an
-    // identical set. Borrowing the first one instead of cloning it matters at
-    // scale: on a repository the size of linux.git each set is tens of
-    // megabytes, and the clone also pays for a full rehash.
-    let head_is_main = matches!((head_tip, main_tip), (Some(head), Some(main)) if head == main);
-    let walked_from_head = match head_tip {
-        Some(head) if !head_is_main => Some(refresh::reachable_set(repo, head)),
-        _ => None,
+    let answers = caches.graph_answers();
+    let answer = |tip: Option<git2::Oid>, target: Option<git2::Oid>| {
+        answers.merged.get(&(tip?, target?)).copied()
     };
-    let reachable_from_head = if head_is_main {
-        reachable_from_main.as_ref()
-    } else {
-        walked_from_head.as_ref()
-    };
-
-    // A tip that is not in the set is genuinely not merged; a set that does not
-    // exist means the question could not be asked. The two must not collapse
-    // together — a repository whose trunk is `develop` has no `main` to walk,
-    // and reporting every branch as unmerged there invites the user to delete
-    // branches that are fully merged.
-    let membership = |set: Option<&std::collections::HashSet<git2::Oid>>,
-                      tip: Option<git2::Oid>| {
-        set.zip(tip)
-            .map(|(reachable, tip)| reachable.contains(&tip))
-    };
-
-    branches
+    locals
         .iter()
-        .filter(|(_, is_remote, _, _)| !is_remote)
-        .map(|(name, _, _, tip)| {
-            // The checked-out branch needs no special case: `reachable_set`
-            // includes the commit it starts from, so a branch that *is* main
-            // finds its own tip in the set, and one that was merged into main
-            // finds it there too — which the previous tip-equality test got
-            // wrong for exactly that second case.
-            let into_main = membership(reachable_from_main.as_ref(), *tip);
-            let into_head = membership(reachable_from_head, *tip);
-            (name.clone(), *tip, into_main, into_head)
+        .map(|branch| {
+            (
+                branch.name.clone(),
+                branch.tip,
+                answer(branch.tip, main_tip),
+                answer(branch.tip, head_tip),
+            )
         })
         .collect()
+}
+
+/// [`merged_flags`] for a branch list as a snapshot holds it.
+#[cfg(test)]
+fn merged_flags_for_test(
+    repo_path: &Path,
+    repo: &Repository,
+    branches: &[BranchInfo],
+    caches: &refresh::RefreshCaches,
+) -> Vec<MergedFlags> {
+    let tips: Vec<BranchTip> = branches.iter().map(BranchTip::of).collect();
+    merged_flags(repo_path, repo, &tips, caches)
+}
+
+/// The local branches whose tips are ancestors of `target` (or are it), by
+/// name. `None` when git could not be asked.
+fn branches_merged_into(
+    repo_path: &Path,
+    target: git2::Oid,
+) -> Option<std::collections::HashSet<String>> {
+    let output = git_command()
+        .current_dir(repo_path)
+        .args([
+            "for-each-ref",
+            &format!("--merged={target}"),
+            // The full name, for the same reason as in
+            // `ahead_behind_via_for_each_ref`.
+            "--format=%(refname)",
+            "refs/heads",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_merged_refs(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The branch names in `git for-each-ref --format=%(refname) refs/heads`
+/// output.
+fn parse_merged_refs(stdout: &str) -> std::collections::HashSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| local_branch_name(line.trim()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ahead/behind counts for every local branch that has an upstream, from the
+/// remembered answers when every `(tip, upstream tip)` pair has one, otherwise
+/// from one `git for-each-ref` whose answers are remembered for next time.
+fn ahead_behind_cached(
+    repo_path: &Path,
+    repo: &Repository,
+    branches: &[BranchTip],
+    caches: &refresh::RefreshCaches,
+) -> Vec<(String, git2::Oid, git2::Oid, usize, usize)> {
+    let upstream_tip = |upstream: &str| {
+        branches
+            .iter()
+            .find(|branch| branch.is_remote && branch.name == upstream)
+            .and_then(|branch| branch.tip)
+    };
+    let tracked: Vec<(String, git2::Oid, git2::Oid)> = branches
+        .iter()
+        .filter(|branch| !branch.is_remote)
+        .filter_map(|branch| {
+            let tip = branch.tip?;
+            let upstream = upstream_tip(branch.upstream.as_deref()?)?;
+            Some((branch.name.clone(), tip, upstream))
+        })
+        .collect();
+    {
+        let answers = caches.graph_answers();
+        let remembered: Option<Vec<_>> = tracked
+            .iter()
+            .map(|(name, tip, upstream)| {
+                answers
+                    .ahead_behind
+                    .get(&(*tip, *upstream))
+                    .map(|&(ahead, behind)| (name.clone(), *tip, *upstream, ahead, behind))
+            })
+            .collect();
+        if let Some(remembered) = remembered {
+            return remembered;
+        }
+    }
+
+    let computed = ahead_behind_via_for_each_ref(repo_path, repo);
+    let mut answers = caches.graph_answers();
+    answers.bound();
+    for (_, tip, upstream, ahead, behind) in &computed {
+        answers
+            .ahead_behind
+            .insert((*tip, *upstream), (*ahead, *behind));
+    }
+    computed
 }
 
 /// Keeps graph-derived branch state that the incoming snapshot did not compute.
@@ -2018,6 +2218,87 @@ mod tests {
         let unchanged = project.commit_query_generation;
         project.set_commit_author_filter(Some("person+tag@example.com".to_string()));
         assert_eq!(project.commit_query_generation, unchanged);
+    }
+
+    fn commits(count: usize) -> Vec<crate::types::CommitInfo> {
+        (0..count)
+            .map(|index| crate::types::CommitInfo {
+                oid: git2::Oid::from_bytes(&[(index % 251) as u8; 20]).unwrap(),
+                short_id: String::new(),
+                summary: String::new(),
+                message: String::new(),
+                author: crate::types::Signature {
+                    name: String::new(),
+                    email: String::new(),
+                },
+                committer: crate::types::Signature {
+                    name: String::new(),
+                    email: String::new(),
+                },
+                co_authors: Vec::new(),
+                time: chrono::Utc::now(),
+                parent_oids: Vec::new(),
+                refs: Vec::new(),
+                is_signed: false,
+            })
+            .collect()
+    }
+
+    /// History the user paged in, and the "My Commits" filter, survive the
+    /// refresh an operation finishes with.
+    #[test]
+    fn an_operation_refresh_keeps_the_loaded_window_and_the_author_filter() {
+        let mut project = GitProject::empty_at(PathBuf::from("repo"));
+        project.commit_limit = 1_000;
+        project.set_commit_author_filter(Some("me@example.com".to_string()));
+        project.recent_commits = std::sync::Arc::new(commits(1_500));
+
+        let request = project.operation_refresh(std::path::Path::new("repo/linked"));
+
+        assert_eq!(request.limit, 1_500, "the paged-in window, not the limit");
+        assert_eq!(request.author_filter.as_deref(), Some("me@example.com"));
+        assert!(
+            !request.rescan_all,
+            "only what the operation can have changed"
+        );
+        assert_eq!(request.roots, [PathBuf::from("repo/linked")]);
+        assert!(std::sync::Arc::ptr_eq(
+            &request.caches,
+            &project.refresh_caches
+        ));
+    }
+
+    #[test]
+    fn a_short_window_still_refreshes_the_configured_limit() {
+        let mut project = GitProject::empty_at(PathBuf::from("repo"));
+        project.commit_limit = 1_000;
+        project.recent_commits = std::sync::Arc::new(commits(100));
+
+        assert_eq!(
+            project
+                .operation_refresh(std::path::Path::new("repo"))
+                .limit,
+            1_000
+        );
+    }
+
+    #[test]
+    fn the_watcher_is_told_the_window_and_the_filter() {
+        let mut project = GitProject::empty_at(PathBuf::from("repo"));
+        project.commit_limit = 1_000;
+        project.recent_commits = std::sync::Arc::new(commits(1_200));
+        project.set_commit_author_filter(Some("me@example.com".to_string()));
+        project.set_inspected_worktree(Some(PathBuf::from("repo/linked")));
+
+        let mut seen = None;
+        let config = project
+            .watch
+            .config_since(&mut seen)
+            .expect("the config was published");
+        // The filter reset the list, so the window is back to the limit.
+        assert_eq!(config.limit, 1_000);
+        assert_eq!(config.author_filter.as_deref(), Some("me@example.com"));
+        assert_eq!(config.inspected, Some(PathBuf::from("repo/linked")));
     }
 
     #[cfg(target_os = "windows")]

@@ -2,14 +2,25 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{AsyncApp, Context, Task, WeakEntity};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use super::GitProject;
-use crate::types::SearchResult;
+use crate::types::{SearchResult, SearchResults};
+
+/// The most matches a search returns. Past this the list is no help to anyone
+/// reading it, and an unbounded one — a pattern like `e` over a large tree —
+/// would hold the whole of git's output in memory.
+const MAX_GREP_MATCHES: usize = 5_000;
+
+/// The most matches listed from any one file, so a single generated or
+/// minified file cannot fill the whole list.
+const MAX_GREP_MATCHES_PER_FILE: usize = 200;
 
 impl GitProject {
     /// Run `git grep` synchronously.
-    pub fn git_grep(&self, pattern: &str) -> Result<Vec<SearchResult>> {
+    pub fn git_grep(&self, pattern: &str) -> Result<SearchResults> {
         git_grep(self.repo_path(), pattern)
     }
 
@@ -18,7 +29,7 @@ impl GitProject {
         &self,
         pattern: String,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<SearchResult>>> {
+    ) -> Task<Result<SearchResults>> {
         let repo_path = self.repo_path().to_path_buf();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
@@ -28,35 +39,102 @@ impl GitProject {
     }
 }
 
-/// Run `git grep` in the given repository.
-pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<Vec<SearchResult>> {
-    let output = super::git_command()
+/// Run `git grep` in the given repository, reading its output as it arrives
+/// and stopping git once [`MAX_GREP_MATCHES`] matches are in.
+pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<SearchResults> {
+    let mut child = super::git_command()
         .current_dir(repo_path)
         // `-z` separates path, line number and content with NUL, the one
-        // byte neither a path nor a line of text contains. `-e` keeps a pattern
-        // starting with `-` from being parsed as an option (searching for "-v"
-        // or "-f/etc/passwd" would otherwise change what the command does); the
-        // trailing `--` closes the empty pathspec list.
-        .args(["grep", "-n", "-z", "-e", pattern, "--"])
-        .output()
+        // byte neither a path nor a line of text contains. `-I` skips binary
+        // files, whose "matches" are no line anyone can read. `-e` keeps a
+        // pattern starting with `-` from being parsed as an option (searching
+        // for "-v" or "-f/etc/passwd" would otherwise change what the command
+        // does); the trailing `--` closes the empty pathspec list.
+        .args(["grep", "-n", "-z", "-I", "-e", pattern, "--"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("Failed to execute git grep")?;
 
-    if !output.status.success() {
-        // Exit code 1 means "no matches" — not an error, return empty.
-        if output.status.code() == Some(1) {
-            return Ok(Vec::new());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("git grep failed: {}", stderr.trim());
+    // Drained on its own thread so a chatty stderr can never fill its pipe
+    // and stall git while this thread waits on stdout.
+    let stderr = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .context("git grep produced no output stream")?;
+    let lines = BufReader::new(stdout)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| String::from_utf8_lossy(&line).into_owned());
+    let results = collect_matches(lines, MAX_GREP_MATCHES, MAX_GREP_MATCHES_PER_FILE);
+
+    if results.truncated {
+        // Everything wanted is in; the rest of the search is not.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(results);
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let results = parse_grep_output(&raw);
+    let status = child.wait().context("Failed to wait for git grep")?;
+    let stderr = stderr
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    // Exit code 1 means "no matches", which is not an error.
+    if !status.success() && status.code() != Some(1) {
+        anyhow::bail!("git grep failed: {}", stderr.trim());
+    }
     Ok(results)
 }
 
-/// Parses `git grep -n -z` output: one match per line, as
-/// `path NUL line-number NUL content`.
+/// Read `git grep -n -z` output lines into results, keeping at most
+/// `per_file` matches from any one file and stopping once `limit` are in.
+/// Neither is silent: stopping is reported as `truncated`, and each file with
+/// matches left out counts towards `capped_files`, so a list that is missing
+/// matches always says so.
+fn collect_matches(
+    lines: impl Iterator<Item = String>,
+    limit: usize,
+    per_file: usize,
+) -> SearchResults {
+    let mut results = SearchResults::default();
+    let mut current_file: Option<PathBuf> = None;
+    let mut in_current_file = 0;
+    for line in lines {
+        let Some(found) = parse_grep_line(&line) else {
+            continue;
+        };
+        // git lists a file's matches together, so counting per file needs
+        // only the file being read.
+        if current_file.as_ref() != Some(&found.path) {
+            current_file = Some(found.path.clone());
+            in_current_file = 0;
+        }
+        in_current_file += 1;
+        if in_current_file > per_file {
+            if in_current_file == per_file + 1 {
+                results.capped_files += 1;
+            }
+            continue;
+        }
+        if results.matches.len() == limit {
+            results.truncated = true;
+            break;
+        }
+        results.matches.push(found);
+    }
+    results
+}
+
+/// Parses one line of `git grep -n -z` output: `path NUL line-number NUL
+/// content`.
 ///
 /// `-z` is what makes this unambiguous. Without it the three fields are joined
 /// by colons, and both a path and a matched line can contain colons of their
@@ -64,22 +142,18 @@ pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<Vec<SearchResult>> {
 /// which colon is the separator gets every line right. A NUL cannot appear in
 /// either.
 ///
-/// Lines that are not a match are skipped rather than guessed at: with no NUL
-/// in them they are notices such as `Binary file assets/logo.png matches`.
-fn parse_grep_output(raw: &str) -> Vec<SearchResult> {
-    raw.split('\n')
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\0');
-            let path = fields.next()?;
-            let line_number = fields.next()?.parse::<usize>().ok()?;
-            let content = fields.next()?;
-            Some(SearchResult {
-                path: PathBuf::from(path),
-                line_number,
-                content: content.strip_suffix('\r').unwrap_or(content).to_string(),
-            })
-        })
-        .collect()
+/// A line that is not a match is skipped rather than guessed at: with no NUL in
+/// it, it is a notice such as `Binary file assets/logo.png matches`.
+fn parse_grep_line(line: &str) -> Option<SearchResult> {
+    let mut fields = line.splitn(3, '\0');
+    let path = fields.next()?;
+    let line_number = fields.next()?.parse::<usize>().ok()?;
+    let content = fields.next()?;
+    Some(SearchResult {
+        path: PathBuf::from(path),
+        line_number,
+        content: content.strip_suffix('\r').unwrap_or(content).to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -87,8 +161,13 @@ mod tests {
     use super::*;
     use rgitui_test_support::TempRepo;
 
+    fn lines(raw: &str) -> impl Iterator<Item = String> + '_ {
+        raw.split('\n').map(str::to_string)
+    }
+
     fn parsed(raw: &str) -> Vec<(String, usize, String)> {
-        parse_grep_output(raw)
+        collect_matches(lines(raw), usize::MAX, usize::MAX)
+            .matches
             .into_iter()
             .map(|result| {
                 (
@@ -193,13 +272,13 @@ mod tests {
             "initial\n",
         );
 
-        let results = git_grep(repo.path(), "8080").unwrap();
+        let results = git_grep(repo.path(), "8080").unwrap().matches;
         assert_eq!(results.len(), 1, "got {results:?}");
         assert_eq!(results[0].path, std::path::PathBuf::from("ports.txt"));
         assert_eq!(results[0].line_number, 1);
         assert_eq!(results[0].content, "port: 8080: open");
 
-        let results = git_grep(repo.path(), "started").unwrap();
+        let results = git_grep(repo.path(), "started").unwrap().matches;
         assert_eq!(results.len(), 1, "got {results:?}");
         assert_eq!(results[0].line_number, 2);
         assert_eq!(results[0].content, "started at 09:30:45: ok");
@@ -218,7 +297,7 @@ mod tests {
     #[test]
     fn git_grep_finds_match() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "println").unwrap();
+        let results = git_grep(repo.path(), "println").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
         assert_eq!(
             results[0].line_number, 2,
@@ -235,14 +314,14 @@ mod tests {
     #[test]
     fn git_grep_multiple_matches() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "fn").unwrap();
+        let results = git_grep(repo.path(), "fn").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
     }
 
     #[test]
     fn git_grep_no_matches() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "xyzzy").unwrap();
+        let results = git_grep(repo.path(), "xyzzy").unwrap().matches;
         assert_eq!(results.len(), 0);
     }
 
@@ -253,16 +332,100 @@ mod tests {
         let repo = TempRepo::init();
         repo.commit_file("flags.txt", "run with -v for verbose\n", "initial\n");
 
-        let results = git_grep(repo.path(), "-v").unwrap();
+        let results = git_grep(repo.path(), "-v").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
         assert!(results[0].content.contains("-v"));
 
         // An option-shaped pattern with no match is simply "no results", not an
         // error from git rejecting an unknown flag.
         assert_eq!(
-            git_grep(repo.path(), "--upload-pack=echo").unwrap().len(),
+            git_grep(repo.path(), "--upload-pack=echo")
+                .unwrap()
+                .matches
+                .len(),
             0
         );
-        assert_eq!(git_grep(repo.path(), "-f/etc/passwd").unwrap().len(), 0);
+        assert_eq!(
+            git_grep(repo.path(), "-f/etc/passwd")
+                .unwrap()
+                .matches
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_search_stops_at_its_limit_and_says_so() {
+        let raw: String = (1..=10)
+            .map(|line| format!("file{line}.rs\x00{line}\x00match\n"))
+            .collect();
+        let results = collect_matches(lines(&raw), 4, usize::MAX);
+        assert_eq!(results.matches.len(), 4);
+        assert!(results.truncated);
+
+        let exact = collect_matches(lines(&raw), 10, usize::MAX);
+        assert_eq!(exact.matches.len(), 10);
+        assert!(!exact.truncated, "nothing was left out");
+    }
+
+    #[test]
+    fn one_file_cannot_fill_the_list() {
+        let mut raw: String = (1..=50)
+            .map(|line| format!("generated.js\x00{line}\x00match\n"))
+            .collect();
+        raw.push_str("other.rs\x001\x00match\n");
+        let results = collect_matches(lines(&raw), 100, 3);
+        let from_generated = results
+            .matches
+            .iter()
+            .filter(|found| found.path == Path::new("generated.js"))
+            .count();
+        assert_eq!(from_generated, 3);
+        assert!(results
+            .matches
+            .iter()
+            .any(|found| found.path == Path::new("other.rs")));
+        assert_eq!(results.capped_files, 1);
+        assert!(!results.truncated, "the search itself ran to the end");
+    }
+
+    /// A file's matches past the cap are left out, and the results say so
+    /// even when nothing else was: 47 missing matches must not read as a
+    /// complete search.
+    #[test]
+    fn matches_left_out_of_a_file_are_reported() {
+        let only: String = (1..=50)
+            .map(|line| format!("generated.js\x00{line}\x00match\n"))
+            .collect();
+        let results = collect_matches(lines(&only), 100, 3);
+        assert_eq!(results.matches.len(), 3);
+        assert_eq!(results.capped_files, 1);
+
+        let exact: String = (1..=3)
+            .map(|line| format!("small.rs\x00{line}\x00match\n"))
+            .collect();
+        let results = collect_matches(lines(&exact), 100, 3);
+        assert_eq!(results.matches.len(), 3);
+        assert_eq!(results.capped_files, 0, "a file at the cap lost nothing");
+
+        let two: String = ["a.js", "b.js"]
+            .iter()
+            .flat_map(|file| (1..=9).map(move |line| format!("{file}\x00{line}\x00match\n")))
+            .collect();
+        assert_eq!(collect_matches(lines(&two), 100, 3).capped_files, 2);
+    }
+
+    #[test]
+    fn binary_files_are_not_searched() {
+        let repo = TempRepo::init();
+        repo.write_file_bytes("blob.bin", b"needle\0\x01\x02");
+        repo.write_file("text.txt", "needle\n");
+        repo.stage("blob.bin");
+        repo.stage("text.txt");
+        repo.commit("initial");
+
+        let results = git_grep(repo.path(), "needle").unwrap();
+        assert_eq!(results.matches.len(), 1, "got {results:?}");
+        assert_eq!(results.matches[0].path, PathBuf::from("text.txt"));
     }
 }

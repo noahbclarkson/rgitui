@@ -92,20 +92,55 @@ pub struct GraphEdge {
 /// once per active lane per commit, so memoizing keeps the pass from re-walking
 /// the parent DAG on every check.
 ///
-/// Ancestors are stored as OIDs, not commit indices, so boundary parents — OIDs
-/// referenced as a parent of a loaded commit but not present in `oid_to_idx` —
-/// are matched exactly. A topo-order index comparison is deliberately avoided:
-/// the commit list isn't guaranteed to satisfy that relationship, and unrelated
-/// commits would compare as related.
+/// Ancestors are stored as 4-byte ids rather than 20-byte OIDs, which cuts the
+/// sets to about a quarter of the memory: a loaded commit's id is its index in the list, and a boundary parent — an
+/// OID referenced as a parent of a loaded commit but not present in
+/// `oid_to_idx` — gets an id of its own after the loaded commits, so it is
+/// still matched exactly. The ids are only names: a topo-order index
+/// comparison is deliberately avoided, since the commit list isn't guaranteed
+/// to satisfy that relationship and unrelated commits would compare as
+/// related.
 struct AncestorCache {
-    sets: std::collections::HashMap<git2::Oid, std::collections::HashSet<git2::Oid>>,
+    sets: std::collections::HashMap<git2::Oid, std::collections::HashSet<u32>>,
+    /// Ids of the boundary parents met so far, numbered from the number of
+    /// loaded commits up.
+    boundary_ids: std::collections::HashMap<git2::Oid, u32>,
 }
 
 impl AncestorCache {
     fn new() -> Self {
         Self {
             sets: std::collections::HashMap::new(),
+            boundary_ids: std::collections::HashMap::new(),
         }
+    }
+
+    /// The id `oid` already has, if any. A boundary parent no walk has reached
+    /// has none, and so is in no ancestor set.
+    fn known_id(
+        &self,
+        oid: git2::Oid,
+        oid_to_idx: &std::collections::HashMap<git2::Oid, usize>,
+    ) -> Option<u32> {
+        match oid_to_idx.get(&oid) {
+            Some(&idx) => Some(commit_id(idx)),
+            None => self.boundary_ids.get(&oid).copied(),
+        }
+    }
+
+    /// The id of `oid`, giving a boundary parent the next free one after the
+    /// `loaded` commits.
+    fn id(
+        &mut self,
+        oid: git2::Oid,
+        loaded: usize,
+        oid_to_idx: &std::collections::HashMap<git2::Oid, usize>,
+    ) -> u32 {
+        if let Some(&idx) = oid_to_idx.get(&oid) {
+            return commit_id(idx);
+        }
+        let next = commit_id(loaded + self.boundary_ids.len());
+        *self.boundary_ids.entry(oid).or_insert(next)
     }
 
     /// Check if `ancestor` is an ancestor of `descendant`.
@@ -123,19 +158,24 @@ impl AncestorCache {
         if ancestor == descendant {
             return true;
         }
-        self.proper_ancestors(descendant, commits, oid_to_idx)
-            .contains(&ancestor)
+        self.cache_proper_ancestors(descendant, commits, oid_to_idx);
+        let Some(ancestor_id) = self.known_id(ancestor, oid_to_idx) else {
+            return false;
+        };
+        self.sets
+            .get(&descendant)
+            .is_some_and(|ancestors| ancestors.contains(&ancestor_id))
     }
 
-    /// Return `descendant`'s proper-ancestor OID set, computing and caching it
-    /// on first request. A descendant not present in `oid_to_idx` has no known
+    /// Computes and caches `descendant`'s proper-ancestor set, unless it is
+    /// cached already. A descendant not present in `oid_to_idx` has no known
     /// parents and therefore an empty ancestor set.
-    fn proper_ancestors(
+    fn cache_proper_ancestors(
         &mut self,
         descendant: git2::Oid,
         commits: &[CommitInfo],
         oid_to_idx: &std::collections::HashMap<git2::Oid, usize>,
-    ) -> &std::collections::HashSet<git2::Oid> {
+    ) {
         // Bounded on both axes. Unbounded, this is quadratic in the loaded
         // window — a distinct set memoized per row, each holding up to every
         // OID before it — and the commit limit goes to 100,000. The fast paths
@@ -147,29 +187,38 @@ impl AncestorCache {
         // answer "not an ancestor". Lane assignment is a visual heuristic, so
         // the cost of being wrong is a slightly less tidy graph, never a wrong
         // commit or a wrong edge.
-        if self.sets.len() >= MAX_ANCESTOR_SETS && !self.sets.contains_key(&descendant) {
+        if self.sets.contains_key(&descendant) {
+            return;
+        }
+        if self.sets.len() >= MAX_ANCESTOR_SETS {
             self.sets.clear();
         }
 
-        self.sets.entry(descendant).or_insert_with(|| {
-            let mut ancestors = std::collections::HashSet::new();
-            let mut queue = match oid_to_idx.get(&descendant) {
-                Some(&idx) => commits[idx].parent_oids.clone(),
-                None => Vec::new(),
-            };
-            while let Some(current) = queue.pop() {
-                if ancestors.len() >= MAX_ANCESTORS_PER_SET {
-                    break;
-                }
-                if ancestors.insert(current) {
-                    if let Some(&idx) = oid_to_idx.get(&current) {
-                        queue.extend(commits[idx].parent_oids.iter().copied());
-                    }
+        let mut ancestors = std::collections::HashSet::new();
+        let mut queue = match oid_to_idx.get(&descendant) {
+            Some(&idx) => commits[idx].parent_oids.clone(),
+            None => Vec::new(),
+        };
+        while let Some(current) = queue.pop() {
+            if ancestors.len() >= MAX_ANCESTORS_PER_SET {
+                break;
+            }
+            if ancestors.insert(self.id(current, commits.len(), oid_to_idx)) {
+                if let Some(&idx) = oid_to_idx.get(&current) {
+                    queue.extend(commits[idx].parent_oids.iter().copied());
                 }
             }
-            ancestors
-        })
+        }
+        self.sets.insert(descendant, ancestors);
     }
+}
+
+/// The ancestor-set id of the commit or boundary parent numbered `index`.
+///
+/// The commit limit is far below `u32::MAX`, and so is any count of commits
+/// and the parents just past them.
+fn commit_id(index: usize) -> u32 {
+    u32::try_from(index).expect("more commits than an ancestor id can number")
 }
 
 /// How many ancestor sets are memoized before the cache is dropped wholesale.

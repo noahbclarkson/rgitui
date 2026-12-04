@@ -12,7 +12,8 @@ static ALLOC: rgitui_perf::heap_profile::Alloc = rgitui_perf::heap_profile::Allo
 use gpui::*;
 use rust_embed::RustEmbed;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 // ---------------------------------------------------------------------------
 // AppRoot – transitions from splash screen to workspace
@@ -75,20 +76,98 @@ impl AppRoot {
         workspace
     }
 
+    /// Creates the workspace once the splash's first frame is on screen.
+    ///
+    /// The window is shown while it is being created, and a DirectComposition
+    /// window has no pixels of its own until its first present, so whatever
+    /// runs before then is time spent looking at the desktop through an empty
+    /// frame. Opening repositories is the slowest part of startup, so it waits
+    /// until the splash has been presented.
+    ///
+    /// gpui runs `on_next_frame` callbacks at the start of a frame request,
+    /// before that frame is drawn and presented. A callback registered now
+    /// runs at the first request, ahead of the first present; the callback it
+    /// registers runs at the second request, which comes only after the first
+    /// frame was presented. Hence the nesting.
+    fn open_workspace_after_first_frame(
+        this: WeakEntity<Self>,
+        init: WorkspaceInit,
+        window: &Window,
+    ) {
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                log_startup("first frame presented");
+                this.update(cx, |root, cx| root.open_workspace(init, window, cx))
+                    .ok();
+            });
+        });
+    }
+
+    fn open_workspace(&mut self, init: WorkspaceInit, window: &mut Window, cx: &mut Context<Self>) {
+        let expects_repository = !init.repos_to_open.is_empty();
+        let workspace = Self::init_workspace(init, cx);
+        log_startup("workspace created");
+        start_perf_harness(workspace.downgrade(), window, cx);
+        self.workspace = Some(workspace);
+        self.hand_over_when_ready(expects_repository, cx);
+        cx.notify();
+    }
+
+    /// Plays the whole opening animation, then hands over to the workspace as
+    /// soon as it has something to show; logs when the first repository is
+    /// ready, even if that is after the hand-over.
+    fn hand_over_when_ready(&self, expects_repository: bool, cx: &mut Context<Self>) {
+        cx.spawn(
+            async move |this: WeakEntity<AppRoot>, cx: &mut gpui::AsyncApp| {
+                let created = Instant::now();
+                let mut ready_logged = !expects_repository;
+                loop {
+                    cx.background_executor().timer(SPLASH_POLL).await;
+                    let Ok((splash_elapsed, ready)) = this.read_with(cx, |root, cx| {
+                        let splash_elapsed =
+                            root.splash.as_ref().map(|splash| splash.read(cx).elapsed());
+                        let ready = root
+                            .workspace
+                            .as_ref()
+                            .is_none_or(|workspace| workspace.read(cx).has_visible_content(cx));
+                        (splash_elapsed, ready)
+                    }) else {
+                        break;
+                    };
+                    if ready && !ready_logged {
+                        log_startup("first repository ready");
+                        ready_logged = true;
+                    }
+                    match splash_elapsed {
+                        Some(elapsed) if should_hand_over(elapsed, ready) => {
+                            this.update(cx, |root, cx| root.show_workspace(cx)).ok();
+                        }
+                        Some(_) => {}
+                        None if ready_logged || created.elapsed() >= READY_LOG_LIMIT => break,
+                        None => {}
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
     fn show_workspace(&mut self, cx: &mut Context<Self>) {
+        // Before the workspace exists there is nothing to hand over to.
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
         if self.transitioning {
             return;
         }
         self.transitioning = true;
 
-        if let Some(workspace) = &self.workspace {
-            workspace.update(cx, |ws, cx| {
-                ws.show_crash_recovery_toast(cx);
-                // Startup keymap problems are reported here rather than during
-                // `keymap::init`, which runs before any window exists.
-                ws.show_keymap_problems(cx);
-            });
-        }
+        workspace.update(cx, |ws, cx| {
+            ws.show_crash_recovery_toast(cx);
+            // Startup keymap problems are reported here rather than during
+            // `keymap::init`, which runs before any window exists.
+            ws.show_keymap_problems(cx);
+        });
 
         self.splash = None;
         self.needs_maximize = true;
@@ -231,6 +310,28 @@ const SPLASH_MAX: std::time::Duration = std::time::Duration::from_millis(2500);
 /// How often readiness is checked while the splash is up.
 const SPLASH_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long after the workspace is created a repository that has still not
+/// loaded stops being watched for the startup log.
+const READY_LOG_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the splash, up for `splash_elapsed`, should give way to the
+/// workspace: once the animation has played and the workspace has something
+/// to show, or once waiting any longer would only be a delay.
+fn should_hand_over(splash_elapsed: std::time::Duration, workspace_ready: bool) -> bool {
+    splash_elapsed >= SPLASH_MAX || (splash_elapsed >= SPLASH_MIN && workspace_ready)
+}
+
+/// When `main` started; startup stages in the log are timed from here.
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+/// Logs that startup reached `stage`, with the time since the process started.
+fn log_startup(stage: &str) {
+    let since_start = PROCESS_START
+        .get()
+        .map_or(std::time::Duration::ZERO, Instant::elapsed);
+    log::info!("startup: {stage} at {} ms", since_start.as_millis());
+}
+
 /// Baselines the clock startup measurements are taken against.
 #[cfg(feature = "perf")]
 fn start_perf_clock() {
@@ -275,8 +376,10 @@ fn main() {
     // First statement in the process: everything timed from here, so a startup
     // measurement includes the platform and window setup a user is also waiting for.
     start_perf_clock();
+    PROCESS_START.get_or_init(Instant::now);
 
     env_logger::init();
+    log_startup("process start");
 
     // Bound for the whole of `main` because dhat writes `dhat-heap.json` when
     // this drops, and anything allocated after that point goes unrecorded.
@@ -307,22 +410,9 @@ fn main() {
         // settings init, which creates the config directory.
         rgitui_workspace::keymap::init(cx);
 
-        // Initialize empty avatar cache immediately, load disk data in background
-        cx.set_global(rgitui_ui::AvatarCache::new());
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async { rgitui_ui::AvatarCache::load_from_disk() })
-                .await;
-            cx.update(|cx| {
-                cx.update_global::<rgitui_ui::AvatarCache, _>(|cache, _| {
-                    for (email, url) in loaded {
-                        cache.set_resolved(email, url);
-                    }
-                });
-            });
-        })
-        .detach();
+        // Avatar pictures served from disk, and the address-to-avatar cache
+        // read in the background.
+        rgitui_workspace::init_avatars(cx);
 
         // Load translations. Runs after settings so the saved language applies
         // to the first frame, and after the asset source is installed so the
@@ -428,93 +518,46 @@ fn main() {
             ..Default::default()
         };
 
+        let init = WorkspaceInit {
+            repos_to_open,
+            startup_workspace,
+            has_cli_path,
+            was_clean_exit,
+        };
+
+        // The window opens with only the splash in it. Everything slow waits
+        // for the splash to reach the screen.
         let window = cx
-            .open_window(options, |_window, cx| {
-                cx.new(|cx| {
-                    let splash = cx.new(rgitui_workspace::SplashScreen::new);
-
-                    let init = WorkspaceInit {
-                        repos_to_open,
-                        startup_workspace,
-                        has_cli_path,
-                        was_clean_exit,
-                    };
-
-                    // Start loading repos immediately so refresh + diff prewarm
-                    // run in parallel with the splash animation.
-                    let workspace = AppRoot::init_workspace(init, cx);
-
-                    // Play the whole opening animation, then hand over as soon
-                    // as there is something to show.
-                    //
-                    // This used to be a flat 1.5s wait with no regard for the
-                    // repository: it handed over to an empty workspace if
-                    // loading was slow, and sat on a finished one if it was
-                    // fast. Waiting on the animation and then on the data fixes
-                    // the first case without shortening the second.
-                    let workspace_for_splash = workspace.downgrade();
-                    cx.spawn(
-                        async move |this: gpui::WeakEntity<AppRoot>, cx: &mut gpui::AsyncApp| {
-                            let started = std::time::Instant::now();
-                            loop {
-                                cx.background_executor().timer(SPLASH_POLL).await;
-                                let elapsed = started.elapsed();
-                                if elapsed >= SPLASH_MAX {
-                                    break;
-                                }
-                                if elapsed < SPLASH_MIN {
-                                    continue;
-                                }
-                                let ready = workspace_for_splash
-                                    .read_with(cx, |workspace, cx| {
-                                        workspace.has_visible_content(cx)
-                                    })
-                                    // The workspace is gone, so waiting for it
-                                    // to fill is pointless.
-                                    .unwrap_or(true);
-                                if ready {
-                                    break;
-                                }
-                            }
-                            this.update(cx, |this: &mut AppRoot, cx| {
-                                this.show_workspace(cx);
-                            })
-                            .ok();
-                        },
-                    )
-                    .detach();
-
-                    AppRoot {
-                        splash: Some(splash),
-                        workspace: Some(workspace),
-                        transitioning: false,
-                        needs_maximize: false,
-                        focus: cx.focus_handle(),
-                    }
-                })
+            .open_window(options, |window, cx| {
+                let root = cx.new(|cx| AppRoot {
+                    splash: Some(cx.new(rgitui_workspace::SplashScreen::new)),
+                    workspace: None,
+                    transitioning: false,
+                    needs_maximize: false,
+                    focus: cx.focus_handle(),
+                });
+                AppRoot::open_workspace_after_first_frame(root.downgrade(), init, window);
+                root
             })
             .expect("Failed to open window");
+        log_startup("window opened");
 
         rgitui_workspace::app::quit_when_closed(window.window_id(), cx);
-        start_perf_harness(window, cx);
     });
 }
 
 /// Starts the performance harness if `RGITUI_PERF` asked for one.
 ///
-/// Installed here rather than after the splash so that startup itself — repo
-/// load, first refresh, first paint — is inside the measurement. That window is
-/// where a cold-start regression would hide.
-fn start_perf_harness(window: WindowHandle<AppRoot>, cx: &mut App) {
-    let installed = window.update(cx, |root, window, cx| {
-        let Some(workspace) = root.workspace.as_ref() else {
-            return false;
-        };
-        rgitui_workspace::perf::install(workspace.downgrade(), window, cx);
-        rgitui_workspace::perf::is_active(cx)
-    });
-
-    if !matches!(installed, Ok(true)) {
+/// Installed as soon as the workspace exists, before the splash hands over, so
+/// that startup itself — repo load, first refresh, first content — is inside
+/// the measurement. That window is where a cold-start regression would hide.
+fn start_perf_harness(
+    workspace: WeakEntity<rgitui_workspace::Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    rgitui_workspace::perf::install(workspace, window, cx);
+    if !rgitui_workspace::perf::is_active(cx) {
         return;
     }
 
@@ -526,11 +569,38 @@ fn start_perf_harness(window: WindowHandle<AppRoot>, cx: &mut App) {
     // on any of them means dismissing the settings window writes the report and
     // ends the run while the workspace is still open, silently discarding the
     // rest of the session.
-    let instrumented = window.window_id();
+    let instrumented = window.window_handle().window_id();
     cx.on_window_closed(move |cx, closed_id| {
         if closed_id == instrumented {
             rgitui_workspace::perf::finish(cx);
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports: a glob would bring in `gpui::test`, which shadows `#[test]`.
+    use super::{should_hand_over, SPLASH_MAX, SPLASH_MIN};
+    use std::time::Duration;
+
+    #[test]
+    fn splash_plays_its_whole_animation_even_when_ready() {
+        assert!(!should_hand_over(Duration::ZERO, true));
+        assert!(!should_hand_over(
+            SPLASH_MIN - Duration::from_millis(1),
+            true
+        ));
+        assert!(should_hand_over(SPLASH_MIN, true));
+    }
+
+    #[test]
+    fn splash_waits_for_content_until_its_limit() {
+        assert!(!should_hand_over(SPLASH_MIN, false));
+        assert!(!should_hand_over(
+            SPLASH_MAX - Duration::from_millis(1),
+            false
+        ));
+        assert!(should_hand_over(SPLASH_MAX, false));
+    }
 }

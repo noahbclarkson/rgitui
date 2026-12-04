@@ -8,7 +8,6 @@ use crate::types::*;
 
 use super::argsafe::sh_quote;
 use super::ensure_clean_worktree;
-use super::refresh::gather_refresh_data;
 use super::{GitProject, GitProjectEvent, RefreshData};
 
 impl GitProject {
@@ -25,7 +24,7 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let entry_count = entries.len();
         let operation_id = self.begin_operation(
@@ -180,10 +179,10 @@ impl GitProject {
                     let stderr = String::from_utf8_lossy(&output.stderr);
 
                     if output.status.success() {
-                        let data = gather_refresh_data(&repo_path, commit_limit)?;
+                        let data = refresh.gather()?;
                         Ok((msgp!("git.rebase.done", entry_count), false, data))
                     } else if stderr.contains("CONFLICT") || stderr.contains("could not apply") {
-                        let data = gather_refresh_data(&repo_path, commit_limit)?;
+                        let data = refresh.gather()?;
                         let detail: String = stderr.lines().take(3).collect::<Vec<_>>().join(" ");
                         Ok((
                             msg!("git.rebase.paused_detail", detail = &detail),
@@ -204,7 +203,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((msg, is_conflict, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             if is_conflict {
                                 this.fail_op(
                                     operation_id,

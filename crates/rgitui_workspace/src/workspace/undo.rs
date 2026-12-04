@@ -209,8 +209,7 @@ impl Workspace {
             return;
         };
         // Surface the result in the tab it applies to.
-        self.active_tab = tab_index;
-        self.update_command_context(cx);
+        self.set_active_tab(tab_index, cx);
         let project = self.tabs[tab_index].project.clone();
         let worktree_path = undo.worktree_path.clone();
 

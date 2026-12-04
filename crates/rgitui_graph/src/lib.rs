@@ -3,7 +3,7 @@ mod heap_size;
 mod paint;
 mod refs;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use gpui::{
 };
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow};
 use rgitui_i18n::{key, t};
-use rgitui_settings::{GraphNodeStyle, GraphStyle, SettingsState};
+use rgitui_settings::{AppSettings, GraphNodeStyle, GraphStyle, SettingsState};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     AvatarCache, Badge, CheckState, Checkbox, EnterFrom, Icon, IconName, IconSize, Label,
@@ -53,6 +53,87 @@ impl Render for GraphColumnResize {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+/// Widths of the graph's resizable columns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColumnWidths {
+    author: f32,
+    date: f32,
+    /// The cap on the graph column, which is otherwise sized to its lanes.
+    graph_max: f32,
+}
+
+impl ColumnWidths {
+    fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            author: settings.author_column_width,
+            date: settings.date_column_width,
+            graph_max: settings.graph_column_max_width,
+        }
+    }
+
+    fn write_to(self, settings: &mut AppSettings) {
+        settings.author_column_width = self.author;
+        settings.date_column_width = self.date;
+        settings.graph_column_max_width = self.graph_max;
+    }
+}
+
+/// What the graph was last laid out from.
+struct GraphSource {
+    /// Held to recognise the same list when it is handed over again.
+    commits: Arc<Vec<CommitInfo>>,
+    graph_style: GraphStyle,
+    /// [`GraphView::compute_commits_hash`] of the two, to recognise a new list
+    /// with the same commits and refs.
+    hash: u64,
+}
+
+impl GraphSource {
+    fn is_same_list(&self, commits: &Arc<Vec<CommitInfo>>, graph_style: GraphStyle) -> bool {
+        Arc::ptr_eq(&self.commits, commits) && self.graph_style == graph_style
+    }
+}
+
+/// The text a commit row shows.
+///
+/// Built once per commit list, on the background thread alongside the lane
+/// layout, so drawing a row clones reference-counted strings rather than
+/// copying and formatting them for every row on every frame.
+#[derive(Debug, Clone)]
+struct CommitRowText {
+    summary: SharedString,
+    author: SharedString,
+    author_email: SharedString,
+    /// `Name <email>`: the author cell's tooltip, and its text while emails
+    /// are shown.
+    author_with_email: SharedString,
+    /// Shown on the avatar's disc while it has no image.
+    initials: SharedString,
+    short_id: SharedString,
+}
+
+impl CommitRowText {
+    fn new(commit: &CommitInfo) -> Self {
+        Self {
+            summary: commit.summary.clone().into(),
+            author: commit.author.name.clone().into(),
+            author_email: commit.author.email.clone().into(),
+            author_with_email: format!("{} <{}>", commit.author.name, commit.author.email).into(),
+            initials: author_initials(&commit.author.name).into(),
+            short_id: commit.short_id.clone().into(),
+        }
+    }
+}
+
+/// The first letters of the first two words of `name`, upper-cased.
+fn author_initials(name: &str) -> String {
+    name.split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .collect::<String>()
+        .to_uppercase()
 }
 
 /// Horizontal distance between neighbouring graph lanes.
@@ -769,6 +850,26 @@ fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
     haystack.to_lowercase().contains(lowercase_needle)
 }
 
+/// Indices of the commits whose summary, message, author name, author email or
+/// short SHA contains `lowercase_query`, ignoring case. The summary is checked
+/// as well as the message because a subject wrapped over several lines is
+/// joined with spaces there and keeps its line breaks in the message, so a
+/// phrase that crosses the wrap is found only in the summary.
+fn search_commits(commits: &[CommitInfo], lowercase_query: &str) -> Vec<usize> {
+    commits
+        .iter()
+        .enumerate()
+        .filter(|(_, commit)| {
+            contains_case_insensitive(&commit.summary, lowercase_query)
+                || contains_case_insensitive(&commit.message, lowercase_query)
+                || contains_case_insensitive(&commit.author.name, lowercase_query)
+                || contains_case_insensitive(&commit.author.email, lowercase_query)
+                || contains_case_insensitive(&commit.short_id, lowercase_query)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Lay out dirty worktree pseudo-nodes relative to the already-computed commit
 /// graph.
 ///
@@ -1095,6 +1196,8 @@ impl CommitSelection {
 pub struct GraphView {
     commits: Arc<Vec<CommitInfo>>,
     graph_rows: Arc<Vec<GraphRow>>,
+    /// The text each commit row shows, index for index with `commits`.
+    row_text: Arc<Vec<CommitRowText>>,
     /// Lanes the graph column is currently sized for.
     shown_lanes: usize,
     /// Lanes drawn by the rows on screen, measured by the list each time it
@@ -1128,12 +1231,15 @@ pub struct GraphView {
     /// Search query to re-run once more commits have been loaded.
     /// Used when a search returns no matches but more commits are available.
     pending_search_query: Option<SharedString>,
-    cached_graph_hash: Option<u64>,
-    /// Monotonic counter incremented on each background graph computation. The
-    /// completion handler only applies results whose captured generation still
-    /// matches, so a slow stale compute cannot clobber a newer one.
-    compute_generation: u64,
+    /// The commit list and graph style the graph was last laid out for.
+    graph_source: Option<GraphSource>,
+    /// The background layout of the newest commit list. Replacing it drops,
+    /// and so cancels, a layout that a newer list has made pointless.
+    layout_task: Option<gpui::Task<()>>,
     search_debounce_task: Option<gpui::Task<()>>,
+    /// The search in progress; replacing it cancels a search a newer query or
+    /// commit list has made pointless.
+    search_task: Option<gpui::Task<()>>,
     worktree_infos: Vec<WorktreeGraphInfo>,
     worktree_row_positions: Vec<WorktreeRowPosition>,
     /// Ascending list indices occupied by worktree pseudo-nodes. Drives the
@@ -1171,6 +1277,12 @@ pub struct GraphView {
     drag_moved: bool,
     /// Whether a drag-to-rebase was just completed (suppresses click-to-select).
     suppress_next_click: bool,
+    /// Column widths while a column is being resized, `None` otherwise.
+    ///
+    /// Held here during the drag and written to settings once when it ends:
+    /// every settings change repaints every window, which per mouse move is
+    /// the cost of the whole app's render for each pixel dragged.
+    resizing_columns: Option<ColumnWidths>,
 }
 
 impl EventEmitter<GraphViewEvent> for GraphView {}
@@ -1200,6 +1312,7 @@ impl GraphView {
         Self {
             commits: Arc::new(Vec::new()),
             graph_rows: Arc::new(Vec::new()),
+            row_text: Arc::new(Vec::new()),
             shown_lanes: 1,
             lanes_on_screen: Rc::new(Cell::new(1)),
             shrink_graph_task: None,
@@ -1219,9 +1332,10 @@ impl GraphView {
             all_commits_loaded: false,
             pending_scroll: None,
             pending_search_query: None,
-            cached_graph_hash: None,
-            compute_generation: 0,
+            graph_source: None,
+            layout_task: None,
             search_debounce_task: None,
+            search_task: None,
             worktree_infos: Vec::new(),
             worktree_row_positions: Vec::new(),
             worktree_rows: Vec::new(),
@@ -1244,7 +1358,39 @@ impl GraphView {
             drag_start_position: None,
             drag_moved: false,
             suppress_next_click: false,
+            resizing_columns: None,
         }
+    }
+
+    /// The column widths to lay out with: the ones being dragged, if a resize
+    /// is in progress, otherwise the saved ones.
+    fn column_widths(&self, cx: &App) -> ColumnWidths {
+        self.resizing_columns
+            .unwrap_or_else(|| ColumnWidths::from_settings(cx.global::<SettingsState>().settings()))
+    }
+
+    /// Applies one step of a column resize drag.
+    fn resize_columns(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ColumnWidths)) {
+        let mut widths = self.column_widths(cx);
+        change(&mut widths);
+        self.resizing_columns = Some(widths);
+        cx.notify();
+    }
+
+    /// Ends a column resize drag, saving the widths it arrived at.
+    fn finish_column_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(widths) = self.resizing_columns.take() else {
+            return;
+        };
+        if widths != ColumnWidths::from_settings(cx.global::<SettingsState>().settings()) {
+            cx.update_global::<SettingsState, _>(|state, _| {
+                widths.write_to(state.settings_mut());
+                if let Err(error) = state.save() {
+                    log::warn!("Failed to save column widths: {}", error);
+                }
+            });
+        }
+        cx.notify();
     }
 
     /// Focus the graph view for keyboard navigation.
@@ -1270,10 +1416,28 @@ impl GraphView {
     }
 
     pub fn set_commits(&mut self, commits: Arc<Vec<CommitInfo>>, cx: &mut Context<Self>) {
-        // Compute a simple hash to detect if commits actually changed
         let graph_style = cx.global::<SettingsState>().settings().graph_style;
+        // The same list handed over again, which most refreshes do, is settled
+        // without looking at its contents.
+        if self
+            .graph_source
+            .as_ref()
+            .is_some_and(|source| source.is_same_list(&commits, graph_style))
+        {
+            return;
+        }
+        // A new list with the same commits and refs lays out the same.
         let new_hash = Self::compute_commits_hash(&commits, &graph_style);
-        if self.cached_graph_hash == Some(new_hash) {
+        let unchanged = self
+            .graph_source
+            .as_ref()
+            .is_some_and(|source| source.hash == new_hash);
+        self.graph_source = Some(GraphSource {
+            commits: commits.clone(),
+            graph_style,
+            hash: new_hash,
+        });
+        if unchanged {
             log::debug!(
                 "GraphView::set_commits: hash unchanged ({:#x}), skipping ({} commits)",
                 new_hash,
@@ -1281,32 +1445,28 @@ impl GraphView {
             );
             return;
         }
-        self.cached_graph_hash = Some(new_hash);
         log::debug!(
             "GraphView::set_commits: hash changed -> {:#x}, spawning graph compute for {} commits",
             new_hash,
             commits.len()
         );
 
-        // Spawn graph computation on the background executor. Capture the current
-        // generation so a stale compute that finishes after a newer one is dropped.
-        self.compute_generation = self.compute_generation.wrapping_add(1);
-        let generation = self.compute_generation;
+        // Lay out on the background executor. Replacing the previous task
+        // cancels a layout of a list this one supersedes.
         let commits_for_bg = commits.clone();
         let commits_for_apply = commits;
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let graph_rows = cx
+        self.layout_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let (graph_rows, row_text) = cx
                 .background_executor()
-                .spawn(async move { compute_graph(&commits_for_bg) })
+                .spawn(async move {
+                    let graph_rows = compute_graph(&commits_for_bg);
+                    let row_text: Vec<CommitRowText> =
+                        commits_for_bg.iter().map(CommitRowText::new).collect();
+                    (graph_rows, row_text)
+                })
                 .await;
 
             this.update(cx, |this: &mut GraphView, cx| {
-                // Drop results from a superseded computation: a newer set_commits
-                // has already started (or finished) a more recent compute.
-                if this.compute_generation != generation {
-                    return;
-                }
-
                 // Capture selection against the currently displayed snapshot. Commits and
                 // rows must be swapped together: pairing new commits with old rows can index
                 // the wrong commit while a background graph computation is in flight.
@@ -1330,6 +1490,7 @@ impl GraphView {
 
                 this.commits = commits_for_apply;
                 this.graph_rows = Arc::new(graph_rows);
+                this.row_text = Arc::new(row_text);
                 log::debug!(
                     "GraphView: graph rows applied: {} rows",
                     this.graph_rows.len()
@@ -1391,8 +1552,7 @@ impl GraphView {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     /// Records whether a page of history is loading, so the load-more row can
@@ -1442,7 +1602,7 @@ impl GraphView {
         // The unfiltered first page can equal the filtered list when every
         // commit on it is the user's, and an unchanged list is never applied —
         // which is where the pending scroll is picked up.
-        self.cached_graph_hash = None;
+        self.graph_source = None;
         self.pending_scroll = Some(target);
         // Its handler reloads history without the author filter.
         cx.emit(GraphViewEvent::ToggleMyCommits);
@@ -1965,6 +2125,7 @@ impl GraphView {
         if !self.show_search {
             self.search_editor
                 .update(cx, |e: &mut rgitui_ui::TextInput, cx| e.clear(cx));
+            self.search_task = None;
             self.filter_matches.clear();
             self.filter_match_set_arc = Arc::new(HashSet::new());
             self.current_match = 0;
@@ -1989,6 +2150,7 @@ impl GraphView {
         self.show_search = false;
         self.search_editor
             .update(cx, |e: &mut rgitui_ui::TextInput, cx| e.clear(cx));
+        self.search_task = None;
         self.filter_matches.clear();
         self.filter_match_set_arc = Arc::new(HashSet::new());
         self.current_match = 0;
@@ -2019,45 +2181,65 @@ impl GraphView {
         hasher.finish()
     }
 
-    /// Update the filter_matches list based on the current search_query.
-    /// Matches case-insensitively against commit message, author name, author email, and short SHA.
+    /// Re-runs the search once typing pauses, then selects the first match.
     fn schedule_search_filter(&mut self, cx: &mut Context<Self>) {
         self.search_debounce_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             smol::Timer::after(std::time::Duration::from_millis(150)).await;
             cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.update_search_filter(cx);
-                    this.jump_to_first_match(cx);
-                    cx.notify();
+                    this.run_search(true, cx);
                 });
             });
         }));
     }
 
+    /// Re-runs the search against the current commits, if there is a query.
     fn update_search_filter(&mut self, cx: &mut Context<Self>) {
-        self.filter_matches.clear();
-        self.current_match = 0;
+        self.run_search(false, cx);
+    }
 
+    /// Searches the loaded commits for the query on the background executor,
+    /// since a long history makes the scan too slow for the UI thread.
+    fn run_search(&mut self, jump_to_first: bool, cx: &mut Context<Self>) {
         if self.search_editor.read(cx).is_empty() {
+            self.search_task = None;
+            self.filter_matches.clear();
+            self.current_match = 0;
             self.filter_match_set_arc = Arc::new(HashSet::new());
             self.pending_search_query = None;
+            cx.notify();
             return;
         }
 
         let query = self.search_editor.read(cx).text().to_lowercase();
-        let mut match_set = HashSet::new();
-        for (i, commit) in self.commits.iter().enumerate() {
-            if contains_case_insensitive(&commit.summary, &query)
-                || contains_case_insensitive(&commit.message, &query)
-                || contains_case_insensitive(&commit.author.name, &query)
-                || contains_case_insensitive(&commit.author.email, &query)
-                || contains_case_insensitive(&commit.short_id, &query)
-            {
-                self.filter_matches.push(i);
-                match_set.insert(i);
-            }
-        }
-        self.filter_match_set_arc = Arc::new(match_set);
+        let commits = Arc::clone(&self.commits);
+        self.search_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let searched = Arc::clone(&commits);
+            let needle = query.clone();
+            let matches = cx
+                .background_executor()
+                .spawn(async move { search_commits(&searched, &needle) })
+                .await;
+            this.update(cx, |this: &mut GraphView, cx| {
+                // Matches index into the list they were found in.
+                if Arc::ptr_eq(&this.commits, &commits) {
+                    this.apply_search_matches(query, matches, jump_to_first, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn apply_search_matches(
+        &mut self,
+        query: String,
+        matches: Vec<usize>,
+        jump_to_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.current_match = 0;
+        self.filter_match_set_arc = Arc::new(matches.iter().copied().collect());
+        self.filter_matches = matches;
         log::debug!(
             "GraphView::search: query={:?} matches={}",
             query,
@@ -2072,6 +2254,10 @@ impl GraphView {
             // Matches found, or no more commits to load — clear any pending search.
             self.pending_search_query = None;
         }
+        if jump_to_first {
+            self.jump_to_first_match(cx);
+        }
+        cx.notify();
     }
 
     /// Jump to the next search match, selecting and scrolling to it.
@@ -2178,6 +2364,7 @@ impl GraphView {
             self.show_search = false;
             self.search_editor
                 .update(cx, |editor: &mut rgitui_ui::TextInput, cx| editor.clear(cx));
+            self.search_task = None;
             self.filter_matches.clear();
             self.filter_match_set_arc = Arc::new(HashSet::new());
             self.current_match = 0;
@@ -2329,6 +2516,7 @@ impl Render for GraphView {
         // Cheap Arc clones
         let commits = self.commits.clone();
         let graph_rows = self.graph_rows.clone();
+        let row_text = self.row_text.clone();
         let selected_index = self.selected_index;
         let selected_rows = Arc::clone(&self.selected_rows);
         let worktree_infos = self.worktree_infos.clone();
@@ -2366,8 +2554,9 @@ impl Render for GraphView {
             show_graph_lanes,
         );
         let show_subject_column = cx.global::<SettingsState>().settings().show_subject_column;
-        let author_col_width = cx.global::<SettingsState>().settings().author_column_width;
-        let date_col_width = cx.global::<SettingsState>().settings().date_column_width;
+        let column_widths = self.column_widths(cx);
+        let author_col_width = column_widths.author;
+        let date_col_width = column_widths.date;
         let show_author_email = self.show_author_email;
         let my_commits_active = self.my_commits_active;
         let author_width = if show_author_email {
@@ -2376,10 +2565,7 @@ impl Render for GraphView {
             author_col_width
         };
 
-        let graph_max_width = cx
-            .global::<SettingsState>()
-            .settings()
-            .graph_column_max_width;
+        let graph_max_width = column_widths.graph_max;
         // In a narrow panel the subject is what must stay readable, so the
         // author and then the date columns stand down before it is squeezed
         // out. Measured against the graph's own width for the lanes on screen,
@@ -2428,15 +2614,13 @@ impl Render for GraphView {
             .border_color(border_color)
             .on_drag_move::<AuthorColumnResize>(cx.listener(
                 move |this, e: &gpui::DragMoveEvent<AuthorColumnResize>, _, cx| {
-                    let settings = cx.global_mut::<SettingsState>();
                     let right_edge = this.container_bounds.right()
                         - px(22.0 + 22.0 + 8.0 + 12.0)
                         - px(date_col_width)
                         - px(12.0);
                     let new_w = f32::from(e.event.position.x - (right_edge - px(author_col_width)))
                         .clamp(50., 600.);
-                    settings.settings_mut().author_column_width = new_w;
-                    cx.notify();
+                    this.resize_columns(cx, |widths| widths.author = new_w);
                 },
             ))
             .on_drag_move::<GraphColumnResize>(cx.listener(
@@ -2444,21 +2628,28 @@ impl Render for GraphView {
                     let column_left = this.container_bounds.left() + px(GRAPH_COLUMN_LEFT_INSET);
                     let new_w = f32::from(e.event.position.x - column_left)
                         .clamp(MIN_GRAPH_COLUMN_WIDTH, MAX_GRAPH_COLUMN_WIDTH);
-                    let settings = cx.global_mut::<SettingsState>();
-                    settings.settings_mut().graph_column_max_width = new_w;
-                    cx.notify();
+                    this.resize_columns(cx, |widths| widths.graph_max = new_w);
                 },
             ))
             .on_drag_move::<DateColumnResize>(cx.listener(
                 move |this, e: &gpui::DragMoveEvent<DateColumnResize>, _, cx| {
-                    let settings = cx.global_mut::<SettingsState>();
                     let right_edge = this.container_bounds.right() - px(22.0 + 22.0 + 8.0);
                     let new_w = f32::from(e.event.position.x - (right_edge - px(date_col_width)))
                         .clamp(50., 300.);
-                    settings.settings_mut().date_column_width = new_w;
-                    cx.notify();
+                    this.resize_columns(cx, |widths| widths.date = new_w);
                 },
             ))
+            // A resize drag ends with the button's release, wherever the
+            // pointer is by then: over the header or anywhere else.
+            .capture_any_mouse_up(cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                this.finish_column_resize(cx);
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.finish_column_resize(cx);
+                }),
+            )
             .when(show_graph_lanes, |el| {
                 el.child(
                     div()
@@ -2667,6 +2858,7 @@ impl Render for GraphView {
             );
 
         let now_utc = chrono::Utc::now();
+        let date_labels = RefCell::new(DateLabels::default());
 
         // The virtualized list
         // Capture drag state for drag-to-rebase grip rendering.
@@ -2780,10 +2972,14 @@ impl Render for GraphView {
 
                         let vr_count = virtual_rows_prefix.get(i).copied().unwrap_or(0);
                         let commit_idx = i - vr_count;
-                        if commit_idx >= commits.len() || commit_idx >= graph_rows.len() {
+                        if commit_idx >= commits.len()
+                            || commit_idx >= graph_rows.len()
+                            || commit_idx >= row_text.len()
+                        {
                             return div().into_any_element();
                         }
                         let commit = &commits[commit_idx];
+                        let text = &row_text[commit_idx];
                         let oid = commit.oid;
                         let graph_row = &graph_rows[commit_idx];
                         // Every member of a multi-selection is highlighted the same
@@ -2823,17 +3019,7 @@ impl Render for GraphView {
                         );
                         let has_incoming = graph_row.has_incoming || has_virtual_parent_above;
 
-                        // Author initials for the avatar fallback (small strings,
-                        // not the whole CommitInfo).
-                        let initials: SharedString = commit
-                            .author
-                            .name
-                            .split_whitespace()
-                            .take(2)
-                            .filter_map(|w| w.chars().next())
-                            .collect::<String>()
-                            .to_uppercase()
-                            .into();
+                        let initials = text.initials.clone();
 
                         let ref_chips = if show_ref_badges && !commit.refs.is_empty() {
                             let row_refs = ordered_row_refs(
@@ -2855,30 +3041,25 @@ impl Render for GraphView {
                         };
 
                         let hash_display: SharedString = match sha_display_length {
-                            0 => commit.short_id.clone().into(),
+                            0 => text.short_id.clone(),
                             40 => format!("{}", commit.oid).into(),
                             n => {
                                 let full = format!("{}", commit.oid);
                                 full[..((n as usize).min(full.len()))].to_string().into()
                             }
                         };
-                        let summary: SharedString = commit.summary.clone().into();
-                        let author: SharedString = commit.author.name.clone().into();
-                        let author_email = commit.author.email.clone();
-                        let time_str: SharedString = if show_absolute_dates {
-                            format_short_date(&commit.time, now_utc).into()
-                        } else {
-                            format_relative_time(&commit.time, now_utc)
-                        };
-                        let full_date: SharedString = format_full_date(&commit.time).into();
+                        let summary = text.summary.clone();
+                        let author_email = text.author_email.clone();
+                        let time_str = date_labels.borrow_mut().label(
+                            &commit.time,
+                            now_utc,
+                            show_absolute_dates,
+                        );
+                        let commit_time = commit.time;
 
-                        // Clone only the edges the canvas can show (not the entire GraphRow)
-                        let edges: Vec<GraphEdge> = graph_row
-                            .edges
-                            .iter()
-                            .filter(|edge| edge_reaches_column(edge, graph_col_width))
-                            .cloned()
-                            .collect();
+                        // The canvas reads its edges from the shared rows when it
+                        // paints, rather than taking a copy of them per row.
+                        let rows_for_canvas = Arc::clone(&graph_rows);
                         let row_bg_for_canvas = bg;
 
                         let view_clone = view.clone();
@@ -2997,7 +3178,11 @@ impl Render for GraphView {
                                                 }
 
                                                 // 2. Draw all edges (pass-throughs + outgoing from dot).
-                                                for edge in &edges {
+                                                for edge in rows_for_canvas[commit_idx]
+                                                    .edges
+                                                    .iter()
+                                                    .filter(|edge| edge_reaches_column(edge, graph_col_width))
+                                                {
                                                     let from_x = px(lane_center_x(edge.from_lane));
                                                     let to_x = px(lane_center_x(edge.to_lane));
                                                     let mut color =
@@ -3255,12 +3440,12 @@ impl Render for GraphView {
 
                         // Author column (conditional)
                         if show_author_column {
-                            let author_display: SharedString = if show_author_email {
-                                format!("{} <{}>", author, author_email).into()
+                            let author_display = if show_author_email {
+                                text.author_with_email.clone()
                             } else {
-                                author.clone()
+                                text.author.clone()
                             };
-                            let author_tooltip: SharedString = format!("{} <{}>", author, author_email).into();
+                            let author_tooltip = text.author_with_email.clone();
                             row = row.child(
                                 div()
                                     .id(ElementId::NamedInteger("graph-author".into(), i as u64))
@@ -3309,7 +3494,10 @@ impl Render for GraphView {
                                     .h_flex()
                                     .items_center()
                                     .overflow_x_hidden()
-                                    .tooltip(Tooltip::text(full_date))
+                                    // Formatted only when the tooltip opens.
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::text(format_full_date(&commit_time))(window, cx)
+                                    })
                                     .child(
                                         Label::new(time_str)
                                             .size(LabelSize::XSmall)
@@ -4666,26 +4854,81 @@ fn format_full_date(time: &chrono::DateTime<chrono::Utc>) -> String {
         .to_string()
 }
 
-fn format_relative_time(
-    time: &chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> SharedString {
-    let duration = now.signed_duration_since(*time);
+/// How long ago something happened, at the granularity the date column shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Age {
+    JustNow,
+    Minutes(i64),
+    Hours(i64),
+    Days(i64),
+    Weeks(i64),
+    Months(i64),
+    Years(i64),
+}
 
-    if duration.num_minutes() < 1 {
-        t!("time.just_now")
-    } else if duration.num_minutes() < 60 {
-        t!("time.minutes_short", count = duration.num_minutes())
-    } else if duration.num_hours() < 24 {
-        t!("time.hours_short", count = duration.num_hours())
-    } else if duration.num_days() < 7 {
-        t!("time.days_short", count = duration.num_days())
-    } else if duration.num_weeks() < 4 {
-        t!("time.weeks_short", count = duration.num_weeks())
-    } else if duration.num_days() < 365 {
-        t!("time.months_short", count = duration.num_days() / 30)
-    } else {
-        t!("time.years_short", count = duration.num_days() / 365)
+impl Age {
+    fn between(time: &chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Self {
+        let duration = now.signed_duration_since(*time);
+        if duration.num_minutes() < 1 {
+            Age::JustNow
+        } else if duration.num_minutes() < 60 {
+            Age::Minutes(duration.num_minutes())
+        } else if duration.num_hours() < 24 {
+            Age::Hours(duration.num_hours())
+        } else if duration.num_days() < 7 {
+            Age::Days(duration.num_days())
+        } else if duration.num_weeks() < 4 {
+            Age::Weeks(duration.num_weeks())
+        } else if duration.num_days() < 365 {
+            Age::Months(duration.num_days() / 30)
+        } else {
+            Age::Years(duration.num_days() / 365)
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Age::JustNow => t!("time.just_now"),
+            Age::Minutes(count) => t!("time.minutes_short", count = count),
+            Age::Hours(count) => t!("time.hours_short", count = count),
+            Age::Days(count) => t!("time.days_short", count = count),
+            Age::Weeks(count) => t!("time.weeks_short", count = count),
+            Age::Months(count) => t!("time.months_short", count = count),
+            Age::Years(count) => t!("time.years_short", count = count),
+        }
+    }
+}
+
+/// Date column labels for one render.
+///
+/// The rows on screen mostly share a handful of labels ("3d", "2mo"), so each
+/// is formatted once per render rather than once per row. They are rebuilt
+/// every render, so they keep up with the clock and the language.
+#[derive(Default)]
+struct DateLabels {
+    relative: HashMap<Age, SharedString>,
+    absolute: HashMap<chrono::NaiveDate, SharedString>,
+}
+
+impl DateLabels {
+    fn label(
+        &mut self,
+        time: &chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+        absolute: bool,
+    ) -> SharedString {
+        if absolute {
+            let day = time.with_timezone(&chrono::Local).date_naive();
+            self.absolute
+                .entry(day)
+                .or_insert_with(|| format_short_date(time, now).into())
+                .clone()
+        } else {
+            self.relative
+                .entry(Age::between(time, now))
+                .or_insert_with_key(|age| age.label())
+                .clone()
+        }
     }
 }
 
@@ -5364,6 +5607,14 @@ mod tests {
 
     // --- format_relative_time ---
 
+    /// The date column's relative label for `time`, seen at `now`.
+    fn format_relative_time(
+        time: &chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> SharedString {
+        Age::between(time, now).label()
+    }
+
     #[test]
     fn format_relative_time_just_now() {
         let now = Utc::now();
@@ -5416,6 +5667,115 @@ mod tests {
         let t = now - Duration::days(400);
         let result = format_relative_time(&t, now);
         assert_eq!(result, "1y ago");
+    }
+
+    #[test]
+    fn date_labels_share_a_label_between_rows_of_the_same_age() {
+        let now = Utc::now();
+        let mut labels = DateLabels::default();
+        let first = labels.label(&(now - Duration::days(3)), now, false);
+        let second = labels.label(&(now - Duration::days(3) - Duration::hours(2)), now, false);
+        assert_eq!(first, format_relative_time(&(now - Duration::days(3)), now));
+        assert_eq!(first, second);
+        assert_eq!(labels.relative.len(), 1, "the label is formatted once");
+    }
+
+    #[test]
+    fn date_labels_follow_the_clock() {
+        let time = Utc::now();
+        let mut labels = DateLabels::default();
+        assert_eq!(labels.label(&time, time, false), "just now");
+        assert_eq!(
+            labels.label(&time, time + Duration::minutes(5), false),
+            format_relative_time(&time, time + Duration::minutes(5))
+        );
+    }
+
+    #[test]
+    fn absolute_date_labels_match_the_short_date() {
+        let now = Utc::now();
+        let time = now - Duration::days(40);
+        let mut labels = DateLabels::default();
+        assert_eq!(
+            labels.label(&time, now, true),
+            SharedString::from(format_short_date(&time, now))
+        );
+    }
+
+    // ── Row text ──────────────────────────────────────────────────────
+
+    #[test]
+    fn row_text_carries_what_a_row_shows() {
+        let mut commit = make_commit(1, &[], Vec::new());
+        commit.author.name = "ada lovelace byron".to_string();
+        commit.author.email = "ada@example.com".to_string();
+        let text = CommitRowText::new(&commit);
+        assert_eq!(text.summary, commit.summary);
+        assert_eq!(text.short_id, commit.short_id);
+        assert_eq!(text.author, "ada lovelace byron");
+        assert_eq!(text.author_email, "ada@example.com");
+        assert_eq!(
+            text.author_with_email,
+            "ada lovelace byron <ada@example.com>"
+        );
+        assert_eq!(text.initials, "AL");
+    }
+
+    #[test]
+    fn initials_survive_odd_names() {
+        assert_eq!(author_initials(""), "");
+        assert_eq!(author_initials("  cher  "), "C");
+        assert_eq!(author_initials("émile zola"), "ÉZ");
+    }
+
+    // ── Search ────────────────────────────────────────────────────────
+
+    #[test]
+    fn search_matches_message_author_email_and_sha() {
+        let mut commits = vec![
+            make_commit(1, &[], Vec::new()),
+            make_commit(2, &[1], Vec::new()),
+            make_commit(3, &[2], Vec::new()),
+        ];
+        commits[0].message = "Fix the parser\n\nIt choked on tabs.".to_string();
+        commits[1].author.name = "Grace Hopper".to_string();
+        commits[2].author.email = "someone@compilers.example".to_string();
+
+        assert_eq!(search_commits(&commits, "choked"), vec![0]);
+        assert_eq!(search_commits(&commits, "hopper"), vec![1]);
+        assert_eq!(search_commits(&commits, "compilers"), vec![2]);
+        assert_eq!(
+            search_commits(&commits, &commits[1].short_id.to_lowercase()),
+            vec![1]
+        );
+        assert!(search_commits(&commits, "absent").is_empty());
+    }
+
+    #[test]
+    fn search_finds_a_phrase_that_crosses_a_wrapped_subject() {
+        let mut commits = vec![make_commit(1, &[], Vec::new())];
+        commits[0].summary = "Teach the parser about tabs".to_string();
+        commits[0].message = "Teach the parser
+about tabs
+
+Body."
+            .to_string();
+
+        assert_eq!(search_commits(&commits, "parser about"), vec![0]);
+    }
+
+    // ── Column resize ─────────────────────────────────────────────────
+
+    #[test]
+    fn column_widths_round_trip_through_settings() {
+        let widths = ColumnWidths {
+            author: 210.0,
+            date: 95.0,
+            graph_max: 640.0,
+        };
+        let mut settings = rgitui_settings::AppSettings::default();
+        widths.write_to(&mut settings);
+        assert_eq!(ColumnWidths::from_settings(&settings), widths);
     }
 
     // ── Row ↔ commit index mapping ────────────────────────────────────

@@ -12,6 +12,52 @@
   the sidebar, Remotes, Stashes, Worktrees and the Staged and Unstaged file
   lists get the scrollbar the branch lists have, and the sidebar itself gets
   one when its sections no longer fit the window. (#113, closes #111)
+- **Auto-fetch works.** The auto-fetch interval in Settings was saved and
+  never used. With an interval set, rgitui now fetches the repository in
+  front on that interval, quietly: no toast when it succeeds, one when it
+  starts failing, and it stops asking a remote that refuses your credentials
+  until a fetch, pull or push of yours succeeds.
+
+### Changed
+
+- **A file with one enormous line stays usable.** A minified bundle or a
+  one-line JSON file made the diff slow to open and slow to scroll, because
+  the whole line was highlighted, compared word by word and drawn on every
+  frame. A line longer than 4,000 bytes is now shown up to there, with how
+  much more there is and a *Show full line* control that lays the rest out in
+  pieces. Copying such a line still copies all of it, and staging is
+  unaffected.
+- **The window opens filled in.** At launch the window could appear as an
+  empty frame with the desktop showing through for a moment, while every
+  repository was opened before anything was drawn. The splash is now drawn
+  first and the repositories are opened after it.
+- **Reopening a repository shows its history at once.** The commit list is
+  saved in full rather than its first hundred commits, so the graph no longer
+  appears short and then grows.
+- **Many worktrees cost what one does.** Saving a file used to read the
+  status of every linked worktree and reread every branch, tag and stash. It
+  now reads the status of the checkout that changed and nothing else, waits
+  between refreshes in proportion to how long the last one took, and leaves a
+  tab that is not in front alone until you switch to it.
+- **Operations finish sooner and keep your place.** After a commit, checkout,
+  fetch, pull or push, history you had scrolled further into is kept, and so
+  is the *My Commits* filter. Opening another repository no longer refreshes
+  every tab that was already open.
+- **Pull requests and issues appear immediately.** Their lists are kept on
+  disk and shown at once, then checked against GitHub. They are fetched when
+  you open their panel rather than in the background for every tab, which
+  used up GitHub's request allowance without a token within half an hour.
+  Closed and All show the first page with *Load more*, and the pages loaded
+  that way are checked again whenever the first one changes.
+- **Avatars are kept between launches**, downloaded once each rather than
+  twice, and a handful at a time rather than all at once.
+- **Less memory.** Prepared diffs are held within a fixed budget rather than
+  a number of entries, a line's highlighting is shared between the unified
+  and split views, a tab that is not in front lets go of what it can rebuild,
+  and images in rendered Markdown are released when it is closed.
+- **Searching file contents stops at 5,000 matches** and says so, rather
+  than reading every match of a very common string into memory. A file lists
+  its first 200 matches, and the summary counts the files that have more.
 
 ### Fixed
 

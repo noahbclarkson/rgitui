@@ -72,8 +72,7 @@ impl SettingsWindow {
 
     /// Update the in-memory bounds in `SettingsState` if they changed since the
     /// last render. The on-disk write is deferred to window close so drag-resize
-    /// doesn't trigger a `state.save()` (and its synchronous keyring fetch) per
-    /// frame.
+    /// doesn't trigger a `state.save()` per frame.
     fn persist_bounds_if_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let current = window.bounds();
         if self

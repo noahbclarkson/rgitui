@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, relative, rems, AnyElement, App, ElementId, FontStyle, FontWeight,
-    HighlightStyle, Hsla, ImageSource, InteractiveText, ObjectFit, Rems, Rgba, SharedString,
-    SharedUri, StrikethroughStyle, StyledImage, StyledText, UnderlineStyle,
+    div, image_cache, img, px, relative, rems, retain_all, AnyElement, App, ElementId, FontStyle,
+    FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveText, ObjectFit, Rems, Rgba,
+    SharedString, SharedUri, StrikethroughStyle, StyledImage, StyledText, UnderlineStyle,
 };
 use rgitui_i18n::t;
 use rgitui_theme::contrast::{contrast_ratio, MIN_SECONDARY_TEXT_CONTRAST, MIN_TEXT_CONTRAST};
@@ -329,7 +329,7 @@ pub(crate) fn runs(
 /// syntax themes draw comments dim — and the code colour everywhere else.
 pub(crate) fn code_highlights(
     len: usize,
-    syntax: Vec<(Range<usize>, HighlightStyle)>,
+    syntax: &[(Range<usize>, HighlightStyle)],
     palette: &Palette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let plain = |range: Range<usize>| {
@@ -343,7 +343,8 @@ pub(crate) fn code_highlights(
     };
     let mut out = Vec::with_capacity(syntax.len() * 2 + 1);
     let mut cursor = 0;
-    for (range, mut style) in syntax {
+    for (range, style) in syntax {
+        let mut style = *style;
         let range = range.start.max(cursor)..range.end.min(len);
         if range.start >= range.end {
             continue;
@@ -479,8 +480,8 @@ impl<'a> Renderer<'a> {
         let palette = self.palette;
         let body = palette.body;
         let blocks = self.blocks(&document.blocks, body, Separator::Block);
-        div()
-            .id(id)
+        let document_element = div()
+            .id(id.clone())
             .v_flex()
             .w_full()
             .min_w_0()
@@ -488,7 +489,19 @@ impl<'a> Renderer<'a> {
             .text_size(metrics.body)
             .line_height(relative(metrics.line_height))
             .text_color(body)
-            .children(blocks)
+            .children(blocks);
+        if !self.options.load_remote_images {
+            return document_element.into_any_element();
+        }
+        // Images fetched from the web are decoded into a cache of this
+        // document's own, kept in its element state: when the document is no
+        // longer drawn the cache is released, and with it the decoded pixels
+        // and their textures. gpui's shared asset cache, which `img` uses
+        // otherwise, keeps every image it has decoded until the app exits.
+        image_cache(retain_all(id))
+            .w_full()
+            .min_w_0()
+            .child(document_element)
             .into_any_element()
     }
 
@@ -645,7 +658,7 @@ impl<'a> Renderer<'a> {
             .map(|language| rgitui_diff::highlight_code_block(code, language, self.appearance))
             .unwrap_or_default();
         let runs = Runs {
-            highlights: code_highlights(code.len(), syntax, &palette),
+            highlights: code_highlights(code.len(), &syntax, &palette),
             ..Runs::default()
         };
         let text = self.text_element(SharedString::from(code.to_string()), runs, separator);
@@ -1236,13 +1249,14 @@ mod tests {
 
     #[test]
     fn code_blocks_are_highlighted_and_every_byte_coloured_in_every_theme() {
+        rgitui_diff::load_syntax_assets();
         let code = "// say hi
 fn main() { println!(\"hi\"); }";
         for theme in builtin_themes() {
             let palette = Palette::new(&theme.colors, &theme.status, None);
             let syntax = rgitui_diff::highlight_code_block(code, "rust", theme.appearance);
             assert!(!syntax.is_empty(), "rust is a known language");
-            let highlights = code_highlights(code.len(), syntax, &palette);
+            let highlights = code_highlights(code.len(), &syntax, &palette);
             let mut cursor = 0;
             for (range, style) in &highlights {
                 assert_eq!(range.start, cursor);
@@ -1263,7 +1277,7 @@ fn main() { println!(\"hi\"); }";
             &rgitui_theme::catppuccin_mocha_status(),
             None,
         );
-        assert_eq!(code_highlights(4, Vec::new(), &palette).len(), 1);
+        assert_eq!(code_highlights(4, &[], &palette).len(), 1);
     }
 
     #[test]

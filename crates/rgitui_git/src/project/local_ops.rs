@@ -14,18 +14,13 @@ use super::auth::inject_https_credentials;
 use super::autostash::{
     keep_pending_autostash, pending_autostash, restore_autostash, AutostashRestore,
 };
-use super::refresh::{gather_refresh_data, gather_refresh_data_lightweight_cached};
 use super::worktree_patch::{clean_worktree_bytes, smudge_canonical_bytes};
 use super::{ensure_clean_worktree, head_branch_name, GitProject, GitProjectEvent, RefreshData};
 
-// TODO(audit): deferred audit items for this module (tracked, not yet applied):
-//  - QUAL-02: the ~39 copy-pasted begin/spawn/apply/complete blocks should collapse
-//    into one generic job-dispatch helper (cf. Zed `git_store::send_job`).
+// TODO(audit): deferred audit item for this module (tracked, not yet applied):
 //  - QUAL-05: cache an `Arc<Mutex<git2::Repository>>` instead of `Repository::open`
 //    per call — conflicts with the deliberate per-thread opens in refresh's
-//    thread::scope, so needs a design pass.
-//  - BUG-41: `discard_changes_at` directory handling — verifier judged the current
-//    code correct (untracked dirs take the remove_dir_all branch); left unchanged.
+//    status walks, so needs a design pass.
 
 /// Commit the resolved merge in `repo` with its stored `MERGE_MSG`, exactly as
 /// `git merge --continue` does: the index is committed as the user staged it,
@@ -298,10 +293,7 @@ impl GitProject {
         let paths = paths.to_vec();
         let task_paths = paths.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stage,
@@ -334,12 +326,7 @@ impl GitProject {
                         }
                     }
                     index.write()?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -347,13 +334,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stage,
@@ -396,10 +377,7 @@ impl GitProject {
         let paths = paths.to_vec();
         let task_paths = paths.clone();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Unstage,
@@ -432,12 +410,7 @@ impl GitProject {
                         }
                         index.write()?;
                     }
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -445,13 +418,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Unstage,
@@ -491,10 +458,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("stage_all");
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stage,
@@ -530,12 +494,7 @@ impl GitProject {
                         Some(&mut skip_conflicts),
                     )?;
                     index.write()?;
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -543,13 +502,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stage,
@@ -585,10 +538,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("unstage_all");
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Unstage,
@@ -607,12 +557,7 @@ impl GitProject {
                         keep_pending_autostash(&repo, &worktree_path)?;
                         repo.reset(&obj, git2::ResetType::Mixed, None)?;
                     }
-                    gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )
+                    refresh.gather()
                 })
                 .await;
 
@@ -620,13 +565,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Unstage,
@@ -668,8 +607,7 @@ impl GitProject {
         let task_message = message.clone();
         let commit_summary = message.lines().next().unwrap_or("").to_string();
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Commit,
@@ -837,7 +775,7 @@ impl GitProject {
                         None
                     };
 
-                    let data = gather_refresh_data(&refresh_repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((oid, autostash, data))
                 })
                 .await;
@@ -845,7 +783,7 @@ impl GitProject {
             cx.update(|cx| {
                 this.update(cx, |this, cx| match result {
                     Ok((oid, autostash, data)) => {
-                        this.apply_refresh_data(data);
+                        this.apply_operation_refresh(data, cx);
                         this.complete_op(
                             operation_id,
                             GitOperationKind::Commit,
@@ -896,7 +834,7 @@ impl GitProject {
         let name = name.to_string();
         let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Checkout,
             msg!("git.checkout_branch.running", branch = &name),
@@ -978,7 +916,7 @@ impl GitProject {
 
                     checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
                     repo.set_head(&head_ref)?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     let msg = if is_tracking {
                         msg!(
                             "git.checkout_branch.done_tracking",
@@ -996,7 +934,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((msg, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Checkout,
@@ -1032,7 +970,7 @@ impl GitProject {
     pub fn checkout_commit(&mut self, oid: git2::Oid, cx: &mut Context<Self>) -> Task<Result<()>> {
         log::info!("checkout_commit: oid={}", oid);
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
             GitOperationKind::Checkout,
@@ -1051,7 +989,7 @@ impl GitProject {
                     let obj = commit.into_object();
                     checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
                     repo.set_head_detached(oid)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1059,7 +997,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Checkout,
@@ -1097,7 +1035,7 @@ impl GitProject {
         let name = name.to_string();
         let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Checkout,
             msg!("git.checkout_tag.running", tag = &name),
@@ -1117,7 +1055,7 @@ impl GitProject {
                     let obj = commit.into_object();
                     checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
                     repo.set_head_detached(oid)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1125,7 +1063,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Checkout,
@@ -1172,7 +1110,7 @@ impl GitProject {
         let task_name = name.clone();
         let task_base_ref = base_ref.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Branch,
             msg!("git.create_branch.running", branch = &name),
@@ -1197,7 +1135,7 @@ impl GitProject {
                         repo.head()?.peel_to_commit()?
                     };
                     repo.branch(&task_name, &target, false)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1205,7 +1143,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Branch,
@@ -1245,7 +1183,7 @@ impl GitProject {
         let name = name.to_string();
         let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Branch,
             msg!("git.delete_branch.running", branch = &name),
@@ -1260,7 +1198,7 @@ impl GitProject {
                     let repo = Repository::open(&repo_path)?;
                     let mut branch = repo.find_branch(&task_name, git2::BranchType::Local)?;
                     branch.delete()?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1268,7 +1206,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Branch,
@@ -1309,7 +1247,7 @@ impl GitProject {
         let task_old_name = old_name.clone();
         let task_new_name = new_name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Branch,
             msg!("git.rename_branch.running", branch = &old_name),
@@ -1324,7 +1262,7 @@ impl GitProject {
                     let repo = Repository::open(&repo_path)?;
                     let mut branch = repo.find_branch(&task_old_name, git2::BranchType::Local)?;
                     branch.rename(&task_new_name, false)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1332,7 +1270,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Branch,
@@ -1375,7 +1313,7 @@ impl GitProject {
         let name = name.to_string();
         let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Tag,
             msg!("git.create_tag.running", tag = &name),
@@ -1390,7 +1328,7 @@ impl GitProject {
                     let repo = Repository::open(&repo_path)?;
                     let obj = repo.find_object(target_oid, None)?;
                     repo.tag_lightweight(&task_name, &obj, false)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1398,7 +1336,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Tag,
@@ -1432,7 +1370,7 @@ impl GitProject {
         let name = name.to_string();
         let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Tag,
             msg!("git.delete_tag.running", tag = &name),
@@ -1446,7 +1384,7 @@ impl GitProject {
                 .spawn(async move {
                     let repo = Repository::open(&repo_path)?;
                     repo.tag_delete(&task_name)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1454,7 +1392,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Tag,
@@ -1493,8 +1431,7 @@ impl GitProject {
         log::info!("stash_save: worktree={}", worktree_path.display());
         let message = message.map(String::from);
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stash,
@@ -1510,7 +1447,7 @@ impl GitProject {
                     let mut repo = Repository::open(&worktree_path)?;
                     let sig = repo.signature()?;
                     repo.stash_save(&sig, message.as_deref().unwrap_or("WIP"), None)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1518,7 +1455,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stash,
@@ -1559,8 +1496,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stash,
@@ -1587,7 +1523,7 @@ impl GitProject {
                             }
                         }
                     };
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((data, message))
                 })
                 .await;
@@ -1596,7 +1532,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((data, message)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stash,
@@ -1637,8 +1573,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stash,
@@ -1665,7 +1600,7 @@ impl GitProject {
                             }
                         }
                     };
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((data, message))
                 })
                 .await;
@@ -1674,7 +1609,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((data, message)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stash,
@@ -1710,7 +1645,7 @@ impl GitProject {
     pub fn stash_drop(&mut self, index: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
         log::info!("stash_drop: index={}", index);
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Stash,
@@ -1725,7 +1660,7 @@ impl GitProject {
                 .spawn(async move {
                     let mut repo = Repository::open(&repo_path)?;
                     repo.stash_drop(index)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1733,7 +1668,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stash,
@@ -1781,8 +1716,7 @@ impl GitProject {
         // the main one would switch a checkout the user is not looking at and
         // drop the shared stash from under the one they are.
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name_owned = branch_name.to_string();
         let current_branch = self.head_branch_at(&worktree_path);
         let operation_id = self.begin_operation(
@@ -1840,7 +1774,7 @@ impl GitProject {
                     repo.stash_apply(stash_index, None)?;
                     repo.stash_drop(stash_index)?;
 
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -1848,7 +1782,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Stash,
@@ -1901,10 +1835,7 @@ impl GitProject {
             cx,
         );
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let worktree_cache = self.refresh_caches.clone();
-        let author_filter = self.commit_author_filter.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
@@ -1941,12 +1872,7 @@ impl GitProject {
                     if has_tracked {
                         repo.checkout_head(Some(&mut checkout_opts))?;
                     }
-                    let data = gather_refresh_data_lightweight_cached(
-                        &refresh_repo_path,
-                        commit_limit,
-                        &worktree_cache,
-                        author_filter.as_deref(),
-                    )?;
+                    let data = refresh.gather()?;
                     Ok::<_, anyhow::Error>(data)
                 })
                 .await;
@@ -1954,13 +1880,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
-                            // Changing the index or worktree moves no ref, so the carried
-                            // ahead/behind and merged flags still hold; walk history only
-                            // if something left them unknown.
-                            if this.needs_graph_state_refresh() {
-                                this.refresh_ahead_behind(cx);
-                            }
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Discard,
@@ -1996,8 +1916,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("clean_untracked: worktree={}", worktree_path.display());
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Clean,
@@ -2030,7 +1949,7 @@ impl GitProject {
 
                     if file_count == 0 {
                         // Nothing to clean
-                        return Ok((0, gather_refresh_data(&repo_path, commit_limit)?));
+                        return Ok((0, refresh.gather()?));
                     }
 
                     // Actually remove untracked files and directories
@@ -2045,7 +1964,7 @@ impl GitProject {
                         anyhow::bail!("git clean -f failed: {}", stderr.trim());
                     }
 
-                    Ok((file_count, gather_refresh_data(&repo_path, commit_limit)?))
+                    Ok((file_count, refresh.gather()?))
                 })
                 .await;
 
@@ -2053,7 +1972,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((removed, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             let (title, detail) = if removed == 0 {
                                 (msg!("git.clean.nothing"), msg!("git.clean.nothing_detail"))
                             } else {
@@ -2097,8 +2016,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("reset_hard: worktree={}", worktree_path.display());
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Reset,
@@ -2115,7 +2033,7 @@ impl GitProject {
                     let head_commit = repo.head()?.peel_to_commit()?;
                     keep_pending_autostash(&repo, &worktree_path)?;
                     repo.reset(head_commit.as_object(), git2::ResetType::Hard, None)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -2123,7 +2041,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Reset,
@@ -2168,8 +2086,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
@@ -2187,7 +2104,7 @@ impl GitProject {
                     let commit = repo.find_commit(oid)?;
                     keep_pending_autostash(&repo, &worktree_path)?;
                     repo.reset(commit.as_object(), git2::ResetType::Hard, None)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -2195,7 +2112,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Reset,
@@ -2238,8 +2155,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("reset_soft: oid={}", oid);
         let worktree_path = worktree_path.to_path_buf();
-        let refresh_repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
@@ -2256,7 +2172,7 @@ impl GitProject {
                     let repo = Repository::open(&worktree_path)?;
                     let commit = repo.find_commit(oid)?;
                     repo.reset(commit.as_object(), git2::ResetType::Soft, None)?;
-                    gather_refresh_data(&refresh_repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -2264,7 +2180,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Reset,
@@ -2309,8 +2225,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
@@ -2328,7 +2243,7 @@ impl GitProject {
                     let commit = repo.find_commit(oid)?;
                     keep_pending_autostash(&repo, &worktree_path)?;
                     repo.reset(commit.as_object(), git2::ResetType::Mixed, None)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -2336,7 +2251,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Reset,
@@ -2381,8 +2296,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch_at(&worktree_path);
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
@@ -2406,7 +2320,7 @@ impl GitProject {
                     if !has_conflicts {
                         repo.cleanup_state()?;
                     }
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((summary, data, has_conflicts))
                 })
                 .await;
@@ -2415,7 +2329,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((summary, data, has_conflicts)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             cx.emit(GitProjectEvent::StatusChanged);
                             if has_conflicts {
                                 this.fail_op(
@@ -2471,8 +2385,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch_at(&worktree_path);
         let short_id = oid.to_string()[..7].to_string();
         let operation_id = self.begin_operation(
@@ -2496,7 +2409,7 @@ impl GitProject {
                     if !has_conflicts {
                         repo.cleanup_state()?;
                     }
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((summary, data, has_conflicts))
                 })
                 .await;
@@ -2505,7 +2418,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((summary, data, has_conflicts)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             cx.emit(GitProjectEvent::StatusChanged);
                             if has_conflicts {
                                 this.fail_op(
@@ -2561,8 +2474,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("abort_operation: worktree={}", worktree_path.display());
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch_at(&worktree_path);
         let operation = self.repo_state_at(&worktree_path).operation();
         let operation_id = self.begin_operation(
@@ -2577,7 +2489,7 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     let autostash = abort_in_progress_operation(&worktree_path)?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((autostash, data))
                 })
                 .await;
@@ -2586,7 +2498,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((autostash, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Merge,
@@ -2636,8 +2548,7 @@ impl GitProject {
             worktree_path.display()
         );
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch_at(&worktree_path);
         let kind = state.operation_kind();
         let operation = state.operation();
@@ -2653,7 +2564,7 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     let (summary, autostash) = continue_in_progress_operation(&worktree_path)?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((summary, autostash, data))
                 })
                 .await;
@@ -2662,7 +2573,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((summary, autostash, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 kind,
@@ -2699,7 +2610,7 @@ impl GitProject {
         let branch_name = branch_name.to_string();
         let task_branch_name = branch_name.clone();
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let current_branch = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Merge,
@@ -2789,7 +2700,7 @@ impl GitProject {
                         }
                     };
 
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((msg, is_conflict, data))
                 })
                 .await;
@@ -2798,7 +2709,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((msg, is_conflict, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             if is_conflict {
                                 this.fail_op(
                                     operation_id,
@@ -2850,14 +2761,14 @@ impl GitProject {
             cx,
         );
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let repo = Repository::open(&repo_path)?;
                     repo.remote_delete(&name)?;
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok::<_, anyhow::Error>((data, name))
                 })
                 .await;
@@ -2865,7 +2776,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((data, name)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::RemoveRemote,
@@ -2999,7 +2910,7 @@ impl GitProject {
     pub fn bisect_start(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         log::info!("bisect_start");
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Bisect,
@@ -3023,7 +2934,7 @@ impl GitProject {
                         anyhow::bail!("git bisect start failed: {}", stderr.trim());
                     }
 
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3031,7 +2942,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3071,7 +2982,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("bisect_good: oid={:?}", oid);
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid
             .map(|o| o.to_string()[..7].to_string())
@@ -3110,7 +3021,7 @@ impl GitProject {
                         None
                     };
 
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((message, data))
                 })
                 .await;
@@ -3120,7 +3031,7 @@ impl GitProject {
                     match result {
                         Ok((Some(found_msg), data)) => {
                             // Bisect found the bad commit
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3135,7 +3046,7 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Ok((None, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3175,7 +3086,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("bisect_bad: oid={:?}", oid);
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid
             .map(|o| o.to_string()[..7].to_string())
@@ -3214,7 +3125,7 @@ impl GitProject {
                         None
                     };
 
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((message, data))
                 })
                 .await;
@@ -3224,7 +3135,7 @@ impl GitProject {
                     match result {
                         Ok((Some(found_msg), data)) => {
                             // Bisect found the bad commit
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3239,7 +3150,7 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Ok((None, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3280,7 +3191,7 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("bisect_skip: oid={:?}", oid);
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let short_id = oid
             .map(|o| o.to_string()[..7].to_string())
@@ -3328,7 +3239,7 @@ impl GitProject {
                         }
                     };
 
-                    let data = gather_refresh_data(&repo_path, commit_limit)?;
+                    let data = refresh.gather()?;
                     Ok((exhausted, message, data))
                 })
                 .await;
@@ -3337,7 +3248,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok((true, _, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.fail_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3349,7 +3260,7 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Ok((false, Some(output), data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3360,7 +3271,7 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                         }
                         Ok((false, None, data)) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3396,7 +3307,7 @@ impl GitProject {
     pub fn bisect_reset(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         log::info!("bisect_reset");
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let branch_name = self.head_branch.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Bisect,
@@ -3420,7 +3331,7 @@ impl GitProject {
                         anyhow::bail!("git bisect reset failed: {}", stderr.trim());
                     }
 
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3428,7 +3339,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Bisect,
@@ -3478,7 +3389,7 @@ impl GitProject {
             cx,
         );
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
@@ -3500,7 +3411,7 @@ impl GitProject {
                     }
 
                     repo.worktree(&name, &path, Some(&opts))?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3508,7 +3419,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Worktree,
@@ -3548,7 +3459,7 @@ impl GitProject {
             cx,
         );
         let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&self.repo_path);
         let display_path_async = display_path.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
@@ -3565,7 +3476,7 @@ impl GitProject {
                         anyhow::bail!("git worktree remove failed: {}", stderr.trim());
                     }
 
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3573,7 +3484,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Worktree,
@@ -3652,8 +3563,7 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let file_path = PathBuf::from(&path);
         let file_name = file_path
             .file_name()
@@ -3673,7 +3583,7 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     apply_conflict_resolution(&worktree_path, &file_path, input)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3681,7 +3591,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::ResolveConflict,
@@ -3750,8 +3660,7 @@ impl GitProject {
         // checkout the conflict is in; the snapshot is still gathered from the
         // project's own root, which is what every other operation does.
         let worktree_path = worktree_path.to_path_buf();
-        let repo_path = self.repo_path.clone();
-        let commit_limit = self.commit_limit;
+        let refresh = self.operation_refresh(&worktree_path);
         let file_path = PathBuf::from(&path);
         let file_name = file_path
             .file_name()
@@ -3780,7 +3689,7 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     apply_conflict_side(&worktree_path, &file_path, side, &snapshot)?;
-                    gather_refresh_data(&repo_path, commit_limit)
+                    refresh.gather()
                 })
                 .await;
 
@@ -3788,7 +3697,7 @@ impl GitProject {
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(data) => {
-                            this.apply_refresh_data(data);
+                            this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::ResolveConflict,
@@ -5599,89 +5508,6 @@ fn sign_with_gpg(content: &str, key_id: &str) -> Result<String> {
     }
 
     Ok(String::from_utf8(output.stdout)?)
-}
-
-/// Return local branches that contain the given commit.
-///
-/// Uses the git2 merge-base check: if `merge_base(branch_tip, commit_oid) == commit_oid`,
-/// then `commit_oid` is an ancestor of `branch_tip` — meaning the branch contains the commit.
-///
-/// Remote branches are excluded since the UX is about "which of my branches has this commit".
-pub fn branches_containing_commit(
-    repo_path: &std::path::Path,
-    oid: git2::Oid,
-) -> Result<Vec<BranchInfo>> {
-    let repo = Repository::open(repo_path)
-        .with_context(|| format!("Failed to open repository at {}", repo_path.display()))?;
-
-    // Verify the commit exists (will error gracefully if not found)
-    repo.find_commit(oid)?;
-    let mut containing = Vec::new();
-
-    let branch_iter = repo.branches(Some(git2::BranchType::Local))?;
-    for branch_result in branch_iter {
-        let (branch, _branch_type) = branch_result?;
-        let name = branch.name()?.unwrap_or("").to_string();
-        if name.is_empty() {
-            continue;
-        }
-
-        let Some(tip_oid) = branch.get().target() else {
-            continue;
-        };
-
-        // Skip if tip is the commit itself (avoid self-reference)
-        if tip_oid == oid {
-            let upstream = if let Ok(upstream_ref) = branch.upstream() {
-                upstream_ref.name().ok().flatten().map(|s| s.to_string())
-            } else {
-                None
-            };
-            containing.push(BranchInfo {
-                name,
-                is_head: branch.is_head(),
-                is_remote: false,
-                upstream,
-                ahead: None,
-                behind: None,
-                tip_oid: Some(tip_oid),
-                author_email: None,
-                last_commit_time: None,
-                is_merged_into_main: None,
-                is_merged_into_head: None,
-            });
-            continue;
-        }
-
-        // merge_base(tip, commit) returns the common ancestor.
-        // If it equals our commit oid, then commit is an ancestor of tip.
-        if let Ok(merge_base) = repo.merge_base(tip_oid, oid) {
-            if merge_base == oid {
-                let upstream = if let Ok(upstream_ref) = branch.upstream() {
-                    upstream_ref.name().ok().flatten().map(|s| s.to_string())
-                } else {
-                    None
-                };
-                containing.push(BranchInfo {
-                    name,
-                    is_head: branch.is_head(),
-                    is_remote: false,
-                    upstream,
-                    ahead: None,
-                    behind: None,
-                    tip_oid: Some(tip_oid),
-                    author_email: None,
-                    last_commit_time: None,
-                    is_merged_into_main: None,
-                    is_merged_into_head: None,
-                });
-            }
-        }
-    }
-
-    containing.sort_by(|a, b| b.is_head.cmp(&a.is_head).then(a.name.cmp(&b.name)));
-
-    Ok(containing)
 }
 
 /// Count the entries `git clean -n` reports it would remove.

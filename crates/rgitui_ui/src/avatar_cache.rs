@@ -1,19 +1,61 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use gpui::Global;
 
 static DISK_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// How long "this address has no picture anywhere" stands before the sources
+/// are asked again, in seconds.
+pub const NOT_FOUND_RETRY_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Resolved avatar state for an email address.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AvatarState {
     /// Successfully resolved to a URL.
     Resolved(String),
-    /// Tried all sources, no avatar found. Tracks retry count.
-    NotFound(u8),
+    /// Every source answered that there is no picture, at `checked_at`
+    /// (seconds since the epoch).
+    NotFound { checked_at: u64 },
+    /// A source could not be asked — a timeout, a rate limit — so nothing is
+    /// known yet. Asked again from `retry_at`.
+    Unavailable { retry_at: u64 },
+}
+
+/// An entry as the cache file keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PersistedAvatar {
+    Resolved(String),
+    NotFound { checked_at: u64 },
+}
+
+impl PersistedAvatar {
+    /// The text after `email=`: the URL, or `!` and when it was checked. A URL
+    /// never starts with `!`.
+    fn encode(&self) -> String {
+        match self {
+            PersistedAvatar::Resolved(url) => url.clone(),
+            PersistedAvatar::NotFound { checked_at } => format!("!{checked_at}"),
+        }
+    }
+
+    fn decode(value: &str) -> Option<Self> {
+        match value.strip_prefix('!') {
+            Some(checked_at) => checked_at
+                .parse()
+                .ok()
+                .map(|checked_at| PersistedAvatar::NotFound { checked_at }),
+            None => (!value.is_empty()).then(|| PersistedAvatar::Resolved(value.to_string())),
+        }
+    }
+}
+
+/// What the cache file held, ready to load.
+#[derive(Debug, Default, PartialEq)]
+pub struct AvatarDiskState {
+    pub entries: HashMap<String, PersistedAvatar>,
 }
 
 /// Global cache mapping email addresses to avatar image URLs.
@@ -21,13 +63,18 @@ pub enum AvatarState {
 /// Render code reads from this via `cx.try_global::<AvatarCache>()`.
 /// Resolution tasks (spawned by the workspace) write to it and notify views.
 ///
-/// Persisted to disk at `$CONFIG_DIR/rgitui/avatars.txt` (one line per
-/// resolved entry: `email=url`). NotFound entries are not persisted — they
-/// are looked up again on the next startup.
+/// Persisted to `$CACHE_DIR/rgitui/avatars.txt`, one line per address:
+/// `email=url` for an avatar, `email=!<seconds>` for an address no source has
+/// a picture for, which is not asked about again for a week.
 pub struct AvatarCache {
     cache: HashMap<String, AvatarState>,
     pending: HashSet<String>,
     order: VecDeque<String>,
+    /// The cache file has been read into memory. Until then every address
+    /// looks unknown, so lookups wait for it.
+    disk_loaded: bool,
+    /// Addresses asked about before the cache file was read.
+    deferred: Vec<String>,
 }
 
 impl Global for AvatarCache {}
@@ -47,71 +94,98 @@ impl AvatarCache {
     /// file tells a guess from a sound entry, so it is deleted, not read.
     const GUESSED_DISK_CACHE: &'static str = "avatar_cache.txt";
 
-    fn disk_cache_dir() -> path::PathBuf {
+    const DISK_CACHE_FILE: &'static str = "avatars.txt";
+
+    /// Where earlier versions kept the cache: the config directory, under a
+    /// second `rgitui`.
+    fn legacy_disk_cache_dir() -> PathBuf {
         rgitui_settings::config_dir().join("rgitui")
     }
 
-    /// Returns the path where the avatar disk cache is stored.
-    fn disk_cache_path() -> path::PathBuf {
-        Self::disk_cache_dir().join("avatars.txt")
+    fn disk_cache_path() -> PathBuf {
+        rgitui_settings::cache_dir().join(Self::DISK_CACHE_FILE)
     }
 
-    /// Load resolved avatar entries from the disk cache.
-    /// Returns a HashMap of email → url for entries that were successfully resolved.
-    /// Silently returns an empty map if the file does not exist or is unreadable.
-    pub fn load_from_disk() -> HashMap<String, String> {
-        let _ = fs::remove_file(Self::disk_cache_dir().join(Self::GUESSED_DISK_CACHE));
+    /// Read the cache file, first carrying over the one earlier versions kept
+    /// in the config directory. Not-found entries older than
+    /// [`NOT_FOUND_RETRY_SECS`] are dropped so they are asked about again.
+    pub fn load_from_disk(now: u64) -> AvatarDiskState {
+        let legacy_dir = Self::legacy_disk_cache_dir();
+        remove_if_present(&legacy_dir.join(Self::GUESSED_DISK_CACHE));
         let path = Self::disk_cache_path();
-        let Ok(content) = fs::read_to_string(&path) else {
-            return HashMap::new();
+        let legacy = legacy_dir.join(Self::DISK_CACHE_FILE);
+        let content = match fs::read_to_string(&legacy) {
+            Ok(legacy_content) => Self::migrate(&legacy_content, &path, &legacy),
+            Err(_) => fs::read_to_string(&path).unwrap_or_default(),
         };
-        Self::parse_entries(&content)
+        Self::disk_state(&content, now)
     }
 
-    /// Parse email=url entries from cache file content.
-    fn parse_entries(content: &str) -> HashMap<String, String> {
-        let mut entries = HashMap::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(eq) = line.find('=') {
-                let email = line[..eq].to_string();
-                let url = line[eq + 1..].to_string();
-                if !email.is_empty() && !url.is_empty() {
-                    entries.insert(email, url);
-                }
+    /// Merge the legacy file into the current one, write the result, and
+    /// remove the legacy file once its entries are safe.
+    fn migrate(legacy_content: &str, path: &Path, legacy: &Path) -> String {
+        let _guard = DISK_CACHE_WRITE_LOCK.lock();
+        let current = fs::read_to_string(path).unwrap_or_default();
+        let known = Self::parse_entries(&current);
+        let carried: Vec<_> = Self::parse_entries(legacy_content)
+            .into_iter()
+            .filter(|(email, _)| !known.contains_key(email))
+            .collect();
+        let merged = Self::merge_entries(&current, &carried);
+        if write_atomically(path, &merged) {
+            remove_if_present(legacy);
+            if let Some(dir) = legacy.parent() {
+                // Only succeeds when nothing else lives there.
+                let _ = fs::remove_dir(dir);
             }
         }
-        entries
+        merged
     }
 
-    fn merge_entries(content: &str, new_entries: &[(String, String)]) -> String {
+    fn disk_state(content: &str, now: u64) -> AvatarDiskState {
+        let entries = Self::parse_entries(content)
+            .into_iter()
+            .filter(|(_, entry)| match entry {
+                PersistedAvatar::Resolved(_) => true,
+                PersistedAvatar::NotFound { checked_at } => {
+                    now.saturating_sub(*checked_at) < NOT_FOUND_RETRY_SECS
+                }
+            })
+            .collect();
+        AvatarDiskState { entries }
+    }
+
+    /// Parse `email=value` entries from cache file content.
+    fn parse_entries(content: &str) -> HashMap<String, PersistedAvatar> {
+        content
+            .lines()
+            .filter_map(|line| {
+                let (email, value) = line.trim().split_once('=')?;
+                if email.is_empty() {
+                    return None;
+                }
+                Some((email.to_string(), PersistedAvatar::decode(value)?))
+            })
+            .collect()
+    }
+
+    fn merge_entries(content: &str, new_entries: &[(String, PersistedAvatar)]) -> String {
         let mut entries = Self::parse_entries(content);
-        for (email, url) in new_entries {
-            entries.insert(email.clone(), url.clone());
+        for (email, entry) in new_entries {
+            entries.insert(email.clone(), entry.clone());
         }
         let mut entries: Vec<_> = entries.into_iter().collect();
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         entries
             .into_iter()
-            .map(|(email, url)| format!("{email}={url}"))
+            .map(|(email, entry)| format!("{email}={}", entry.encode()))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    /// Save a resolved email→url mapping to the disk cache.
-    /// Reads the existing file, merges the new entry, writes to a temp file,
-    /// then atomically renames it over the target — safe against concurrent calls.
-    /// Silently does nothing if the file cannot be read or written.
-    pub fn save_entry_to_disk(email: &str, url: &str) {
-        Self::save_entries_to_disk(&[(email.to_owned(), url.to_owned())]);
-    }
-
     /// Persist a batch with one read/merge/atomic-write cycle. Writers are
     /// serialized so overlapping resolution waves cannot lose entries.
-    pub fn save_entries_to_disk(new_entries: &[(String, String)]) {
+    pub fn save_entries_to_disk(new_entries: &[(String, PersistedAvatar)]) {
         if new_entries.is_empty() {
             return;
         }
@@ -119,45 +193,8 @@ impl AvatarCache {
             return;
         };
         let path = Self::disk_cache_path();
-        // Create parent dir if needed
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        // Read existing entries (may be empty or absent)
         let existing_content = fs::read_to_string(&path).unwrap_or_default();
-        let content = Self::merge_entries(&existing_content, new_entries);
-
-        // Write to a unique temp file in the same directory, then rename
-        // atomically. Each call gets its own temp file to avoid races when
-        // multiple avatar fetches complete concurrently.
-        let tmp_path = path.with_extension(format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        if let Err(e) = fs::write(&tmp_path, &content) {
-            eprintln!("rgitui: failed to write avatar disk cache temp file: {e}");
-            return;
-        }
-        match fs::rename(&tmp_path, &path) {
-            Ok(()) => {}
-            Err(e) => {
-                // rename failed (e.g. cross-filesystem on some platforms).
-                // Fall back to direct write — accept potential partial corruption
-                // only in this edge case.
-                eprintln!(
-                    "rgitui: avatar disk cache rename failed ({e}), falling back to direct write"
-                );
-                if let Err(e2) = fs::write(&path, &content) {
-                    eprintln!("rgitui: failed to write avatar disk cache: {e2}");
-                }
-                // Clean up the temp file if rename partially succeeded
-                let _ = fs::remove_file(&tmp_path);
-            }
-        }
+        write_atomically(&path, &Self::merge_entries(&existing_content, new_entries));
     }
 
     pub fn new() -> Self {
@@ -165,7 +202,35 @@ impl AvatarCache {
             cache: HashMap::new(),
             pending: HashSet::new(),
             order: VecDeque::new(),
+            disk_loaded: false,
+            deferred: Vec::new(),
         }
+    }
+
+    /// Whether the cache file has been read in.
+    pub fn is_disk_loaded(&self) -> bool {
+        self.disk_loaded
+    }
+
+    /// Hold addresses asked about before the cache file was read.
+    pub fn defer(&mut self, emails: impl IntoIterator<Item = String>) {
+        self.deferred.extend(emails);
+    }
+
+    /// Take in what the cache file held, without overwriting anything this
+    /// session has already learnt, and hand back the addresses that waited.
+    pub fn apply_disk_state(&mut self, state: AvatarDiskState) -> Vec<String> {
+        for (email, entry) in state.entries {
+            if self.cache.contains_key(&email) || self.pending.contains(&email) {
+                continue;
+            }
+            match entry {
+                PersistedAvatar::Resolved(url) => self.set_resolved(email, url),
+                PersistedAvatar::NotFound { checked_at } => self.set_not_found(email, checked_at),
+            }
+        }
+        self.disk_loaded = true;
+        std::mem::take(&mut self.deferred)
     }
 
     /// Get the cached avatar state for an email, if resolved.
@@ -178,16 +243,20 @@ impl AvatarCache {
         self.pending.contains(email)
     }
 
-    /// Returns true if we should start a fetch (not cached, not pending, or retry limit not hit).
-    /// Allows up to 5 total attempts (1 initial + 4 retries) before giving up on an email.
-    pub fn needs_fetch(&self, email: &str) -> bool {
+    /// Whether to look `email` up now: never while a lookup is running or
+    /// once it is resolved, a week after every source said no, and once the
+    /// wait after a lookup that could not finish is over.
+    pub fn needs_fetch(&self, email: &str, now: u64) -> bool {
         if self.pending.contains(email) {
             return false;
         }
         match self.cache.get(email) {
             None => true,
-            Some(AvatarState::NotFound(retries)) => *retries < 5,
             Some(AvatarState::Resolved(_)) => false,
+            Some(AvatarState::NotFound { checked_at }) => {
+                now.saturating_sub(*checked_at) >= NOT_FOUND_RETRY_SECS
+            }
+            Some(AvatarState::Unavailable { retry_at }) => now >= *retry_at,
         }
     }
 
@@ -229,36 +298,77 @@ impl AvatarCache {
         self.cache.insert(email, AvatarState::Resolved(url));
     }
 
-    /// Mark an email as having no avatar, incrementing the retry count.
-    pub fn set_not_found(&mut self, email: String) {
+    /// Record that no source has a picture for `email`, as of `checked_at`.
+    pub fn set_not_found(&mut self, email: String, checked_at: u64) {
         log::debug!("AvatarCache::set_not_found: email={}", email);
+        self.set_unresolved(email, AvatarState::NotFound { checked_at });
+    }
+
+    /// Record that `email` could not be looked up for now, and when to try
+    /// again. Not persisted: the next session asks afresh.
+    pub fn set_unavailable(&mut self, email: String, retry_at: u64) {
+        log::debug!("AvatarCache::set_unavailable: email={}", email);
+        self.set_unresolved(email, AvatarState::Unavailable { retry_at });
+    }
+
+    fn set_unresolved(&mut self, email: String, state: AvatarState) {
         self.pending.remove(&email);
-        // Don't waste capacity on NotFound entries when the cache is full.
+        // Don't waste capacity on unresolved entries when the cache is full.
         if self.cache.len() >= Self::MAX_ENTRIES && !self.cache.contains_key(&email) {
-            log::debug!(
-                "AvatarCache::set_not_found: skipped (at capacity), email={}",
-                email
-            );
+            log::debug!("AvatarCache: skipped (at capacity), email={}", email);
             return;
         }
-        let retries = match self.cache.get(&email) {
-            Some(AvatarState::NotFound(n)) => n + 1,
-            _ => 1,
-        };
         if let Some(pos) = self.order.iter().position(|k| k == &email) {
             self.order.remove(pos);
         }
         self.order.push_back(email.clone());
-        self.cache.insert(email, AvatarState::NotFound(retries));
+        self.cache.insert(email, state);
     }
 
     /// Get the avatar URL for an email if resolved, None otherwise.
     pub fn avatar_url(&self, email: &str) -> Option<&str> {
         match self.cache.get(email)? {
             AvatarState::Resolved(url) => Some(url.as_str()),
-            AvatarState::NotFound(_) => None,
+            AvatarState::NotFound { .. } | AvatarState::Unavailable { .. } => None,
         }
     }
+}
+
+fn remove_if_present(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("Could not delete {}: {error}", path.display());
+        }
+    }
+}
+
+/// Write `content` to `path` through a temporary file in the same directory,
+/// so a reader never sees half a file. Returns whether it landed.
+fn write_atomically(path: &Path, content: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            log::warn!("Could not create {}: {error}", parent.display());
+            return false;
+        }
+    }
+    let tmp_path = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(error) = fs::write(&tmp_path, content) {
+        log::warn!("Could not write {}: {error}", tmp_path.display());
+        return false;
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        log::warn!("Could not replace {}: {error}", path.display());
+        remove_if_present(&tmp_path);
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -278,10 +388,16 @@ mod tests {
 
     /// Parse entries from a given path (used to test the parser in isolation
     /// without hitting the real disk cache path).
-    fn parse_from_path(path: &std::path::Path) -> HashMap<String, String> {
+    fn parse_from_path(path: &std::path::Path) -> HashMap<String, PersistedAvatar> {
         let content = std::fs::read_to_string(path).expect("temp test file should exist");
         AvatarCache::parse_entries(&content)
     }
+
+    fn resolved(url: &str) -> PersistedAvatar {
+        PersistedAvatar::Resolved(url.to_string())
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
 
     #[test]
     fn test_parse_entries_single() {
@@ -291,7 +407,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries.get("alice@example.com"),
-            Some(&"https://avatars.githubusercontent.com/u/1".to_string())
+            Some(&resolved("https://avatars.githubusercontent.com/u/1"))
         );
     }
 
@@ -306,12 +422,39 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries.get("alice@example.com"),
-            Some(&"https://a.com".to_string())
+            Some(&resolved("https://a.com"))
         );
         assert_eq!(
             entries.get("bob@example.com"),
-            Some(&"https://b.com".to_string())
+            Some(&resolved("https://b.com"))
         );
+    }
+
+    #[test]
+    fn a_not_found_entry_keeps_when_it_was_checked() {
+        let entries =
+            AvatarCache::parse_entries("ghost@example.com=!1700000000\nbad@example.com=!x");
+        assert_eq!(
+            entries.get("ghost@example.com"),
+            Some(&PersistedAvatar::NotFound {
+                checked_at: 1_700_000_000
+            })
+        );
+        assert!(!entries.contains_key("bad@example.com"));
+    }
+
+    #[test]
+    fn a_week_old_not_found_entry_is_dropped_on_load() {
+        let now = 100 * DAY;
+        let content = format!(
+            "fresh@example.com=!{}\nstale@example.com=!{}\nalice@example.com=https://a.com",
+            now - DAY,
+            now - 8 * DAY
+        );
+        let state = AvatarCache::disk_state(&content, now);
+        assert!(state.entries.contains_key("fresh@example.com"));
+        assert!(!state.entries.contains_key("stale@example.com"));
+        assert!(state.entries.contains_key("alice@example.com"));
     }
 
     #[test]
@@ -355,15 +498,23 @@ mod tests {
         let merged = AvatarCache::merge_entries(
             "bob@example.com=https://old.example/bob",
             &[
-                ("alice@example.com".into(), "https://example/alice".into()),
-                ("bob@example.com".into(), "https://example/bob".into()),
+                (
+                    "alice@example.com".into(),
+                    resolved("https://example/alice"),
+                ),
+                ("bob@example.com".into(), resolved("https://example/bob")),
+                (
+                    "carol@example.com".into(),
+                    PersistedAvatar::NotFound { checked_at: 42 },
+                ),
             ],
         );
         assert_eq!(
             merged,
             concat!(
                 "alice@example.com=https://example/alice\n",
-                "bob@example.com=https://example/bob"
+                "bob@example.com=https://example/bob\n",
+                "carol@example.com=!42"
             )
         );
     }
@@ -382,31 +533,65 @@ mod tests {
     fn test_needs_fetch_false_for_resolved() {
         let mut cache = AvatarCache::new();
         cache.set_resolved("alice@example.com".to_string(), "https://a.com".to_string());
-        assert!(!cache.needs_fetch("alice@example.com"));
+        assert!(!cache.needs_fetch("alice@example.com", 0));
     }
 
     #[test]
-    fn test_not_found_retry_limit() {
+    fn a_not_found_address_is_asked_about_again_after_a_week() {
         let mut cache = AvatarCache::new();
-        // 1st-4th failure → still retry (initial + up to 4 retries = 5 total attempts)
-        for i in 1..=4 {
-            cache.set_not_found("alice@example.com".to_string());
-            assert!(
-                cache.needs_fetch("alice@example.com"),
-                "should retry on failure #{i}"
-            );
-        }
-        // 5th failure → give up
-        cache.set_not_found("alice@example.com".to_string());
-        assert!(!cache.needs_fetch("alice@example.com"));
+        let checked_at = 10 * DAY;
+        cache.set_not_found("alice@example.com".to_string(), checked_at);
+        assert!(!cache.needs_fetch("alice@example.com", checked_at));
+        assert!(!cache.needs_fetch("alice@example.com", checked_at + 6 * DAY));
+        assert!(cache.needs_fetch("alice@example.com", checked_at + 7 * DAY));
+        assert_eq!(cache.avatar_url("alice@example.com"), None);
+    }
+
+    #[test]
+    fn an_unfinished_lookup_is_retried_once_its_wait_is_over() {
+        let mut cache = AvatarCache::new();
+        cache.set_unavailable("alice@example.com".to_string(), 600);
+        assert!(!cache.needs_fetch("alice@example.com", 599));
+        assert!(cache.needs_fetch("alice@example.com", 600));
     }
 
     #[test]
     fn test_pending_blocks_fetch() {
         let mut cache = AvatarCache::new();
         cache.mark_pending("alice@example.com");
-        assert!(!cache.needs_fetch("alice@example.com"));
+        assert!(!cache.needs_fetch("alice@example.com", 0));
         assert!(cache.is_pending("alice@example.com"));
+    }
+
+    #[test]
+    fn lookups_wait_for_the_cache_file_and_then_resume() {
+        let mut cache = AvatarCache::new();
+        assert!(!cache.is_disk_loaded());
+        cache.defer([
+            "alice@example.com".to_string(),
+            "bob@example.com".to_string(),
+        ]);
+        let mut entries = HashMap::new();
+        entries.insert("alice@example.com".to_string(), resolved("https://a.com"));
+        entries.insert(
+            "ghost@example.com".to_string(),
+            PersistedAvatar::NotFound { checked_at: 5 },
+        );
+        let waiting = cache.apply_disk_state(AvatarDiskState { entries });
+        assert!(cache.is_disk_loaded());
+        assert_eq!(waiting, vec!["alice@example.com", "bob@example.com"]);
+        assert_eq!(cache.avatar_url("alice@example.com"), Some("https://a.com"));
+        assert!(!cache.needs_fetch("ghost@example.com", 6));
+    }
+
+    #[test]
+    fn the_cache_file_never_overwrites_what_this_session_learnt() {
+        let mut cache = AvatarCache::new();
+        cache.set_resolved("alice@example.com".into(), "https://new".into());
+        let mut entries = HashMap::new();
+        entries.insert("alice@example.com".to_string(), resolved("https://old"));
+        cache.apply_disk_state(AvatarDiskState { entries });
+        assert_eq!(cache.avatar_url("alice@example.com"), Some("https://new"));
     }
 
     #[test]
@@ -422,9 +607,9 @@ mod tests {
     #[test]
     fn test_resolve_overwrites_not_found() {
         let mut cache = AvatarCache::new();
-        cache.set_not_found("alice@example.com".to_string());
+        cache.set_not_found("alice@example.com".to_string(), 0);
         cache.set_resolved("alice@example.com".to_string(), "https://a.com".to_string());
-        assert!(!cache.needs_fetch("alice@example.com"));
+        assert!(!cache.needs_fetch("alice@example.com", NOT_FOUND_RETRY_SECS));
         assert_eq!(cache.avatar_url("alice@example.com"), Some("https://a.com"));
     }
 
@@ -464,7 +649,7 @@ mod census {
         fn heap_size(&self, census: &mut Census) -> usize {
             match self {
                 AvatarState::Resolved(url) => url.heap_size(census),
-                AvatarState::NotFound(_) => 0,
+                AvatarState::NotFound { .. } | AvatarState::Unavailable { .. } => 0,
             }
         }
     }
