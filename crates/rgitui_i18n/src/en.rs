@@ -900,6 +900,8 @@ english_messages! {
     "repo_opener.no_recent_repos" => "No recent repositories",
     "repo_opener.open" => "Open",
     "repo_opener.repo_path" => "Repository path",
+    "search.capped_files.one" => "{count} file has more matches than are listed",
+    "search.capped_files.other" => "{count} files have more matches than are listed",
     "search.empty" => "Type to search across all files",
     "search.files.one" => "in {count} file",
     "search.files.other" => "in {count} files",

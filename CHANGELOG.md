@@ -47,7 +47,8 @@
   disk and shown at once, then checked against GitHub. They are fetched when
   you open their panel rather than in the background for every tab, which
   used up GitHub's request allowance without a token within half an hour.
-  Closed and All show the first page with *Load more*.
+  Closed and All show the first page with *Load more*, and the pages loaded
+  that way are checked again whenever the first one changes.
 - **Avatars are kept between launches**, downloaded once each rather than
   twice, and a handful at a time rather than all at once.
 - **Less memory.** Prepared diffs are held within a fixed budget rather than
@@ -55,7 +56,8 @@
   and split views, a tab that is not in front lets go of what it can rebuild,
   and images in rendered Markdown are released when it is closed.
 - **Searching file contents stops at 5,000 matches** and says so, rather
-  than reading every match of a very common string into memory.
+  than reading every match of a very common string into memory. A file lists
+  its first 200 matches, and the summary counts the files that have more.
 
 ### Fixed
 

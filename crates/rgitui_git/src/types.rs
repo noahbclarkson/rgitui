@@ -22,6 +22,8 @@ pub struct SearchResults {
     /// Whether the search stopped at its match limit, so that more matches
     /// exist than are listed.
     pub truncated: bool,
+    /// How many files matched on more lines than are listed for them.
+    pub capped_files: usize,
 }
 
 /// Information about a Git signature (author or committer).
