@@ -118,10 +118,66 @@ fn stash_save_in(
     include_untracked: bool,
 ) -> Result<()> {
     let mut repo = Repository::open(worktree_path)?;
+    let message = message.unwrap_or("WIP");
+    // Checked before choosing how to stash, so a missing identity fails the
+    // same typed way on both paths and keeps its "set up identity" action.
     let sig = commit_signature(&repo)?;
+    if crate::sparse::is_sparse(&repo) {
+        // libgit2 would stash the files a sparse checkout leaves out as
+        // deletions and then write every one of them back to disk.
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("--include-untracked");
+        }
+        args.extend(["-m", message]);
+        let output = run_git(worktree_path, &args)?;
+        // git succeeds without stashing anything; libgit2 fails, and the
+        // caller reports it, so say why in git's words.
+        if String::from_utf8_lossy(&output.stdout).contains("No local changes to save") {
+            anyhow::bail!("No local changes to save");
+        }
+        return Ok(());
+    }
     let flags = include_untracked.then_some(git2::StashFlags::INCLUDE_UNTRACKED);
-    repo.stash_save(&sig, message.unwrap_or("WIP"), flags)?;
+    repo.stash_save(&sig, message, flags)?;
     Ok(())
+}
+
+/// Run `git` with `args` in `repo_path`, failing with what git said when it
+/// does.
+fn run_git(repo_path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let output = super::git_command()
+        .current_dir(repo_path)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output)
+}
+
+/// `git stash pop` or `git stash apply` (`verb`) of entry `index` in a sparse
+/// checkout, which libgit2 would fill with the files it leaves out.
+fn stash_restore_with_cli(worktree_path: &Path, verb: &str, index: usize) -> Result<()> {
+    run_git(
+        worktree_path,
+        &["stash", verb, &format!("stash@{{{index}}}")],
+    )
+    .map(|_| ())
+}
+
+/// Whether the index at `worktree_path`, as it is on disk now, has unmerged
+/// entries. Read afresh: a `Repository` opened before git changed the index
+/// keeps the copy it loaded.
+fn index_has_conflicts(worktree_path: &Path) -> bool {
+    Repository::open(worktree_path)
+        .and_then(|repo| repo.index())
+        .is_ok_and(|index| index.has_conflicts())
 }
 
 fn worktree_remove_args(path: &Path) -> Vec<String> {
@@ -158,18 +214,8 @@ fn worktree_prune_args() -> Vec<String> {
 /// stopping at the first that fails with what git said.
 fn run_git_commands(repo_path: &Path, commands: &[Vec<String>]) -> Result<()> {
     for args in commands {
-        let output = super::git_command()
-            .current_dir(repo_path)
-            .args(args)
-            .output()
-            .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "git {} failed: {}",
-                args.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_git(repo_path, &args)?;
     }
     Ok(())
 }
@@ -546,6 +592,36 @@ pub(super) fn format_path_list(paths: &[String]) -> Message {
     }
 }
 
+/// `git add -A` for `worktree_path`: stage every change, but neither a
+/// conflicted file, which staging would mark resolved, nor a file a sparse
+/// checkout leaves out.
+fn stage_all_in(worktree_path: &Path) -> Result<()> {
+    let repo = Repository::open(worktree_path)?;
+    let mut index = repo.index()?;
+    let conflicted = index
+        .conflicts()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            entry
+                .our
+                .as_ref()
+                .or(entry.their.as_ref())
+                .or(entry.ancestor.as_ref())
+                .map(|entry| entry.path.clone())
+        })
+        .collect::<std::collections::HashSet<_>>();
+    // libgit2 sees the files a sparse checkout leaves out as deleted, and
+    // would stage their deletion.
+    let left_out = crate::sparse::skip_worktree_paths(&index);
+    let mut skip = |path: &Path, _matched: &[u8]| {
+        let path = path.as_os_str().as_encoded_bytes();
+        i32::from(conflicted.contains(path) || left_out.contains(path))
+    };
+    index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, Some(&mut skip))?;
+    index.write()?;
+    Ok(())
+}
+
 /// Checks out `target` without overwriting local work, naming the files that
 /// stand in the way when it cannot.
 ///
@@ -558,6 +634,17 @@ fn checkout_tree_safe(
     target: &git2::Object<'_>,
     operation: GitOperationKind,
 ) -> Result<()> {
+    // libgit2 refuses to change a file a sparse checkout leaves out, because
+    // it is not on disk. git's two-tree merge is what `git checkout` runs, and
+    // keeps those files out.
+    if crate::sparse::is_sparse(repo) {
+        let head_tree = repo.head().and_then(|head| head.peel_to_tree());
+        if let (Some(workdir), Ok(head_tree)) = (repo.workdir(), head_tree) {
+            let target_tree = target.peel_to_tree()?;
+            return read_tree_checkout(workdir, head_tree.id(), target_tree.id(), operation);
+        }
+    }
+
     let conflicts = std::cell::RefCell::new(Vec::new());
     let result = {
         let mut opts = git2::build::CheckoutBuilder::new();
@@ -575,22 +662,70 @@ fn checkout_tree_safe(
     match result {
         Ok(()) => Ok(()),
         Err(err) if err.code() == git2::ErrorCode::Conflict => {
-            let paths = conflicts.into_inner();
-            if paths.is_empty() {
-                return Err(error(msg!(
-                    "git.error.overwrite_local",
-                    operation = operation.name()
-                )));
-            }
-            Err(error(msgp!(
-                "git.error.overwrite_paths",
-                paths.len(),
-                operation = operation.name(),
-                paths = format_path_list(&paths)
-            )))
+            Err(blocked_checkout_error(&conflicts.into_inner(), operation))
         }
         Err(err) => Err(err.into()),
     }
+}
+
+/// The error for a checkout that would overwrite local work, naming `paths`
+/// when there are any.
+fn blocked_checkout_error(paths: &[String], operation: GitOperationKind) -> anyhow::Error {
+    if paths.is_empty() {
+        return error(msg!(
+            "git.error.overwrite_local",
+            operation = operation.name()
+        ));
+    }
+    error(msgp!(
+        "git.error.overwrite_paths",
+        paths.len(),
+        operation = operation.name(),
+        paths = format_path_list(paths)
+    ))
+}
+
+/// Move the index and working tree at `workdir` from tree `from` to tree `to`
+/// with `git read-tree -m -u`, refusing, as a safe checkout does, to overwrite
+/// local changes.
+fn read_tree_checkout(
+    workdir: &Path,
+    from: git2::Oid,
+    to: git2::Oid,
+    operation: GitOperationKind,
+) -> Result<()> {
+    let output = super::git_command()
+        .current_dir(workdir)
+        .args(["read-tree", "-m", "-u", &from.to_string(), &to.to_string()])
+        .output()
+        .context("Failed to run git read-tree")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let blocked = read_tree_blocked_paths(&stderr);
+    if blocked.is_empty() {
+        anyhow::bail!("git read-tree failed: {}", stderr.trim());
+    }
+    Err(blocked_checkout_error(&blocked, operation))
+}
+
+/// The files `git read-tree -m -u` names as standing in its way: changed
+/// tracked files (`Entry '…' not uptodate`, `Entry '…' would be overwritten`)
+/// and untracked ones (`Untracked working tree file '…' would be
+/// overwritten`).
+fn read_tree_blocked_paths(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("error: ")?;
+            let quoted = line
+                .strip_prefix("Entry '")
+                .or_else(|| line.strip_prefix("Untracked working tree file '"))?;
+            let (path, _) = quoted.split_once("' ")?;
+            Some(path.to_string())
+        })
+        .collect()
 }
 
 impl GitProject {
@@ -783,29 +918,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let mut index = repo.index()?;
-                    let conflicted = index
-                        .conflicts()?
-                        .filter_map(|entry| entry.ok())
-                        .filter_map(|entry| {
-                            entry
-                                .our
-                                .as_ref()
-                                .or(entry.their.as_ref())
-                                .or(entry.ancestor.as_ref())
-                                .map(|entry| entry.path.clone())
-                        })
-                        .collect::<std::collections::HashSet<_>>();
-                    let mut skip_conflicts = |path: &Path, _matched: &[u8]| {
-                        i32::from(conflicted.contains(path.as_os_str().as_encoded_bytes()))
-                    };
-                    index.add_all(
-                        ["*"].iter(),
-                        git2::IndexAddOption::DEFAULT,
-                        Some(&mut skip_conflicts),
-                    )?;
-                    index.write()?;
+                    stage_all_in(&worktree_path)?;
                     refresh.gather()
                 })
                 .await;
@@ -1707,16 +1820,21 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     let mut repo = Repository::open(&worktree_path)?;
+                    let popped = if crate::sparse::is_sparse(&repo) {
+                        stash_restore_with_cli(&worktree_path, "pop", index)
+                    } else {
+                        repo.stash_pop(index, None).map_err(Into::into)
+                    };
                     // A conflicting pop leaves conflict markers and unmerged index
                     // entries rather than truly failing; surface that (and still
                     // refresh) instead of a hard failure that hides the new state.
-                    let message = match repo.stash_pop(index, None) {
+                    let message = match popped {
                         Ok(()) => msg!("git.stash_pop.done", index = index),
                         Err(e) => {
-                            if repo.index().map(|i| i.has_conflicts()).unwrap_or(false) {
+                            if index_has_conflicts(&worktree_path) {
                                 msg!("git.stash_pop.conflict", index = index)
                             } else {
-                                return Err(e.into());
+                                return Err(e);
                             }
                         }
                     };
@@ -1784,16 +1902,21 @@ impl GitProject {
                 .background_executor()
                 .spawn(async move {
                     let mut repo = Repository::open(&worktree_path)?;
+                    let applied = if crate::sparse::is_sparse(&repo) {
+                        stash_restore_with_cli(&worktree_path, "apply", index)
+                    } else {
+                        repo.stash_apply(index, None).map_err(Into::into)
+                    };
                     // A conflicting apply leaves conflict markers and unmerged index
                     // entries rather than truly failing; surface that (and still
                     // refresh) instead of a hard failure that hides the new state.
-                    let message = match repo.stash_apply(index, None) {
+                    let message = match applied {
                         Ok(()) => msg!("git.stash_apply.done", index = index),
                         Err(e) => {
-                            if repo.index().map(|i| i.has_conflicts()).unwrap_or(false) {
+                            if index_has_conflicts(&worktree_path) {
                                 msg!("git.stash_apply.conflict", index = index)
                             } else {
-                                return Err(e.into());
+                                return Err(e);
                             }
                         }
                     };
@@ -1949,27 +2072,41 @@ impl GitProject {
                         ))
                     })?;
 
-                    // `git stash branch`: create the branch at the commit HEAD was
-                    // on when the stash was made (the stash WIP commit's first
-                    // parent), check it out, apply the stash onto it, then drop the
-                    // stash. The immutable borrows from find_commit/parent end with
-                    // the block, so the mutable set_head/checkout/apply/drop follow.
-                    let refname = {
-                        let stash_wip = repo.find_commit(stash_oid)?;
-                        let base = stash_wip
-                            .parent(0)
-                            .context("stash entry has no base commit")?;
-                        repo.branch(&branch_name_owned, &base, false)?;
-                        format!("refs/heads/{}", branch_name_owned)
-                    };
-                    repo.set_head(&refname)?;
-                    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().safe()))?;
+                    if crate::sparse::is_sparse(&repo) {
+                        // libgit2's checkout and apply would fill in the files
+                        // a sparse checkout leaves out; git's does not.
+                        run_git(
+                            &worktree_path,
+                            &[
+                                "stash",
+                                "branch",
+                                &branch_name_owned,
+                                &format!("stash@{{{stash_index}}}"),
+                            ],
+                        )?;
+                    } else {
+                        // `git stash branch`: create the branch at the commit HEAD was
+                        // on when the stash was made (the stash WIP commit's first
+                        // parent), check it out, apply the stash onto it, then drop the
+                        // stash. The immutable borrows from find_commit/parent end with
+                        // the block, so the mutable set_head/checkout/apply/drop follow.
+                        let refname = {
+                            let stash_wip = repo.find_commit(stash_oid)?;
+                            let base = stash_wip
+                                .parent(0)
+                                .context("stash entry has no base commit")?;
+                            repo.branch(&branch_name_owned, &base, false)?;
+                            format!("refs/heads/{}", branch_name_owned)
+                        };
+                        repo.set_head(&refname)?;
+                        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().safe()))?;
 
-                    // Apply onto the new branch, then drop the stash on success. A
-                    // conflicting apply errors here and intentionally keeps the
-                    // stash entry so the user can retry.
-                    repo.stash_apply(stash_index, None)?;
-                    repo.stash_drop(stash_index)?;
+                        // Apply onto the new branch, then drop the stash on success. A
+                        // conflicting apply errors here and intentionally keeps the
+                        // stash entry so the user can retry.
+                        repo.stash_apply(stash_index, None)?;
+                        repo.stash_drop(stash_index)?;
+                    }
 
                     refresh.gather()
                 })
@@ -8892,5 +9029,135 @@ mod worktree_lifecycle_tests {
             error.to_string().starts_with("git worktree remove failed"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sparse_checkout_tests {
+    use crate::sparse::test_support::{git, porcelain, sparse_repo};
+    use crate::types::GitOperationKind;
+    use std::fs;
+
+    #[test]
+    fn stage_all_leaves_the_files_a_sparse_checkout_leaves_out() {
+        let repo = sparse_repo();
+        repo.write_file("keep/a.txt", "changed\n");
+
+        super::stage_all_in(repo.path()).unwrap();
+
+        assert_eq!(porcelain(repo.path()), "M  keep/a.txt\n");
+        assert_eq!(
+            git(repo.path(), &["ls-files", "-t", "drop"]),
+            "S drop/b.txt\nS drop/c.txt\n"
+        );
+    }
+
+    #[test]
+    fn a_stash_in_a_sparse_checkout_keeps_the_left_out_files_out() {
+        let repo = sparse_repo();
+        repo.write_file("keep/a.txt", "changed\n");
+
+        super::stash_save_in(repo.path(), Some("sparse"), false).unwrap();
+        assert!(!repo.path().join("drop/b.txt").exists());
+        assert_eq!(porcelain(repo.path()), "");
+
+        super::stash_restore_with_cli(repo.path(), "pop", 0).unwrap();
+        assert!(!repo.path().join("drop/b.txt").exists());
+        assert_eq!(porcelain(repo.path()), " M keep/a.txt\n");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("keep/a.txt")).unwrap(),
+            "changed\n"
+        );
+    }
+
+    #[test]
+    fn a_stash_with_nothing_to_save_fails_as_it_does_outside_a_sparse_checkout() {
+        let repo = sparse_repo();
+        let error = super::stash_save_in(repo.path(), None, false).unwrap_err();
+        assert_eq!(error.to_string(), "No local changes to save");
+    }
+
+    #[test]
+    fn a_sparse_stash_without_an_identity_fails_as_identity_missing() {
+        let repo = sparse_repo();
+        repo.write_file("keep/a.txt", "changed\n");
+        // A blank local value overrides whatever the global config sets.
+        git(repo.path(), &["config", "user.name", ""]);
+
+        let error = super::stash_save_in(repo.path(), None, false).unwrap_err();
+
+        assert_eq!(
+            crate::project::failure::failure_of(&error),
+            Some(crate::project::failure::OperationFailure::IdentityMissing)
+        );
+        assert_eq!(porcelain(repo.path()), " M keep/a.txt\n");
+    }
+
+    /// `sparse_repo` with a commit on `other` that changes a left-out file
+    /// and a kept one.
+    fn sparse_repo_with_other_ahead() -> rgitui_test_support::TempRepo {
+        let repo = sparse_repo();
+        let base = git(repo.path(), &["branch", "--show-current"]);
+        git(repo.path(), &["sparse-checkout", "disable"]);
+        git(repo.path(), &["checkout", "other"]);
+        repo.write_file("drop/b.txt", "b on other\n");
+        repo.write_file("keep/a.txt", "a on other\n");
+        git(repo.path(), &["commit", "-qam", "change on other"]);
+        git(repo.path(), &["checkout", base.trim()]);
+        git(repo.path(), &["sparse-checkout", "set", "keep"]);
+        repo
+    }
+
+    #[test]
+    fn a_checkout_in_a_sparse_checkout_changes_the_index_but_not_the_left_out_files() {
+        let repo = sparse_repo_with_other_ahead();
+        let git2_repo = git2::Repository::open(repo.path()).unwrap();
+        let target = git2_repo.revparse_single("refs/heads/other").unwrap();
+
+        super::checkout_tree_safe(&git2_repo, &target, GitOperationKind::Checkout).unwrap();
+        git2_repo.set_head("refs/heads/other").unwrap();
+
+        assert_eq!(porcelain(repo.path()), "");
+        assert!(!repo.path().join("drop/b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.path().join("keep/a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "a on other\n"
+        );
+        assert_eq!(
+            git(repo.path(), &["ls-files", "-t", "drop"]),
+            "S drop/b.txt\nS drop/c.txt\n"
+        );
+    }
+
+    #[test]
+    fn a_checkout_in_a_sparse_checkout_names_the_change_it_would_overwrite() {
+        let repo = sparse_repo_with_other_ahead();
+        repo.write_file("keep/a.txt", "local work\n");
+        let git2_repo = git2::Repository::open(repo.path()).unwrap();
+        let target = git2_repo.revparse_single("refs/heads/other").unwrap();
+
+        let error =
+            super::checkout_tree_safe(&git2_repo, &target, GitOperationKind::Checkout).unwrap_err();
+
+        assert!(error.to_string().contains("keep/a.txt"), "{error}");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("keep/a.txt")).unwrap(),
+            "local work\n"
+        );
+    }
+
+    #[test]
+    fn read_tree_names_tracked_and_untracked_files_in_its_way() {
+        let stderr = "error: Entry 'src/a.rs' not uptodate. Cannot merge.\n\
+                      error: Entry 'b c.txt' would be overwritten by merge. Cannot merge.\n\
+                      error: Untracked working tree file 'new.txt' would be overwritten by merge.\n\
+                      fatal: something else\n";
+        assert_eq!(
+            super::read_tree_blocked_paths(stderr),
+            vec!["src/a.rs", "b c.txt", "new.txt"]
+        );
+        assert!(super::read_tree_blocked_paths("fatal: not a tree\n").is_empty());
     }
 }

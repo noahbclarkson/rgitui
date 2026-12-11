@@ -1067,6 +1067,8 @@ fn compute_working_tree_status(
         .include_unmodified(false);
 
     let statuses = repo.statuses(Some(&mut opts))?;
+    // libgit2 reports the files a sparse checkout leaves out as deleted.
+    let filter = crate::sparse::StatusFilter::new(&repo, &statuses);
 
     // With line counts on, an unchanged fingerprint means the counts would come
     // out the same, and reusing them skips diffing every changed file. Without
@@ -1118,8 +1120,11 @@ fn compute_working_tree_status(
     );
 
     for entry in statuses.iter() {
+        let st = filter.status(&entry);
+        if st.is_empty() {
+            continue;
+        }
         let path = PathBuf::from(entry.path().unwrap_or(""));
-        let st = entry.status();
 
         if st.intersects(
             git2::Status::INDEX_NEW
@@ -3542,5 +3547,27 @@ mod commit_log_reuse_tests {
 
         let next_run = RefreshCaches::saving_history_in(dir.path().to_path_buf());
         assert!(next_run.restore_saved_history(repo.path()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod sparse_checkout_tests {
+    use crate::sparse::test_support::sparse_repo;
+
+    #[test]
+    fn a_sparse_checkout_shows_no_deleted_files() {
+        let repo = sparse_repo();
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert!(status.staged.is_empty(), "{:?}", status.staged);
+
+        std::fs::remove_file(repo.path().join("keep/a.txt")).unwrap();
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        let unstaged: Vec<_> = status
+            .unstaged
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        assert_eq!(unstaged, vec![std::path::PathBuf::from("keep/a.txt")]);
     }
 }
