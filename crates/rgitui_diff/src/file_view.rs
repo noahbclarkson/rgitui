@@ -403,6 +403,7 @@ impl DiffViewer {
         };
         let highlighted_row = self.highlighted_row;
         let selected_lines = self.selected_lines.clone();
+        let selecting_text = self.selecting_text();
         self.prepare_text_selection(cx);
         let painter = self.row_painter(window, cx);
 
@@ -424,7 +425,8 @@ impl DiffViewer {
                         LineChange::Modified => (modified_bg, Some(modified_bar)),
                         LineChange::Removed => (removed_bg, Some(removed_bar)),
                     };
-                    let is_cursor = highlighted_row == Some(i);
+                    // While text is selected the selection is the only tint.
+                    let is_cursor = highlighted_row == Some(i) && !selecting_text;
                     let is_selected = selected_lines
                         .as_ref()
                         .is_some_and(|selection| selection.contains(&i));
@@ -534,7 +536,9 @@ impl DiffViewer {
                             .flex()
                             .flex_row()
                             .bg(background)
-                            .hover(move |style| style.bg(hover_bg)),
+                            .when(!selecting_text, |row| {
+                                row.hover(move |style| style.bg(hover_bg))
+                            }),
                         i,
                     );
                     let row_div = if wrap_enabled {

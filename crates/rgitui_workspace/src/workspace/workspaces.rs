@@ -243,6 +243,7 @@ impl Workspace {
             self.active_tab = parked.active_tab.min(self.tabs.len().saturating_sub(1));
             self.active_workspace_id = Some(snapshot.id.clone());
             self.apply_layout_settings(&snapshot.layout);
+            self.sync_detail_split(cx);
             self.update_settings(cx, |state| state.activate_workspace(id));
             self.set_active_tab(self.active_tab, cx);
             self.home_visible = false;

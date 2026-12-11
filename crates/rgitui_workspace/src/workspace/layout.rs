@@ -6,8 +6,8 @@ use gpui::{
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    Scrollbar, Tab, TabBar, Tooltip,
+    resize_handle, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, Scrollbar, Tab, TabBar, Tooltip,
 };
 
 use crate::keymap;
@@ -1141,43 +1141,39 @@ impl Render for Workspace {
                                 .children(sidebar_focused.then(|| focus_rail(focus_accent)))
                                 // Resize handle straddles the right border
                                 .child(
-                                    div()
-                                        .id("sidebar-resize-handle")
-                                        .absolute()
-                                        .top_0()
-                                        .right(px(-3.))
-                                        .h_full()
-                                        .w(px(6.))
-                                        .when(!overlays_active, |el| {
-                                            el.cursor_col_resize()
-                                                .hover(|s| {
-                                                    s.bg(gpui::Hsla {
-                                                        a: 0.6,
-                                                        ..colors.border_focused
-                                                    })
-                                                })
-                                                // Held while the handle is dragged, so the line being moved
-                                                // stays lit after the pointer outruns the thin strip.
-                                                .active(|s| s.bg(colors.border_focused))
-                                                .on_drag(SidebarResize, |val, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.new(|_| val.clone())
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        |this, event: &MouseDownEvent, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if event.click_count == 2 {
-                                                                this.reset_panel_size(
-                                                                    PanelSize::Sidebar,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ),
-                                                )
-                                        }),
+                                    resize_handle(
+                                        "sidebar-resize-handle",
+                                        gpui::Axis::Horizontal,
+                                        6.,
+                                        None,
+                                        colors.border_focused,
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .right(px(-3.))
+                                    .when(
+                                        !overlays_active,
+                                        |el| {
+                                            el.on_drag(SidebarResize, |val, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.new(|_| val.clone())
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 2 {
+                                                            this.reset_panel_size(
+                                                                PanelSize::Sidebar,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ),
                                 ),
                         )
                     })
@@ -1200,43 +1196,36 @@ impl Render for Workspace {
                                         .children(graph_focused.then(|| focus_rail(focus_accent))),
                                 )
                                 .child(
-                                    div()
-                                        .id("diff-resize-handle")
-                                        .w_full()
-                                        .h(px(4.))
-                                        .flex_shrink_0()
-                                        .border_t_1()
-                                        .border_color(colors.border_variant)
-                                        .when(!overlays_active, |el| {
-                                            el.cursor_row_resize()
-                                                .hover(|s| {
-                                                    s.bg(gpui::Hsla {
-                                                        a: 0.6,
-                                                        ..colors.border_focused
-                                                    })
-                                                })
-                                                // Held while the handle is dragged, so the line being moved
-                                                // stays lit after the pointer outruns the thin strip.
-                                                .active(|s| s.bg(colors.border_focused))
-                                                .on_drag(DiffViewerResize, |val, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.new(|_| val.clone())
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        |this, event: &MouseDownEvent, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if event.click_count == 2 {
-                                                                this.reset_panel_size(
-                                                                    PanelSize::DiffViewer,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ),
-                                                )
-                                        }),
+                                    resize_handle(
+                                        "diff-resize-handle",
+                                        gpui::Axis::Vertical,
+                                        5.,
+                                        Some(colors.border_variant),
+                                        colors.border_focused,
+                                    )
+                                    .when(
+                                        !overlays_active,
+                                        |el| {
+                                            el.on_drag(DiffViewerResize, |val, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.new(|_| val.clone())
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 2 {
+                                                            this.reset_panel_size(
+                                                                PanelSize::DiffViewer,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ),
                                 )
                             })
                             // Bottom panel tabs + content
@@ -1583,25 +1572,17 @@ impl Render for Workspace {
                                 // Resize handle between detail and commit input
                                 .when(!commit_panel_collapsed, |el| {
                                     el.child(
-                                        div()
-                                            .id("commit-input-resize-handle")
-                                            .w_full()
-                                            .h(px(4.))
-                                            .flex_shrink_0()
-                                            .border_t_1()
-                                            .border_color(colors.border_variant)
-                                            .when(!overlays_active, |el| {
-                                                el.cursor_row_resize()
-                                                .hover(|s| {
-                                                    s.bg(gpui::Hsla {
-                                                        a: 0.6,
-                                                        ..colors.border_focused
-                                                    })
-                                                })
-                                                // Held while the handle is dragged, so the line being moved
-                                                // stays lit after the pointer outruns the thin strip.
-                                                .active(|s| s.bg(colors.border_focused))
-                                                .on_drag(CommitInputResize, |val, _, _, cx| {
+                                        resize_handle(
+                                            "commit-input-resize-handle",
+                                            gpui::Axis::Vertical,
+                                            5.,
+                                            Some(colors.border_variant),
+                                            colors.border_focused,
+                                        )
+                                        .when(
+                                            !overlays_active,
+                                            |el| {
+                                                el.on_drag(CommitInputResize, |val, _, _, cx| {
                                                     cx.stop_propagation();
                                                     cx.new(|_| val.clone())
                                                 })
@@ -1619,7 +1600,8 @@ impl Render for Workspace {
                                                         },
                                                     ),
                                                 )
-                                            }),
+                                            },
+                                        ),
                                     )
                                 })
                                 // Commit panel at bottom. On a short window it gives
@@ -1645,43 +1627,39 @@ impl Render for Workspace {
                                 )
                                 // Width resize handle on left edge
                                 .child(
-                                    div()
-                                        .id("detail-panel-resize-handle")
-                                        .absolute()
-                                        .top_0()
-                                        .left(px(-3.))
-                                        .h_full()
-                                        .w(px(6.))
-                                        .when(!overlays_active, |el| {
-                                            el.cursor_col_resize()
-                                                .hover(|s| {
-                                                    s.bg(gpui::Hsla {
-                                                        a: 0.6,
-                                                        ..colors.border_focused
-                                                    })
-                                                })
-                                                // Held while the handle is dragged, so the line being moved
-                                                // stays lit after the pointer outruns the thin strip.
-                                                .active(|s| s.bg(colors.border_focused))
-                                                .on_drag(DetailPanelResize, |val, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.new(|_| val.clone())
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        |this, event: &MouseDownEvent, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if event.click_count == 2 {
-                                                                this.reset_panel_size(
-                                                                    PanelSize::DetailPanel,
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ),
-                                                )
-                                        }),
+                                    resize_handle(
+                                        "detail-panel-resize-handle",
+                                        gpui::Axis::Horizontal,
+                                        6.,
+                                        None,
+                                        colors.border_focused,
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(-3.))
+                                    .when(
+                                        !overlays_active,
+                                        |el| {
+                                            el.on_drag(DetailPanelResize, |val, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.new(|_| val.clone())
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count == 2 {
+                                                            this.reset_panel_size(
+                                                                PanelSize::DetailPanel,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ),
                                 )
                                 // Across the top of the column, over its tab strip,
                                 // as the bottom panel's sits over its own strip.

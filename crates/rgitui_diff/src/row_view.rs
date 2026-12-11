@@ -237,6 +237,7 @@ impl DiffViewer {
             expanded_lines: Arc::clone(&self.expanded_lines),
             highlighted_row: self.highlighted_row,
             selected_lines: self.selected_lines.clone(),
+            selecting_text: self.selecting_text(),
             hunk_operations: self.source.operations(),
             hunk_operations_blocked: self.content_options.ignores_whitespace(),
             hunk_action_colors,
@@ -374,6 +375,10 @@ pub(crate) struct RowPainter {
     pub expanded_lines: Arc<HashSet<LineKey>>,
     pub highlighted_row: Option<usize>,
     pub selected_lines: Option<std::ops::Range<usize>>,
+    /// Text is selected or being dragged over. The selection is then the only
+    /// tint: the cursor's row and the row under the pointer are not tinted
+    /// as well, which laid two or three shades over the rows a drag crossed.
+    pub selecting_text: bool,
     pub hunk_operations: &'static [DiffOperation],
     /// Whitespace is ignored, so the hunks on screen are not the ones a patch
     /// would be built from: their buttons are shown disabled.
@@ -399,11 +404,11 @@ impl RowPainter {
     }
 
     /// `base` with the selection or cursor tint of row `row` laid over it.
-    fn background(&self, base: Hsla, row: usize) -> Hsla {
+    pub(crate) fn background(&self, base: Hsla, row: usize) -> Hsla {
         row_background(
             base,
             self.is_selected(row),
-            self.is_cursor(row),
+            self.is_cursor(row) && !self.selecting_text,
             self.colors.selection_bg,
             self.colors.highlight_bg,
         )
@@ -689,6 +694,7 @@ impl RowPainter {
     /// stretch to its height.
     fn line_row(&self, id: &'static str, row: usize, background: Hsla) -> gpui::Stateful<Div> {
         let hover_bg = background.blend(self.colors.row_hover_bg);
+        let selecting_text = self.selecting_text;
         let element = self.with_context_menu(
             div()
                 .id(ElementId::NamedInteger(id.into(), row as u64))
@@ -696,7 +702,9 @@ impl RowPainter {
                 .flex()
                 .flex_row()
                 .bg(background)
-                .hover(move |style| style.bg(hover_bg)),
+                .when(!selecting_text, |row| {
+                    row.hover(move |style| style.bg(hover_bg))
+                }),
             row,
         );
         if self.wrap {

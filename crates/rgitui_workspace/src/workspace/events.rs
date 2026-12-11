@@ -2699,6 +2699,13 @@ pub(super) fn subscribe_detail_panel(
             }
             // Loading the commit again is selecting it again: the graph's
             // selection path is the one place that knows how.
+            // One split for every tab, as the panel sizes are: the others
+            // follow the one dragged, and the layout keeps it.
+            DetailPanelEvent::MetadataHeightChanged(height) => {
+                this.layout.detail_metadata_height = *height;
+                this.sync_detail_split(cx);
+                this.schedule_layout_save(cx);
+            }
             DetailPanelEvent::RetryLoad(oid) => {
                 let oid = *oid;
                 let graph = this
