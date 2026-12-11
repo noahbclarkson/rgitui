@@ -58,7 +58,7 @@ pub fn repo_glance(path: &Path) -> Result<RepoGlance> {
             .recurse_untracked_dirs(false)
             .exclude_submodules(true);
         repo.statuses(Some(&mut options))
-            .map(|statuses| statuses.len())
+            .map(|statuses| crate::sparse::StatusFilter::new(&repo, &statuses).count(&statuses))
             .unwrap_or(0)
     };
 
@@ -129,6 +129,13 @@ mod tests {
         assert_eq!(glance.changed_files, 0);
         assert_eq!((glance.ahead, glance.behind), (0, 0));
         assert_eq!(glance.worktree_count, 0);
+    }
+
+    #[test]
+    fn a_clean_sparse_checkout_has_no_changed_files() {
+        let repo = crate::sparse::test_support::sparse_repo();
+        let glance = repo_glance(repo.path()).expect("a repository");
+        assert_eq!(glance.changed_files, 0);
     }
 
     #[test]

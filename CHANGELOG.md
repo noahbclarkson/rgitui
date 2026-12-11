@@ -145,6 +145,15 @@
 
 ### Fixed
 
+- **Sparse checkouts.** In a repository set up with `git sparse-checkout`,
+  every file left out of the working tree was listed as deleted under
+  Unstaged, and the repository counted as having uncommitted changes, which
+  blocked switching branches. *Stage All* would have staged all those
+  deletions, a stash wrote every left-out file back to disk, and checking out
+  a branch that changed a left-out file was refused. rgitui now reports
+  what `git status` reports, *Stage All* leaves those files alone, and in a
+  sparse checkout stashing and checking out go through git itself, which
+  keeps them out. (fixes #116)
 - **A stranger's face on your commits.** When an author's email address had
   no Gravatar, rgitui searched GitHub for an account with the same full name
   and showed the first match, so commits by anyone with a common name carried
