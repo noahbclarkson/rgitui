@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-12
+
+Diffs gain text selection and view options, the interface gets new fonts,
+seventeen more themes and a scrollbar wherever something scrolls, and the
+home screen, workspaces and worktrees show more of what is going on. Large
+repositories and many worktrees cost less: refreshes read only the checkout
+that changed, history and pull requests appear at once from disk, and less
+is held in memory. Auto-fetch works, sparse checkouts no longer show every
+left-out file as deleted, and commits no longer carry a stranger's avatar.
+
+> **Commits behave as git's do.** Commit hooks (`pre-commit`, `commit-msg`
+> and the rest) now run, so a repository with a slow or failing hook will
+> show it; tick *Skip hooks*, beside *Amend* in the commit panel, to commit
+> without them. Commits are signed whenever your git configuration says to
+> (`commit.gpgsign`), and amending keeps the commit's original author.
+
 ### Added
 
 - **Resize the changed-files list.** Drag the top edge of the "files
@@ -1830,7 +1846,8 @@ establishes a feature-complete baseline for day-to-day use.
 - Only x86_64 Windows and Linux, and x86_64/aarch64 macOS are built by CI.
   Other architectures can be compiled locally with `cargo build --release`.
 
-[Unreleased]: https://github.com/noahbclarkson/rgitui/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/noahbclarkson/rgitui/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/noahbclarkson/rgitui/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/noahbclarkson/rgitui/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/noahbclarkson/rgitui/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/noahbclarkson/rgitui/compare/v0.4.1...v0.5.0
