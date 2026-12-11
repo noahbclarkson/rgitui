@@ -2,6 +2,11 @@
 
 ### Added
 
+- **Resize the changed-files list.** Drag the top edge of the "files
+  changed" bar in the commit details to give the message or the file list
+  more room; double-click it to go back to the automatic split. Neither side
+  can be dragged out of sight, and the split is kept with the other panel
+  sizes.
 - **A scrollbar wherever something scrolls.** Only the diff and a few
   sidebar lists had one. The commit list, the Settings pages, dialogs, the
   command palette, pickers and menus, the commit details and the commit
@@ -154,6 +159,14 @@
   what `git status` reports, *Stage All* leaves those files alone, and in a
   sparse checkout stashing and checking out go through git itself, which
   keeps them out. (fixes #116)
+- **Interface polish.** Selecting text in a diff shows one highlight: the
+  row under the pointer and the row the drag started on are no longer tinted
+  on top of it. Long tooltips wrap instead of running off the window, and
+  the AI-commit filter's tooltip says what it shows and what a click does on
+  two short lines. A panel's resize handle lights a single line, not a band
+  over the border. The graph column keeps room for five lanes, so the hash
+  and message columns stop jumping sideways as branches scroll into view.
+  The commit search field no longer touches the edges of its bar.
 - **A stranger's face on your commits.** When an author's email address had
   no Gravatar, rgitui searched GitHub for an account with the same full name
   and showed the first match, so commits by anyone with a common name carried

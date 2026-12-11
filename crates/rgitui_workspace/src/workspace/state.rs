@@ -45,6 +45,9 @@ pub(crate) struct LayoutState {
     pub right_panel_tab: rgitui_settings::RightPanelTab,
     /// The sidebar sections new tabs open with, by id; `None` for the defaults.
     pub sidebar_sections: Option<Vec<String>>,
+    /// The height the commit details were dragged to above the changed-files
+    /// list, shared by every tab; `None` for the automatic split.
+    pub detail_metadata_height: Option<f32>,
     pub content_bounds: Bounds<Pixels>,
     pub right_panel_bounds: Bounds<Pixels>,
     /// Where the right column's tab strip is scrolled, when it is too narrow
@@ -76,6 +79,7 @@ impl LayoutState {
         self.focus_mode_restore = None;
         self.right_panel_tab = layout.right_panel_tab;
         self.sidebar_sections = layout.sidebar_sections.clone();
+        self.detail_metadata_height = layout.detail_metadata_height;
     }
 
     /// The layout as saved settings record it.
@@ -91,6 +95,7 @@ impl LayoutState {
             right_panel_hidden: visibility.right_panel_hidden,
             right_panel_tab: self.right_panel_tab,
             sidebar_sections: self.sidebar_sections.clone(),
+            detail_metadata_height: self.detail_metadata_height,
         }
     }
 }

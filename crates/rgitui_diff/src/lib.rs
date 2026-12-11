@@ -8567,6 +8567,30 @@ mod view_tests {
     }
 
     #[test]
+    fn selected_text_is_the_only_tint_on_the_rows() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, window, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.text_selection.set(at(0, 2, 0), at(0, 2, 3));
+                viewer.text_pressed(TextKey::new(0, 2), cx);
+                let painter = viewer.row_painter(window, cx);
+                assert!(painter.selecting_text);
+                // The press put the cursor on the row, but it is not tinted
+                // while the text on it is selected.
+                assert_eq!(viewer.highlighted_row, Some(2));
+                let base = painter.colors.added_line_bg;
+                assert_eq!(painter.background(base, 2), base);
+
+                viewer.text_selection.clear();
+                let painter = viewer.row_painter(window, cx);
+                assert!(!painter.selecting_text);
+                assert_ne!(painter.background(base, 2), base);
+            });
+        });
+    }
+
+    #[test]
     fn escape_clears_the_text_selection_then_the_rows_then_nothing() {
         let mut probe = ViewTest::open(StagingProbe::new);
         show(&mut probe, substitution_diff(), DiffSource::Worktree);

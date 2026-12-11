@@ -611,6 +611,7 @@ impl Workspace {
             focus_mode_restore: None,
             right_panel_tab: layout_settings.right_panel_tab,
             sidebar_sections: None,
+            detail_metadata_height: None,
             content_bounds: Bounds::default(),
             right_panel_bounds: Bounds::default(),
             right_tab_scroll: gpui::ScrollHandle::new(),

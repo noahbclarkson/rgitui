@@ -262,6 +262,10 @@ const HEADER_BUTTONS_WIDTH: f32 = 3.0 * 22.0 + 8.0;
 /// Height of a commit row and of the header, at the default UI font size.
 const ROW_HEIGHT: f32 = 32.0;
 const HEADER_HEIGHT: f32 = 26.0;
+/// Height of the search bar under the header: the compact search field's 24px
+/// with room above and below it, so the field's border does not touch the
+/// bar's edges.
+const SEARCH_BAR_HEIGHT: f32 = 34.0;
 /// How often relative dates are redrawn while the graph is on screen.
 const DATE_TICK: Duration = Duration::from_secs(60);
 /// How far from the right edge of a clipped graph column lanes start fading.
@@ -333,6 +337,24 @@ fn graph_column_width(lanes: usize, max_width: f32) -> f32 {
     natural_graph_column_width(lanes)
         .min(max_width)
         .max(MIN_GRAPH_COLUMN_WIDTH)
+}
+
+/// Lanes the graph column keeps room for while fewer are on screen.
+///
+/// The column follows the lanes on screen, so with room for only two or three
+/// every branch that scrolled into view pushed the hash and message columns to
+/// the right and the next scroll pulled them back. A history that stays within
+/// this many lanes now never moves them.
+const RESERVED_GRAPH_LANES: usize = 5;
+
+/// Width the graph column is drawn at: room for [`RESERVED_GRAPH_LANES`] when
+/// `max_width` allows it, and for `lanes` beyond that.
+///
+/// Only the column as drawn reserves the room. Whether the author and date
+/// columns fit is decided on [`graph_column_width`], so a narrow panel does
+/// not give them up for lanes it is not showing.
+fn reserved_graph_column_width(lanes: usize, max_width: f32) -> f32 {
+    graph_column_width(lanes.max(RESERVED_GRAPH_LANES), max_width)
 }
 
 /// The widest the graph column can be in a panel `panel_width` wide while the
@@ -461,27 +483,12 @@ fn edge_reaches_column(edge: &GraphEdge, column_width: f32) -> bool {
 }
 
 /// An 8px drag strip straddling the right edge of a header column, with a
-/// 2px line down its middle that shows on hover and stays lit while the
-/// column is being dragged, as the panel resize handles do.
+/// line down its middle that shows on hover and stays lit while the column is
+/// being dragged, as the panel resize handles do.
 fn column_resize_handle(id: &'static str, line: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .group(id)
+    rgitui_ui::resize_handle(id, gpui::Axis::Horizontal, 8., None, line)
         .absolute()
         .right(px(-4.))
-        .w(px(8.))
-        .h_full()
-        .flex()
-        .justify_center()
-        .cursor_col_resize()
-        .child(
-            div()
-                .id("resize-line")
-                .w(px(2.))
-                .h_full()
-                .group_hover(id, move |s| s.bg(line.opacity(0.6)))
-                .group_active(id, move |s| s.bg(line)),
-        )
 }
 
 /// The content mask that keeps a graph cell's painting inside its cell.
@@ -2731,7 +2738,7 @@ impl Render for GraphView {
             show_date_column.then_some(date_col_width),
             show_subject_column || !worktree_row_positions.is_empty(),
         );
-        let graph_col_width = graph_column_width(
+        let graph_col_width = reserved_graph_column_width(
             self.shown_lanes,
             graph_budget.map_or(graph_max_width, |budget| graph_max_width.min(budget)),
         );
@@ -2933,11 +2940,23 @@ impl Render for GraphView {
         } else {
             t!("graph.my_commits.off")
         };
-        let author_kind_tooltip: SharedString = match author_kind_filter {
-            AuthorKindFilter::All => t!("graph.author_kind.all"),
-            AuthorKindFilter::Agents => t!("graph.author_kind.agents"),
-            AuthorKindFilter::Humans => t!("graph.author_kind.humans"),
-        };
+        // A short state and, under it, what a click does: one sentence of
+        // both ran off the window from a button this close to its edge.
+        let (author_kind_tooltip, author_kind_hint): (SharedString, SharedString) =
+            match author_kind_filter {
+                AuthorKindFilter::All => (
+                    t!("graph.author_kind.all"),
+                    t!("graph.author_kind.all_hint"),
+                ),
+                AuthorKindFilter::Agents => (
+                    t!("graph.author_kind.agents"),
+                    t!("graph.author_kind.agents_hint"),
+                ),
+                AuthorKindFilter::Humans => (
+                    t!("graph.author_kind.humans"),
+                    t!("graph.author_kind.humans_hint"),
+                ),
+            };
 
         header = header
             .child(
@@ -2962,7 +2981,7 @@ impl Render for GraphView {
                     .size(ButtonSize::Compact)
                     .color(Color::Muted)
                     .selected(author_kind_filter != AuthorKindFilter::All)
-                    .tooltip(author_kind_tooltip)
+                    .tooltip_fn(Tooltip::with_meta(author_kind_tooltip, author_kind_hint))
                     .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
                         view_author_kind_toggle
@@ -3774,7 +3793,8 @@ impl Render for GraphView {
                 .h_flex()
                 .items_center()
                 .w_full()
-                .h(header_h)
+                .h(scaled_px(SEARCH_BAR_HEIGHT, rem_size))
+                .flex_shrink_0()
                 .pl(px(8.))
                 .pr(px(4.))
                 .gap_2()
@@ -5262,6 +5282,23 @@ mod tests {
         assert_eq!(positions[0].node_lane, row_lane_extent(&graph_rows[1]));
         assert_eq!(positions[0].node_lane, 1);
         assert!(positions[0].node_lane < widest);
+    }
+
+    #[test]
+    fn the_graph_column_keeps_room_for_five_lanes_while_it_can() {
+        let reserved = natural_graph_column_width(RESERVED_GRAPH_LANES);
+        // One to five lanes on screen draw the same column: a branch coming
+        // into view moves nothing.
+        for lanes in 1..=RESERVED_GRAPH_LANES {
+            assert_eq!(reserved_graph_column_width(lanes, 270.0), reserved);
+        }
+        assert_eq!(
+            reserved_graph_column_width(8, 270.0),
+            natural_graph_column_width(8)
+        );
+        // A cap below the reservation wins, down to the header label.
+        assert_eq!(reserved_graph_column_width(1, 100.0), 100.0);
+        assert_eq!(reserved_graph_column_width(1, 10.0), MIN_GRAPH_COLUMN_WIDTH);
     }
 
     #[test]

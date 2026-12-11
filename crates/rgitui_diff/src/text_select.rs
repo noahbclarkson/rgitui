@@ -396,6 +396,13 @@ impl DiffViewer {
         }
     }
 
+    /// Whether text is selected, or a press on the code is being dragged.
+    /// Rows show no cursor or hover tint then, so the selection is the one
+    /// shade on screen.
+    pub(crate) fn selecting_text(&self) -> bool {
+        self.text_selection.has_selection() || self.text_selection.is_dragging()
+    }
+
     /// The rows the selected text spans, and the side it is on in the
     /// side-by-side view. `None` with no text selected.
     pub(crate) fn text_selection_rows(&self) -> Option<(Range<usize>, Option<Side>)> {

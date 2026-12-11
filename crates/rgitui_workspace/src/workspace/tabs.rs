@@ -71,6 +71,8 @@ impl Workspace {
         let bisect_view = cx.new(crate::BisectView::new);
         let submodule_view = cx.new(crate::SubmoduleView::new);
         let detail_panel = cx.new(crate::DetailPanel::new);
+        let detail_split = self.layout.detail_metadata_height;
+        detail_panel.update(cx, |panel, cx| panel.set_metadata_height(detail_split, cx));
         let sidebar = cx.new(crate::Sidebar::new);
         let commit_panel = cx.new(crate::CommitPanel::new);
         let toolbar = cx.new(|_cx| crate::Toolbar::new());
@@ -490,6 +492,16 @@ impl Workspace {
 
     pub(super) fn apply_layout_settings(&mut self, layout: &LayoutSettings) {
         self.layout.apply(layout);
+    }
+
+    /// Put every tab's details panel at the layout's split between the
+    /// commit's details and its changed files.
+    pub(super) fn sync_detail_split(&self, cx: &mut Context<Self>) {
+        let height = self.layout.detail_metadata_height;
+        for tab in &self.tabs {
+            tab.detail_panel
+                .update(cx, |panel, cx| panel.set_metadata_height(height, cx));
+        }
     }
 
     pub(super) fn persist_workspace_snapshot(&mut self, cx: &mut Context<Self>) {
