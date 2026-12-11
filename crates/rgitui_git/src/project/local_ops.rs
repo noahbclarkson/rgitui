@@ -119,6 +119,9 @@ fn stash_save_in(
 ) -> Result<()> {
     let mut repo = Repository::open(worktree_path)?;
     let message = message.unwrap_or("WIP");
+    // Checked before choosing how to stash, so a missing identity fails the
+    // same typed way on both paths and keeps its "set up identity" action.
+    let sig = commit_signature(&repo)?;
     if crate::sparse::is_sparse(&repo) {
         // libgit2 would stash the files a sparse checkout leaves out as
         // deletions and then write every one of them back to disk.
@@ -135,7 +138,6 @@ fn stash_save_in(
         }
         return Ok(());
     }
-    let sig = commit_signature(&repo)?;
     let flags = include_untracked.then_some(git2::StashFlags::INCLUDE_UNTRACKED);
     repo.stash_save(&sig, message, flags)?;
     Ok(())
@@ -9073,6 +9075,22 @@ mod sparse_checkout_tests {
         let repo = sparse_repo();
         let error = super::stash_save_in(repo.path(), None, false).unwrap_err();
         assert_eq!(error.to_string(), "No local changes to save");
+    }
+
+    #[test]
+    fn a_sparse_stash_without_an_identity_fails_as_identity_missing() {
+        let repo = sparse_repo();
+        repo.write_file("keep/a.txt", "changed\n");
+        // A blank local value overrides whatever the global config sets.
+        git(repo.path(), &["config", "user.name", ""]);
+
+        let error = super::stash_save_in(repo.path(), None, false).unwrap_err();
+
+        assert_eq!(
+            crate::project::failure::failure_of(&error),
+            Some(crate::project::failure::OperationFailure::IdentityMissing)
+        );
+        assert_eq!(porcelain(repo.path()), " M keep/a.txt\n");
     }
 
     /// `sparse_repo` with a commit on `other` that changes a left-out file
