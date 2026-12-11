@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{div, rems, AnyView, App, Context, SharedString, Window};
+use gpui::{div, rems, AnyView, App, Context, Font, Pixels, SharedString, TextRun, Window};
 use rgitui_theme::{Color, MotionDuration, StyledExt, UiFont};
 
 use crate::{KeyBinding, Label, LabelSize, MotionExt};
@@ -61,6 +61,45 @@ impl Tooltip {
     }
 }
 
+/// Widest a tooltip's card grows, in rems, before its text wraps.
+const MAX_WIDTH_REMS: f32 = 20.;
+/// The card's padding either side of its text, in rems (`px_2`).
+const PADDING_REMS: f32 = 0.5;
+/// The sizes the title and the detail line are drawn at, in rems: what
+/// `LabelSize::Small` and `LabelSize::XSmall` set.
+const TITLE_REMS: f32 = 0.875;
+const META_REMS: f32 = 0.75;
+
+/// The width the card is fixed at, or `None` to let it be as wide as its text.
+///
+/// gpui lays a tooltip out at its smallest size, and text measured that way
+/// has no width to wrap to: it comes out on one line however long it is, and
+/// a maximum width on the card only cuts the card short while the text runs
+/// on past it, off the window if the control is near the edge. Text that would
+/// not fit therefore gets a card of a definite width, which it wraps inside.
+fn fixed_card_width(text_widths: &[Pixels], padding: Pixels, max_width: Pixels) -> Option<Pixels> {
+    text_widths
+        .iter()
+        .any(|width| *width + padding * 2. > max_width)
+        .then_some(max_width)
+}
+
+/// How wide `text` is drawn in `font` at `font_size`, on one line.
+fn text_width(text: &SharedString, font: &Font, font_size: Pixels, window: &Window) -> Pixels {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.clone(), font_size, &[run], None)
+        .width
+}
+
 /// A tooltip view for use with GPUI's `.tooltip()` API.
 pub struct TooltipView {
     text: SharedString,
@@ -69,16 +108,37 @@ pub struct TooltipView {
 }
 
 impl Render for TooltipView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rem_size = window.rem_size();
+        let font = cx
+            .try_global::<UiFont>()
+            .map(|font| font.0.clone())
+            .unwrap_or_else(|| window.text_style().font());
+        // Only text that has no line breaks of its own is measured: one with
+        // them wraps at them already.
+        let mut widths = Vec::with_capacity(2);
+        if self.shortcut.is_none() && !self.text.contains('\n') {
+            widths.push(text_width(&self.text, &font, rem_size * TITLE_REMS, window));
+        }
+        if let Some(meta) = self.meta.as_ref().filter(|meta| !meta.contains('\n')) {
+            widths.push(text_width(meta, &font, rem_size * META_REMS, window));
+        }
+        let card_width =
+            fixed_card_width(&widths, rem_size * PADDING_REMS, rem_size * MAX_WIDTH_REMS);
+
         let title = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
+            // Free to shrink below its text, so a card of fixed width wraps
+            // the title instead of the row pushing past it.
             .child(
-                Label::new(self.text.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Default),
+                div().flex_1().min_w_0().child(
+                    Label::new(self.text.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Default),
+                ),
             )
             .when_some(self.shortcut.clone(), |row, shortcut| {
                 row.child(KeyBinding::new(shortcut))
@@ -97,7 +157,10 @@ impl Render for TooltipView {
             .child(
                 div()
                     .v_flex()
-                    .max_w(rems(24.))
+                    .map(|card| match card_width {
+                        Some(width) => card.w(width),
+                        None => card.max_w(rems(MAX_WIDTH_REMS)),
+                    })
                     .px_2()
                     .py_1()
                     .gap_0p5()
@@ -108,5 +171,29 @@ impl Render for TooltipView {
                     })
                     .fade_in("tooltip-entrance", MotionDuration::Fast),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixed_card_width;
+    use gpui::px;
+
+    #[test]
+    fn a_short_tooltip_is_as_wide_as_its_text() {
+        assert_eq!(fixed_card_width(&[px(120.)], px(8.), px(320.)), None);
+        assert_eq!(fixed_card_width(&[], px(8.), px(320.)), None);
+    }
+
+    #[test]
+    fn a_long_title_or_detail_line_fixes_the_card_at_its_widest() {
+        assert_eq!(
+            fixed_card_width(&[px(470.)], px(8.), px(320.)),
+            Some(px(320.))
+        );
+        assert_eq!(
+            fixed_card_width(&[px(100.), px(310.)], px(8.), px(320.)),
+            Some(px(320.))
+        );
     }
 }

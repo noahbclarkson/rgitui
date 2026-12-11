@@ -16,8 +16,8 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, AvatarCache, Button, ButtonSize, ButtonStyle, DiffStat, EmptyState, Icon,
-    IconButton, IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
+    resize_handle, scrollable, AvatarCache, Button, ButtonSize, ButtonStyle, DiffStat, EmptyState,
+    Icon, IconButton, IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
     Tooltip,
 };
 
@@ -65,15 +65,45 @@ fn metadata_max_share(file_count: usize) -> f32 {
 }
 
 /// The box the commit's details sit in: as tall as they need, up to their
-/// share of the panel, and never shorter than the author's name and date,
-/// which every commit fills, however short the panel.
-fn metadata_frame(file_count: usize) -> gpui::Div {
-    div()
+/// share of the panel, or as tall as they were dragged to (`dragged`), and
+/// never shorter than the author's name and date, which every commit fills,
+/// however short the panel.
+///
+/// A dragged height still gives way when the panel is too short for it: the
+/// file list keeps its rows as it does under the automatic split.
+fn metadata_frame(file_count: usize, dragged: Option<gpui::Pixels>) -> gpui::Div {
+    let frame = div()
         .v_flex()
         .w_full()
-        .max_h(gpui::relative(metadata_max_share(file_count)))
         .min_h(gpui::rems(METADATA_MIN_HEIGHT_REMS))
-        .flex_shrink(1.)
+        .flex_shrink(1.);
+    match dragged {
+        Some(height) => frame.h(height),
+        None => frame.max_h(gpui::relative(metadata_max_share(file_count))),
+    }
+}
+
+/// The height the details may be dragged to in a column `column` tall: no
+/// shorter than `floor`, their own minimum, and no taller than leaves
+/// `below` under them for the files header and the rows the list keeps. The
+/// floor wins in a column too short for both.
+fn clamp_metadata_height(requested: f32, column: f32, floor: f32, below: f32) -> f32 {
+    requested.min(column - below).max(floor)
+}
+
+/// Height of the changed-files header, at the default font size. Its floor is
+/// `min_h_8`, and the drag keeps it in view.
+const FILES_HEADER_HEIGHT_REMS: f32 = 2.0;
+
+/// Drag payload of the handle between the commit's details and the
+/// changed-files list; draws nothing.
+#[derive(Clone)]
+struct DetailSplitResize;
+
+impl Render for DetailSplitResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// The box the changed-files list sits in.
@@ -237,6 +267,9 @@ pub enum DetailPanelEvent {
     /// Loading this commit's changed files failed and the user asked to try
     /// again.
     RetryLoad(git2::Oid),
+    /// The split between the commit's details and the changed-files list was
+    /// dragged to this height, or put back to the automatic split (`None`).
+    MetadataHeightChanged(Option<f32>),
 }
 
 fn file_change_icon(kind: FileChangeKind) -> IconName {
@@ -620,6 +653,12 @@ pub struct DetailPanel {
     /// The panel itself has keyboard focus this frame, so the selected file
     /// row shows the focus ring.
     list_focused: bool,
+    /// The height the commit's details were dragged to above the file list,
+    /// in logical pixels; `None` for the automatic split.
+    metadata_height: Option<f32>,
+    /// What the details must leave below them when dragged, from the last
+    /// frame: the files header and the rows the list keeps.
+    split_reserve_below: f32,
 }
 
 impl EventEmitter<DetailPanelEvent> for DetailPanel {}
@@ -664,6 +703,26 @@ impl DetailPanel {
             contained_in_loading: false,
             message_selection: MarkdownSelection::new(cx),
             list_focused: false,
+            metadata_height: None,
+            split_reserve_below: 0.0,
+        }
+    }
+
+    /// Show the commit's details at `height` above the file list, or split
+    /// them automatically with `None`. The workspace keeps every tab's panel
+    /// at the same split.
+    pub fn set_metadata_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
+        if self.metadata_height != height {
+            self.metadata_height = height;
+            cx.notify();
+        }
+    }
+
+    fn drag_metadata_height(&mut self, height: Option<f32>, cx: &mut Context<Self>) {
+        if self.metadata_height != height {
+            self.metadata_height = height;
+            cx.emit(DetailPanelEvent::MetadataHeightChanged(height));
+            cx.notify();
         }
     }
 
@@ -1753,7 +1812,21 @@ impl Render for DetailPanel {
             .v_flex()
             .flex_1()
             .min_h_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            .on_drag_move::<DetailSplitResize>(cx.listener(
+                |this, e: &gpui::DragMoveEvent<DetailSplitResize>, window, cx| {
+                    let floor = f32::from(
+                        gpui::rems(METADATA_MIN_HEIGHT_REMS).to_pixels(window.rem_size()),
+                    );
+                    let height = clamp_metadata_height(
+                        f32::from(e.event.position.y - e.bounds.top()),
+                        f32::from(e.bounds.size.height),
+                        floor,
+                        this.split_reserve_below,
+                    );
+                    this.drag_metadata_height(Some(height), cx);
+                },
+            ));
 
         // Metadata has its own bounded scroll region. This prevents wheel input
         // over the changed-files list from also moving the commit details above.
@@ -1763,7 +1836,7 @@ impl Render for DetailPanel {
         // to a floor, so a short panel still shows who wrote the commit.
         // One flat surface with a divider before the message — no cards: the
         // panel is already a surface.
-        let mut metadata = metadata_frame(self.file_count())
+        let mut metadata = metadata_frame(self.file_count(), self.metadata_height.map(px))
             .id("detail-metadata")
             .px(section_pad_h)
             .py(section_pad_v)
@@ -2075,6 +2148,7 @@ impl Render for DetailPanel {
                     }));
 
             let mut header = div()
+                .relative()
                 .h_flex()
                 .w_full()
                 .flex_shrink_0()
@@ -2141,7 +2215,42 @@ impl Render for DetailPanel {
                             })),
                     );
             }
-            content = content.child(header.child(view_toggle));
+            // Room the drag leaves under the details: this header and the
+            // rows the list keeps however short the panel gets.
+            let row_h = cx
+                .global::<SettingsState>()
+                .settings()
+                .compactness
+                .spacing(26.0);
+            self.split_reserve_below =
+                f32::from(gpui::rems(FILES_HEADER_HEIGHT_REMS).to_pixels(window.rem_size()))
+                    + file_list_min_height(filtered.len(), row_h);
+            // Dragging the header's top edge moves the split between the
+            // details and the list; a double click puts it back to automatic.
+            let split_handle = resize_handle(
+                "detail-split-handle",
+                gpui::Axis::Vertical,
+                6.,
+                None,
+                colors.border_focused,
+            )
+            .absolute()
+            .top(px(-3.))
+            .left_0()
+            .on_drag(DetailSplitResize, |val, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| val.clone())
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        this.drag_metadata_height(None, cx);
+                    }
+                }),
+            );
+            content = content.child(header.child(view_toggle).child(split_handle));
 
             // Show "no results" when search has no matches
             if is_searching && !query_str.is_empty() && filtered.is_empty() {
@@ -2308,6 +2417,8 @@ mod tests {
         panel_height: f32,
         details_height: f32,
         file_count: usize,
+        /// The height the split was dragged to, or `None` for automatic.
+        dragged: Option<f32>,
         details: Rc<Cell<f32>>,
         list: Rc<Cell<f32>>,
         list_inner: Rc<Cell<f32>>,
@@ -2330,7 +2441,7 @@ mod tests {
                 .h(px(self.panel_height))
                 .overflow_hidden()
                 .child(
-                    metadata_frame(self.file_count)
+                    metadata_frame(self.file_count, self.dragged.map(px))
                         .relative()
                         .overflow_hidden()
                         .child(div().flex_none().h(px(self.details_height)))
@@ -2360,6 +2471,16 @@ mod tests {
     /// Lays the column out and returns the heights of the details, of the
     /// list's frame and of the list inside it.
     fn split(panel_height: f32, details_height: f32, file_count: usize) -> (f32, f32, f32) {
+        split_dragged(panel_height, details_height, file_count, None)
+    }
+
+    /// [`split`] with the details dragged to `dragged`.
+    fn split_dragged(
+        panel_height: f32,
+        details_height: f32,
+        file_count: usize,
+        dragged: Option<f32>,
+    ) -> (f32, f32, f32) {
         let details = Rc::new(Cell::new(-1.0));
         let list = Rc::new(Cell::new(-1.0));
         let list_inner = Rc::new(Cell::new(-1.0));
@@ -2369,6 +2490,7 @@ mod tests {
                 panel_height,
                 details_height,
                 file_count,
+                dragged,
                 details,
                 list,
                 list_inner,
@@ -2388,6 +2510,7 @@ mod tests {
                     panel_height: PANEL_HEIGHT,
                     details_height: 0.0,
                     file_count: 0,
+                    dragged: None,
                     details: Rc::default(),
                     list: Rc::default(),
                     list_inner: Rc::default(),
@@ -2525,6 +2648,46 @@ mod tests {
         let (details, list, _) = split(150.0, 400.0, 120);
         assert_eq!(list, kept);
         assert_eq!(details, METADATA_MIN_HEIGHT_REMS * rem());
+    }
+
+    #[test]
+    fn dragged_details_take_the_height_they_were_dragged_to() {
+        // Shorter than they need, and taller than their automatic share.
+        let (details, list, _) = split_dragged(PANEL_HEIGHT, 300.0, 120, Some(120.0));
+        assert_eq!(details, 120.0);
+        assert_eq!(list, PANEL_HEIGHT - 120.0 - HEADER_HEIGHT);
+
+        let (details, _, _) = split_dragged(PANEL_HEIGHT, 900.0, 120, Some(340.0));
+        assert_eq!(details, 340.0, "past the automatic 60%");
+    }
+
+    #[test]
+    fn a_dragged_split_still_leaves_the_list_its_rows_on_a_short_panel() {
+        let kept = file_list_min_height(120, ROW_HEIGHT);
+        let (details, list, _) = split_dragged(300.0, 400.0, 120, Some(280.0));
+        assert_eq!(list, kept);
+        assert_eq!(details, 300.0 - HEADER_HEIGHT - kept);
+    }
+
+    #[test]
+    fn the_drag_stops_short_of_hiding_either_side() {
+        let floor = 88.0;
+        let below = HEADER_HEIGHT + file_list_min_height(120, ROW_HEIGHT);
+        // Dragged up past the details' floor, and down past the list's rows.
+        assert_eq!(
+            clamp_metadata_height(10.0, PANEL_HEIGHT, floor, below),
+            floor
+        );
+        assert_eq!(
+            clamp_metadata_height(490.0, PANEL_HEIGHT, floor, below),
+            PANEL_HEIGHT - below
+        );
+        assert_eq!(
+            clamp_metadata_height(200.0, PANEL_HEIGHT, floor, below),
+            200.0
+        );
+        // A column too short for both keeps the details' floor.
+        assert_eq!(clamp_metadata_height(200.0, 100.0, floor, below), floor);
     }
 
     #[test]
