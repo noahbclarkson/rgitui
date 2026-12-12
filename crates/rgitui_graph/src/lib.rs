@@ -980,6 +980,10 @@ fn search_commits(commits: &[CommitInfo], lowercase_query: &str) -> Vec<usize> {
 /// The side lane is local to the row rather than beyond the whole graph, so a
 /// worktree near the top of a wide history doesn't sit far off to the right of
 /// everything around it.
+///
+/// A worktree with no loaded HEAD commit — unborn, or on a commit further back
+/// than the loaded history — has nothing to hang from and sits above the first
+/// commit. Those rows draw no edge to keep apart, so they share one lane.
 fn compute_worktree_row_positions(
     commits: &[CommitInfo],
     graph_rows: &[GraphRow],
@@ -1042,17 +1046,19 @@ fn compute_worktree_row_positions(
     }
 
     let mut positions = Vec::with_capacity(anchored.len() + orphan_indices.len());
-    // A worktree with no commit of its own sits above the first commit, with
-    // a lane to itself counting out from the lanes that commit draws.
-    let orphan_side_lane = graph_rows.first().map_or(1, row_lane_extent).max(1);
-    for (list_index, (lane, worktree_idx)) in (orphan_side_lane..).zip(orphan_indices).enumerate() {
+    // Unanchored rows sit above the first commit, all in the first lane that
+    // commit's row leaves unused: a lane each would widen the graph by one for
+    // every stale worktree. Each keeps a colour of its own, since they are
+    // different lines of history.
+    let unanchored_lane = graph_rows.first().map_or(1, row_lane_extent).max(1);
+    for (list_index, worktree_idx) in orphan_indices.into_iter().enumerate() {
         positions.push(WorktreeRowPosition {
             worktree_idx,
             list_index,
             commit_index: None,
-            node_lane: lane,
+            node_lane: unanchored_lane,
             parent_lane: None,
-            color_index: lane,
+            color_index: unanchored_lane + list_index,
         });
     }
 
@@ -1069,6 +1075,58 @@ fn compute_worktree_row_positions(
     positions.sort_by_key(|position| position.list_index);
     positions
 }
+
+/// The HEAD of a worktree that is on a commit the graph has not loaded.
+#[derive(Clone, Debug, PartialEq)]
+struct UnloadedHead {
+    oid: git2::Oid,
+    /// Abbreviated like the loaded commits' hashes.
+    short_id: SharedString,
+    /// Whether paging through history is sure to reach the commit.
+    can_load: bool,
+}
+
+/// The HEAD commit of a worktree row that could not be hung from a loaded
+/// commit, or `None` when the row is anchored or the worktree has no commit.
+///
+/// Nothing is reported before the first commits arrive: until then every HEAD
+/// is unloaded, and the rows would flash a hash and a note on every open.
+fn unloaded_worktree_head(
+    position: &WorktreeRowPosition,
+    info: &WorktreeGraphInfo,
+    commits: &[CommitInfo],
+) -> Option<UnloadedHead> {
+    if position.commit_index.is_some() {
+        return None;
+    }
+    let oid = info.head_oid?;
+    let hash_length = commits.first()?.short_id.len().clamp(4, 40);
+    let mut short_id = oid.to_string();
+    short_id.truncate(hash_length);
+    Some(UnloadedHead {
+        oid,
+        short_id: short_id.into(),
+        // The history walk starts from every branch, and from HEAD when the
+        // open checkout is detached. Another worktree's detached HEAD may be
+        // on no branch at all, and paging for it would read the whole history
+        // and still not find it.
+        can_load: info.is_current || info.branch.is_some(),
+    })
+}
+
+/// How opaque the stub under an unloaded worktree's node starts out. It fades
+/// towards the bottom of the row: the line goes on, further down than the
+/// graph has loaded.
+const UNLOADED_HEAD_STUB_ALPHA: f32 = 0.9;
+/// What is left of the stub at the row's bottom edge. The stub is only the few
+/// pixels between the node's rings and that edge, so it thins out rather than
+/// vanishing, and still stops short of reading as a line cut off.
+const UNLOADED_HEAD_STUB_END_ALPHA: f32 = 0.15;
+
+/// How readily the "commit not loaded" note shrinks next to the row's title,
+/// which shrinks at 1: enough that the note is gone before the title loses
+/// more than a few pixels.
+const UNLOADED_NOTE_SHRINK: f32 = 1000.0;
 
 /// Extend every real graph lane across a virtual worktree row. When the
 /// worktree uses a side lane, the HEAD lane itself must also pass through so
@@ -1172,6 +1230,24 @@ struct PendingScroll {
     /// leaving the rest to the "Load more" row. Only for a commit the history
     /// walk is certain to reach, or paging runs to the end of history.
     load_until_found: bool,
+    /// Scroll to the pending-changes rows that hang from the commit rather
+    /// than to the commit itself, which would leave them just out of view.
+    show_worktree_rows: bool,
+}
+
+/// The list row to scroll to so the commit at `commit_list_index` is shown
+/// together with the pending-changes rows hanging from it. Those rows sit
+/// directly above their HEAD commit, so the first of them is that many up.
+fn first_row_hanging_from(
+    positions: &[WorktreeRowPosition],
+    commit_index: usize,
+    commit_list_index: usize,
+) -> usize {
+    let hanging = positions
+        .iter()
+        .filter(|position| position.commit_index == Some(commit_index))
+        .count();
+    commit_list_index.saturating_sub(hanging)
 }
 
 /// What a pending scroll should do now that a commit list has been applied.
@@ -1671,11 +1747,7 @@ impl GraphView {
                     match pending_scroll_step(pending, &this.commits, this.all_commits_loaded) {
                         PendingScrollStep::Reveal(index) => {
                             this.pending_scroll = None;
-                            if let Some(list_index) = this.list_index_for_commit_index(index) {
-                                this.select_list_index(list_index, cx);
-                                this.scroll_handle
-                                    .scroll_to_item(list_index, ScrollStrategy::Top);
-                            }
+                            this.reveal_loaded_commit(pending, index, cx);
                         }
                         PendingScrollStep::Abandon => this.pending_scroll = None,
                         PendingScrollStep::LoadMore => cx.emit(GraphViewEvent::LoadMoreCommits),
@@ -1722,10 +1794,34 @@ impl GraphView {
     /// unless "My Commits" leaves out another author's commit. When HEAD is not
     /// already loaded the filter is lifted, since it may be what hides HEAD.
     pub fn reveal_head(&mut self, head: git2::Oid, cx: &mut Context<Self>) {
-        let target = PendingScroll {
-            oid: head,
-            load_until_found: true,
-        };
+        self.reveal_through_history(
+            PendingScroll {
+                oid: head,
+                load_until_found: true,
+                show_worktree_rows: false,
+            },
+            cx,
+        );
+    }
+
+    /// Select the commit a worktree is on and scroll to it with the worktree's
+    /// pending-changes row above it, loading history until the commit arrives.
+    /// Only for a worktree the history walk reaches: see [`UnloadedHead`].
+    fn reveal_worktree_head(&mut self, head: git2::Oid, cx: &mut Context<Self>) {
+        self.reveal_through_history(
+            PendingScroll {
+                oid: head,
+                load_until_found: true,
+                show_worktree_rows: true,
+            },
+            cx,
+        );
+    }
+
+    /// Reveals a commit the history walk is certain to reach, paging until it
+    /// arrives and lifting whichever author filter may be hiding it.
+    fn reveal_through_history(&mut self, target: PendingScroll, cx: &mut Context<Self>) {
+        let head = target.oid;
         let head_loaded = self.commits.iter().any(|commit| commit.oid == head);
         if head_loaded {
             self.reveal_commit(target, cx);
@@ -2016,9 +2112,29 @@ impl GraphView {
             PendingScroll {
                 oid,
                 load_until_found: false,
+                show_worktree_rows: false,
             },
             cx,
         );
+    }
+
+    /// Selects the loaded commit `target` asked for and scrolls it to the top.
+    fn reveal_loaded_commit(
+        &mut self,
+        target: PendingScroll,
+        commit_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(list_index) = self.list_index_for_commit_index(commit_index) else {
+            return;
+        };
+        self.select_list_index(list_index, cx);
+        let top = if target.show_worktree_rows {
+            first_row_hanging_from(&self.worktree_row_positions, commit_index, list_index)
+        } else {
+            list_index
+        };
+        self.scroll_handle.scroll_to_item(top, ScrollStrategy::Top);
     }
 
     /// Reveals `target`, replacing any earlier reveal still waiting for its page:
@@ -2026,13 +2142,7 @@ impl GraphView {
     fn reveal_commit(&mut self, target: PendingScroll, cx: &mut Context<Self>) {
         self.pending_scroll = None;
         match pending_scroll_step(target, &self.commits, self.all_commits_loaded) {
-            PendingScrollStep::Reveal(index) => {
-                if let Some(list_index) = self.list_index_for_commit_index(index) {
-                    self.select_list_index(list_index, cx);
-                    self.scroll_handle
-                        .scroll_to_item(list_index, ScrollStrategy::Top);
-                }
-            }
+            PendingScrollStep::Reveal(index) => self.reveal_loaded_commit(target, index, cx),
             PendingScrollStep::Abandon => {}
             PendingScrollStep::LoadMore | PendingScrollStep::Wait => {
                 // Not loaded yet: wait for it and load the next page.
@@ -3057,6 +3167,7 @@ impl Render for GraphView {
                         {
                             let info = &worktree_infos[position.worktree_idx];
                             let is_orphan = info.head_oid.is_none();
+                            let unloaded_head = unloaded_worktree_head(position, info, &commits);
                             let row_node_color = if info.is_current || is_orphan {
                                 working_tree_node_color
                             } else {
@@ -3093,7 +3204,8 @@ impl Render for GraphView {
                             pass_through_edges
                                 .retain(|edge| edge_reaches_column(edge, graph_col_width));
 
-                            return render_working_tree_row(WorkingTreeRowParams {
+                            return render_working_tree_row(
+                                WorkingTreeRowParams {
                                 list_index: i,
                                 selected: selected_index == Some(i),
                                 staged_count: info.staged_count,
@@ -3129,7 +3241,10 @@ impl Render for GraphView {
                                 graph_style,
                                 node_lane: position.node_lane,
                                 parent_lane: position.parent_lane,
-                            });
+                                unloaded_head,
+                                },
+                                cx,
+                            );
                         }
 
                         let vr_count = virtual_rows_prefix.get(i).copied().unwrap_or(0);
@@ -4362,6 +4477,64 @@ impl Render for GraphView {
 }
 
 /// Parameters for rendering the virtual working tree row.
+/// The note on a pending-changes row whose commit is not loaded, saying why the
+/// row hangs from nothing. Where paging is sure to reach the commit the note
+/// is also the way there, dressed like the "Load more commits" row.
+fn unloaded_head_note(
+    list_index: usize,
+    head: &UnloadedHead,
+    view: WeakEntity<GraphView>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let mut note = div()
+        .id(ElementId::NamedInteger(
+            "unloaded-head".into(),
+            list_index as u64,
+        ))
+        .min_w_0()
+        .overflow_x_hidden()
+        .h_flex()
+        .gap(px(2.))
+        .px(px(4.))
+        .rounded_small()
+        .child(
+            Label::new(t!("graph.working_tree.head_not_loaded"))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate(),
+        );
+    // The hash and the stub already say the commit is elsewhere, so in a
+    // narrow panel the note gives way before the row's title does.
+    note.style().flex_shrink = Some(UNLOADED_NOTE_SHRINK);
+    if !head.can_load {
+        return note.tooltip(Tooltip::text(t!(
+            "graph.working_tree.head_not_loaded_detached",
+            hash = head.short_id.clone()
+        )));
+    }
+    let oid = head.oid;
+    let hover_bg = cx.colors().ghost_element_hover;
+    let active_bg = cx.colors().ghost_element_active;
+    note.cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .tooltip(Tooltip::text(t!(
+            "graph.working_tree.load_head",
+            hash = head.short_id.clone()
+        )))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+        )
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            // The row's own click selects the worktree; this goes to its commit.
+            cx.stop_propagation();
+            view.update(cx, |this, cx| this.reveal_worktree_head(oid, cx))
+                .ok();
+        })
+}
+
 #[derive(Clone)]
 struct WorkingTreeRowParams {
     list_index: usize,
@@ -4404,10 +4577,12 @@ struct WorkingTreeRowParams {
     node_lane: usize,
     /// Lane occupied by the visible HEAD commit this pseudo-node descends from.
     parent_lane: Option<usize>,
+    /// Set when the worktree is on a commit the graph has not loaded.
+    unloaded_head: Option<UnloadedHead>,
 }
 
 /// Render the virtual "Working Tree" row that appears at the top of the graph.
-fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
+fn render_working_tree_row(params: WorkingTreeRowParams, cx: &App) -> gpui::AnyElement {
     let WorkingTreeRowParams {
         list_index,
         selected,
@@ -4444,7 +4619,9 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
         graph_style,
         node_lane,
         parent_lane,
+        unloaded_head,
     } = params;
+    let head_unloaded = unloaded_head.is_some();
     let bg = if selected {
         selected_bg
     } else {
@@ -4663,6 +4840,44 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
                                         BorderStyle::Dashed,
                                     );
 
+                                    // The commit this worktree is on is further down
+                                    // than the loaded history. A stub that fades out
+                                    // inside the row says the line goes on, without
+                                    // pointing at a commit that is not its parent. It
+                                    // starts under the rings: the disc that clears the
+                                    // lines behind a node would cover all but its end.
+                                    if head_unloaded {
+                                        let visible = if graph_clipped {
+                                            clipped_lane_alpha(node_x, graph_width)
+                                        } else {
+                                            1.0
+                                        };
+                                        let top = cy_y
+                                            + paint::ring_outer_radius(px(outer_r), px(1.5))
+                                            + px(1.0);
+                                        paint_vertical_lane(
+                                            window,
+                                            cx_x,
+                                            top,
+                                            origin.y + h,
+                                            linear_gradient(
+                                                180.0,
+                                                linear_color_stop(
+                                                    node_color.opacity(
+                                                        UNLOADED_HEAD_STUB_ALPHA * visible,
+                                                    ),
+                                                    0.0,
+                                                ),
+                                                linear_color_stop(
+                                                    node_color.opacity(
+                                                        UNLOADED_HEAD_STUB_END_ALPHA * visible,
+                                                    ),
+                                                    1.0,
+                                                ),
+                                            ),
+                                        );
+                                    }
+
                                     if node_pinned {
                                         paint_pinned_marker(window, point(cx_x, cy_y), node_color);
                                     }
@@ -4685,16 +4900,30 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
                         .size(IconSize::XSmall)
                         .color(Color::Warning),
                 )
-                .child(
-                    Label::new(hash_label)
+                .child(match &unloaded_head {
+                    // The row cannot point at its commit, so it names it, in
+                    // the style the commit rows give their own hashes.
+                    Some(head) => div()
+                        .min_w_0()
+                        .code_font_family(cx)
+                        .child(
+                            Label::new(head.short_id.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .weight(gpui::FontWeight::MEDIUM)
+                                .truncate(),
+                        )
+                        .into_any_element(),
+                    None => Label::new(hash_label)
                         .size(LabelSize::XSmall)
                         .color(if is_current_worktree || is_orphan_worktree {
                             Color::Warning
                         } else {
                             Color::Accent
                         })
-                        .weight(gpui::FontWeight::MEDIUM),
-                ),
+                        .weight(gpui::FontWeight::MEDIUM)
+                        .into_any_element(),
+                }),
         )
         .child({
             let mut message_col = div()
@@ -4773,6 +5002,10 @@ fn render_working_tree_row(params: WorkingTreeRowParams) -> gpui::AnyElement {
                         .color(Color::Error),
                     ),
                 );
+            }
+            if let Some(head) = &unloaded_head {
+                message_col =
+                    message_col.child(unloaded_head_note(list_index, head, view.clone(), cx));
             }
 
             message_col
@@ -5120,6 +5353,7 @@ mod tests {
         PendingScroll {
             oid: make_oid(oid),
             load_until_found,
+            show_worktree_rows: false,
         }
     }
 
@@ -5561,6 +5795,126 @@ mod tests {
         assert_eq!(positions[0].parent_lane, None);
         assert!(worktree_pass_through_edges(&positions[0], &graph_rows).is_empty());
         assert!(!worktree_targets_commit_immediately_above(&positions, 1, 0));
+    }
+
+    #[test]
+    fn worktrees_with_no_loaded_head_share_a_lane_above_the_first_commit() {
+        // Two on commits older than the loaded history, one with no commit yet.
+        // A lane each would widen the graph by one per stale worktree.
+        let commits = vec![
+            make_commit(2, &[1], vec![RefLabel::Head]),
+            make_commit(1, &[], Vec::new()),
+        ];
+        let graph_rows = compute_graph(&commits);
+        let worktrees = vec![
+            dirty_worktree("stale-a", Some(make_oid(8)), false),
+            dirty_worktree("stale-b", Some(make_oid(9)), false),
+            dirty_worktree("unborn", None, false),
+        ];
+        let positions = compute_worktree_row_positions(&commits, &graph_rows, &worktrees);
+
+        let rows: Vec<usize> = positions.iter().map(|p| p.list_index).collect();
+        assert_eq!(rows, [0, 1, 2], "above every commit, in the order given");
+        let lane = positions[0].node_lane;
+        assert!(positions.iter().all(|p| p.node_lane == lane));
+        assert_ne!(
+            lane, graph_rows[0].node_lane,
+            "not on the first commit's lane"
+        );
+        assert!(positions.iter().all(|p| p.parent_lane.is_none()));
+        // Different lines of history keep different colours.
+        let colours: HashSet<usize> = positions.iter().map(|p| p.color_index).collect();
+        assert_eq!(colours.len(), positions.len());
+        assert_eq!(
+            lanes_in_view(0..positions.len(), &graph_rows, &[], &positions),
+            lane + 1,
+            "three rows are as wide as one"
+        );
+    }
+
+    fn only_position(commits: &[CommitInfo], worktree: &WorktreeGraphInfo) -> WorktreeRowPosition {
+        let graph_rows = compute_graph(commits);
+        compute_worktree_row_positions(commits, &graph_rows, std::slice::from_ref(worktree))
+            .remove(0)
+    }
+
+    #[test]
+    fn a_worktree_on_an_unloaded_commit_names_it_like_the_loaded_hashes() {
+        let commits = vec![make_commit(1, &[], vec![RefLabel::Head])];
+        let worktree = dirty_worktree("stale", Some(make_oid(9)), false);
+        let position = only_position(&commits, &worktree);
+
+        let head = unloaded_worktree_head(&position, &worktree, &commits).expect("unloaded");
+        assert_eq!(head.oid, make_oid(9));
+        assert_eq!(head.short_id.len(), commits[0].short_id.len());
+        assert!(make_oid(9).to_string().starts_with(head.short_id.as_ref()));
+        assert!(
+            head.can_load,
+            "its branch is one the history walk starts from"
+        );
+    }
+
+    #[test]
+    fn only_a_head_the_history_walk_reaches_offers_to_load() {
+        let commits = vec![make_commit(1, &[], vec![RefLabel::Head])];
+        let detached = |is_current| WorktreeGraphInfo {
+            branch: None,
+            head_detached: true,
+            ..dirty_worktree("detached", Some(make_oid(9)), is_current)
+        };
+
+        // Another worktree's detached HEAD may be on no branch: paging would
+        // read all of history for nothing.
+        let linked = detached(false);
+        let position = only_position(&commits, &linked);
+        let head = unloaded_worktree_head(&position, &linked, &commits).expect("unloaded");
+        assert!(!head.can_load);
+
+        // The walk starts from the open checkout's own detached HEAD.
+        let current = detached(true);
+        let position = only_position(&commits, &current);
+        let head = unloaded_worktree_head(&position, &current, &commits).expect("unloaded");
+        assert!(head.can_load);
+    }
+
+    #[test]
+    fn anchored_unborn_and_not_yet_loaded_rows_report_no_unloaded_head() {
+        let commits = vec![make_commit(1, &[], vec![RefLabel::Head])];
+
+        let anchored = dirty_worktree("main", Some(make_oid(1)), true);
+        let position = only_position(&commits, &anchored);
+        assert_eq!(unloaded_worktree_head(&position, &anchored, &commits), None);
+
+        let unborn = dirty_worktree("unborn", None, false);
+        let position = only_position(&commits, &unborn);
+        assert_eq!(unloaded_worktree_head(&position, &unborn, &commits), None);
+
+        // Before the first commits arrive every HEAD is unloaded; saying so
+        // would flash a hash and a note on every row at each open.
+        let position = only_position(&[], &anchored);
+        assert_eq!(unloaded_worktree_head(&position, &anchored, &[]), None);
+    }
+
+    #[test]
+    fn a_worktree_reveal_scrolls_to_the_rows_hanging_from_the_commit() {
+        // 2 -> 1, two worktrees on 1 and one on 2.
+        let commits = vec![
+            make_commit(2, &[1], vec![RefLabel::Head]),
+            make_commit(1, &[], Vec::new()),
+        ];
+        let graph_rows = compute_graph(&commits);
+        let worktrees = vec![
+            dirty_worktree("on-two", Some(make_oid(2)), true),
+            dirty_worktree("on-one-a", Some(make_oid(1)), false),
+            dirty_worktree("on-one-b", Some(make_oid(1)), false),
+        ];
+        let positions = compute_worktree_row_positions(&commits, &graph_rows, &worktrees);
+
+        // List: on-two, commit 2, on-one-a, on-one-b, commit 1.
+        assert_eq!(first_row_hanging_from(&positions, 1, 4), 2);
+        assert_eq!(first_row_hanging_from(&positions, 0, 1), 0);
+        // A commit no worktree is on is its own first row.
+        assert_eq!(first_row_hanging_from(&[], 1, 1), 1);
     }
 
     // --- compute_breakdown ---

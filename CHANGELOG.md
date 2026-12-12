@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Worktrees on old commits no longer look broken in the graph.** A
+  worktree with uncommitted changes whose commit is further back than the
+  loaded history was drawn at the top of the graph with no line, and each
+  one took a lane of its own, so several stale worktrees made a staircase
+  that widened the graph. They now share one lane, trail a short fading
+  line, and show the hash of the commit they are on with a "commit not
+  loaded" note. Click the note to load history down to that commit, where
+  the row joins it properly.
+
 ## [0.6.1] - 2026-12-12
 
 Diffs gain text selection and view options, the interface gets new fonts,
