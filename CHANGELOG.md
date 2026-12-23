@@ -1,7 +1,573 @@
 ## [Unreleased]
 
+Undo you can rely on, staging that does what you clicked, and conflicts
+that lead you from one to the next. Checkout, merge, cherry-pick, revert and
+abort now go through git itself and leave your other changes alone; several
+operations that could lose work no longer do. The graph, diff, blame,
+sidebar, home screen, dialogs and settings have all been redrawn to be
+easier to read and to use from the keyboard.
+
+> **`Ctrl+Z` is now Undo.** It used to stash your changes. Stash and pop are
+> `Ctrl+Alt+S` and `Ctrl+Alt+P`. A binding in your own `keymap.json` still
+> wins.
+
+### Added
+
+- **Pending changes list their files in Details.** Selecting *Pending
+  changes* in the graph, or a changed file anywhere, shows the checkout's
+  files under Conflicts, Staged and Unstaged, with the one in the diff
+  marked. Click one, or use the arrow keys, to see its diff.
+- **Commit details show a commit's parents.** Click one to go to it. `#123`
+  in a commit message links to the issue on GitHub.
+- **Undoing a commit gives its message back.** When a commit made from the
+  commit panel is undone and the panel is empty, the summary, description
+  and co-authors return with the changes.
+- **Search options.** Repository search has buttons beside the box to match
+  case, match whole words and use a regular expression.
+- **Blame shows what each line was about.** Every block has the commit's
+  summary and author where there is room, and a bar that is stronger for
+  newer changes. The code is coloured as in the diff, and long lines scroll
+  sideways while the commit column stays in place. Lines you have changed
+  say "Not committed yet".
+- **Conflict columns name their branches.** The resolver's headings say
+  which branch and commit each side is, and the code has syntax colours with
+  the parts that differ marked.
+- **File history names a renamed file.** A commit from before a file was
+  renamed says what it was called then.
+- **Discard a hunk or selected lines.** Hunks of an unstaged diff have a
+  *Discard* button beside *Stage*, and `x` in the diff discards the hunks or
+  lines selected. It asks first unless confirmations are off, touches only
+  that part of the file, and *Undo* brings the changes back.
+- **Stage from the diff's right-click menu.** The menu now starts with what
+  you can do to the change under the pointer: *Stage Hunk*, *Discard Hunk*,
+  or *Stage 3 Lines* when lines are selected. Unstage, apply and revert are
+  there for the diffs that offer them.
+- **Undo for a discarded file.** Discarding a file in the Unstaged list can
+  be undone, including an untracked file it deleted. Files larger than 4 MB
+  are discarded without undo.
+- **Undo from the toast.** The message that reports a commit, amend,
+  cherry-pick, revert, reset, discard, applied hunk, or deleted branch, tag
+  or stash now has an *Undo* button and stays for ten seconds.
+- **Undo covers more.** Amending a commit, dropping a stash, and soft and
+  mixed resets can be undone. The command palette says what *Undo Last
+  Operation* would take back, or that there is nothing to undo.
+- **Three ways to reset from the graph.** A commit's menu offers *Reset to
+  here, keep staged*, *keep unstaged* and *discard changes*. It only had the
+  last one, called "Reset to here".
+- **Undo for merges.** A finished merge or fast-forward offers *Undo*, like
+  a commit, cherry-pick or revert.
+- **Stash and switch.** When uncommitted changes stand in the way of a
+  checkout, the banner names the files and offers to stash everything and
+  switch.
+- **The sidebar shows which branches are open in another worktree.**
+  Checking one out says where it is open and offers to go there.
+- **The commit panel fills in git's message** for a merge, cherry-pick or
+  revert that stopped on a conflict, when nothing has been typed.
+- **The Create Tag dialog shows the subject of the commit** it will tag.
+- **Resolve conflicts from the banner.** While a merge, rebase, cherry-pick
+  or revert waits on conflicts, *Resolve conflicts* opens the first file
+  that has them, and *Continue* becomes the main button once none are left.
+- **Simplified Chinese is complete.** Every string is translated, and texts
+  whose English had changed were translated again.
+- A pull into diverged history says how far apart the two sides are and
+  offers **Merge** and **Rebase**, instead of showing git's advice. A new
+  setting, *Pull When Branches Have Diverged*, makes the choice for every
+  pull; by default Git config decides.
+- A push refused because the remote has newer commits offers **Pull** in its
+  banner.
+- **Skip** for a paused rebase, and for a cherry-pick or revert of several
+  commits: it leaves the commit out and carries on with the rest.
+- The push button says where the push goes, and reads **Publish** when the
+  branch has no upstream yet or tracks a branch of another name. Force Push
+  names the branch it will replace.
+- **Bisect from the banner.** While a bisect runs, *Good*, *Bad*, *Skip* and
+  *End bisect* are on the banner. When the first bad commit is found, the
+  banner and the Bisect view name it, with *Show in graph*.
+- **Update all submodules.** The Submodules view has *Update all*, which
+  clones missing submodules and checks out the recorded commits.
+- The graph's right-click menu follows the commit. A branch on it is offered
+  by name, to check out or to merge into the branch you are on; resets say
+  which branch moves; *Interactive rebase from here…* starts a rebase; and
+  what could not work on that commit is left out, such as *View on GitHub*
+  without a GitHub remote.
+- Searching the graph finds a commit by its hash, short or full.
+- Page Up and Page Down move through the graph by a screenful.
+- Double-click a column edge in the graph's header to give the column its
+  default width back.
+- Right-click menus for changed files, folders, tags, remotes and remote
+  branches in the sidebar. A file's menu opens its history or blame, your
+  editor or its folder, copies its path, and adds an untracked file to
+  `.gitignore`.
+- Stage, unstage or discard a whole folder from its row in the sidebar.
+  Discarding asks first and says how many files would be deleted.
+- A Conflicts section in the sidebar, above Staged, while files have
+  conflicts.
+- A new-branch button on the Branches header.
+- Branch Health can check out and delete branches, shows a branch in the
+  graph when you click it, and has a Merged filter.
+- The worktrees overview, Branch Health and Stashes panels work from the
+  keyboard: arrow keys to move, Enter to open.
+- **Cancel a fetch, pull or push.** The cancel button now stops network
+  operations too, along with everything git started for them.
+- **Repository tab menu.** Right-click a tab to close it, close the others,
+  copy its path or show it in the file manager.
+- **Type a path where there is no folder dialog.** On a system without one,
+  *Open Folder*, *Clone* and *New Repository* ask for the path instead of
+  doing nothing. `~` works.
+- **New branch: switch to it once created.** The dialog also names the
+  branch or commit the new one starts from.
+- Repository tabs scroll sideways when there are more than fit, with the
+  open one kept in view, and a middle click closes a tab.
+- When a repository of a workspace cannot be opened, a message says which
+  one and offers to remove it from the workspace.
+- **Pull requests from a fork.** With an `upstream` remote, the *Issues* and
+  *PRs* panels show the upstream project first, and a list above them
+  switches between the repository's GitHub remotes. *New Pull Request* opens
+  against the repository shown, with your branch named by its owner.
+- **Push and create.** *New Pull Request* says when the branch is not on
+  GitHub, or has commits that are not, and pushes it before creating the
+  pull request.
+- *New Pull Request* has a list to pick the base branch from, in place of
+  always using the default branch.
+- **Sign in to GitHub** from the *Issues* and *PRs* panels when a repository
+  needs it.
+- Claude Haiku 5.5, Sonnet 5.6 and Opus 5.6 are in the list of Anthropic
+  models.
+- **Menus work from the keyboard.** Up, Down, Home, End, Enter and Escape
+  work in every right-click menu, and a menu taller than the window scrolls.
+- **Text fields have a right-click menu** with Undo, Cut, Copy, Paste and
+  Select All. On Linux, selected text can be pasted with the middle mouse
+  button.
+- **Theme, accent and language choices work from the keyboard.** Tab reaches
+  each list, and the arrow keys choose.
+
+### Changed
+
+- **rgitui opens on something.** The pending changes and the first file's
+  diff are shown at once, or the latest commit when there are none.
+- **Commit details start with the title.** Who, when and the hash share one
+  line under it; the email and the full date are in its tooltips. A commit
+  with many tags or branches shows six and a *+N more* button, so the
+  message stays in view, and a long file name is cut in the middle.
+- **The commit button says what it will do.** It spans the panel, reads
+  *Commit merge* during a merge, and its tooltip gives the reason when it
+  cannot be used. *Continue* in the merge banner commits with the same
+  message.
+- **Staging a file opens the next one.** When the file on screen has nothing
+  left to stage or unstage, the next file in the list opens, and the pane
+  says so when none is left. *Save & Stage* in the conflict resolver goes on
+  to the next conflicted file in the same way.
+- **The conflict resolver goes to the conflicts.** It opens at the first
+  one, has buttons for the previous and next, and moves on once you choose a
+  side. *Save & Stage* is the main button; the less common actions are in
+  the "…" menu.
+- **The diff header stays put.** *Unified*, *Split* and *File* are one
+  switch in the same place for every file, apart from the *Lines* and *View*
+  buttons.
+- **Split view wraps long lines**, so a change at the end of a line is no
+  longer off the edge. *Wrap Long Lines Side by Side* in Settings turns it
+  off.
+- **Search runs as you type** and ignores case unless you type a capital
+  letter. It looks for the text as written unless regular expressions are
+  on, and finds text in new files that are not tracked yet.
+- **Lines mode stays on** from one file to the next.
+- A commit's diff says which commit it is from, and a change to a file's
+  mode says what it changed from and to.
+- **Hunk buttons say what they act on.** With lines selected in line mode,
+  the button on their hunk reads *Stage 3 Lines* and stages those lines
+  rather than the whole hunk.
+- **Discarding an untracked file says that it deletes it**, in the title,
+  text and button of the confirmation.
+- **`Ctrl+Z` is Undo.** It stashed your changes before. Stash and pop are
+  now `Ctrl+Alt+S` and `Ctrl+Alt+P`. A binding in your own keymap still
+  wins.
+- **Undo works for ten minutes** rather than one, now that it checks the
+  repository is still as the operation left it.
+- **Confirmations say what is at stake.** Force push names the branch and
+  remote it overwrites and is marked as destructive. Discard All and Clean
+  Untracked count the files, dropping a stash shows its message, and
+  deleting a branch says which branch holds its commits or that none does.
+- **Drop Stash in the command palette asks first**, and Clean Untracked is
+  unavailable when there is nothing to clean.
+- **Checkout, merge, cherry-pick and revert keep uncommitted changes**, as
+  git does, and refuse only when they would overwrite a file.
+- **Cherry-pick and revert commit right away**, with the original message
+  (and, for a cherry-pick, the original author), instead of leaving the
+  changes staged. Merge commits are applied against their first parent.
+- **Merges follow `merge.ff`**, and their message says which branch they
+  went into.
+- **Commit messages are tidied as git tidies them**: trailing spaces and
+  extra blank lines are removed.
+- Banners are tinted clearly in light themes, where they had turned a muddy
+  grey, and share one look. The *Inspecting worktree* banner no longer looks
+  like a warning.
+- Clicking anywhere on the commit panel's title collapses or expands it.
+- A plain rebase says *Rebasing*, without *(interactive)*.
+- Force push also refuses to replace commits that were fetched in the
+  background but never merged (`--force-if-includes`, with Git 2.30 or
+  newer).
+- Push All and Pull All ask first, naming each repository and its branch.
+- Interactive rebase and squash act on the worktree being inspected, like
+  commit, push and reset.
+- A failed operation's banner stays with its repository: it shows only in
+  that repository's tab, Retry runs there, and closing the tab removes it.
+- Branches and tags are sorted by number, so `feature/api-2` comes before
+  `feature/api-14`. Tags are listed newest version first.
+- *Mark as good* and *Mark as bad* are in the graph's menu only while a
+  bisect is in progress.
+- Fetch, Pull and Push are disabled in a repository without a remote, and
+  Branch in one without commits. Their tooltips say why.
+- Bisect, submodules and the code search work on the worktree you are
+  inspecting.
+- The commit graph is easier to read. Avatars wear a ring in their line's
+  colour, HEAD has a halo, merges are small nodes with a quieter subject,
+  and pending changes are a dashed ring with a pencil. Other worktrees' rows
+  are no longer tinted across the graph, and name their worktree in its
+  line's colour.
+- Lines that join from several lanes away cross level with the commit
+  instead of sloping over the lanes between.
+- Subjects have more room: the strip that was kept empty under the header's
+  buttons is gone. A subject that is cut off shows in full on hover.
+- Search marks the text that matched, and stays on its match when the
+  history refreshes. While older history is being searched it says so rather
+  than *No matches*.
+- What the graph shows, chosen in its *Display Settings* menu, is kept
+  between sessions.
+- Older history loads as you scroll towards the end of the list.
+- The handle to drag a commit onto another for a rebase shows on the row
+  under the pointer.
+- *Copy date* copies the time with its time zone.
+- The sidebar marks one row at a time: the branch, tag, stash or file the
+  window is showing. The worktree in view has a check mark, like the current
+  branch.
+- An active branch filter is spelled out under the header with a button to
+  clear it, Escape clears it too, and the current branch stays listed
+  whatever the filter.
+- Stashes are named by their message, with their age beside them, and Apply
+  and Pop are in words.
+- The Staged and Unstaged headers are quieter: hover the count for the
+  number of files of each kind.
+- The worktrees overview shows its actions only on the row under the
+  pointer, drops the less important columns when it is narrow, and shows
+  State only while an operation is in progress.
+- Branch Health no longer calls the main branch merged or stale.
+- **New home screen layout.** Open, clone and create sit beside the filter,
+  each repository shows its branch, changes and last commit on two lines,
+  and workspaces are cards. A workspace that only holds one repository and
+  was never named is no longer listed. The first run has its own page.
+- **Settings are easier to read.** Each control sits beside the text it
+  belongs to, related settings share a card, every number has the same
+  stepper, and clicking anywhere on an on/off setting toggles it. The window
+  follows the interface font size. In *Auto*, each theme list says when it
+  is used.
+- **Creating a worktree** suggests a folder, says which branch it will check
+  out or create, stays open while git works, and shows a failure in the
+  dialog.
+- **Reset confirmations** name the branch, the commit and the worktree they
+  act on.
+- **Interactive rebase** picks an action from a menu that says what each one
+  does, instead of cycling through them on click.
+- **The toolbar and the right panel tabs** drop labels before they run out
+  of room, and never cut off a button.
+- The outcome of an operation shows in one place. A failure in the
+  repository on screen is a banner with the reason and what to do about it,
+  with the rest of git's output behind *Show details*; a file that could not
+  be staged, unstaged or discarded is a toast. A success is a toast only,
+  with *Details* when git printed more than a line. Git's hints and progress
+  lines are left out.
+- A failure in a repository that is not on screen names the repository and
+  has a *Show* button.
+- A command about the repository, run from the home screen, goes back to
+  that repository first.
+- The command palette opens above a dialog, and closing it returns the
+  keyboard to that dialog.
+- What you typed in *New Pull Request* is kept for the branch when the
+  dialog closes, and a failure reported after closing it shows as a message.
+- *Comment* and *Request Changes* on a pull request wait for a comment,
+  which GitHub requires.
+- An AI message that ran into the model's output limit says that its end is
+  missing.
+- The AI temperature is left out for the Claude and OpenAI models that do
+  not accept one, and models that reason before they answer get room to do
+  so.
+- **Muted text, badges and status colours are easier to read.** They were
+  too faint in many built-in themes, above all on selected rows, chips and
+  dialogs.
+- **Every dialog has a close button**, and its icon lines up with the title.
+- **Saving a theme under the name of another theme you made asks first.**
+
 ### Fixed
 
+- **Commit messages no longer get lost.** Each worktree keeps its own draft,
+  and the message, co-authors and options stay in the panel until the commit
+  is made, so a failed hook costs nothing.
+- **Amend replaces only the commit you chose to amend.** If the branch moved
+  after *Amend* was ticked, nothing is changed and rgitui says so.
+- **Co-authors join the trailers of a message** instead of starting a second
+  block that git does not read.
+- **Commit messages show as they were written.** `<tags>`, `snake_case`
+  names, `*.globs` and trailers were dropped or restyled as Markdown.
+- **The graph, sidebar, details and diff agree on what is selected.** A
+  selection on the latest commit follows a commit, an amend or a checkout,
+  details show current branch badges, and a row that appears in the graph no
+  longer moves the selection onto another commit.
+- **Details open at the top** for each commit instead of where the last one
+  was scrolled to.
+- **Ctrl+Z after committing undoes the commit.** The keys went into the
+  commit panel's folded-away summary field.
+- **A refresh no longer closes the file you are looking at.** Images, binary
+  files, files whose mode alone changed, and files opened from a search went
+  blank whenever anything in the repository changed.
+- **A commit opened from file history or blame shows that file.** It showed
+  whichever file came first in the commit.
+- **Conflict choices are kept when you look at another file.** Coming back
+  to the file used to start it over.
+- **Search no longer says there are no matches while you are typing**, or
+  for the text you searched before.
+- Opening a search result no longer covers the code with a notification, and
+  a file with no changes is no longer labelled "Unstaged".
+- Escape closes the diff header's menus, and the arrow keys and Enter work
+  in them.
+- Notes on a changed line ending or a cut-short line no longer sit in front
+  of the code.
+- Only what changed is marked in a line: changing a number no longer marks
+  the bracket and semicolon after it, and a line that was replaced
+  altogether is not marked word by word.
+- Added and removed lines are coloured to the edge of the pane.
+- The buttons on a hunk no longer spill out of their row when the interface
+  font is larger than the code font.
+- **Stage and Unstage always act on the hunk you clicked.** Pressing Stage
+  on one hunk and then quickly on the next staged the first and the third,
+  since the second click was counted against a diff that had already
+  changed. What you see is now what is staged, and if that part of the file
+  has changed on disk in the meantime, nothing is done and rgitui says so.
+- **Staging some lines of a changed block works.** Selecting part of a
+  replaced block failed or put lines in the wrong order.
+- **Staging several hunks at once stages all of them.** Only the first one
+  was staged and the others failed because the index was locked.
+- **Staging a deletion from the diff stages the deletion**, not an empty
+  file, and unstaging a newly added file makes it untracked again instead of
+  leaving an empty one staged.
+- **Partial staging keeps a file's bytes.** Files that are not UTF-8, have
+  Windows line endings or do not end in a newline are staged as they are,
+  and lines of a file git does not track yet can be staged on their own.
+- **Partial staging follows the diff options.** Hunks are staged as shown
+  whatever the diff algorithm and number of context lines, and applying or
+  reverting hunks of a commit follows them too.
+- **Staged files can be viewed before the first commit.** The diff of a
+  staged file failed to open in a repository without commits.
+- **Discard on an Unstaged row no longer touches what is staged.** It put
+  the file back to HEAD, losing its staged hunks, and deleted a newly added
+  file from disk. It now goes back to the staged version, as `git restore`
+  does.
+- **File names with brackets are taken literally.** Discarding or unstaging
+  `[id].tsx` also discarded or unstaged `i.tsx` and `d.tsx`, and its history
+  listed their commits.
+- **Unstage All keeps a merge, rebase, cherry-pick or bisect in progress.**
+  It deleted their state, so a rebase could be neither continued nor
+  aborted. Files with unresolved conflicts are left as they are.
+- **Clean Untracked no longer deletes repositories and worktrees inside the
+  repository.**
+- **Discard no longer deletes a repository inside the working tree**, or a
+  folder that has taken a file's place. It explains why instead.
+- **Git LFS and other filters are applied when staging and discarding.** The
+  whole asset was staged instead of its LFS pointer, and discarding wrote
+  the pointer to disk. Files with a `working-tree-encoding` are handled too.
+- **Files with a filter are no longer listed as changed** when git finds
+  them unchanged.
+- **Unstage All and Discard work before the first commit.**
+- **Staging a changed symbolic link whose target is missing stages the
+  link**, not its deletion, and discarding an untracked one deletes it.
+- **Error messages no longer end in libgit2's codes** (`class=Reference (4);
+  code=NotFound (-3)`).
+- **Undo no longer destroys or misplaces work.** It was recorded before the
+  operation had finished, so undoing one that failed reset the branch
+  anyway; it hard-reset over edits made since; and it did not notice that
+  the branch had moved on. Undo is now offered only for what succeeded, goes
+  back only from the commit the operation made, keeps unrelated edits, and
+  refuses with a reason when something is in the way.
+- **Undoing a merge commit puts the merge back in progress**, so committing
+  again still makes a merge.
+- **A stash that conflicts is kept.** Popping one could remove it from the
+  list, or report success, with the conflicts still unresolved.
+- **The stash you pick is the stash you get.** Stashes were remembered by
+  their position, so one made or dropped elsewhere in the meantime had a
+  different stash popped or deleted.
+- **A hard reset with uncommitted changes can be undone in full.** The
+  changes it discarded come back with the commits.
+- **Resetting no longer ends a rebase or bisect in progress**, and stash and
+  reset respect Git LFS and other filters.
+- **Restored branches and tags are what they were.** A branch gets its
+  upstream back, and an annotated tag is the same tag object.
+- **Aborting keeps unrelated uncommitted changes.** Aborting a merge,
+  cherry-pick or revert reset every file to HEAD. Aborting a bisect returns
+  to the branch it started from.
+- **Checkout, merge, new branch, new tag and reflog act on the worktree in
+  view** instead of always on the main checkout, and the sidebar ticks that
+  worktree's branch.
+- **Checking out a branch that is open in another worktree changes
+  nothing.** It used to replace the files before failing.
+- **Amend is unavailable while a merge, cherry-pick, revert or rebase is
+  stopped.** It folded the resolution into the previous commit.
+- **Committing a stopped cherry-pick or revert finishes it**, keeps the
+  original author, and carries on with any commits still to come.
+- **Conflict comments no longer end up in merge commit messages.**
+- **A failed checkout of a remote branch leaves no local branch behind**,
+  remotes with a slash in their name work, and a branch that already tracks
+  it is switched to.
+- **Deleting the last tracked file can be committed**, and a commit with no
+  changes or a blank message is refused.
+- **Merging into a detached HEAD fast-forwards** when it can.
+- **Double-clicking the current branch no longer reports a failure.**
+- **A failed hook is named.** The banner says which hook stopped the commit,
+  with all of its output under *Show details*, instead of showing the first
+  line the hook printed.
+- Messages about applying, reverting and resolving changes, refused keys in
+  the diff, failed loads, squashing, `keymap.json` problems and the
+  auto-fetch interval follow the chosen language.
+- On Windows, applying, reverting or staging part of a file no longer
+  flashes a console window.
+- Pushing a branch started from another one, such as a topic branch created
+  from `origin/main`, no longer pushes its commits to that other branch. It
+  is published under its own name; `push.default = upstream`,
+  `branch.<name>.pushRemote` and `remote.pushDefault` are followed.
+- A branch that tracks a local branch with a slash in its name can be
+  fetched, pulled and pushed. The part before the slash was taken for a
+  remote.
+- Pushing to a second remote no longer changes the branch's upstream.
+- Saved tokens are only given to the exact host they are for, and only over
+  HTTPS. A submodule, redirect or LFS server on another host could ask for
+  them before.
+- `core.sshCommand` and `GIT_SSH_COMMAND` are respected when no SSH key is
+  chosen in Settings.
+- Rewording a commit in an interactive rebase keeps its body and trailers,
+  and starting to reword a second commit keeps what was typed for the first.
+- An interactive rebase whose oldest commit is set to Squash or Fixup is
+  explained in the dialog instead of starting a rebase that could not
+  continue.
+- Interactive rebase leaves no folders behind in the temporary directory.
+- When an SSH fetch or push is refused and the HTTPS attempt fails too, the
+  SSH error is shown rather than the second one.
+- Credentials for a push are looked up for the remote's push URL when it has
+  one.
+- A remote's tooltip no longer shows a user name or password embedded in its
+  URL.
+- One unreadable branch, such as a `main 2` file left by a sync tool, no
+  longer empties the whole window.
+- A repository that cannot be read says why, and a refresh that keeps
+  failing is reported instead of leaving old data on screen.
+- Initializing a submodule now clones it. It used to leave the folder empty.
+- Commits made on a detached worktree appear in the graph, and worktrees
+  added or deleted outside the app are noticed.
+- Changes missed by the file watcher are picked up when you come back to the
+  window, and you are told if watching fails.
+- Turning on *Only your commits*, or loading more history, during a fetch no
+  longer gets undone when the fetch ends.
+- A manual refresh can no longer put older data over the result of a newer
+  operation.
+- Ahead and behind counts and merged marks show on branches right after a
+  repository is opened and after every operation.
+- The Reflog, Bisect and Submodules views update while they are open.
+- Code search works with `color.ui=always` and `grep.column` in your Git
+  configuration.
+- A new repository shows its branch instead of "detached", and says how to
+  make the first commit.
+- The home screen reads your recent repositories again each time it opens.
+- A commit made or fetched while the graph's right-click menu was open moved
+  the menu to another commit, so *Reset to here* could reset to the wrong
+  one.
+- The author and date columns could not be sized by dragging: the edge ran
+  away from the pointer.
+- Going to a commit further back than the loaded history loaded one page and
+  stopped. It now loads until the commit is found, says so while it does and
+  can be stopped, and says when no branch or tag leads to the commit.
+- The graph stays where it was scrolled to when commits or worktrees appear
+  above.
+- Leaving a worktree cleared the details of the commit that was still
+  selected, or left nothing selected at all.
+- The filters in the branch pickers list only the kinds of ref the picker
+  offers.
+- The keyboard cursor in the sidebar could move out of view when the
+  sections did not all fit.
+- Lists in the sidebar ended in the middle of a row.
+- In the worktrees overview, the Remove button was cut off, the last commit
+  could be missing, and the headers did not line up with their columns.
+- The reflog could show two selected rows.
+- The command palette puts the command you typed first: "push" is Push,
+  "sta" is Stash, and "hard reset" finds Reset Hard. A command that cannot
+  run right now is still listed, with the reason.
+- The code font list starts with fixed-width fonts.
+- *Stash* on a checkout without changes says so instead of opening a dialog
+  that could only fail.
+- A worktree name with a slash, or a folder whose parent does not exist yet,
+  no longer fails.
+- A long message in Settings no longer squeezes the page description.
+- Closing a repository's tab let go of nothing: the repository stayed open,
+  watched and refreshed until rgitui quit.
+- A revert, cherry-pick, merge, pull or rebase that stops on conflicts is no
+  longer reported as a failure; the banner with *Continue* and *Abort* is
+  the only one shown.
+- What was said about a failed operation goes once the operation is over,
+  however it was concluded, and the status bar shows its error icon only
+  beside an error.
+- Shortcuts stopped working when an empty view (details, blame, file
+  history, reflog, submodules, bisect, or a repository without commits) had
+  focus, and moving focus to the right column did nothing while it showed
+  issues, pull requests, branch health or stashes.
+- Closing a tab in the background no longer brings another one forward.
+- A repository that was missing when its workspace opened, such as one on a
+  drive that was not connected, was dropped from the workspace for good. It
+  now stays, and the tab that was in front is found by its repository.
+- The tab in front is remembered when rgitui closes unexpectedly.
+- Dialogs opened from the home screen were not drawn until it was left.
+- The stash dialog stashes in the repository it was opened for, and creating
+  a pull request refreshes the list it was opened from, even when another
+  tab is in front by then.
+- Opening issues, pull requests, branch health or stashes from the keyboard
+  shows the right column if it is hidden, and *Search* in the toolbar shows
+  the commit graph if it is hidden.
+- Commands in the palette are offered for the worktree being looked at, not
+  for the main checkout.
+- A repository that cannot be opened at startup says so on screen instead of
+  only in the log.
+- The new-pull-request button in the *PRs* panel crashed the app.
+- Commit messages and pull request drafts failed on every request with newer
+  Claude models and OpenAI's reasoning models. A model that refuses a
+  parameter is asked again without it.
+- A review comment was lost when leaving the pull request, and a review
+  still being sent could clear the comment written on another one.
+- *Create PR* did nothing on a detached HEAD or without a GitHub remote. It
+  says what is missing.
+- A pull request GitHub refuses shows GitHub's reason, such as "No commits
+  between main and topic", instead of "Validation Failed".
+- Requests to GitHub give up after 30 seconds instead of waiting for ever,
+  and signing in survives a dropped connection.
+- Asking for an AI message while one is being written elsewhere says so, and
+  a staged change that cannot be read is reported instead of being described
+  from nothing.
+- A branch's pull request is matched by the repository it comes from, so
+  someone else's `main` is not taken for yours.
+- Errors from GitHub are translated.
+- **One bad value in `settings.json` no longer resets every setting.** Only
+  that value goes back to its default, and a message names it. A damaged
+  file is kept beside the new one instead of being overwritten.
+- **Two rgitui windows started separately no longer undo each other's
+  settings**, and settings from a newer version are kept.
+- **Settings are saved on computers without a system keyring.** Typing an AI
+  key there stopped every other setting from saving. The key field now says
+  that the key could not be stored.
+- **Keys and tokens are no longer lost when the keyring refuses them.**
+  Those from older versions stay in `settings.json` until they have moved,
+  and signing out no longer claims success when the token is still stored.
+- **The theme editor scrolls.** Most colours could not be reached in a
+  normal window, and fields were drawn over the buttons.
+- **Saving a theme no longer overwrites another with a similar name**, such
+  as "My Night" and "My-Night!".
+- **Escape in a dropdown closes the dropdown**, not the Settings window, and
+  the list lines up with its field.
+- **Checkboxes keep their size** in narrow panels and with large fonts.
+- **Tooltips no longer cover the menu or dialog you just opened.**
+- **Lowering *Max Recent Repositories* shortens the list at once.**
 - **Worktrees on old commits no longer look broken in the graph.** A
   worktree with uncommitted changes whose commit is further back than the
   loaded history was drawn at the top of the graph with no line, and each
