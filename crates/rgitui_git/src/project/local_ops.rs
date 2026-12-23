@@ -10,7 +10,7 @@ use rgitui_settings::current_git_auth_runtime;
 
 use crate::types::*;
 
-use super::auth::inject_https_credentials;
+use super::auth::{inject_https_credentials, redact_url_credentials};
 use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
 use super::checkout::{checkout_in, CheckedOut};
 use super::failure::{failure, failure_of, OperationFailure};
@@ -2237,7 +2237,11 @@ impl GitProject {
         path: &std::path::Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!("clone_repo: url={}, path={}", url, path.display());
+        log::info!(
+            "clone_repo: url={}, path={}",
+            redact_url_credentials(url),
+            path.display()
+        );
         let url = url.to_string();
         let path = path.to_path_buf();
         let operation_id = self.begin_operation(
@@ -7680,5 +7684,20 @@ mod sparse_checkout_tests {
             fs::read_to_string(repo.path().join("keep/a.txt")).unwrap(),
             "local work\n"
         );
+    }
+
+    #[test]
+    fn clone_log_line_never_contains_embedded_credentials() {
+        let line = format!(
+            "clone_repo: url={}, path={}",
+            super::redact_url_credentials("https://user:token@github.com/o/r.git"),
+            "/tmp/r"
+        );
+        assert_eq!(
+            line,
+            "clone_repo: url=https://github.com/o/r.git, path=/tmp/r"
+        );
+        assert!(!line.contains("token"));
+        assert!(!line.contains("user:"));
     }
 }
