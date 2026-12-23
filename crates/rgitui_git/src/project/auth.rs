@@ -99,7 +99,17 @@ pub(crate) fn classify_auth_failure(output: &str, remote_url: Option<&str>) -> O
         || has("could not read password")
         || has("terminal prompts disabled")
     {
-        (AuthFailureReason::NoCredentials, AuthTransport::Https)
+        // The host is named as git asks for it: `for 'http://host'`.
+        let plain = match output.find("'http") {
+            Some(start) => output[start + 1..].starts_with("http://"),
+            None => remote_url.is_some_and(is_plain_http),
+        };
+        let reason = if plain {
+            AuthFailureReason::InsecureTransport
+        } else {
+            AuthFailureReason::NoCredentials
+        };
+        (reason, AuthTransport::Https)
     } else if has("authentication failed")
         || has("invalid username or password")
         || has("http basic: access denied")
@@ -122,35 +132,18 @@ pub(crate) fn classify_auth_failure(output: &str, remote_url: Option<&str>) -> O
     })
 }
 
-/// Strip embedded userinfo from a remote URL so it can be logged without
-/// leaking a token. Both `scheme://user:token@host/...` and scp-style
-/// `user@host:path` forms are handled; URLs without userinfo are unchanged.
-pub(crate) fn redact_url_credentials(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, tail) = rest.split_at(end);
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            return format!("{scheme}://{host}{tail}");
-        }
-        return trimmed.to_string();
-    }
-    if let Some((authority, path)) = trimmed.split_once(':') {
-        if !authority.contains('/') {
-            if let Some((_, host)) = authority.rsplit_once('@') {
-                return format!("{host}:{path}");
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
 /// The host of the first `'http(s)://…'` URL git quotes in its output.
 fn quoted_url_host(output: &str) -> Option<String> {
     let start = output.find("'http")?;
     let rest = &output[start + 1..];
     let url = rest.split('\'').next()?;
     url_host(url)
+}
+
+fn is_plain_http(url: &str) -> bool {
+    url.trim()
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
 }
 
 /// The host of an HTTPS, `ssh://` or scp-style (`git@host:path`) remote URL.
@@ -390,8 +383,8 @@ pub(crate) fn inject_https_credentials(cmd: &mut Command, auth: &GitAuthRuntime,
 
     let host = remote
         .port
-        .map(|port| format!("{}:{port}", remote.host))
-        .unwrap_or_else(|| remote.host.clone());
+        .map(|port| format!("{}:{port}", remote.spelled))
+        .unwrap_or_else(|| remote.spelled.clone());
     cmd.arg("-c").arg(format!(
         "credential.https://{host}.helper={CREDENTIAL_HELPER}"
     ));
@@ -423,18 +416,47 @@ fn remove_old_askpass_script() {
     });
 }
 
-/// `url` without the user name and password it may carry, for showing. The
-/// `git@` of an SSH URL is not a secret and stays.
+/// `url` without the secrets it may carry, for showing and for the log: the
+/// user name and password of a web address, the password of an `ssh://` one,
+/// and a web address's query, where some servers take a token. The `git@` of
+/// an SSH URL is not a secret and stays.
+///
+/// Meant for whatever was typed, so it does not rely on the URL being valid: a
+/// password with an unescaped `/`, `#` or `?` in it goes as well.
 pub fn url_without_credentials(url: &str) -> String {
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = url.strip_prefix(scheme) {
-            let end = rest.find('/').unwrap_or(rest.len());
-            if let Some(at) = rest[..end].rfind('@') {
-                return format!("{scheme}{}", &rest[at + 1..]);
-            }
-        }
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    if !web && !scheme.eq_ignore_ascii_case("ssh") {
+        return url.to_string();
     }
-    url.to_string()
+
+    let authority = rest.split('/').next().unwrap_or(rest);
+    // `user:pa/ss@host`: what follows the colon is no port, so the password
+    // goes on past the slash.
+    let cut_password = !authority.contains('@')
+        && !authority.starts_with('[')
+        && authority
+            .split_once(':')
+            .is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit()));
+    let searched = if cut_password { rest } else { authority };
+    let (user, rest) = match searched.rfind('@') {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
+    };
+    if web {
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        return format!("{scheme}://{}", &rest[..end]);
+    }
+    match user {
+        Some(user) => {
+            let name = user.split(':').next().unwrap_or(user);
+            format!("{scheme}://{name}@{rest}")
+        }
+        None => url.to_string(),
+    }
 }
 
 /// Parse an HTTP(S) URL and return its exact host and scheme.
@@ -453,7 +475,11 @@ fn extract_host(url: &str) -> Option<(String, String)> {
 
 /// The parts of a remote URL that HTTPS credential lookup may act on.
 struct HttpsRemote {
+    /// As accounts are matched: lower case, and in its ASCII form.
     host: String,
+    /// As the URL spells it, which is how git compares it with the host a
+    /// credential helper is configured for.
+    spelled: String,
     port: Option<u16>,
     user: Option<String>,
 }
@@ -473,8 +499,55 @@ fn parse_https_remote(url: &str) -> Option<HttpsRemote> {
         return None;
     }
     let port = parsed.port();
-    let user = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
-    Some(HttpsRemote { host, port, user })
+    // Git decodes the name before it asks for a password, so the answer has to
+    // carry the decoded one. A line break in it would end the line it is
+    // written on in that answer; git refuses such a URL too.
+    let user = percent_decode(parsed.username());
+    if user.chars().any(char::is_control) {
+        return None;
+    }
+    Some(HttpsRemote {
+        spelled: spelled_host(url, &host).unwrap_or_else(|| host.clone()),
+        host,
+        port,
+        user: (!user.is_empty()).then_some(user),
+    })
+}
+
+/// How `url` writes the internationalised host that parses as `host`:
+/// `münchen.de` for `xn--mnchen-3ya.de`. `None` for an ASCII host.
+fn spelled_host(url: &str, host: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let raw = authority.rsplit('@').next()?;
+    let raw = raw.split(':').next()?;
+    (!raw.is_ascii() && canonical_host(raw) == host).then(|| raw.to_string())
+}
+
+/// `host` in lower case and in its ASCII form, as `url` reports hosts.
+fn canonical_host(host: &str) -> String {
+    let host = host.trim();
+    url::Host::parse(host)
+        .map(|parsed| parsed.to_string())
+        .unwrap_or_else(|_| host.to_string())
+        .to_lowercase()
+}
+
+/// Undo `%XX` escapes. Text that would not be UTF-8 afterwards stays escaped.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| text.get(index + 1..index + 3))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        decoded.push(escaped.unwrap_or(bytes[index]));
+        index += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| text.to_string())
 }
 
 /// The account whose token goes to `remote_url`, if any.
@@ -507,7 +580,7 @@ fn find_https_provider<'a>(
                     .is_some_and(|login| login.eq_ignore_ascii_case(user))
         })
     };
-    let exact = |p: &&GitProviderRuntime| p.host.trim().eq_ignore_ascii_case(host);
+    let exact = |p: &&GitProviderRuntime| canonical_host(&p.host) == host;
     candidates
         .iter()
         .find(|p| named(p))
@@ -531,8 +604,8 @@ fn find_https_credentials(auth: &GitAuthRuntime, remote_url: &str) -> Option<(St
 /// same host, or one under it (`corp.com` serves `git.corp.com`). Never the
 /// reverse, so a token saved for one host cannot reach its parent domain.
 fn host_matches(provider_host: &str, remote_host: &str) -> bool {
-    let ph = provider_host.trim().to_lowercase();
-    let rh = remote_host.trim().to_lowercase();
+    let ph = canonical_host(provider_host);
+    let rh = canonical_host(remote_host);
     !ph.is_empty() && (ph == rh || rh.ends_with(&format!(".{ph}")))
 }
 
@@ -855,6 +928,28 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_http_remote_is_told_apart_from_a_missing_account() {
+        let output = |url: &str| {
+            format!("fatal: could not read Username for '{url}': terminal prompts disabled")
+        };
+        let failure = classify_auth_failure(&output("http://git.lan:3000"), None).unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::InsecureTransport);
+        assert_eq!(failure.host.as_deref(), Some("git.lan"));
+        // A submodule on another host decides by its own address.
+        let failure =
+            classify_auth_failure(&output("https://github.com"), Some("http://git.lan/r")).unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::NoCredentials);
+        let failure =
+            classify_auth_failure("terminal prompts disabled", Some("http://git.lan/r")).unwrap();
+        assert_eq!(failure.reason, AuthFailureReason::InsecureTransport);
+        // A server that refused what git's own helper sent is not about this.
+        assert_eq!(
+            reason("fatal: Authentication failed for 'http://git.lan/r/'"),
+            Some(AuthFailureReason::Rejected)
+        );
+    }
+
+    #[test]
     fn refused_credentials_are_recognised() {
         assert_eq!(
             reason("remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'"),
@@ -1121,37 +1216,6 @@ mod tests {
     }
 
     #[test]
-    fn credentialed_urls_are_redacted_before_logging() {
-        assert_eq!(
-            redact_url_credentials("https://user:token@github.com/o/r.git"),
-            "https://github.com/o/r.git"
-        );
-        assert_eq!(
-            redact_url_credentials("http://alice:s3cret@git.corp.com:8443/o/r"),
-            "http://git.corp.com:8443/o/r"
-        );
-        assert_eq!(
-            redact_url_credentials("ssh://user:token@github.com/o/r.git"),
-            "ssh://github.com/o/r.git"
-        );
-        assert_eq!(
-            redact_url_credentials("git@github.com:o/r.git"),
-            "github.com:o/r.git"
-        );
-    }
-
-    #[test]
-    fn plain_urls_are_left_unchanged_by_redaction() {
-        for url in [
-            "https://github.com/o/r.git",
-            "http://example.com/o/r",
-            "ssh://gitlab.com/o/r.git",
-        ] {
-            assert_eq!(redact_url_credentials(url), url);
-        }
-    }
-
-    #[test]
     fn ssh_transport_has_bounded_connect_and_idle_timeouts() {
         let command = ssh_command(None, Some(&SshSetup::default())).unwrap();
         assert!(command.starts_with("ssh -o ConnectTimeout=15"));
@@ -1201,8 +1265,6 @@ mod tests {
     /// What git finds when it needs credentials for `asked`, run as a command
     /// against `remote_url` is.
     fn credentials_for(remote_url: &str, asked: &str) -> Option<String> {
-        use std::io::Write as _;
-
         let auth = GitAuthRuntime {
             providers: vec![
                 account("hub", "github.com", "", None),
@@ -1210,6 +1272,12 @@ mod tests {
             ],
             ..Default::default()
         };
+        credentials_from(&auth, remote_url, asked)
+    }
+
+    fn credentials_from(auth: &GitAuthRuntime, remote_url: &str, asked: &str) -> Option<String> {
+        use std::io::Write as _;
+
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty");
         std::fs::write(&empty, "").unwrap();
@@ -1221,7 +1289,7 @@ mod tests {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
-        inject_https_credentials(&mut cmd, &auth, remote_url);
+        inject_https_credentials(&mut cmd, auth, remote_url);
         let mut child = cmd
             .args(["credential", "fill"])
             .stdin(std::process::Stdio::piped())
@@ -1286,6 +1354,45 @@ mod tests {
                 "for {asked}"
             );
         }
+    }
+
+    /// Git compares hosts as they are spelled, and decodes the user name.
+    #[test]
+    fn git_gets_the_token_for_unusual_but_valid_addresses() {
+        let auth = GitAuthRuntime {
+            providers: vec![
+                account("idn", "münchen.example", "", None),
+                account("corp", "corp.com", "alice@corp.com", None),
+            ],
+            ..Default::default()
+        };
+        for (url, expected) in [
+            (
+                "https://münchen.example/o/r.git",
+                "x-access-token:idn-token",
+            ),
+            (
+                "https://xn--mnchen-3ya.example/o/r.git",
+                "x-access-token:idn-token",
+            ),
+            (
+                "https://alice%40corp.com@git.corp.com/o/r.git",
+                "alice@corp.com:corp-token",
+            ),
+            (
+                "https://git.corp.com:443/o/r.git",
+                "alice@corp.com:corp-token",
+            ),
+        ] {
+            assert_eq!(
+                credentials_from(&auth, url, url).as_deref(),
+                Some(expected),
+                "for {url}"
+            );
+        }
+        // A line break would start a line of its own in the answer.
+        let url = "https://a%0ahost=evil.example@git.corp.com/o/r.git";
+        assert_eq!(token_for(&auth, url), None);
     }
 
     #[test]
@@ -1366,6 +1473,23 @@ mod tests {
             ("http://a:p@ss@host:8080/r", "http://host:8080/r"),
             ("https://host/o/a@b.git", "https://host/o/a@b.git"),
             ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            // Passwords nobody escaped.
+            ("https://user:pa#ss@host/o/r", "https://host/o/r"),
+            ("https://user:pa?ss@host/o/r", "https://host/o/r"),
+            ("https://user:pa/ss@host/o/r", "https://host/o/r"),
+            ("HTTPS://user:pw@host/o/r", "HTTPS://host/o/r"),
+            (
+                "https://host/o/r.git?private_token=x",
+                "https://host/o/r.git",
+            ),
+            ("ssh://user:pw@host:2222/o/r", "ssh://user@host:2222/o/r"),
+            ("ssh://git@host/o/r.git", "ssh://git@host/o/r.git"),
+            // Nothing to hide.
+            ("https://host:8443/o/r", "https://host:8443/o/r"),
+            ("https://[::1]:8443/o/a@b", "https://[::1]:8443/o/a@b"),
+            ("ssh://host/o/r.git", "ssh://host/o/r.git"),
+            ("/srv/a#b?c.git", "/srv/a#b?c.git"),
+            ("file:///srv/a#b.git", "file:///srv/a#b.git"),
         ] {
             assert_eq!(url_without_credentials(url), shown);
         }

@@ -54,6 +54,8 @@ impl BannerAction {
 
 pub(crate) fn banner_action(failure: &OperationFailure) -> Option<BannerAction> {
     match failure {
+        // No sign-in helps while the address itself is the obstacle.
+        OperationFailure::Auth(auth) if auth.reason == AuthFailureReason::InsecureTransport => None,
         OperationFailure::Auth(auth) => Some(match (auth.transport, auth.reason) {
             (AuthTransport::Ssh, _)
             | (_, AuthFailureReason::PublicKeyDenied | AuthFailureReason::HostKeyUnknown) => {
@@ -84,6 +86,7 @@ pub(crate) fn auth_failure_message(failure: &AuthFailure) -> SharedString {
         .unwrap_or_else(|| t!("workspace.auth.the_remote").to_string());
     match failure.reason {
         AuthFailureReason::NoCredentials => t!("workspace.auth.no_credentials", host = host),
+        AuthFailureReason::InsecureTransport => t!("workspace.auth.insecure", host = host),
         AuthFailureReason::Rejected => t!("workspace.auth.rejected", host = host),
         AuthFailureReason::MissingWorkflowScope => {
             t!("workspace.auth.missing_workflow_scope", host = host)
@@ -315,6 +318,13 @@ mod tests {
                 AuthFailureReason::PublicKeyDenied
             )),
             Some(BannerAction::SshKeys)
+        );
+        assert_eq!(
+            banner_action(&auth(
+                AuthTransport::Https,
+                AuthFailureReason::InsecureTransport
+            )),
+            None
         );
         assert_eq!(
             banner_action(&OperationFailure::IdentityMissing),

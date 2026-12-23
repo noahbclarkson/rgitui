@@ -708,10 +708,25 @@ fn provider_host(req: &GenerateRequest) -> String {
     effective_host(req.provider, &req.endpoint)
 }
 
+/// Why a redirect ended the request, and what to enter instead. Following one
+/// would hand the key and the prompt to wherever it points.
+pub(crate) fn redirect_message(
+    provider: AiProvider,
+    endpoint: &AiEndpoint,
+    status: u16,
+) -> Message {
+    msg!(
+        "ai.error.redirected",
+        host = effective_host(provider, endpoint),
+        status = status
+    )
+}
+
 /// Map a failing status onto the sentence that tells the user what to do.
 fn status_error(req: &GenerateRequest, status: u16, body: &[u8]) -> anyhow::Error {
     let name = req.provider.display_name();
     let message = match status {
+        300..=399 => redirect_message(req.provider, &req.endpoint, status),
         401 | 403 => msg!("ai.error.key_rejected", provider = name),
         // OpenRouter answers 404 when no live endpoint for the model supports
         // tool use. That is an opaque failure unless it is named.
@@ -1784,7 +1799,8 @@ mod tests {
         ] {
             let moved = || (307, serde_json::json!({}));
             let stub = Stub::new([moved(), moved()]);
-            assert!(generate(provider, "m", &stub).is_err());
+            let error = failure(generate(provider, "m", &stub));
+            assert!(error.contains("does not follow redirects"), "{error}");
             let client: Arc<dyn HttpClient> = stub.clone();
             let models = futures::executor::block_on(catalog::fetch_models(
                 provider,
@@ -1792,7 +1808,8 @@ mod tests {
                 Some("key"),
                 &AiEndpoint::default(),
             ));
-            assert!(models.is_err());
+            let error = models.unwrap_err().to_string();
+            assert!(error.contains("does not follow redirects"), "{error}");
             assert_eq!(
                 *stub.redirects.lock().unwrap(),
                 vec![Some(RedirectPolicy::NoFollow); 2],

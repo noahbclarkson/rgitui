@@ -10,10 +10,10 @@ use rgitui_settings::current_git_auth_runtime;
 
 use crate::types::*;
 
-use super::auth::{inject_https_credentials, redact_url_credentials};
+use super::auth::{classify_auth_failure, inject_https_credentials, url_without_credentials};
 use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
 use super::checkout::{checkout_in, CheckedOut};
-use super::failure::{failure, failure_of, OperationFailure};
+use super::failure::{failure, failure_of, AuthFailureReason, OperationFailure};
 use super::file_ops::{
     clean_untracked_in, discard_paths, stage_paths, unstage_all_in, unstage_paths,
 };
@@ -2239,14 +2239,14 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!(
             "clone_repo: url={}, path={}",
-            redact_url_credentials(url),
+            url_without_credentials(url),
             path.display()
         );
         let url = url.to_string();
         let path = path.to_path_buf();
         let operation_id = self.begin_operation(
             GitOperationKind::Clone,
-            msg!("git.clone.running", url = &url),
+            msg!("git.clone.running", url = url_without_credentials(&url)),
             None,
             None,
             cx,
@@ -2274,6 +2274,15 @@ impl GitProject {
                         let output = cmd.output().context("git clone failed")?;
                         if !output.status.success() {
                             let stderr = String::from_utf8_lossy(&output.stderr);
+                            if let Some(host) = classify_auth_failure(&stderr, Some(&url_inner))
+                                .filter(|f| f.reason == AuthFailureReason::InsecureTransport)
+                                .and_then(|f| f.host)
+                            {
+                                return Err(super::messages::error(msg!(
+                                    "git.clone.insecure",
+                                    host = host
+                                )));
+                            }
                             anyhow::bail!("git clone failed: {}", stderr);
                         }
                     }
@@ -2290,7 +2299,7 @@ impl GitProject {
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Clone,
-                                msg!("git.clone.done", url = &url),
+                                msg!("git.clone.done", url = url_without_credentials(&url)),
                                 (
                                     Some(msg!("git.clone.detail", path = path.display())),
                                     None,

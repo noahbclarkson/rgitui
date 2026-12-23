@@ -363,6 +363,12 @@ pub async fn fetch_models(
 
     let status = response.status();
     let body = read_response_body(&mut response).await?;
+    if status.is_redirection() {
+        return Err(fail_status(
+            status.as_u16(),
+            crate::redirect_message(provider, endpoint, status.as_u16()),
+        ));
+    }
     if !status.is_success() {
         return Err(fail_status(
             status.as_u16(),
