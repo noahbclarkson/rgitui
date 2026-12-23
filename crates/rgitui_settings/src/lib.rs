@@ -2637,6 +2637,58 @@ fn enqueue_write(request: WriteRequest) {
     }
 }
 
+/// Create `path` and any missing ancestors. On Unix each newly created
+/// directory gets mode 0700; pre-existing directories are left untouched.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut missing = Vec::new();
+        let mut current = Some(path);
+        while let Some(dir) = current {
+            if dir.as_os_str().is_empty() || dir.exists() {
+                break;
+            }
+            missing.push(dir.to_path_buf());
+            current = dir.parent();
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        for dir in missing.iter().rev() {
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Write `bytes` to `path`, creating the file owner-only (0600) on Unix.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
 /// Initialize settings. Must be called during app init.
 pub fn init(cx: &mut App) {
     let mut state = SettingsState::load(settings_path(), Arc::new(SystemKeyring));
@@ -4313,5 +4365,51 @@ mod tests {
         assert!(name.contains("alpha"));
         assert!(name.contains("beta"));
         assert!(name.contains("+1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_file_and_new_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("rgitui_settings_mode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("nested");
+        let path = parent.join("settings.json");
+        let settings = AppSettings::default();
+        let mut base = serde_json::to_value(&settings).unwrap();
+        store::save(&path, &settings, &mut base);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_creation_leaves_existing_directories_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("rgitui_settings_existing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = shared.join("private");
+        create_private_dir_all(&child).unwrap();
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&child).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

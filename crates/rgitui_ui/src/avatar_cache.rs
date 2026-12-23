@@ -365,7 +365,7 @@ fn remove_if_present(path: &Path) {
 /// so a reader never sees half a file. Returns whether it landed.
 fn write_atomically(path: &Path, content: &str) -> bool {
     if let Some(parent) = path.parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
+        if let Err(error) = rgitui_settings::create_private_dir_all(parent) {
             log::warn!("Could not create {}: {error}", parent.display());
             return false;
         }
@@ -378,7 +378,7 @@ fn write_atomically(path: &Path, content: &str) -> bool {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    if let Err(error) = fs::write(&tmp_path, content) {
+    if let Err(error) = rgitui_settings::write_private_file(&tmp_path, content.as_bytes()) {
         log::warn!("Could not write {}: {error}", tmp_path.display());
         return false;
     }
@@ -657,6 +657,26 @@ mod tests {
         assert_eq!(cache.order.len(), 2);
         assert_eq!(cache.order[0], "2@example.com");
         assert_eq!(cache.order[1], "1@example.com");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_cache_file_and_new_directory_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rgitui_avatar_mode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("nested");
+        let path = dir.join("avatars.tsv");
+        assert!(write_atomically(&path, "a=b\n"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

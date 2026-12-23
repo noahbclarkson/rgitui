@@ -287,7 +287,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if let Err(error) = std::fs::create_dir_all(parent) {
+    if let Err(error) = rgitui_settings::create_private_dir_all(parent) {
         log::warn!("Could not create {}: {error}", parent.display());
         return;
     }
@@ -299,7 +299,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0)
     ));
-    if let Err(error) = std::fs::write(&tmp, bytes) {
+    if let Err(error) = rgitui_settings::write_private_file(&tmp, bytes) {
         log::warn!("Could not write {}: {error}", tmp.display());
         return;
     }
@@ -1267,5 +1267,32 @@ mod tests {
             None
         );
         assert_eq!(service.paused_until(Some("token"), "core", now), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_cache_file_and_new_directories_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_dir("modes");
+        let dir = root.join("github").join("v1");
+        let path = dir.join("entry.json");
+        write_atomically(&path, b"{}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("github"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
