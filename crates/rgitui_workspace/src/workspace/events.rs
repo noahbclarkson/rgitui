@@ -946,7 +946,7 @@ pub(super) fn subscribe_repo_opener(cx: &mut Context<Workspace>, repo_opener: &E
                 if let Err(e) = this.open_repo(path.clone(), cx) {
                     // Already a whole translated sentence: `open_repo` words
                     // its error with `workspace.open.failed`.
-                    this.show_toast(e.to_string(), ToastKind::Error, cx);
+                    this.show_toast(rgitui_git::error_text(&e), ToastKind::Error, cx);
                 } else {
                     this.refresh_active_tab(cx);
                 }
@@ -1011,7 +1011,15 @@ pub(super) fn subscribe_global_search(
                                 gs_clone.update(cx, |g, cx| g.set_results(generation, results, cx))
                             }
                             Err(e) => gs_clone.update(cx, |g, cx| {
-                                g.set_error(generation, format!("Search failed: {}", e), cx)
+                                g.set_error(
+                                    generation,
+                                    rgitui_i18n::t!(
+                                        "search.failed",
+                                        error = rgitui_git::error_text(&e)
+                                    )
+                                    .to_string(),
+                                    cx,
+                                )
                             }),
                         }
                     })
@@ -1079,7 +1087,11 @@ pub(super) fn subscribe_global_search(
                                 log::error!("Failed to get diff for search result: {}", e);
                                 dv.update(cx, |dv, cx| {
                                     dv.set_error(
-                                        format!("Failed to load '{}': {}", path_str, e),
+                                        rgitui_i18n::t!(
+                                            "diff.error.file",
+                                            path = path_str,
+                                            error = rgitui_git::error_text(&e)
+                                        ),
                                         cx,
                                     )
                                 });
@@ -1580,7 +1592,11 @@ pub(super) fn subscribe_sidebar(
                             match result {
                                 Ok(three_way_diff) => dv.set_three_way_diff(three_way_diff, cx),
                                 Err(error) => dv.set_error(
-                                    format!("Failed to load '{}': {}", path_string, error),
+                                    rgitui_i18n::t!(
+                                        "diff.error.file",
+                                        path = path_string,
+                                        error = rgitui_git::error_text(&error)
+                                    ),
                                     cx,
                                 ),
                             }
@@ -1779,7 +1795,13 @@ pub(super) fn subscribe_sidebar(
                             Err(e) => {
                                 log::error!("Failed to get stash diff: {}", e);
                                 dv.update(cx, |dv, cx| {
-                                    dv.set_error(format!("Failed to load stash: {}", e), cx)
+                                    dv.set_error(
+                                        rgitui_i18n::t!(
+                                            "diff.error.stash",
+                                            error = rgitui_git::error_text(&e)
+                                        ),
+                                        cx,
+                                    )
                                 });
                             }
                         }
@@ -2309,12 +2331,19 @@ pub(super) fn subscribe_graph(
                                     if dv.read(cx).generation() == request_generation {
                                         dv.update(cx, |dv, cx| {
                                             dv.set_error(
-                                                format!("Failed to load commit: {}", e),
+                                                rgitui_i18n::t!(
+                                                    "diff.error.commit",
+                                                    error = rgitui_git::error_text(&e)
+                                                ),
                                                 cx,
                                             )
                                         });
                                         dp.update(cx, |dp, cx| {
-                                            dp.show_commit_failed(commit_oid, e.to_string(), cx)
+                                            dp.show_commit_failed(
+                                                commit_oid,
+                                                rgitui_git::error_text(&e).to_string(),
+                                                cx,
+                                            )
                                         });
                                     }
                                 }
@@ -2585,7 +2614,10 @@ fn track_commit_page_load(
             workspace
                 .update(cx, |this, cx| {
                     this.show_toast(
-                        rgitui_i18n::t!("graph.load_more_failed", error = error.to_string()),
+                        rgitui_i18n::t!(
+                            "graph.load_more_failed",
+                            error = rgitui_git::error_text(&error)
+                        ),
                         ToastKind::Error,
                         cx,
                     );
@@ -2760,7 +2792,14 @@ fn reload_diff(
                 }
                 match result {
                     Ok(diff) => dv.set_diff(diff, path.clone(), source.clone(), cx),
-                    Err(error) => dv.set_error(format!("Failed to load '{path}': {error}"), cx),
+                    Err(error) => dv.set_error(
+                        rgitui_i18n::t!(
+                            "diff.error.file",
+                            path = path,
+                            error = rgitui_git::error_text(&error)
+                        ),
+                        cx,
+                    ),
                 }
             })
             .ok();
@@ -2787,7 +2826,7 @@ fn reload_diff(
             let is_stash = matches!(kind, DiffSource::Stash(_));
             if is_stash && stash_by_oid(tab.project.read(cx), oid).is_none() {
                 return show(
-                    Err(anyhow::anyhow!("This stash entry no longer exists.")),
+                    Err(anyhow::anyhow!(rgitui_i18n::t!("diff.error.stash_gone"))),
                     cx,
                 );
             }
@@ -2834,7 +2873,7 @@ fn reload_diff(
                     match file {
                         Some(file) => show(Ok(file), cx),
                         None => show(
-                            Err(anyhow::anyhow!("This file is not part of the change.")),
+                            Err(anyhow::anyhow!(rgitui_i18n::t!("diff.error.not_in_change"))),
                             cx,
                         ),
                     }
@@ -2891,7 +2930,7 @@ fn reload_review(
             match file {
                 Some(file) => show(Ok(file), cx),
                 None => show(
-                    Err(anyhow::anyhow!("This file is not part of the change.")),
+                    Err(anyhow::anyhow!(rgitui_i18n::t!("diff.error.not_in_change"))),
                     cx,
                 ),
             }

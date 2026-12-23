@@ -636,7 +636,7 @@ impl CreatePrDialog {
                     Err(error) => {
                         this.ai_draft = AiDraft::Failed(msg!(
                             "create_pr.ai.range_failed",
-                            error = error.to_string()
+                            error = rgitui_git::error_text(&error)
                         ));
                         cx.notify();
                         return;
@@ -837,7 +837,10 @@ impl CreatePrDialog {
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             if let Some(pushing) = pushing {
                 if let Err(error) = pushing.await {
-                    let error = msg!("create_pr.error.push_failed", error = error.to_string());
+                    let error = msg!(
+                        "create_pr.error.push_failed",
+                        error = rgitui_git::error_text(&error)
+                    );
                     this.update(cx, |dialog, cx| {
                         dialog.finish_sending(&request.key, Err(error), cx)
                     })

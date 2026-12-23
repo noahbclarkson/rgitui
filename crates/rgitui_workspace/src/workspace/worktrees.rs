@@ -187,7 +187,7 @@ impl Workspace {
                             format!(
                                 "{} {}",
                                 t!("review.failed", head = head, base = base),
-                                error
+                                rgitui_git::error_text(&error)
                             ),
                             ToastKind::Error,
                             cx,
@@ -323,6 +323,23 @@ impl Workspace {
                 .update(cx, |graph, cx| graph.scroll_to_commit(oid, cx));
         }
         self.mark_worktree_seen(path, cx);
+    }
+
+    /// Goes back to the repository's own checkout, on the commit it has checked
+    /// out: the graph would otherwise still point at the worktree's.
+    pub(super) fn exit_inspected_worktree(&mut self, cx: &mut Context<Self>) {
+        super::events::set_inspecting_worktree(self, None, cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let head = project
+            .worktree_at(project.repo_path())
+            .and_then(|worktree| worktree.head_oid);
+        if let Some(oid) = head {
+            tab.graph
+                .update(cx, |graph, cx| graph.scroll_to_commit(oid, cx));
+        }
     }
 
     /// Asks before `action` unless the user turned confirmations of

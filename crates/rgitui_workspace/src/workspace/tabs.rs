@@ -84,8 +84,9 @@ impl Workspace {
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("Failed to open git project at {}: {}", path.display(), e);
-                    open_error =
-                        Some(t!("workspace.open.failed", error = e.to_string()).to_string());
+                    open_error = Some(
+                        t!("workspace.open.failed", error = rgitui_git::error_text(&e)).to_string(),
+                    );
                     GitProject::empty_at(path.clone())
                 }
             },

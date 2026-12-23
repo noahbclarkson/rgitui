@@ -67,7 +67,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 - **Commit message help**: length guides at 50 and 72 characters, co-authors, and a pasted message split into summary and description
 - **AI commit messages** from the staged diff, with *Suggest 3* for alternatives and your own instructions, language and style
 - **Stashes** with a message, with or without untracked files; pop, apply, drop, or turn one into a branch
-- **Undo** for commits, amends, cherry-picks, reverts, discards, resets, applied hunks, and deleted branches, tags and stashes
+- **Undo** for commits, amends, merges, cherry-picks, reverts, discards, resets, applied hunks, and deleted branches, tags and stashes
 
 ### Diffs
 
@@ -77,7 +77,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 - **View options**: line wrap, visible whitespace, ignore whitespace, context lines, tab width and diff algorithm
 - **Images** shown before and after, side by side
 - **Markdown and SVG preview**, with changed blocks tinted
-- **Apply or revert** a hunk or a file from any commit or stash into your working tree
+- **Apply or revert** lines, a hunk or a file from any commit or stash in your working tree
 
 ### Branches, merges and rewriting history
 
@@ -85,8 +85,8 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 - **Interactive rebase**: pick, reword, squash, fixup and drop, reordered by dragging
 - **Squash** a selection of commits straight from the graph
 - **Cherry-pick, revert and reset** (soft, mixed, hard), and **bisect**
-- **Three-way conflict resolver**: take current, incoming or both for each conflict, choose a side for a whole file, or hand the file to your editor
-- **Fetch, pull and push** with multiple remotes, auto-fetch on an interval, pull with autostash, and force push with `--force-with-lease`
+- **Three-way conflict resolver**: take current, incoming or both for each conflict, choose a side for a whole file, or hand the file to your editor, then continue, skip or abort from the banner
+- **Fetch, pull and push** with multiple remotes, auto-fetch on an interval, pull with autostash, merge or rebase when a pull has diverged, and force push with `--force-with-lease`
 
 ### Worktrees, submodules and sparse checkouts
 
@@ -98,7 +98,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 
 - **Sign in** with the device flow from Settings, or straight from a push that failed for authentication
 - **Pull requests and issues** in their own panels, shown at once from a local cache and then refreshed
-- **Create a pull request** from the toolbar, starting from the repository's template, with an optional AI draft
+- **Create a pull request** from the toolbar, starting from the repository's template and against the upstream project of a fork, with an optional AI draft
 - **View PR** in the toolbar when the current branch already has one
 
 ### Workspaces
@@ -217,7 +217,7 @@ A Cargo workspace of twelve crates, each with one job:
 A few rules hold the design together:
 
 - **Nothing slow on the UI thread.** Git, disk and network work runs on a background executor and comes back as a snapshot. Results that arrive late are dropped rather than applied over newer state.
-- **libgit2 where it is right, the `git` CLI where it is not.** Local operations use libgit2 through `git2`. Fetch, pull, push, hooks and the cases libgit2 gets wrong (sparse checkouts, autostash) go through your installed `git`, so they behave exactly as they do in a terminal.
+- **libgit2 where it is right, the `git` CLI where it is not.** Reading, staging and writing commits use libgit2 through `git2`. Whatever moves your checkout or talks to a remote (checkout, merge, rebase, stash, reset, fetch, pull, push) goes through your installed `git`, so it behaves exactly as it does in a terminal.
 - **Refresh only what changed.** A file watcher marks the checkout an event belongs to, and branches, tags, stashes and status are reread only when what they depend on has changed.
 - **Measure before optimising.** `rgitui_perf` replays scripted sessions through the app's real input path and reports frame times, latency and memory.
 

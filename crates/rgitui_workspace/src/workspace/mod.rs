@@ -1053,7 +1053,7 @@ impl Workspace {
             self.focus.crash_recovery_shown = true;
             // The workspace was already restored, just inform the user
             self.show_toast(
-                "Restored from previous session (unclean exit detected)",
+                rgitui_i18n::t!("workspace.restore.after_crash"),
                 ToastKind::Info,
                 cx,
             );

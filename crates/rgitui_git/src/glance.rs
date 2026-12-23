@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use git2::{BranchType, Repository, RepositoryInitOptions, StatusOptions};
+use rgitui_i18n::msg;
+
+use crate::project::messages::error;
 
 /// What a repository looks like from the outside, without opening it as a
 /// project.
@@ -96,14 +99,24 @@ fn upstream_divergence(repo: &Repository, branch: &str, tip: git2::Oid) -> (usiz
 /// init` would quietly reinitialise it.
 pub fn init_repository(path: &Path) -> Result<PathBuf> {
     if path.join(".git").exists() {
-        anyhow::bail!("{} is already a Git repository.", path.display());
+        return Err(error(msg!("git.init.exists", path = path.display())));
     }
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("Could not create the folder {}.", path.display()))?;
+    std::fs::create_dir_all(path).map_err(|cause| {
+        error(msg!(
+            "git.init.folder_failed",
+            path = path.display(),
+            error = cause.to_string()
+        ))
+    })?;
     let mut options = RepositoryInitOptions::new();
     options.mkdir(false);
-    let repo = Repository::init_opts(path, &options)
-        .with_context(|| format!("Could not create a repository in {}.", path.display()))?;
+    let repo = Repository::init_opts(path, &options).map_err(|cause| {
+        error(msg!(
+            "git.init.failed",
+            path = path.display(),
+            error = cause.message()
+        ))
+    })?;
     Ok(repo
         .workdir()
         .map(Path::to_path_buf)

@@ -198,27 +198,15 @@ pub(crate) enum SquashRejection {
 
 impl SquashRejection {
     /// An actionable, user-facing explanation for a toast.
-    pub(crate) fn message(&self) -> String {
+    pub(crate) fn message(&self) -> SharedString {
         match self {
-            SquashRejection::TooFewSelected(_) => "Select two or more commits to squash them: \
-                 hold shift to extend the selection by row, or the primary modifier to add \
-                 single rows."
-                .to_owned(),
-            SquashRejection::NotOnHeadChain => "Squash only rewrites the checked-out branch. \
-                 The graph lists every branch in date order, so at least one selected commit is \
-                 not on this branch's history — select commits from the current branch instead."
-                .to_owned(),
-            SquashRejection::NotContiguous => "Squash needs an unbroken run of commits. The \
-                 selection skips at least one commit in between: either include it, or narrow \
-                 the selection."
-                .to_owned(),
-            SquashRejection::CrossesMerge(short_id) => format!(
-                "Squash would have to replay merge commit {short_id}, which sits between the \
-                 selection and HEAD. Select commits newer than that merge instead."
-            ),
-            SquashRejection::ReachesRootCommit => "Squash cannot include the repository's first \
-                 commit, which has no parent to rebase onto."
-                .to_owned(),
+            SquashRejection::TooFewSelected(_) => t!("squash.reject.too_few"),
+            SquashRejection::NotOnHeadChain => t!("squash.reject.other_branch"),
+            SquashRejection::NotContiguous => t!("squash.reject.gap"),
+            SquashRejection::CrossesMerge(short_id) => {
+                t!("squash.reject.merge", commit = short_id)
+            }
+            SquashRejection::ReachesRootCommit => t!("squash.reject.first_commit"),
         }
     }
 }

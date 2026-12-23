@@ -151,7 +151,14 @@ impl Workspace {
                     }
                     Err(error) => {
                         log::error!("Failed to get diff: {}", error);
-                        viewer.set_error(format!("Failed to load '{}': {}", path, error), cx);
+                        viewer.set_error(
+                            rgitui_i18n::t!(
+                                "diff.error.file",
+                                path = path,
+                                error = rgitui_git::error_text(&error)
+                            ),
+                            cx,
+                        );
                         false
                     }
                 }

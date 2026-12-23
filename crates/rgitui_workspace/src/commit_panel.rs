@@ -1829,15 +1829,31 @@ impl Render for CommitPanel {
                                     },
                                 )),
                             )
-                            .child(Label::new(t!("commit.commit")).title()),
+                            .child(
+                                div()
+                                    .id("commit-panel-title")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.toggle_collapsed(cx);
+                                    }))
+                                    .child(Label::new(t!("commit.commit")).title()),
+                            ),
                     )
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(staged_label)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
+                        div()
+                            .id("commit-panel-staged")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_collapsed(cx);
+                            }))
+                            .child(
+                                Label::new(staged_label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
                     )
                     .when_some(ai_control, |el, control| {
                         el.child(div().flex().min_w_0().child(control))

@@ -445,45 +445,25 @@ impl DiffSource {
         if self.offers(requested) {
             return None;
         }
-        match (self, requested) {
-            (DiffSource::Worktree, DiffOperation::Unstage) => {
-                Some("These changes are not staged yet — press s to stage them first.".to_string())
-            }
-            (DiffSource::Index, DiffOperation::Stage) => {
-                Some("These changes are already staged — press u to unstage them.".to_string())
-            }
-            (DiffSource::Index, DiffOperation::Discard) => Some(
-                "These changes are staged — press u to unstage them before discarding them."
-                    .to_string(),
-            ),
+        let reason = match (self, requested) {
+            (DiffSource::Worktree, DiffOperation::Unstage) => t!("diff.reject.not_staged"),
+            (DiffSource::Index, DiffOperation::Stage) => t!("diff.reject.staged"),
+            (DiffSource::Index, DiffOperation::Discard) => t!("diff.reject.staged_discard"),
             // A mutable source asked to apply or revert: that content is
             // already in the working tree, so there is nothing to bring in.
-            (DiffSource::Worktree | DiffSource::Index, _) => Some(
-                "These changes are already in your working tree — use s or u to move them \
-                 between the index and the working tree."
-                    .to_string(),
-            ),
-            (DiffSource::Commit(oid), _) => Some(format!(
-                "Commit {} is already committed and cannot be staged — press a to apply its \
-                 changes to your working tree, or select the file under Staged or Unstaged in \
-                 the sidebar.",
-                &oid[..7.min(oid.len())]
-            )),
-            (DiffSource::Stash(_), _) => Some(
-                "Stashed changes cannot be staged directly — press a to apply them to your \
-                 working tree, or pop the stash and stage it from the sidebar."
-                    .to_string(),
-            ),
-            (DiffSource::Compare { from, to }, _) => Some(format!(
-                "{from}...{to} is a comparison of two revisions and cannot be staged — press a \
-                 to apply its changes to your working tree instead."
-            )),
-            (DiffSource::Checkout { checkout, .. }, _) => Some(format!(
-                "This review includes uncommitted changes in {}, which can be read here but \
-                 not staged, applied or reverted — commit them there, then review it again.",
-                checkout_name(checkout)
-            )),
-        }
+            (DiffSource::Worktree | DiffSource::Index, _) => t!("diff.reject.in_working_tree"),
+            (DiffSource::Commit(oid), _) => {
+                t!("diff.reject.commit", commit = &oid[..7.min(oid.len())])
+            }
+            (DiffSource::Stash(_), _) => t!("diff.reject.stash"),
+            (DiffSource::Compare { from, to }, _) => {
+                t!("diff.reject.compare", from = from, to = to)
+            }
+            (DiffSource::Checkout { checkout, .. }, _) => {
+                t!("diff.reject.checkout", checkout = checkout_name(checkout))
+            }
+        };
+        Some(reason.to_string())
     }
 
     /// Badge shown in the diff viewer header. Content from outside the working
