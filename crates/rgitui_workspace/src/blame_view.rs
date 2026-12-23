@@ -651,9 +651,40 @@ impl Render for BlameView {
 /// duplication is real and is charged here rather than smoothed away.
 #[cfg(feature = "perf")]
 impl BlameView {
-    /// Records the blame lines and the row styles derived from them.
+    /// Records the blame lines, the row styles derived from them and the
+    /// colours of the code.
     pub(crate) fn census(&self, census: &mut rgitui_perf::Census) -> usize {
-        census.enter("lines", &self.lines) + census.enter("row_styles", &self.row_styles)
+        census.enter("lines", &self.lines)
+            + census.enter("row_styles", &self.row_styles)
+            + census.enter("highlights", &Highlights(&self.highlights))
+    }
+}
+
+/// Three plain numbers and flags, held in the vector's own buffer.
+#[cfg(feature = "perf")]
+impl rgitui_perf::HeapSize for BlameRowStyle {
+    fn heap_size(&self, _census: &mut rgitui_perf::Census) -> usize {
+        0
+    }
+}
+
+/// The coloured runs of every line, one allocation a line.
+#[cfg(feature = "perf")]
+struct Highlights<'a>(&'a Vec<LineHighlights>);
+
+#[cfg(feature = "perf")]
+impl rgitui_perf::HeapSize for Highlights<'_> {
+    fn heap_size(&self, _census: &mut rgitui_perf::Census) -> usize {
+        self.0.capacity() * std::mem::size_of::<LineHighlights>()
+            + self
+                .0
+                .iter()
+                .map(|runs| std::mem::size_of_val(&**runs))
+                .sum::<usize>()
+    }
+
+    fn heap_count(&self) -> Option<usize> {
+        Some(self.0.len())
     }
 }
 
