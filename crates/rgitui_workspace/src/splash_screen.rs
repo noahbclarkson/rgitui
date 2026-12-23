@@ -22,7 +22,7 @@ fn circle_offsets() -> &'static [(f32, f32)] {
     })
 }
 
-fn build_dot(cx_x: Pixels, cy_y: Pixels, radius: f32) -> Option<gpui::Path<Pixels>> {
+fn build_dot(cx_x: Pixels, cy_y: Pixels, radius: f32) -> Option<gpui::Path> {
     let offsets = circle_offsets();
     let mut path = PathBuilder::fill();
     for (i, &(cos, sin)) in offsets.iter().enumerate() {
