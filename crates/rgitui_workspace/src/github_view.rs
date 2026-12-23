@@ -19,7 +19,9 @@ use rgitui_ui::{
     Spinner, SpinnerSize, Tooltip,
 };
 
-use crate::markdown_view::{render_markdown_with, MarkdownOptions, MarkdownSelection};
+use crate::markdown_view::{
+    render_markdown_with, MarkdownFlavor, MarkdownOptions, MarkdownSelection,
+};
 use crate::time::format_relative_time_abbreviated;
 
 /// Height of one list row: a title line and a metadata line.
@@ -478,6 +480,7 @@ pub(crate) fn comment_thread(
             }
         });
         let options = MarkdownOptions {
+            flavor: MarkdownFlavor::Comment,
             github: github.clone(),
             load_remote_images: true,
             // Scope 0 is the title and 1 the body; comments follow in order.
