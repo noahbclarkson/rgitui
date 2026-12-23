@@ -4,7 +4,8 @@
 //! prompt withholds cannot be fetched by asking for it:
 //!
 //! - **Withheld**: anything [`denied_path`] refuses — credentials, keys, git
-//!   internals. Only its name and size go out.
+//!   internals. Only its name and size go out. So is a file that gains lines
+//!   the same diff takes out of one of those: a renamed or moved secret.
 //! - **Summarised**: lockfiles and generated files. They are real changes, but
 //!   their content says nothing a commit message needs and can be large enough
 //!   to crowd out every source file.
@@ -12,6 +13,8 @@
 //! The byte budget is shared fairly: the smallest files go in whole and the
 //! largest split what is left, instead of cutting the concatenated patch from
 //! the top, which let one early lockfile fill the whole budget.
+
+use std::collections::HashSet;
 
 use rgitui_git::PromptFileDiff;
 
@@ -64,6 +67,57 @@ pub fn withhold_reason(path: &str, generated: bool) -> Option<Withheld> {
     None
 }
 
+/// Which of `files` must stay out, in the same order, judged together.
+///
+/// A name alone says nothing about `.env` renamed to `settings.txt`, which
+/// arrives as one file deleted and another added. Rename detection would miss
+/// one edited heavily or in a very large change, so what counts is the content:
+/// a file that adds a line removed from a secret file is withheld as well.
+pub fn withheld_files(files: &[PromptFileDiff]) -> Vec<Option<Withheld>> {
+    let by_name: Vec<Option<Withheld>> = files
+        .iter()
+        .map(|file| withhold_reason(&file.path, file.generated))
+        .collect();
+    let removed: HashSet<&str> = files
+        .iter()
+        .zip(&by_name)
+        .filter(|(_, reason)| **reason == Some(Withheld::Secret))
+        .flat_map(|(file, _)| telling_lines(&file.patch, '-'))
+        .collect();
+    if removed.is_empty() {
+        return by_name;
+    }
+    files
+        .iter()
+        .zip(by_name)
+        .map(|(file, reason)| {
+            reason.or_else(|| {
+                telling_lines(&file.patch, '+')
+                    .any(|line| removed.contains(line))
+                    .then_some(Withheld::Secret)
+            })
+        })
+        .collect()
+}
+
+/// The lines of `patch` marked with `mark`, without marks and indentation.
+/// Lines too short to tell anything, such as a closing brace, are left out. A
+/// combined diff marks a line once per parent, so any mark counts.
+fn telling_lines(patch: &str, mark: char) -> impl Iterator<Item = &str> {
+    const MARKS: [char; 3] = ['+', '-', ' '];
+    patch
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| !line.starts_with("@@"))
+        .filter_map(move |line| {
+            let body = line.trim_start_matches(MARKS);
+            let marks = &line[..line.len() - body.len()];
+            let body = body.trim();
+            let telling = body.chars().filter(|c| c.is_alphanumeric()).count() >= 4;
+            (telling && marks.contains(mark)).then_some(body)
+        })
+}
+
 /// The one line that stands in for a withheld file.
 pub fn placeholder(path: &str, changed_lines: usize, reason: Withheld) -> String {
     let what = match reason {
@@ -87,7 +141,8 @@ const TRUNCATION_NOTE_RESERVE: usize = 96;
 pub fn render_files(files: &[PromptFileDiff], budget: usize) -> String {
     let texts: Vec<String> = files
         .iter()
-        .map(|file| match withhold_reason(&file.path, file.generated) {
+        .zip(withheld_files(files))
+        .map(|(file, withheld)| match withheld {
             Some(reason) => placeholder(&file.path, file.changed_lines(), reason),
             None => ensure_trailing_newline(&file.patch),
         })
@@ -301,6 +356,32 @@ mod tests {
         assert!(!out.contains("hunter2"), "{out}");
         assert!(out.contains("[.env: 1 lines changed, content withheld]"));
         assert!(out.contains("+fn main() {}"));
+    }
+
+    /// A name says nothing about where the content came from.
+    #[test]
+    fn lines_taken_out_of_a_secret_file_are_not_shown_in_another() {
+        let hunk = "@@ -1 +1 @@\n";
+        let files = [
+            file(
+                ".env",
+                &format!("--- a/.env\n+++ /dev/null\n{hunk}-TOKEN=hunter2\n-}}\n"),
+            ),
+            file(
+                "moved.txt",
+                &format!("{hunk}+# now here\n+  TOKEN=hunter2\r\n"),
+            ),
+            file("merged.txt", &format!("@@{hunk}++TOKEN=hunter2\n")),
+            // Neither a brace nor a header line makes a file a moved secret.
+            file(
+                "src/gone.rs",
+                &format!("--- a/src/gone.rs\n+++ /dev/null\n{hunk}-fn gone() {{\n"),
+            ),
+            file("src/main.rs", &format!("{hunk}+fn main() {{\n+}}\n")),
+        ];
+        let secret = Some(Withheld::Secret);
+        assert_eq!(withheld_files(&files), [secret, secret, secret, None, None]);
+        assert!(!render_files(&files, 40_000).contains("hunter2"));
     }
 
     /// A lockfile bump early in path order used to fill the whole budget

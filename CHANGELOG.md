@@ -599,9 +599,10 @@ easier to read and to use from the keyboard.
 - **Links in Markdown open only web and mail addresses.** A comment can no
   longer link to a local file or into another app.
 - **The AI is shown fewer secrets.** Conflicted files, merges and renamed files
-  are filtered like any other diff, files named by git object are refused, and
-  a `README.md` or `CLAUDE.md` that is really a link to `.env`, `.git/config`
-  or an ignored file is not read. More kinds of credential files are known.
+  are filtered like any other diff, so a renamed `.env` is no longer sent under
+  its new name. Files named by git object are refused, and a `README.md` or
+  `CLAUDE.md` that is really a link to `.env`, `.git/config` or an ignored file
+  is not read. More kinds of credential files are known.
 - **An AI key never follows a redirect** to another address. The error says to
   enter the final address in Settings.
 - **A saved token goes only to the host it belongs to.** Remote addresses are

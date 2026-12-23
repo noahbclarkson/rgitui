@@ -12,7 +12,7 @@ use rgitui_git::PromptFileDiff;
 use rgitui_i18n::t;
 use rgitui_settings::{AiMessageOptions, CommitBody, CommitEmoji, CommitScope};
 
-use crate::diff_filter::{render_files, withhold_reason};
+use crate::diff_filter::{render_files, withheld_files};
 use crate::tools::{resolve_readable, safe_truncate};
 
 /// Commit message style options.
@@ -150,8 +150,9 @@ pub(crate) fn truncate_summary(summary: &str, max_bytes: usize) -> String {
 pub(crate) fn file_summary(files: &[PromptFileDiff]) -> String {
     let lines: Vec<String> = files
         .iter()
-        .map(|file| {
-            let note = match withhold_reason(&file.path, file.generated) {
+        .zip(withheld_files(files))
+        .map(|(file, withheld)| {
+            let note = match withheld {
                 Some(_) => " (content not shown)",
                 None if file.binary => " (binary)",
                 None => "",

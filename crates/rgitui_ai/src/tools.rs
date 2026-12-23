@@ -762,9 +762,8 @@ fn execute_get_file_history(
 fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String, String> {
     // The filter finds files by git's own headers, so nothing in the user's
     // configuration may change how those are written. A rename is shown as a
-    // deletion and an addition, because one entry for both would be judged by
-    // its new name alone: `.env` renamed to `settings.txt` would show what
-    // `.env` held.
+    // deletion and an addition, so that the filter sees what left the old file
+    // and can hold it back under the new name (`withheld_files`).
     const PLAIN_DIFF: [&str; 7] = [
         "--no-color",
         "--no-ext-diff",
@@ -1395,6 +1394,33 @@ mod tests {
         assert!(run_git(path, &["commit", "-qm", "rename"]));
         let commit = execute_get_diff(path, "commit", "HEAD").unwrap();
         assert!(!commit.contains("hunter2"), "{commit}");
+    }
+
+    /// The whole file shows up as added under its new name, secrets included.
+    #[test]
+    fn a_secret_that_only_changed_its_name_is_withheld_under_the_new_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        assert!(run_git(path, &["init", "-q", "-b", "main"]));
+        fs::write(path.join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(path.join("notes.txt"), "old\n").unwrap();
+        assert!(run_git(path, &["add", "-f", "."]));
+        assert!(run_git(path, &["commit", "-qm", "base"]));
+        assert!(run_git(path, &["mv", ".env", "settings.txt"]));
+        fs::write(path.join("notes.txt"), "new words\n").unwrap();
+        assert!(run_git(path, &["add", "."]));
+
+        let staged = execute_get_diff(path, "staged", "").unwrap();
+        let files =
+            rgitui_git::compute_prompt_diff(path, rgitui_git::PromptDiffBase::Head).unwrap();
+        let prompt = render_files(&files, 40_000);
+        assert!(run_git(path, &["commit", "-qm", "rename"]));
+        let commit = execute_get_diff(path, "commit", "HEAD").unwrap();
+        for shown in [staged, prompt, commit] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(shown.contains("[settings.txt: 1 lines changed, content withheld]"));
+            assert!(shown.contains("+new words"), "{shown}");
+        }
     }
 
     #[test]
