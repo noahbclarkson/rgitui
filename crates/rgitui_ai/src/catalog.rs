@@ -570,9 +570,7 @@ fn parse_openai(json: &serde_json::Value) -> Vec<ModelInfo> {
             if item["shutdown_date"].is_string() {
                 return None;
             }
-            // The o-series 400s against the body this app builds — it needs
-            // `max_completion_tokens` and rejects a non-default temperature —
-            // so offering it would be offering a guaranteed failure.
+            // The o-series is being retired, so it is not offered.
             if is_openai_o_series(&id) {
                 return None;
             }

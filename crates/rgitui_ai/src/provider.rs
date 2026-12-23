@@ -329,6 +329,65 @@ pub(crate) struct RequestShape<'a> {
     pub opening_turn: &'a str,
     pub temperature: f32,
     pub max_tokens: u32,
+    /// The request goes to a server the user named rather than to the
+    /// provider's own.
+    pub custom_endpoint: bool,
+}
+
+/// The least room a model that reasons before it answers is given. Its
+/// reasoning counts against the limit, so the few thousand tokens that suit a
+/// commit message can be gone before the first word of one. A ceiling, not a
+/// target: only what is written is billed.
+const REASONING_OUTPUT_TOKENS: u32 = 16_000;
+
+/// The version in a Claude model id: `(4, 6)` for `claude-sonnet-4-6`, `(3, 5)`
+/// for `claude-3-5-sonnet-20241022`. A snapshot date is not part of it.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let mut numbers = model
+        .strip_prefix("claude-")?
+        .split('-')
+        .filter(|part| part.len() <= 2)
+        .filter_map(|part| part.parse().ok());
+    Some((numbers.next()?, numbers.next().unwrap_or(0)))
+}
+
+/// Whether a Claude model still lets a request choose its temperature. Every
+/// one after 4.6 answers with a 400.
+fn claude_accepts_temperature(model: &str) -> bool {
+    claude_version(model).is_some_and(|version| version <= (4, 6))
+}
+
+/// Whether a Claude model thinks unless told not to, as every one from 5 on
+/// does.
+fn claude_reasons(model: &str) -> bool {
+    claude_version(model).is_some_and(|version| version >= (5, 0))
+}
+
+/// Whether an OpenAI model answers straight away. The ones that reason first
+/// accept no temperature but their default.
+fn openai_answers_directly(model: &str) -> bool {
+    ["gpt-3.5", "gpt-4", "chatgpt-4o"]
+        .iter()
+        .any(|family| model.starts_with(family))
+}
+
+/// `body` without what the provider's `error` says it does not accept, or
+/// `None` when the error is about something else.
+///
+/// Model families differ in which parameters they take, and a gateway or a
+/// model released after this build cannot be told by its name.
+pub(crate) fn body_without_rejected_parameter(body: &Value, error: &str) -> Option<Value> {
+    let mut body = body.clone();
+    let fields = body.as_object_mut()?;
+    if error.contains("temperature") && fields.remove("temperature").is_some() {
+        return Some(body);
+    }
+    if error.contains("max_completion_tokens") {
+        let limit = fields.remove("max_tokens")?;
+        fields.insert("max_completion_tokens".to_string(), limit);
+        return Some(body);
+    }
+    None
 }
 
 /// Anthropic's temperature range ends at 1.
@@ -368,6 +427,7 @@ pub(crate) fn build_request_body(
         opening_turn,
         temperature,
         max_tokens,
+        custom_endpoint,
     } = *shape;
     match provider {
         AiProvider::Gemini => {
@@ -412,11 +472,17 @@ pub(crate) fn build_request_body(
             }
             let mut body = serde_json::json!({
                 "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature.min(ANTHROPIC_MAX_TEMPERATURE),
+                "max_tokens": if claude_reasons(model) {
+                    max_tokens.max(REASONING_OUTPUT_TOKENS)
+                } else {
+                    max_tokens
+                },
                 "system": [system],
                 "messages": turns,
             });
+            if claude_accepts_temperature(model) {
+                body["temperature"] = serde_json::json!(temperature.min(ANTHROPIC_MAX_TEMPERATURE));
+            }
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 // Left unset while tools are allowed: `auto` is already the
@@ -436,9 +502,21 @@ pub(crate) fn build_request_body(
             let mut body = serde_json::json!({
                 "model": model,
                 "messages": turns,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
             });
+            // OpenAI's own models take the limit under a newer name, which
+            // most servers that speak its protocol do not know.
+            if provider == AiProvider::OpenAi && !custom_endpoint {
+                if openai_answers_directly(model) {
+                    body["temperature"] = serde_json::json!(temperature);
+                    body["max_completion_tokens"] = serde_json::json!(max_tokens);
+                } else {
+                    body["max_completion_tokens"] =
+                        serde_json::json!(max_tokens.max(REASONING_OUTPUT_TOKENS));
+                }
+            } else {
+                body["temperature"] = serde_json::json!(temperature);
+                body["max_tokens"] = serde_json::json!(max_tokens);
+            }
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
                 body["tool_choice"] = match tool_use {
@@ -490,6 +568,7 @@ mod tests {
                 opening_turn: OPENING,
                 temperature: 0.3,
                 max_tokens: MAX_TOKENS,
+                custom_endpoint: false,
             },
             tools,
             tool_use,
@@ -612,27 +691,120 @@ mod tests {
     #[test]
     fn the_configured_temperature_and_output_limit_reach_every_provider() {
         let shape = RequestShape {
-            model: "m",
+            model: "gpt-4.1-mini",
             prompt: "P",
             opening_turn: OPENING,
             temperature: 0.9,
             max_tokens: 1234,
+            custom_endpoint: false,
         };
         let openai =
             super::build_request_body(AiProvider::OpenAi, &shape, None, ToolUse::Allowed, &[]);
-        assert_eq!(openai["max_tokens"], 1234);
+        assert_eq!(openai["max_completion_tokens"], 1234);
         assert!((openai["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+        let deepseek =
+            super::build_request_body(AiProvider::DeepSeek, &shape, None, ToolUse::Allowed, &[]);
+        assert_eq!(deepseek["max_tokens"], 1234);
+        assert!((deepseek["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-6);
         let gemini =
             super::build_request_body(AiProvider::Gemini, &shape, None, ToolUse::Allowed, &[]);
         assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 1234);
 
         let hot = RequestShape {
+            model: "claude-haiku-4-5",
             temperature: 1.6,
             ..shape
         };
         let anthropic =
             super::build_request_body(AiProvider::Anthropic, &hot, None, ToolUse::Allowed, &[]);
         assert_eq!(anthropic["temperature"], 1.0, "Anthropic's range ends at 1");
+        assert_eq!(anthropic["max_tokens"], 1234);
+    }
+
+    /// Claude models after 4.6 answer a request that sets a temperature with
+    /// a 400, and from 5 on spend the output limit on thinking first.
+    #[test]
+    fn a_claude_request_carries_only_what_its_model_accepts() {
+        let body = |model: &str| {
+            build_request_body(
+                AiProvider::Anthropic,
+                model,
+                "P",
+                None,
+                ToolUse::Allowed,
+                &[],
+            )
+        };
+        for model in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-opus-20240229",
+        ] {
+            assert!(body(model)["temperature"].is_number(), "{model}");
+            assert_eq!(body(model)["max_tokens"], MAX_TOKENS, "{model}");
+        }
+        for model in ["claude-opus-4-7", "claude-opus-4-8"] {
+            assert!(body(model).get("temperature").is_none(), "{model}");
+            assert_eq!(body(model)["max_tokens"], MAX_TOKENS, "{model}");
+        }
+        for model in ["claude-sonnet-5", "claude-haiku-5-5", "claude-opus-5-6"] {
+            assert!(body(model).get("temperature").is_none(), "{model}");
+            assert_eq!(body(model)["max_tokens"], 16_000, "{model}");
+        }
+        assert!(
+            body("claude-unheard-of").get("temperature").is_none(),
+            "leaving it out is accepted by every model"
+        );
+    }
+
+    #[test]
+    fn a_larger_output_limit_than_the_floor_is_kept() {
+        let shape = RequestShape {
+            model: "claude-opus-5-6",
+            prompt: "P",
+            opening_turn: OPENING,
+            temperature: 0.3,
+            max_tokens: 32_000,
+            custom_endpoint: false,
+        };
+        let body =
+            super::build_request_body(AiProvider::Anthropic, &shape, None, ToolUse::Allowed, &[]);
+        assert_eq!(body["max_tokens"], 32_000);
+    }
+
+    #[test]
+    fn a_rejected_parameter_is_left_out_of_the_next_try() {
+        let body = serde_json::json!({ "model": "m", "temperature": 0.3, "max_tokens": 4096 });
+        assert_eq!(
+            body_without_rejected_parameter(
+                &body,
+                "Unsupported value: 'temperature' does not support 0.3 with this model."
+            ),
+            Some(serde_json::json!({ "model": "m", "max_tokens": 4096 }))
+        );
+        assert_eq!(
+            body_without_rejected_parameter(
+                &body,
+                "Unsupported parameter: 'max_tokens' is not supported with this model. Use \
+                 'max_completion_tokens' instead."
+            ),
+            Some(serde_json::json!({
+                "model": "m", "temperature": 0.3, "max_completion_tokens": 4096
+            }))
+        );
+        assert_eq!(
+            body_without_rejected_parameter(&body, "messages: at least one is required"),
+            None
+        );
+        let without = serde_json::json!({ "model": "m", "max_completion_tokens": 4096 });
+        assert_eq!(
+            body_without_rejected_parameter(&without, "temperature"),
+            None,
+            "the same request is never sent twice"
+        );
     }
 
     #[test]
@@ -643,6 +815,7 @@ mod tests {
             opening_turn: "Write the pull request title and description.",
             temperature: 0.3,
             max_tokens: 100,
+            custom_endpoint: false,
         };
         let body =
             super::build_request_body(AiProvider::OpenAi, &shape, None, ToolUse::Allowed, &[]);
@@ -872,11 +1045,10 @@ mod tests {
         assert!(without.get("tool_choice").is_none());
     }
 
-    /// The o-series rejects `max_tokens` and a non-default `temperature`, so
-    /// those models are no longer offered at all. Every model still offered
-    /// must accept the one body shape this function emits.
+    /// OpenAI's reasoning models reject `max_tokens` and any temperature but
+    /// their default.
     #[test]
-    fn openai_compatible_uses_max_tokens_not_max_completion_tokens() {
+    fn openais_reasoning_models_get_the_parameters_they_accept() {
         let body = build_request_body(
             AiProvider::OpenAi,
             "gpt-5.6-luna",
@@ -885,6 +1057,35 @@ mod tests {
             ToolUse::Allowed,
             &[],
         );
+        assert_eq!(body["max_completion_tokens"], 16_000);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+    }
+
+    /// Servers that speak OpenAI's protocol know the parameters it started
+    /// with; few know the newer name for the limit.
+    #[test]
+    fn other_openai_compatible_servers_get_max_tokens() {
+        for provider in [
+            AiProvider::DeepSeek,
+            AiProvider::OpenRouter,
+            AiProvider::Local,
+        ] {
+            let body = build_request_body(provider, "m", "P", None, ToolUse::Allowed, &[]);
+            assert_eq!(body["max_tokens"], MAX_TOKENS, "{provider:?}");
+            assert!(body["temperature"].is_number(), "{provider:?}");
+            assert!(body.get("max_completion_tokens").is_none(), "{provider:?}");
+        }
+        let gateway = RequestShape {
+            model: "gpt-5.6-luna",
+            prompt: "P",
+            opening_turn: OPENING,
+            temperature: 0.3,
+            max_tokens: MAX_TOKENS,
+            custom_endpoint: true,
+        };
+        let body =
+            super::build_request_body(AiProvider::OpenAi, &gateway, None, ToolUse::Allowed, &[]);
         assert_eq!(body["max_tokens"], MAX_TOKENS);
         assert!(body.get("max_completion_tokens").is_none());
     }
