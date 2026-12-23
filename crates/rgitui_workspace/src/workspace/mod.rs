@@ -46,6 +46,27 @@ impl Render for SidebarResize {
 }
 
 #[derive(Clone)]
+pub(super) enum SettingsWindowRequest {
+    Default,
+    Ai,
+    Accounts { host: Option<String> },
+}
+
+fn apply_settings_window_request(
+    view: &mut crate::SettingsView,
+    request: &SettingsWindowRequest,
+    cx: &mut Context<crate::SettingsView>,
+) {
+    match request {
+        SettingsWindowRequest::Default => {}
+        SettingsWindowRequest::Ai => view.show_ai_section(cx),
+        SettingsWindowRequest::Accounts { host } => {
+            view.show_accounts_section(host.clone(), cx);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct DetailPanelResize;
 impl Render for DetailPanelResize {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -567,6 +588,8 @@ pub struct Workspace {
     pub(super) cached_ui_font: crate::ui_font::UiFontCache,
     pub(super) update_notification: Option<UpdateNotification>,
     pub(super) settings_window: Option<WindowHandle<crate::SettingsWindow>>,
+    pub(super) settings_window_opening: bool,
+    pub(super) pending_settings_request: Option<SettingsWindowRequest>,
     pub(super) _settings_window_closed_subscription: Option<gpui::Subscription>,
     /// Keeps the [`crate::keymap::KeymapState`] observer alive so `keymap.json`
     /// reload problems are toasted as they happen.
@@ -759,6 +782,8 @@ impl Workspace {
             cached_ui_font: Default::default(),
             update_notification: None,
             settings_window: None,
+            settings_window_opening: false,
+            pending_settings_request: None,
             _settings_window_closed_subscription: None,
             // Fires on every keymap.json reload, including ones long after startup.
             _keymap_subscription: cx.observe_global::<crate::keymap::KeymapState>(
@@ -783,14 +808,24 @@ impl Workspace {
     /// duplicate-window guard. Stale handles (a window that closed before the
     /// `on_window_closed` observer cleared the field) are detected and replaced.
     pub(crate) fn open_or_focus_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_or_focus_settings_with(SettingsWindowRequest::Default, cx);
+    }
+
+    fn open_or_focus_settings_with(
+        &mut self,
+        request: SettingsWindowRequest,
+        cx: &mut Context<Self>,
+    ) {
         // The Accounts page shows this checkout's identity override.
         let repository = (!self.tabs.is_empty()).then(|| self.effective_worktree_path(cx));
         if let Some(handle) = self.settings_window {
+            let request_for_update = request.clone();
             match handle.update(cx, |settings_window, window, cx| {
                 window.activate_window();
-                settings_window
-                    .view()
-                    .update(cx, |view, cx| view.set_repository(repository.clone(), cx));
+                settings_window.view().update(cx, |view, cx| {
+                    view.set_repository(repository.clone(), cx);
+                    apply_settings_window_request(view, &request_for_update, cx);
+                });
             }) {
                 Ok(()) => return,
                 Err(_) => {
@@ -799,24 +834,50 @@ impl Workspace {
             }
         }
 
+        if self.settings_window_opening {
+            if !matches!(request, SettingsWindowRequest::Default) {
+                self.pending_settings_request = Some(request);
+            }
+            return;
+        }
+        self.settings_window_opening = true;
+
         let options = crate::settings_window_options(cx);
         let opened = cx.open_window(options, |window, cx| {
             cx.new(|cx| crate::SettingsWindow::new(window, cx))
         });
 
-        let handle = match opened {
-            Ok(handle) => handle,
-            Err(e) => {
-                log::error!("failed to open settings window: {}", e);
-                return;
-            }
-        };
+        cx.spawn(async move |weak, cx| {
+            let result = opened.await;
+            let _ = weak.update(cx, |this, cx| match result {
+                Ok(handle) => {
+                    this.settings_window_opening = false;
+                    let request = this.pending_settings_request.take().unwrap_or(request);
+                    this.finish_opening_settings(handle, repository, request, cx);
+                }
+                Err(error) => {
+                    this.settings_window_opening = false;
+                    this.pending_settings_request = None;
+                    log::error!("failed to open settings window: {}", error);
+                }
+            });
+        })
+        .detach();
+    }
 
+    fn finish_opening_settings(
+        &mut self,
+        handle: WindowHandle<crate::SettingsWindow>,
+        repository: Option<PathBuf>,
+        request: SettingsWindowRequest,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_window = Some(handle);
         let _ = handle.update(cx, |settings_window, _window, cx| {
-            settings_window
-                .view()
-                .update(cx, |view, cx| view.set_repository(repository, cx));
+            settings_window.view().update(cx, |view, cx| {
+                view.set_repository(repository, cx);
+                apply_settings_window_request(view, &request, cx);
+            });
         });
 
         let target_id = handle.window_id();
@@ -862,15 +923,7 @@ impl Workspace {
     /// Everything that reports an AI misconfiguration routes here, so the fix
     /// is always one click from the complaint rather than a dead end.
     pub(crate) fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_or_focus_settings(cx);
-        let Some(handle) = self.settings_window else {
-            return;
-        };
-        let _ = handle.update(cx, |settings_window, _window, cx| {
-            settings_window
-                .view()
-                .update(cx, |view, cx| view.show_ai_section(cx));
-        });
+        self.open_or_focus_settings_with(SettingsWindowRequest::Ai, cx);
     }
 
     /// Set a status bar message that auto-clears after 5 seconds. It is kept
@@ -987,15 +1040,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.operations.auth_retry = retry;
-        self.open_or_focus_settings(cx);
-        let Some(handle) = self.settings_window else {
-            return;
-        };
-        let _ = handle.update(cx, |settings_window, _window, cx| {
-            settings_window
-                .view()
-                .update(cx, |view, cx| view.show_accounts_section(host, cx));
-        });
+        self.open_or_focus_settings_with(SettingsWindowRequest::Accounts { host }, cx);
     }
 
     /// Re-configure issues and PR panels with the latest GitHub token after

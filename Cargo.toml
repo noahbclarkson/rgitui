@@ -27,11 +27,10 @@ dbg_macro = "deny"
 todo = "deny"
 
 [workspace.dependencies]
-# GPUI framework (from Zed repository)
-gpui = { git = "https://github.com/zed-industries/zed.git", rev = "985bbf42e684ef5b5a9312a6abf075aeafbaf5b9" }
-gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "985bbf42e684ef5b5a9312a6abf075aeafbaf5b9", features = ["font-kit", "x11", "wayland"] }
-http_client = { git = "https://github.com/zed-industries/zed.git", rev = "985bbf42e684ef5b5a9312a6abf075aeafbaf5b9" }
-reqwest_client = { git = "https://github.com/zed-industries/zed.git", rev = "985bbf42e684ef5b5a9312a6abf075aeafbaf5b9" }
+# GPUI framework (standalone gpui repository)
+gpui = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0", features = ["font-kit", "x11", "wayland"] }
+http_client = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0", package = "gpui_http_client" }
 
 # Internal crates
 rgitui_theme = { path = "crates/rgitui_theme" }
@@ -72,6 +71,9 @@ git2 = { version = "0.21", default-features = false }
 futures = "0.3"
 async-channel = "2"
 smol = "2"
+bytes = "1"
+reqwest = { version = "0.13", features = ["stream"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # FS watching
 notify = "8"
@@ -93,10 +95,6 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 semver = "1"
 url = "2"
 urlencoding = "2"
-
-[patch.crates-io]
-async-task = { git = "https://github.com/zed-industries/async-task.git", rev = "015845a19fc31752c02367567d3b8900a406f9da" }
-calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 
 [profile.dev]
 incremental = true
