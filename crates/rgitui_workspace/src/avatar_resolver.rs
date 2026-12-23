@@ -8,11 +8,11 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use futures::AsyncReadExt;
 use gpui::{App, AsyncApp, Global, ImgResourceLoader, Resource, SharedUri};
 use http_client::HttpClient;
-use rgitui_ui::{AvatarCache, PersistedAvatar};
+use rgitui_settings::{AppSettings, SettingsState};
+use rgitui_ui::{redact_email, AvatarCache, PersistedAvatar};
 
 use crate::avatar_image_cache::{avatar_image_dir, prune_avatar_images, AvatarImageCache};
 use crate::github_data_service::now_secs;
-use crate::github_view::small_avatar_url;
 
 /// Pixel size avatars are requested at: twice the largest size one is drawn.
 const AVATAR_SIZE: u32 = 48;
@@ -51,16 +51,18 @@ enum ImageCheck {
     Unknown,
 }
 
-/// What the commit search said.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CommitSearch {
-    Avatar(String),
-    NoAccount,
-    /// The search's rate limit is spent until then.
-    RateLimited {
-        until: u64,
-    },
-    Unknown,
+/// Whether avatar network lookups are allowed by `settings`.
+///
+/// Pure so the default-off contract can be tested without a running app.
+pub fn avatars_enabled(settings: &AppSettings) -> bool {
+    settings.fetch_avatars
+}
+
+/// Whether the running app's settings allow avatar network lookups. Off when
+/// no settings global has been installed yet.
+pub fn avatars_enabled_in(cx: &App) -> bool {
+    cx.try_global::<SettingsState>()
+        .is_some_and(|state| avatars_enabled(state.settings()))
 }
 
 /// The lookups waiting to run, and how many are running.
@@ -69,8 +71,6 @@ struct AvatarResolver {
     queue: VecDeque<String>,
     workers: usize,
     disk_load_started: bool,
-    /// Commit searches are skipped until then: their rate limit is spent.
-    search_paused_until: u64,
     persist_tx: Option<smol::channel::Sender<(String, PersistedAvatar)>>,
 }
 
@@ -129,7 +129,13 @@ fn ensure_cache_loaded(cx: &mut App) {
 ///
 /// An author is looked up by email address only. A name is not an identity:
 /// the first GitHub account that happens to share one belongs to a stranger.
+///
+/// A no-op until the user enables [`AppSettings::fetch_avatars`]: with the
+/// default settings no lookup is queued and no request is made.
 pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
+    if !avatars_enabled_in(cx) {
+        return;
+    }
     ensure_cache_loaded(cx);
     let now = now_secs();
 
@@ -177,69 +183,55 @@ pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
     }
 }
 
-/// The next address to look up, with the token to search with and whether
-/// the commit search may be used. Retires the worker when the queue is empty:
+/// The next address to look up. Retires the worker when the queue is empty:
 /// both happen in one step, so an address queued meanwhile always finds a
 /// worker.
-fn next_lookup(cx: &mut App) -> Option<(String, Option<String>, bool)> {
-    let now = now_secs();
+fn next_lookup(cx: &mut App) -> Option<String> {
     let resolver = resolver(cx);
     let Some(email) = resolver.queue.pop_front() else {
         resolver.workers = resolver.workers.saturating_sub(1);
         return None;
     };
-    let search_allowed = now >= resolver.search_paused_until;
-    Some((
-        email,
-        crate::github_api::configured_github_token(),
-        search_allowed,
-    ))
+    Some(email)
 }
 
 fn spawn_worker(cx: &mut App) {
     let http = cx.http_client();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        while let Some((email, token, search_allowed)) = cx.update(next_lookup) {
+        while let Some(email) = cx.update(next_lookup) {
             let lookup_email = email.clone();
             let http = http.clone();
-            let (lookup, search_paused_until) = cx
+            let lookup = cx
                 .background_executor()
-                .spawn(async move {
-                    resolve_single(&lookup_email, &http, token.as_deref(), search_allowed).await
-                })
+                .spawn(async move { resolve_single(&lookup_email, &http).await })
                 .await;
-            cx.update(|cx| apply_lookup(email, lookup, search_paused_until, cx));
+            cx.update(|cx| apply_lookup(email, lookup, cx));
         }
     })
     .detach();
 }
 
-fn apply_lookup(
-    email: String,
-    lookup: AvatarLookup,
-    search_paused_until: Option<u64>,
-    cx: &mut App,
-) {
+fn apply_lookup(email: String, lookup: AvatarLookup, cx: &mut App) {
     let now = now_secs();
-    if let Some(until) = search_paused_until {
-        let resolver = resolver(cx);
-        resolver.search_paused_until = resolver.search_paused_until.max(until);
-    }
     let persisted = {
         let cache = cx.global_mut::<AvatarCache>();
         match lookup {
             AvatarLookup::Found(url) => {
-                log::info!("avatar resolved: email={} url={}", email, url);
+                log::debug!(
+                    "avatar resolved: email={} url={}",
+                    redact_email(&email),
+                    url
+                );
                 cache.set_resolved(email.clone(), url.clone());
                 Some(PersistedAvatar::Resolved(url))
             }
             AvatarLookup::Missing => {
-                log::debug!("avatar not found: email={}", email);
+                log::debug!("avatar not found: email={}", redact_email(&email));
                 cache.set_not_found(email.clone(), now);
                 Some(PersistedAvatar::NotFound { checked_at: now })
             }
             AvatarLookup::Unknown => {
-                log::debug!("avatar lookup unfinished: email={}", email);
+                log::debug!("avatar lookup unfinished: email={}", redact_email(&email));
                 cache.set_unavailable(email.clone(), now + UNAVAILABLE_RETRY_SECS);
                 None
             }
@@ -307,28 +299,20 @@ fn spawn_persist_collector(rx: smol::channel::Receiver<(String, PersistedAvatar)
     .detach();
 }
 
-/// Look up the avatar of one author. Returns what was learnt, and until when
-/// commit searches must pause if the search's rate limit ran out.
+/// Look up the avatar of one author from direct sources only.
 ///
 /// Every source identifies the author by the email address on the commit:
 /// - a GitHub no-reply address, which names the account outright;
-/// - Gravatar, where the address's owner registered the picture;
-/// - GitHub's own attribution of commits made with that address, which is the
-///   account github.com shows beside them.
+/// - Gravatar, where the address's owner registered the picture.
 ///
-/// The first two cost one image request each and run together; the image a
-/// check downloads is the one the view then draws, from the disk cache. The
-/// commit search is rate limited far more tightly, so it runs only when both
-/// miss. Each request has a timeout to avoid hanging on a slow endpoint.
-async fn resolve_single(
-    email: &str,
-    http: &Arc<dyn HttpClient>,
-    token: Option<&str>,
-    search_allowed: bool,
-) -> (AvatarLookup, Option<u64>) {
+/// Both cost one image request each and run together; the image a check
+/// downloads is the one the view then draws, from the disk cache. No
+/// plaintext author address is ever sent to GitHub search. Each request has a
+/// timeout to avoid hanging on a slow endpoint.
+async fn resolve_single(email: &str, http: &Arc<dyn HttpClient>) -> AvatarLookup {
     let email = email.trim();
     if email.is_empty() {
-        return (AvatarLookup::Missing, None);
+        return AvatarLookup::Missing;
     }
 
     let mut direct: FuturesUnordered<_> = github_noreply_avatar(email)
@@ -345,26 +329,16 @@ async fn resolve_single(
     let mut unanswered = false;
     while let Some((url, check)) = direct.next().await {
         match check {
-            ImageCheck::Exists => return (AvatarLookup::Found(url), None),
+            ImageCheck::Exists => return AvatarLookup::Found(url),
             ImageCheck::Missing => {}
             ImageCheck::Unknown => unanswered = true,
         }
     }
 
-    if !search_allowed {
-        return (AvatarLookup::Unknown, None);
-    }
-    let search = with_timeout(github_commit_author_avatar(http, email, token)).await;
-    let search = search.unwrap_or(CommitSearch::Unknown);
-    match search {
-        CommitSearch::Avatar(url) => match check_image(http, &url).await {
-            ImageCheck::Exists => (AvatarLookup::Found(url), None),
-            ImageCheck::Missing if !unanswered => (AvatarLookup::Missing, None),
-            _ => (AvatarLookup::Unknown, None),
-        },
-        CommitSearch::NoAccount if !unanswered => (AvatarLookup::Missing, None),
-        CommitSearch::NoAccount | CommitSearch::Unknown => (AvatarLookup::Unknown, None),
-        CommitSearch::RateLimited { until } => (AvatarLookup::Unknown, Some(until)),
+    if unanswered {
+        AvatarLookup::Unknown
+    } else {
+        AvatarLookup::Missing
     }
 }
 
@@ -441,125 +415,6 @@ fn github_noreply_avatar(email: &str) -> Option<String> {
     is_username.then(|| format!("https://github.com/{username}.png?size={AVATAR_SIZE}"))
 }
 
-/// Asks GitHub which account it attributes commits made with `email` to, and
-/// returns that account's avatar.
-///
-/// GitHub links a commit to an account through the addresses the account's
-/// owner has added to it, public or not, so this is the same person
-/// github.com shows beside the commit. Searching *users* by email or by name
-/// is not: it matches whatever anyone typed into their public profile, and a
-/// full name is shared by many people.
-///
-/// Sent with the user's GitHub token when there is one: the search allows 10
-/// anonymous requests a minute and 30 authenticated ones.
-async fn github_commit_author_avatar(
-    http: &Arc<dyn HttpClient>,
-    email: &str,
-    token: Option<&str>,
-) -> CommitSearch {
-    let url = format!(
-        "https://api.github.com/search/commits?q=author-email:{}&per_page=5",
-        urlencoding::encode(email)
-    );
-
-    let mut builder = http_client::http::Request::builder()
-        .uri(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "rgitui");
-    if let Some(token) = token {
-        builder = builder.header("Authorization", format!("Bearer {token}"));
-    }
-    let Ok(request) = builder.body(Default::default()) else {
-        return CommitSearch::Unknown;
-    };
-    let Ok(response) = http.send(request).await else {
-        return CommitSearch::Unknown;
-    };
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    };
-    let status = response.status().as_u16();
-    let remaining = header("x-ratelimit-remaining");
-    let reset = header("x-ratelimit-reset");
-    let retry_after = header("retry-after");
-    if let Some(until) = search_pause(status, remaining, reset, retry_after, now_secs()) {
-        return CommitSearch::RateLimited { until };
-    }
-    if status == 422 {
-        // GitHub refuses the query: an address it cannot search for has no
-        // account to find.
-        return CommitSearch::NoAccount;
-    }
-    if !(200..300).contains(&status) {
-        return CommitSearch::Unknown;
-    }
-
-    let mut body = String::new();
-    if response
-        .into_body()
-        .read_to_string(&mut body)
-        .await
-        .is_err()
-    {
-        return CommitSearch::Unknown;
-    }
-    match commit_author_avatar(&body, email) {
-        Some(url) => CommitSearch::Avatar(url),
-        None if body_is_search_result(&body) => CommitSearch::NoAccount,
-        None => CommitSearch::Unknown,
-    }
-}
-
-/// Until when to stop searching after an answer with `status` and these
-/// rate-limit headers: when GitHub refused for the rate limit, or when it
-/// was the last request the limit allowed.
-fn search_pause(
-    status: u16,
-    remaining: Option<u64>,
-    reset: Option<u64>,
-    retry_after: Option<u64>,
-    now: u64,
-) -> Option<u64> {
-    let refused = matches!(status, 403 | 429);
-    if refused {
-        if let Some(retry_after) = retry_after {
-            return Some(now + retry_after);
-        }
-    }
-    let exhausted = remaining == Some(0) || (refused && remaining.is_none());
-    exhausted.then(|| reset.filter(|reset| *reset > now).unwrap_or(now + 60))
-}
-
-/// Whether `body` is a commit search answer at all, as opposed to an error
-/// message in place of one.
-fn body_is_search_result(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|json| json.get("items").is_some_and(|items| items.is_array()))
-}
-
-/// Reads the avatar of the account behind `email` out of a commit search
-/// response.
-///
-/// Only a commit authored with exactly that address counts, and only when
-/// GitHub has linked it to an account: a commit by an address nobody has
-/// claimed has no `author`, and the author is then left without a picture.
-fn commit_author_avatar(body: &str, email: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    json.get("items")?.as_array()?.iter().find_map(|item| {
-        let committed_as = item.pointer("/commit/author/email")?.as_str()?;
-        if !committed_as.eq_ignore_ascii_case(email) {
-            return None;
-        }
-        let avatar = item.pointer("/author/avatar_url")?.as_str()?;
-        Some(small_avatar_url(avatar))
-    })
-}
-
 fn gravatar_url(email: &str, size: u32) -> String {
     let hash = md5::compute(email.trim().to_lowercase().as_bytes());
     format!(
@@ -615,86 +470,30 @@ mod tests {
         assert_eq!(github_noreply_avatar("user@github.com"), None);
     }
 
-    fn commit_search(items: serde_json::Value) -> String {
-        serde_json::json!({ "total_count": 1, "items": items }).to_string()
+    #[test]
+    fn default_settings_queue_no_avatar_lookups() {
+        let settings = AppSettings::default();
+        assert!(!avatars_enabled(&settings));
+        assert!(AvatarResolver::default().queue.is_empty());
     }
 
     #[test]
-    fn the_account_github_attributes_the_commit_to_supplies_the_avatar() {
-        let body = commit_search(serde_json::json!([{
-            "commit": {"author": {"name": "Ada", "email": "Ada@Example.com"}},
-            "author": {
-                "login": "ada",
-                "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"
-            }
-        }]));
-        assert_eq!(
-            commit_author_avatar(&body, "ada@example.com"),
-            Some("https://avatars.githubusercontent.com/u/1?v=4&s=48".to_string())
-        );
+    fn enabling_the_toggle_allows_direct_resolution_without_plaintext_search() {
+        let mut settings = AppSettings::default();
+        settings.fetch_avatars = true;
+        assert!(avatars_enabled(&settings));
+        let url = gravatar_url("author@example.com", AVATAR_SIZE);
+        assert!(!url.contains("author@example.com"));
+        assert!(!url.contains("author%40example.com"));
     }
 
     #[test]
-    fn a_commit_github_links_to_no_account_gives_no_avatar() {
-        let body = commit_search(serde_json::json!([{
-            "commit": {"author": {"name": "Ada", "email": "ada@example.com"}},
-            "author": null
-        }]));
-        assert_eq!(commit_author_avatar(&body, "ada@example.com"), None);
-    }
-
-    #[test]
-    fn a_commit_by_another_address_is_not_the_author() {
-        let body = commit_search(serde_json::json!([
-            {
-                "commit": {"author": {"name": "Ada", "email": "ada@example.org"}},
-                "author": {"avatar_url": "https://avatars.githubusercontent.com/u/2?v=4"}
-            },
-            {
-                "commit": {"author": {"name": "Ada", "email": "ada@example.com"}},
-                "author": {"avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"}
-            }
-        ]));
-        assert_eq!(
-            commit_author_avatar(&body, "ada@example.com"),
-            Some("https://avatars.githubusercontent.com/u/1?v=4&s=48".to_string())
-        );
-        assert_eq!(commit_author_avatar(&body, "ada@example.net"), None);
-    }
-
-    #[test]
-    fn a_response_that_is_not_a_search_result_gives_no_avatar() {
-        assert_eq!(commit_author_avatar("", "ada@example.com"), None);
-        assert_eq!(
-            commit_author_avatar(
-                r#"{"message": "API rate limit exceeded"}"#,
-                "ada@example.com"
-            ),
-            None
-        );
-        assert_eq!(
-            commit_author_avatar(&commit_search(serde_json::json!([])), "a@b.c"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_spent_search_limit_pauses_until_its_reset() {
-        let now = 1_000;
-        assert_eq!(search_pause(200, Some(5), Some(1_060), None, now), None);
-        assert_eq!(
-            search_pause(200, Some(0), Some(1_060), None, now),
-            Some(1_060)
-        );
-        assert_eq!(
-            search_pause(403, Some(0), Some(1_030), None, now),
-            Some(1_030)
-        );
-        assert_eq!(search_pause(429, None, None, Some(20), now), Some(1_020));
-        assert_eq!(search_pause(403, None, None, None, now), Some(1_060));
-        // A 403 that still has quota left is not the rate limit.
-        assert_eq!(search_pause(403, Some(9), Some(1_060), None, now), None);
-        assert_eq!(search_pause(500, None, None, None, now), None);
+    fn no_plaintext_author_email_search_endpoint_remains() {
+        const SOURCE: &str = include_str!("avatar_resolver.rs");
+        const FORBIDDEN_QUERY: &str = concat!("author-", "email:");
+        const FORBIDDEN_ENDPOINT: &str = concat!("api.github.com/search/", "commits");
+        assert!(!SOURCE.contains(FORBIDDEN_QUERY));
+        assert!(!SOURCE.contains(FORBIDDEN_ENDPOINT));
     }
 
     #[test]
@@ -703,15 +502,6 @@ mod tests {
         assert_eq!(image_check_for_status(410), ImageCheck::Missing);
         assert_eq!(image_check_for_status(500), ImageCheck::Unknown);
         assert_eq!(image_check_for_status(429), ImageCheck::Unknown);
-    }
-
-    #[test]
-    fn an_error_body_is_not_an_empty_search_result() {
-        assert!(body_is_search_result(&commit_search(serde_json::json!([]))));
-        assert!(!body_is_search_result(
-            r#"{"message": "API rate limit exceeded"}"#
-        ));
-        assert!(!body_is_search_result("<html>"));
     }
 
     #[test]

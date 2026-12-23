@@ -7,6 +7,19 @@ use gpui::Global;
 
 static DISK_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// A short identifier for an email address that is safe to log: the first
+/// character of the local part and the domain, never the full address.
+pub fn redact_email(email: &str) -> String {
+    let email = email.trim();
+    match email.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+            let first = local.chars().next().unwrap_or('*');
+            format!("{first}***@{domain}")
+        }
+        _ => "***".to_string(),
+    }
+}
+
 /// How long "this address has no picture anywhere" stands before the sources
 /// are asked again, in seconds.
 pub const NOT_FOUND_RETRY_SECS: u64 = 7 * 24 * 60 * 60;
@@ -269,7 +282,7 @@ impl AvatarCache {
     pub fn set_resolved(&mut self, email: String, url: String) {
         log::debug!(
             "AvatarCache::set_resolved: email={} cache_size={}",
-            email,
+            redact_email(&email),
             self.cache.len()
         );
         self.pending.remove(&email);
@@ -300,14 +313,17 @@ impl AvatarCache {
 
     /// Record that no source has a picture for `email`, as of `checked_at`.
     pub fn set_not_found(&mut self, email: String, checked_at: u64) {
-        log::debug!("AvatarCache::set_not_found: email={}", email);
+        log::debug!("AvatarCache::set_not_found: email={}", redact_email(&email));
         self.set_unresolved(email, AvatarState::NotFound { checked_at });
     }
 
     /// Record that `email` could not be looked up for now, and when to try
     /// again. Not persisted: the next session asks afresh.
     pub fn set_unavailable(&mut self, email: String, retry_at: u64) {
-        log::debug!("AvatarCache::set_unavailable: email={}", email);
+        log::debug!(
+            "AvatarCache::set_unavailable: email={}",
+            redact_email(&email)
+        );
         self.set_unresolved(email, AvatarState::Unavailable { retry_at });
     }
 
@@ -315,7 +331,10 @@ impl AvatarCache {
         self.pending.remove(&email);
         // Don't waste capacity on unresolved entries when the cache is full.
         if self.cache.len() >= Self::MAX_ENTRIES && !self.cache.contains_key(&email) {
-            log::debug!("AvatarCache: skipped (at capacity), email={}", email);
+            log::debug!(
+                "AvatarCache: skipped (at capacity), email={}",
+                redact_email(&email)
+            );
             return;
         }
         if let Some(pos) = self.order.iter().position(|k| k == &email) {
@@ -517,6 +536,15 @@ mod tests {
                 "carol@example.com=!42"
             )
         );
+    }
+
+    #[test]
+    fn a_redacted_email_hides_the_full_address() {
+        let redacted = redact_email("alice@example.com");
+        assert_eq!(redacted, "a***@example.com");
+        assert!(!redacted.contains("alice"));
+        assert_eq!(redact_email("not-an-address"), "***");
+        assert_eq!(redact_email("@example.com"), "***");
     }
 
     // --- AvatarCache in-memory behaviour tests ---

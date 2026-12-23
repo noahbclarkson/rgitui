@@ -1836,6 +1836,8 @@ english_messages! {
     "settings.editor_page.description" => "How code and diffs are shown and computed. Changes apply at once to every open diff.",
     "settings.external_tools.description" => "Select a detected application or enter a custom command.",
     "settings.external_tools.title" => "External Tools",
+    "settings.fetch_avatars.description" => "Look up commit author avatars over the network from GitHub no-reply addresses and Gravatar. Off by default: opening a repository sends no avatar requests until you turn it on.",
+    "settings.fetch_avatars.title" => "Fetch Author Avatars",
     "settings.font_size.title" => "Interface Size",
     "settings.general_page.description" => "General application behavior and workspace defaults.",
     "settings.graph.angular" => "Angular",
