@@ -537,6 +537,10 @@
           "description": "Unstage the hunks or lines under the diff selection. Command id: `unstage_selection`."
         },
         {
+          "const": "diff::DiscardSelection",
+          "description": "Discard the unstaged hunks or lines under the diff selection. Command id: `discard_selection`."
+        },
+        {
           "const": "diff::StageCurrentHunk",
           "description": "Stage the hunk under the diff cursor. Command id: `stage_current_hunk`."
         },

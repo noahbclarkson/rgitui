@@ -280,6 +280,7 @@ impl Workspace {
             CommandId::TogglePartialSelection => diff.toggle_partial_mode(cx),
             CommandId::StageSelection => diff.stage_selection(cx),
             CommandId::UnstageSelection => diff.unstage_selection(cx),
+            CommandId::DiscardSelection => diff.discard_selection(cx),
             CommandId::StageCurrentHunk => diff.stage_current_hunk(cx),
             CommandId::UnstageCurrentHunk => diff.unstage_current_hunk(cx),
             CommandId::ApplySelection => diff.apply_selection(cx),
@@ -1093,6 +1094,7 @@ impl Workspace {
             | CommandId::TogglePartialSelection
             | CommandId::StageSelection
             | CommandId::UnstageSelection
+            | CommandId::DiscardSelection
             | CommandId::StageCurrentHunk
             | CommandId::UnstageCurrentHunk
             | CommandId::ApplySelection

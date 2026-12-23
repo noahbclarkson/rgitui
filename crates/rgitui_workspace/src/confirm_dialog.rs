@@ -1,6 +1,9 @@
+use std::path::PathBuf;
+
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
-use rgitui_git::{RepoState, StashEntry};
+use rgitui_diff::DiffOperation;
+use rgitui_git::{PartialChange, RepoState, StashEntry};
 use rgitui_i18n::{t, tp, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
@@ -35,6 +38,11 @@ pub enum ConfirmAction {
         name: String,
         /// A branch that holds all of its commits.
         merged_into: Option<String>,
+    },
+    /// Discard some hunks or lines of a file's unstaged diff, in `worktree`.
+    DiscardPart {
+        change: PartialChange,
+        worktree: PathBuf,
     },
     TagDelete(String),
     RemoveRemote(String),
@@ -168,7 +176,11 @@ impl ConfirmDialog {
     /// The confirm button's label for `action`, in the active language.
     fn confirm_label(action: &Option<ConfirmAction>) -> SharedString {
         match action {
-            Some(ConfirmAction::DiscardFile(_) | ConfirmAction::DiscardAll { .. }) => {
+            Some(
+                ConfirmAction::DiscardFile(_)
+                | ConfirmAction::DiscardPart { .. }
+                | ConfirmAction::DiscardAll { .. },
+            ) => {
                 t!("confirm.discard")
             }
             Some(ConfirmAction::DeleteUntrackedFile(_)) => t!("confirm.delete_file"),
@@ -200,6 +212,13 @@ impl ConfirmDialog {
             ConfirmAction::DeleteUntrackedFile(path) => (
                 t!("confirm.title.delete_untracked_file"),
                 t!("confirm.body.delete_untracked_file", path = path),
+            ),
+            ConfirmAction::DiscardPart { change, .. } => (
+                DiffOperation::Discard.selection_label(&change.selection),
+                t!(
+                    "confirm.body.discard_part",
+                    path = change.displayed.path.display()
+                ),
             ),
             ConfirmAction::DiscardAll { files } => (
                 t!("confirm.title.discard_all"),

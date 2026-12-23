@@ -327,7 +327,7 @@ impl Workspace {
 
     /// Asks before `action` unless the user turned confirmations of
     /// destructive operations off, in which case it is carried out.
-    fn confirm_destructive(
+    pub(super) fn confirm_destructive(
         &mut self,
         action: ConfirmAction,
         warning: Option<Message>,

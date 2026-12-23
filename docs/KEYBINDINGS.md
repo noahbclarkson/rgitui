@@ -174,6 +174,7 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `p` | `DiffViewer && !modal && !TextInput` | `diff::TogglePartialSelection` | Toggle line-level selection in the diff viewer. |
 | `s` or `shift-s` | `DiffViewer && !modal && !TextInput` | `diff::StageSelection` | Stage the hunks or lines under the diff selection. |
 | `u` or `shift-u` | `DiffViewer && !modal && !TextInput` | `diff::UnstageSelection` | Unstage the hunks or lines under the diff selection. |
+| `x` or `shift-x` | `DiffViewer && !modal && !TextInput` | `diff::DiscardSelection` | Discard the unstaged hunks or lines under the diff selection. |
 | `alt-s` | `DiffViewer && !modal && !TextInput` | `diff::StageCurrentHunk` | Stage the hunk under the diff cursor. |
 | `alt-u` | `DiffViewer && !modal && !TextInput` | `diff::UnstageCurrentHunk` | Unstage the hunk under the diff cursor. |
 | `a` or `shift-a` | `DiffViewer && !modal && !TextInput` | `diff::ApplySelection` | Apply the hunks or lines under the diff selection to the working tree. |

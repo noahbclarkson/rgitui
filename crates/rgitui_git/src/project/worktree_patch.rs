@@ -43,11 +43,13 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 use git2::{FileMode, IndexEntry, IndexTime, Oid, Repository};
+use rgitui_settings::{DiffContentOptions, IgnoreWhitespace};
 
 /// Serializes every in-process filesystem transaction performed by this
-/// module and by discarding files. The filesystem compare-and-swap checks still defend against edits
-/// from editors and other processes; this lock prevents two background tasks
-/// in rgitui from both accepting the same pre-image.
+/// module, by discarding files, and by the partial index writes of
+/// [`super::staging`]. The filesystem compare-and-swap checks still defend
+/// against edits from editors and other processes; this lock prevents two
+/// background tasks in rgitui from both accepting the same pre-image.
 pub(super) static WORKTREE_MUTATION_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Which side of a diff the working tree should be moved toward.
@@ -243,19 +245,8 @@ pub struct WorktreePatchOutcome {
 
 /// Split `text` into lines, keeping each line's terminator so a file with no
 /// trailing newline round-trips unchanged.
-pub(crate) fn split_keeping_terminators(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        current.push(ch);
-        if ch == '\n' {
-            lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
+pub(crate) fn split_keeping_terminators(text: &[u8]) -> Vec<&[u8]> {
+    text.split_inclusive(|byte| *byte == b'\n').collect()
 }
 
 /// One line of a hunk, reduced to what the rewrite needs.
@@ -267,11 +258,11 @@ pub(crate) enum ScopedLine {
     },
     Addition {
         new_lineno: usize,
-        text: String,
+        text: Vec<u8>,
     },
     Deletion {
         old_lineno: usize,
-        text: String,
+        text: Vec<u8>,
     },
 }
 
@@ -323,30 +314,34 @@ impl ScopedLine {
 ///
 /// Pure: no repository, no filesystem, no GPUI, and both directions run the same
 /// walk with the two sides swapped, so an apply and a revert can never disagree
-/// about which lines they touch.
+/// about which lines they touch. Works on bytes: git stores text in whatever
+/// encoding it was written in.
 pub(crate) fn rewrite_side(
-    base: &[String],
+    base: &[&[u8]],
     hunks: &[Vec<ScopedLine>],
     direction: WorktreePatchDirection,
     selected_hunks: Option<&HashSet<usize>>,
     selected_lines: Option<&SelectedLines>,
-) -> String {
+) -> Vec<u8> {
     /// Emit base lines from `cursor` up to (but not including) `upto`.
     fn copy_base_through<'a>(
-        pieces: &mut Vec<&'a str>,
-        base: &'a [String],
+        pieces: &mut Vec<&'a [u8]>,
+        base: &[&'a [u8]],
         cursor: &mut usize,
         upto: usize,
     ) {
         while *cursor < upto && *cursor <= base.len() {
-            pieces.push(&base[*cursor - 1]);
+            pieces.push(base[*cursor - 1]);
             *cursor += 1;
         }
     }
 
-    let mut pieces: Vec<&str> = Vec::new();
+    let mut pieces: Vec<&[u8]> = Vec::new();
     // Next base line number not yet emitted, 1-based.
     let mut cursor = 1usize;
+    // How many lines the hunks so far have added and removed in the diff itself,
+    // selected or not: what a line number differs by between the two sides.
+    let (mut added, mut removed) = (0usize, 0usize);
 
     for (hunk_index, lines) in hunks.iter().enumerate() {
         let hunk_selected = selected_hunks.is_none_or(|set| set.contains(&hunk_index));
@@ -366,9 +361,27 @@ pub(crate) fn rewrite_side(
             }
         };
 
-        // Copy the untouched region ahead of this hunk.
-        if let Some(first) = lines.iter().filter_map(|l| l.base_lineno(direction)).min() {
+        // Copy the untouched region ahead of this hunk. One with no line on the
+        // base side, which happens when no context is shown, still has a place
+        // there: the one its first line comes to on that side.
+        let first = lines
+            .iter()
+            .filter_map(|line| line.base_lineno(direction))
+            .min()
+            .or_else(|| match lines.first()? {
+                ScopedLine::Addition { new_lineno, .. } => Some(new_lineno + removed - added),
+                ScopedLine::Deletion { old_lineno, .. } => Some(old_lineno + added - removed),
+                ScopedLine::Context { .. } => None,
+            });
+        if let Some(first) = first {
             copy_base_through(&mut pieces, base, &mut cursor, first);
+        }
+        for line in lines {
+            match line {
+                ScopedLine::Addition { .. } => added += 1,
+                ScopedLine::Deletion { .. } => removed += 1,
+                ScopedLine::Context { .. } => {}
+            }
         }
 
         let mut index = 0;
@@ -377,7 +390,7 @@ pub(crate) fn rewrite_side(
                 if let Some(lineno) = lines[index].base_lineno(direction) {
                     copy_base_through(&mut pieces, base, &mut cursor, lineno);
                     if lineno <= base.len() {
-                        pieces.push(&base[lineno - 1]);
+                        pieces.push(base[lineno - 1]);
                     }
                     cursor = lineno + 1;
                 }
@@ -408,13 +421,13 @@ pub(crate) fn rewrite_side(
                     .filter(|line| !is_selected(line))
                     .and_then(|line| line.base_lineno(direction))
                     .filter(|lineno| *lineno <= base.len())
-                    .map(|lineno| base[lineno - 1].as_str());
+                    .map(|lineno| base[lineno - 1]);
                 let applied_target =
                     target_line
                         .filter(|line| is_selected(line))
                         .and_then(|line| match line {
                             ScopedLine::Addition { text, .. }
-                            | ScopedLine::Deletion { text, .. } => Some(text.as_str()),
+                            | ScopedLine::Deletion { text, .. } => Some(text.as_slice()),
                             ScopedLine::Context { .. } => None,
                         });
 
@@ -444,12 +457,16 @@ pub(crate) fn rewrite_side(
     // Only the last piece may lack a newline: any earlier one that arrives
     // without one gains it, so the other side's unterminated final line landing
     // mid-file cannot glue two lines together.
+    let line_ending: &[u8] = match pieces.iter().find(|piece| piece.ends_with(b"\n")) {
+        Some(piece) if piece.ends_with(b"\r\n") => b"\r\n",
+        _ => b"\n",
+    };
     let count = pieces.len();
-    let mut out = String::new();
+    let mut out = Vec::new();
     for (index, piece) in pieces.into_iter().enumerate() {
-        out.push_str(piece);
-        if !piece.ends_with('\n') && index + 1 < count {
-            out.push('\n');
+        out.extend_from_slice(piece);
+        if !piece.ends_with(b"\n") && index + 1 < count {
+            out.extend_from_slice(line_ending);
         }
     }
     out
@@ -483,6 +500,15 @@ impl SelectedLines {
             }
         }
         selected
+    }
+
+    /// Whether the changed line numbered `(old, new)` is selected.
+    pub(super) fn contains_pair(&self, pair: &(Option<usize>, Option<usize>)) -> bool {
+        match *pair {
+            (None, Some(new)) => self.contains_addition(new),
+            (Some(old), None) => self.contains_deletion(old),
+            _ => false,
+        }
     }
 
     fn contains_addition(&self, new_lineno: usize) -> bool {
@@ -520,19 +546,21 @@ fn is_regular_blob_mode(mode: FileMode) -> bool {
 
 /// Read `file_path`'s diff out of `source` as hunks of [`ScopedLine`]s.
 ///
-/// Textual deltas use the viewer's default diff shape so their hunk indices line
-/// up with `parse_multi_file_diff`. Type changes are kept intact only so an
+/// The diff is computed under `content`, as the viewer's was, so its hunks and
+/// line numbers are the ones on screen. Type changes are kept intact only so an
 /// unsupported symlink or submodule cannot masquerade as a plain deletion.
 fn scoped_hunks(
     repo: &Repository,
     source: &WorktreePatchSource,
     file_path: &Path,
+    content: DiffContentOptions,
 ) -> Result<FileDiffSides> {
     let (from_tree, to_tree) = source.trees(repo)?;
     // Keep regular-file/symlink/submodule transitions in one delta. With
     // libgit2's default split form, the first matching delta can look like a
     // harmless deletion and hide the non-regular addition that follows it.
     let mut options = git2::DiffOptions::new();
+    super::diff::apply_content_options(&mut options, content);
     options.include_typechange(true);
     let mut diff =
         repo.diff_tree_to_tree(from_tree.as_ref(), to_tree.as_ref(), Some(&mut options))?;
@@ -593,7 +621,8 @@ fn scoped_hunks(
                                         file_path.display()
                                     )
                                 })?
-                                .to_owned();
+                                .as_bytes()
+                                .to_vec();
                             lines.push(ScopedLine::Addition {
                                 new_lineno: new as usize,
                                 text,
@@ -609,7 +638,8 @@ fn scoped_hunks(
                                         file_path.display()
                                     )
                                 })?
-                                .to_owned();
+                                .as_bytes()
+                                .to_vec();
                             lines.push(ScopedLine::Deletion {
                                 old_lineno: old as usize,
                                 text,
@@ -660,7 +690,7 @@ fn blob_text(repo: &Repository, blob: Option<Oid>, file_path: &Path) -> Result<S
     }
 }
 
-fn validate_relative_file_path(path: &Path) -> Result<()> {
+pub(super) fn validate_relative_file_path(path: &Path) -> Result<()> {
     use std::path::Component;
 
     let structurally_invalid = path.as_os_str().is_empty()
@@ -784,7 +814,7 @@ fn permissions_from_metadata(metadata: &std::fs::Metadata) -> WorktreeFilePermis
     }
 }
 
-fn permissions_for_new_file(mode: FileMode) -> WorktreeFilePermissions {
+pub(super) fn permissions_for_new_file(mode: FileMode) -> WorktreeFilePermissions {
     #[cfg(unix)]
     {
         WorktreeFilePermissions {
@@ -821,7 +851,10 @@ fn apply_permissions(file: &std::fs::File, permissions: &WorktreeFilePermissions
 
 /// Read a path only after lstat-style validation. `None` means the path or one
 /// of its parents does not exist; links and non-regular files are errors.
-fn read_worktree_file_state(workdir: &Path, path: &Path) -> Result<Option<WorktreeFileState>> {
+pub(super) fn read_worktree_file_state(
+    workdir: &Path,
+    path: &Path,
+) -> Result<Option<WorktreeFileState>> {
     validate_relative_file_path(path)?;
     if !validate_parent_chain(workdir, path, false)? {
         return Ok(None);
@@ -1007,7 +1040,7 @@ fn changed_during_operation(path: &Path, purpose: &str) -> anyhow::Error {
 
 /// Atomically replace or delete one path only if its exact current bytes and
 /// permissions still match `expected`.
-fn replace_file_if_unchanged(
+pub(super) fn replace_file_if_unchanged(
     workdir: &Path,
     path: &Path,
     expected: &Option<WorktreeFileState>,
@@ -1077,7 +1110,14 @@ pub fn apply_worktree_patch(
     source: &WorktreePatchSource,
     scope: &WorktreePatchScope,
     direction: WorktreePatchDirection,
+    content: DiffContentOptions,
 ) -> Result<WorktreePatchOutcome> {
+    // The viewer offers no hunks or lines while whitespace is ignored. A whole
+    // file is offered then too, and takes its whitespace changes along.
+    let content = DiffContentOptions {
+        ignore_whitespace: IgnoreWhitespace::None,
+        ..content
+    };
     let repo = Repository::open(worktree_path).with_context(|| {
         format!(
             "Failed to open the repository at {}",
@@ -1103,7 +1143,7 @@ pub fn apply_worktree_patch(
         new_blob,
         old_mode,
         new_mode,
-    } = scoped_hunks(&repo, source, file_path)?;
+    } = scoped_hunks(&repo, source, file_path, content)?;
 
     let selected_hunks = match scope {
         WorktreePatchScope::File | WorktreePatchScope::Lines(_) => None,
@@ -1139,14 +1179,14 @@ pub fn apply_worktree_patch(
     };
 
     let base_text = blob_text(&repo, base_blob, file_path)?;
-    let base_lines = split_keeping_terminators(&base_text);
-    let target_text = rewrite_side(
-        &base_lines,
+    let target_text = String::from_utf8(rewrite_side(
+        &split_keeping_terminators(base_text.as_bytes()),
         &hunks,
         direction,
         selected_hunks.as_ref(),
         selected_lines.as_ref(),
-    );
+    ))
+    .context("Lines of valid UTF-8 made up a text that is not")?;
 
     if target_text == base_text {
         anyhow::bail!(
@@ -1453,7 +1493,7 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use super::{GitProject, GitProjectEvent, RefreshData};
 use crate::types::GitOperationKind;
 
-fn run_mutation_then_refresh<M, R>(
+pub(super) fn run_mutation_then_refresh<M, R>(
     mutation: impl FnOnce() -> Result<M>,
     refresh: impl FnOnce() -> Result<R>,
 ) -> Result<(M, Result<R>)> {
@@ -1462,7 +1502,8 @@ fn run_mutation_then_refresh<M, R>(
 }
 
 impl GitProject {
-    /// Apply or revert part of another revision's diff in `worktree_path`.
+    /// Apply or revert part of another revision's diff, as computed under
+    /// `content`, in `worktree_path`.
     ///
     /// The heavy work — resolving trees, rewriting lines, merging and writing —
     /// happens on the background executor; only the refresh snapshot and the
@@ -1473,6 +1514,7 @@ impl GitProject {
         source: WorktreePatchSource,
         scope: WorktreePatchScope,
         direction: WorktreePatchDirection,
+        content: DiffContentOptions,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
@@ -1524,6 +1566,7 @@ impl GitProject {
                                 &task_source,
                                 &task_scope,
                                 direction,
+                                content,
                             )
                         },
                         || refresh.gather(),
@@ -1609,6 +1652,8 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            cx.notify();
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -1684,6 +1729,8 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            cx.notify();
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -1719,14 +1766,14 @@ mod tests {
     fn addition(new: usize, text: &str) -> ScopedLine {
         ScopedLine::Addition {
             new_lineno: new,
-            text: text.to_string(),
+            text: text.as_bytes().to_vec(),
         }
     }
 
     fn deletion(old: usize, text: &str) -> ScopedLine {
         ScopedLine::Deletion {
             old_lineno: old,
-            text: text.to_string(),
+            text: text.as_bytes().to_vec(),
         }
     }
 
@@ -1734,17 +1781,20 @@ mod tests {
 
     #[test]
     fn split_keeps_line_terminators() {
-        assert_eq!(split_keeping_terminators("a\nb\n"), vec!["a\n", "b\n"]);
+        assert_eq!(split_keeping_terminators(b"a\nb\n"), [b"a\n", b"b\n"]);
     }
 
     #[test]
     fn split_keeps_a_final_line_without_a_newline() {
-        assert_eq!(split_keeping_terminators("a\nb"), vec!["a\n", "b"]);
+        assert_eq!(
+            split_keeping_terminators(b"a\nb"),
+            [b"a\n".as_slice(), b"b"]
+        );
     }
 
     #[test]
     fn split_of_empty_text_has_no_lines() {
-        assert!(split_keeping_terminators("").is_empty());
+        assert!(split_keeping_terminators(b"").is_empty());
     }
 
     // ── rewrite_side ──────────────────────────────────────────────
@@ -1756,13 +1806,14 @@ mod tests {
         selected_hunks: Option<&HashSet<usize>>,
         selected_lines: Option<&SelectedLines>,
     ) -> String {
-        rewrite_side(
-            &split_keeping_terminators(base),
+        String::from_utf8(rewrite_side(
+            &split_keeping_terminators(base.as_bytes()),
             hunks,
             direction,
             selected_hunks,
             selected_lines,
-        )
+        ))
+        .unwrap()
     }
 
     /// `b` → `B2` as one hunk of a three-line file.
@@ -1936,6 +1987,34 @@ mod tests {
         let hunks = vec![vec![addition(1, "new\n"), context(1, 2)]];
         let out = rewrite("a\n", &hunks, WorktreePatchDirection::Apply, None, None);
         assert_eq!(out, "new\na\n");
+    }
+
+    #[test]
+    fn hunks_without_context_land_where_they_belong() {
+        let base = "a\nb\nc\nd\ne\n";
+        // `b` removed, then `new` added after `d`.
+        let hunks = vec![vec![deletion(2, "b\n")], vec![addition(4, "new\n")]];
+        let target = "a\nc\nd\nnew\ne\n";
+        let only_second = HashSet::from([1usize]);
+        for (selected, applied, reverted) in [
+            (None, target, base),
+            (Some(&only_second), "a\nb\nc\nd\nnew\ne\n", "a\nc\nd\ne\n"),
+        ] {
+            assert_eq!(
+                rewrite(base, &hunks, WorktreePatchDirection::Apply, selected, None),
+                applied
+            );
+            assert_eq!(
+                rewrite(
+                    target,
+                    &hunks,
+                    WorktreePatchDirection::Revert,
+                    selected,
+                    None
+                ),
+                reverted
+            );
+        }
     }
 
     #[test]
@@ -2226,7 +2305,14 @@ mod worktree_patch_integration_tests {
         scope: WorktreePatchScope,
         direction: WorktreePatchDirection,
     ) -> Result<WorktreePatchOutcome> {
-        apply_worktree_patch(&fixture.path, Path::new(file), source, &scope, direction)
+        apply_worktree_patch(
+            &fixture.path,
+            Path::new(file),
+            source,
+            &scope,
+            direction,
+            DiffContentOptions::default(),
+        )
     }
 
     // ── hunk apply / revert on a clean tree ───────────────────────
@@ -2938,6 +3024,7 @@ mod worktree_patch_integration_tests {
             &WorktreePatchSource::Commit(oid),
             &WorktreePatchScope::File,
             WorktreePatchDirection::Apply,
+            DiffContentOptions::default(),
         )
         .expect_err("parent traversal is never a working-tree file path");
         assert!(error.to_string().contains("relative"), "got: {error}");

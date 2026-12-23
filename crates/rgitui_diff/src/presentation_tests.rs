@@ -308,10 +308,10 @@ fn hunk_operations_in_the_whole_file_view_explain_themselves() {
             probe.nothing_to_act_on(),
             vec![NothingToActOn::NotInDiff; 3]
         );
-        assert!(!probe.events.iter().any(|event| matches!(
-            event,
-            DiffViewerEvent::HunkStageRequested(_) | DiffViewerEvent::LineStageRequested(_)
-        )));
+        assert!(!probe
+            .events
+            .iter()
+            .any(|event| matches!(event, DiffViewerEvent::PartialChangeRequested(_))));
         assert!(!probe.viewer.read(cx).partial_mode);
     });
 }

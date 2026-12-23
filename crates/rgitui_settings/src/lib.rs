@@ -271,14 +271,6 @@ impl DiffContentOptions {
     pub fn ignores_whitespace(&self) -> bool {
         self.ignore_whitespace != IgnoreWhitespace::None
     }
-
-    /// Whether hunks are cut as git cuts them by default, so a hunk's index
-    /// names the same hunk in the patch staging builds.
-    pub fn has_default_hunks(&self) -> bool {
-        self.context_lines == ContextLines::default()
-            && self.algorithm == DiffAlgorithm::default()
-            && !self.ignores_whitespace()
-    }
 }
 
 /// The visual style used for the commit graph.
@@ -3862,15 +3854,11 @@ mod tests {
     }
 
     #[test]
-    fn only_untouched_options_keep_git_s_own_hunks() {
-        assert!(DiffSettings::default()
-            .content_options()
-            .has_default_hunks());
+    fn only_ignoring_whitespace_leaves_changes_out() {
         let more_context = DiffSettings {
             context_lines: ContextLines::Ten,
             ..DiffSettings::default()
         };
-        assert!(!more_context.content_options().has_default_hunks());
         assert!(!more_context.content_options().ignores_whitespace());
         let ignoring = DiffSettings {
             ignore_whitespace: IgnoreWhitespace::Amount,

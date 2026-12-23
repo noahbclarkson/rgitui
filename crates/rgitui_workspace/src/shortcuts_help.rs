@@ -369,6 +369,7 @@ fn panel_command_title(id: CommandId) -> Option<&'static str> {
         TogglePartialSelection => key!("shortcuts.title.toggle_partial_selection"),
         StageSelection => key!("shortcuts.title.stage_selection"),
         UnstageSelection => key!("shortcuts.title.unstage_selection"),
+        DiscardSelection => key!("shortcuts.title.discard_selection"),
         StageCurrentHunk => key!("shortcuts.title.stage_current_hunk"),
         UnstageCurrentHunk => key!("shortcuts.title.unstage_current_hunk"),
         ApplySelection => key!("shortcuts.title.apply_selection"),
