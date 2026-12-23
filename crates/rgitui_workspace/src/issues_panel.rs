@@ -26,7 +26,7 @@ use crate::github_view::{
     DetailHeader, GithubLabel, ItemRow, ItemState, LoadError,
 };
 use crate::markdown_view::{
-    render_markdown_with, GithubRepoRef, MarkdownOptions, MarkdownSelection,
+    render_markdown_with, GithubRepoRef, MarkdownFlavor, MarkdownOptions, MarkdownSelection,
 };
 use gpui::Entity;
 use rgitui_i18n::{key, t, tp};
@@ -1321,6 +1321,7 @@ impl IssuesPanel {
 
         if let Some(body) = issue.body.as_deref().filter(|body| !body.trim().is_empty()) {
             let options = MarkdownOptions {
+                flavor: MarkdownFlavor::Comment,
                 github: github.clone(),
                 load_remote_images: true,
                 selection: Some(self.selection.scope(1)),

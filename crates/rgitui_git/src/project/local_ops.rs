@@ -45,6 +45,9 @@ pub struct CommitOptions {
     /// Skip the `pre-commit` and `commit-msg` hooks, as
     /// `git commit --no-verify` does.
     pub skip_hooks: bool,
+    /// The commit an amend is meant to replace. One that finds HEAD somewhere
+    /// else is refused rather than rewriting whatever is there now.
+    pub replaces: Option<git2::Oid>,
 }
 
 /// What a cherry-pick or revert reports while it runs and however it ends.
@@ -411,7 +414,14 @@ pub(super) fn commit_in_worktree(
 ) -> Result<(git2::Oid, Option<AutostashRestore>)> {
     let repo = Repository::open(worktree_path)?;
 
+    let ensure_amends = |head: Option<git2::Oid>| match options.replaces {
+        Some(replaces) if options.amend && head != Some(replaces) => {
+            Err(error(msg!("git.error.amend_head_moved")))
+        }
+        _ => Ok(()),
+    };
     if options.amend {
+        ensure_amends(repo.head().ok().and_then(|head| head.target()))?;
         match RepoState::from_git2(repo.state()) {
             RepoState::Clean | RepoState::Bisect => {}
             // HEAD is not what is being worked on until a rebase finishes.
@@ -468,6 +478,8 @@ pub(super) fn commit_in_worktree(
         .map(|head| head.peel_to_commit())
         .transpose()?;
     let replaces = head.as_ref().map(|head| head.id());
+    // Again: a hook takes its time.
+    ensure_amends(replaces)?;
     let picked = cherry_pick_head(&repo);
     let (author, parents, reflog) = if options.amend {
         let head = head.ok_or_else(|| error(msg!("git.error.nothing_to_amend")))?;
@@ -7146,7 +7158,7 @@ mod commit_tests {
 
         let options = CommitOptions {
             amend: true,
-            skip_hooks: false,
+            ..Default::default()
         };
         assert!(commit(&repo, "reworded", options).is_err());
 
@@ -7157,6 +7169,26 @@ mod commit_tests {
         assert_eq!(amended.message().unwrap(), "reworded\n");
         assert_eq!(amended.author().when().seconds(), author_time);
         assert_eq!(amended.parent_ids().collect::<Vec<_>>(), parents);
+    }
+
+    #[test]
+    fn an_amend_leaves_a_commit_it_was_not_meant_for_alone() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let first = repo.head_oid();
+        repo.commit_file("a.txt", "b\n", "second");
+        let second = repo.head_oid();
+        let amend = |replaces| CommitOptions {
+            amend: true,
+            replaces: Some(replaces),
+            ..Default::default()
+        };
+
+        assert!(commit(&repo, "first, reworded", amend(first)).is_err());
+        assert_eq!(repo.head_oid(), second);
+
+        commit(&repo, "second, reworded", amend(second)).unwrap();
+        assert_eq!(head_message(&repo).trim_end(), "second, reworded");
     }
 
     /// Writes a commit on top of `parent` the way every commit is written,
