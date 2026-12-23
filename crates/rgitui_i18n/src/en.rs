@@ -1754,6 +1754,7 @@ english_messages! {
     "sidebar.age.seven_days" => "Last 7 days",
     "sidebar.age.thirty_days" => "Last 30 days",
     "sidebar.apply_stash" => "Apply stash",
+    "sidebar.branch.in_worktree.tooltip" => "Checked out in worktree {worktree}",
     "sidebar.branch.no_upstream" => "No upstream branch",
     "sidebar.branch.pull_request" => "#{number}",
     "sidebar.branch.pull_request.tooltip" => "Pull request #{number} is open for this branch",

@@ -1039,7 +1039,12 @@ impl Sidebar {
             }
             SidebarItem::LocalBranch(i) => {
                 if let Some(branch) = self.local_branches.get(i) {
-                    cx.emit(SidebarEvent::BranchCheckout(branch.name.clone()));
+                    let checkouts = BranchCheckouts::new(&self.worktrees, self.selected_worktree);
+                    cx.emit(if checkouts.is_current(branch) {
+                        SidebarEvent::BranchSelected(branch.name.clone())
+                    } else {
+                        SidebarEvent::BranchCheckout(branch.name.clone())
+                    });
                 }
             }
             SidebarItem::Remote(i) => {
@@ -1177,7 +1182,8 @@ impl Sidebar {
             SidebarItem::Stash(i) => cx.emit(SidebarEvent::StashDrop(i)),
             SidebarItem::LocalBranch(i) => {
                 if let Some(branch) = self.local_branches.get(i) {
-                    if !branch.is_head {
+                    let checkouts = BranchCheckouts::new(&self.worktrees, self.selected_worktree);
+                    if !checkouts.is_current(branch) {
                         cx.emit(SidebarEvent::BranchDelete(branch.name.clone()));
                     }
                 }
@@ -2196,6 +2202,56 @@ struct SectionHeader {
     count: gpui::Div,
 }
 
+/// Which worktree has which branch checked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BranchCheckouts {
+    /// The branch of the checkout in view, `None` while its HEAD is detached.
+    /// The outer `None` is before the worktrees are known.
+    current: Option<Option<String>>,
+    /// The name of the worktree each other checked-out branch is open in.
+    elsewhere: HashMap<String, String>,
+}
+
+impl BranchCheckouts {
+    /// `selected` is the worktree in view: the inspected one, or the
+    /// repository's own checkout, which it also is while nothing is selected.
+    fn new(worktrees: &[WorktreeInfo], selected: Option<usize>) -> Self {
+        let in_view = selected
+            .filter(|index| *index < worktrees.len())
+            .or_else(|| worktrees.iter().position(|worktree| worktree.is_current));
+        Self {
+            current: in_view.map(|index| worktrees[index].branch.clone()),
+            elsewhere: worktrees
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != in_view)
+                .filter_map(|(_, worktree)| Some((worktree.branch.clone()?, worktree.name.clone())))
+                .collect(),
+        }
+    }
+
+    fn is_current(&self, branch: &BranchInfo) -> bool {
+        match &self.current {
+            Some(current) => current.as_deref() == Some(branch.name.as_str()),
+            None => branch.is_head,
+        }
+    }
+
+    /// The other worktree `branch` is open in.
+    fn elsewhere(&self, branch: &BranchInfo) -> Option<&str> {
+        self.elsewhere.get(&branch.name).map(String::as_str)
+    }
+
+    /// Whether `is_merged_into_head`, which is about the repository's own
+    /// HEAD, is about the checkout in view.
+    fn head_is_in_view(&self, branches: &[BranchInfo]) -> bool {
+        branches
+            .iter()
+            .find(|branch| branch.is_head)
+            .is_none_or(|head| self.is_current(head))
+    }
+}
+
 /// The row a right-click menu was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowMenuTarget {
@@ -2211,6 +2267,17 @@ enum RowMenuTarget {
         is_locked: bool,
         is_missing: bool,
     },
+}
+
+/// What a local branch's row shows beside its name.
+struct LocalBranchMarks<'a> {
+    /// Checked out in the checkout in view.
+    is_current: bool,
+    /// The other worktree it is checked out in.
+    worktree: Option<&'a str>,
+    /// Merged into the current branch.
+    merged: bool,
+    pull_request: Option<u64>,
 }
 
 /// One entry of a row menu.
@@ -3015,6 +3082,8 @@ impl Sidebar {
         let branches = self.local_branches.clone();
         let keyboard_index = self.keyboard_index;
         let pull_requests = Rc::new(self.pull_requests.clone());
+        let checkouts = BranchCheckouts::new(&self.worktrees, self.selected_worktree);
+        let head_in_view = checkouts.head_is_in_view(&branches);
         let list_height = heights.local_branches;
         let overflows = flattened.len() as f32 * style.height > list_height + 0.5;
         let sidebar = cx.weak_entity();
@@ -3028,7 +3097,12 @@ impl Sidebar {
                         let branch = &branches[flattened[i]];
                         Self::render_local_branch_row(
                             branch,
-                            pull_requests.get(&branch.name).copied(),
+                            LocalBranchMarks {
+                                is_current: checkouts.is_current(branch),
+                                worktree: checkouts.elsewhere(branch),
+                                merged: head_in_view && branch.is_merged_into_head == Some(true),
+                                pull_request: pull_requests.get(&branch.name).copied(),
+                            },
                             i,
                             nav_base + i,
                             keyboard_index == Some(nav_base + i),
@@ -3054,7 +3128,7 @@ impl Sidebar {
 
     fn render_local_branch_row(
         branch: &BranchInfo,
-        pull_request: Option<u64>,
+        marks: LocalBranchMarks<'_>,
         i: usize,
         nav_index: usize,
         cursor: bool,
@@ -3062,7 +3136,7 @@ impl Sidebar {
         sidebar: &WeakEntity<Sidebar>,
     ) -> gpui::Stateful<gpui::Div> {
         let name: SharedString = branch.name.clone().into();
-        let is_head = branch.is_head;
+        let is_head = marks.is_current;
         let upstream: SharedString = match &branch.upstream {
             Some(upstream) => t!("sidebar.branch.tracks", upstream = upstream),
             None => t!("sidebar.branch.no_upstream"),
@@ -3080,7 +3154,7 @@ impl Sidebar {
             .tooltip(Tooltip::with_meta(name.clone(), upstream))
             .on_click(move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
                 Self::place_cursor(&w_click, nav_index, cx);
-                let event = if event.click_count() >= 2 {
+                let event = if event.click_count() >= 2 && !is_head {
                     SidebarEvent::BranchCheckout(click_name.to_string())
                 } else {
                     SidebarEvent::BranchSelected(click_name.to_string())
@@ -3095,7 +3169,23 @@ impl Sidebar {
             })))
             .child(row_name(name.clone(), Color::Default, is_head));
 
-        if !is_head && branch.is_merged_into_head == Some(true) {
+        if let Some(worktree) = marks.worktree {
+            row = row.child(
+                div()
+                    .id(ElementId::NamedInteger("branch-worktree".into(), i as u64))
+                    .flex_shrink_0()
+                    .tooltip(Tooltip::text(t!(
+                        "sidebar.branch.in_worktree.tooltip",
+                        worktree = worktree
+                    )))
+                    .child(
+                        rgitui_ui::Icon::new(IconName::Folder)
+                            .size(rgitui_ui::IconSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            );
+        }
+        if !is_head && marks.merged {
             row = row.child(
                 div()
                     .id(ElementId::NamedInteger("merged-branch".into(), i as u64))
@@ -3108,7 +3198,7 @@ impl Sidebar {
                     ),
             );
         }
-        if let Some(number) = pull_request {
+        if let Some(number) = marks.pull_request {
             row = row.child(
                 div()
                     .id(ElementId::NamedInteger("branch-pr".into(), i as u64))
@@ -4864,6 +4954,64 @@ mod tests {
         let detached = events(worktree_menu_items(4, false, false, false, false));
         assert!(!detached.contains(&Some(SidebarEvent::WorktreeRemoveWithBranch(4))));
         assert!(!detached.contains(&Some(SidebarEvent::WorktreeCreatePr(4))));
+    }
+
+    #[test]
+    fn the_current_branch_is_the_one_of_the_checkout_in_view() {
+        let worktree = |name: &str, branch: Option<&str>, is_current| WorktreeInfo {
+            name: name.into(),
+            path: PathBuf::from(name),
+            branch: branch.map(str::to_owned),
+            is_current,
+            is_locked: false,
+            head_detached: branch.is_none(),
+            head_oid: None,
+            status: None,
+            state: rgitui_git::RepoState::Clean,
+            last_modified: None,
+            is_missing: false,
+        };
+        let worktrees = [
+            worktree("repo", Some("main"), true),
+            worktree("agent", Some("topic"), false),
+            worktree("detached", None, false),
+        ];
+        let branch = |name: &str| BranchInfo {
+            is_head: name == "main",
+            ..make_branch(name)
+        };
+        let branches = [branch("main"), branch("topic"), branch("free")];
+        let marks = |selected| {
+            let checkouts = BranchCheckouts::new(&worktrees, selected);
+            branches
+                .iter()
+                .map(|branch| {
+                    (
+                        checkouts.is_current(branch),
+                        checkouts.elsewhere(branch).map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let in_repo = vec![(true, None), (false, Some("agent".into())), (false, None)];
+        assert_eq!(marks(None), in_repo);
+        assert_eq!(marks(Some(0)), in_repo);
+        assert_eq!(
+            marks(Some(1)),
+            [(false, Some("repo".into())), (true, None), (false, None)]
+        );
+        assert_eq!(
+            marks(Some(2)),
+            [
+                (false, Some("repo".into())),
+                (false, Some("agent".into())),
+                (false, None)
+            ],
+            "nothing is current on a detached HEAD"
+        );
+        assert!(BranchCheckouts::new(&worktrees, None).head_is_in_view(&branches));
+        assert!(!BranchCheckouts::new(&worktrees, Some(1)).head_is_in_view(&branches));
+        assert!(BranchCheckouts::new(&[], None).is_current(&branches[0]));
     }
 
     #[test]
