@@ -583,6 +583,8 @@ easier to read and to use from the keyboard.
 - **A repository opened through a symbolic link is recognised as the one it
   is.** Reopening a workspace brings the right tab to the front, and opening
   the repository again no longer adds a second tab.
+- **The window buttons on Linux are centred.** The minimise, maximise and close
+  icons sat at the top of their buttons.
 
 ## [0.6.1] - 2026-12-12
 
