@@ -1590,33 +1590,56 @@ impl Workspace {
 /// Branches and their pull requests.
 impl Workspace {
     pub(super) fn subscribe_prs_panel(panel: &Entity<crate::PrsPanel>, cx: &mut Context<Self>) {
-        cx.subscribe(panel, |this, panel, event: &crate::PrsPanelEvent, cx| {
-            if let crate::PrsPanelEvent::BranchPullRequestsChanged = event {
-                let active = this
-                    .tabs
-                    .get(this.active_tab)
-                    .is_some_and(|tab| tab.prs_panel == panel);
-                if active {
-                    super::events::update_toolbar_for_active_worktree(this, cx);
-                }
-                // The branch rows show each open pull request's number.
-                if let Some(sidebar) = this
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.prs_panel == panel)
-                    .map(|tab| tab.sidebar.clone())
-                {
-                    let numbers = panel
-                        .read(cx)
-                        .branch_pull_requests()
+        cx.subscribe(
+            panel,
+            |this, panel, event: &crate::PrsPanelEvent, cx| match event {
+                crate::PrsPanelEvent::CreatePrRequested => this.open_create_pr_dialog(cx),
+                crate::PrsPanelEvent::SignInRequested => this.open_github_sign_in(cx),
+                crate::PrsPanelEvent::BranchPullRequestsChanged => {
+                    let active = this
+                        .tabs
+                        .get(this.active_tab)
+                        .is_some_and(|tab| tab.prs_panel == panel);
+                    if active {
+                        super::events::update_toolbar_for_active_worktree(this, cx);
+                    }
+                    // The branch rows show each open pull request's number.
+                    if let Some(sidebar) = this
+                        .tabs
                         .iter()
-                        .map(|(branch, pr)| (branch.clone(), pr.number))
-                        .collect();
-                    sidebar.update(cx, |sidebar, cx| sidebar.set_pull_requests(numbers, cx));
+                        .find(|tab| tab.prs_panel == panel)
+                        .map(|tab| tab.sidebar.clone())
+                    {
+                        let numbers = panel
+                            .read(cx)
+                            .branch_pull_requests()
+                            .iter()
+                            .map(|(branch, pr)| (branch.clone(), pr.number))
+                            .collect();
+                        sidebar.update(cx, |sidebar, cx| sidebar.set_pull_requests(numbers, cx));
+                    }
                 }
+                crate::PrsPanelEvent::PrSelected(..)
+                | crate::PrsPanelEvent::ReviewSubmitted { .. } => {}
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn subscribe_issues_panel(
+        panel: &Entity<crate::IssuesPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(panel, |this, _, event: &crate::IssuesPanelEvent, cx| {
+            if let crate::IssuesPanelEvent::SignInRequested = event {
+                this.open_github_sign_in(cx);
             }
         })
         .detach();
+    }
+
+    fn open_github_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.open_accounts_settings(Some("github.com".into()), None, cx);
     }
 
     /// Each branch of the active repository that has an open pull request,

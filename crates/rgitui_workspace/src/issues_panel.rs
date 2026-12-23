@@ -17,10 +17,13 @@ use crate::github_feed::{
     feed_notice, load_more_footer, prefetch_candidates, retained_selection, DetailPrefetcher,
     PagedRows, POLL_INTERVAL,
 };
+use crate::github_remote::{
+    repository_row, repository_select, update_repository_select, GithubRemotes, GithubRepo,
+};
 use crate::github_view::{
     comment_thread, comments_loading, error_state, github_item_url, loading_rows,
-    open_on_github_tooltip, parse_github_timestamp, small_avatar_url, CommentView, DetailHeader,
-    GithubLabel, ItemRow, ItemState, LoadError,
+    open_on_github_tooltip, parse_github_timestamp, sign_in_state, small_avatar_url, CommentView,
+    DetailHeader, GithubLabel, ItemRow, ItemState, LoadError,
 };
 use crate::markdown_view::{
     render_markdown_with, GithubRepoRef, MarkdownOptions, MarkdownSelection,
@@ -30,7 +33,8 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
-    Label, LabelSize, Scrollbar, Spinner, SpinnerSize, TextInput, TextInputEvent,
+    Label, LabelSize, Scrollbar, Select, SelectEvent, Spinner, SpinnerSize, TextInput,
+    TextInputEvent,
 };
 
 use crate::keymap;
@@ -76,6 +80,8 @@ pub struct IssueComment {
 #[derive(Debug, Clone)]
 pub enum IssuesPanelEvent {
     IssueSelected(Issue, Vec<IssueComment>),
+    /// The user asked to sign in to GitHub from the panel.
+    SignInRequested,
 }
 
 impl EventEmitter<IssuesPanelEvent> for IssuesPanel {}
@@ -168,6 +174,12 @@ pub struct IssuesPanel {
     github_token: Option<String>,
     github_owner: String,
     github_repo: String,
+    /// The GitHub repositories the remotes point at; `github_owner` and
+    /// `github_repo` name the one shown.
+    remotes: GithubRemotes,
+    /// The repository picked in the panel, for as long as the tab is open.
+    chosen_repo: Option<GithubRepo>,
+    repo_select: Entity<Select>,
     view_mode: IssuesPanelView,
     selected_issue: Option<Issue>,
     selected_comments: Vec<IssueComment>,
@@ -175,7 +187,7 @@ pub struct IssuesPanel {
     /// Detail-scoped error surfaced when an issue's comments fail to load. Kept
     /// separate from `error` so a transient comment-fetch failure
     /// renders inside the detail view instead of leaking into the list view.
-    comments_error: Option<String>,
+    comments_error: Option<LoadError>,
     /// The list the rows belong to.
     loaded_list_key: Option<IssueListRequestKey>,
     /// When GitHub last confirmed the rows, in seconds since the epoch.
@@ -206,6 +218,13 @@ pub struct IssuesPanel {
 
 impl IssuesPanel {
     pub(crate) fn new(cx: &mut Context<Self>, github_data: Entity<GithubDataService>) -> Self {
+        let repo_select = repository_select("issues-repository", cx);
+        cx.subscribe(&repo_select, |this, _, event: &SelectEvent, cx| {
+            if let SelectEvent::Changed(repo) = event {
+                this.choose_repository(repo, cx);
+            }
+        })
+        .detach();
         Self {
             github_data,
             issues: Vec::new().into(),
@@ -222,6 +241,9 @@ impl IssuesPanel {
             github_token: None,
             github_owner: String::new(),
             github_repo: String::new(),
+            remotes: GithubRemotes::default(),
+            chosen_repo: None,
+            repo_select,
             view_mode: IssuesPanelView::List,
             selected_issue: None,
             selected_comments: Vec::new(),
@@ -302,44 +324,51 @@ impl IssuesPanel {
         self.query_input.update(cx, |input, cx| input.clear(cx));
     }
 
-    pub fn clear_configuration(&mut self, cx: &mut Context<Self>) {
-        if self.github_token.is_none()
-            && self.github_owner.is_empty()
-            && self.github_repo.is_empty()
-        {
-            return;
-        }
-        self.invalidate_requests_and_data(cx);
-        self.github_token = None;
-        self.github_owner.clear();
-        self.github_repo.clear();
-        self.error = None;
-        self.auth_required = false;
-        cx.notify();
-    }
-
-    pub fn configure(
+    /// Points the panel at the GitHub repositories among the remotes, or at
+    /// none. It shows the one picked in the panel, else the first.
+    pub(crate) fn configure(
         &mut self,
         token: Option<String>,
-        owner: String,
-        repo: String,
+        remotes: GithubRemotes,
         cx: &mut Context<Self>,
     ) {
+        let token = token.filter(|_| !remotes.is_empty());
         // Idempotent: a repository refresh fires on every working-tree change,
         // so skip the notify churn when nothing actually changed.
-        if self.github_token == token && self.github_owner == owner && self.github_repo == repo {
+        if self.github_token == token && self.remotes == remotes {
             return;
         }
-        let now_configured = !owner.is_empty() && !repo.is_empty();
+        self.remotes = remotes;
+        self.show_repository(token, cx);
+    }
+
+    fn choose_repository(&mut self, full_name: &str, cx: &mut Context<Self>) {
+        self.chosen_repo = self.remotes.named(full_name).cloned();
+        self.show_repository(self.github_token.clone(), cx);
+    }
+
+    fn show_repository(&mut self, token: Option<String>, cx: &mut Context<Self>) {
+        let shown = self
+            .remotes
+            .shown(self.chosen_repo.as_ref())
+            .map(|remote| remote.repo.clone());
+        update_repository_select(&self.repo_select, &self.remotes, shown.as_ref(), cx);
+        let (owner, repo) = shown
+            .map(|repo| (repo.owner, repo.name))
+            .unwrap_or_default();
+        if self.github_token == token && self.github_owner == owner && self.github_repo == repo {
+            cx.notify();
+            return;
+        }
+        let now_configured = !owner.is_empty();
         self.invalidate_requests_and_data(cx);
         self.github_token = token;
         self.github_owner = owner;
         self.github_repo = repo;
-        // Clear an error from the previous remote once a valid one is known
-        // (it loads asynchronously after the tab opens).
+        // An error from the previous repository says nothing about this one.
+        self.error = None;
+        self.auth_required = false;
         if now_configured {
-            self.error = None;
-            self.auth_required = false;
             self.load_list(false, cx);
         }
         cx.notify();
@@ -832,7 +861,7 @@ impl IssuesPanel {
             GithubUpdate::Failed(error) => {
                 self.comments_loading = false;
                 if self.selected_comments.is_empty() {
-                    self.comments_error = Some(error.message);
+                    self.comments_error = Some(LoadError::from_collection(&error));
                 }
             }
         }
@@ -1322,9 +1351,12 @@ impl IssuesPanel {
                             .color(Color::Error),
                     )
                     .child(
-                        Label::new(t!("common.comments.failed", error = err))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Error),
+                        Label::new(t!(
+                            "common.comments.failed",
+                            error = err.description(self.has_token())
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
                     ),
             );
         } else if !self.selected_comments.is_empty() {
@@ -1409,6 +1441,10 @@ impl Render for IssuesPanel {
             return panel.into_any_element();
         }
 
+        if self.remotes.len() > 1 {
+            panel = panel.child(repository_row(&self.repo_select, cx));
+        }
+
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
             return panel
                 .child(self.render_empty_state(
@@ -1421,10 +1457,12 @@ impl Render for IssuesPanel {
 
         if self.auth_required && !self.has_token() {
             return panel
-                .child(self.render_empty_state(
-                    IconName::Settings,
+                .child(sign_in_state(
                     t!("issues.sign_in"),
-                    t!("common.github_auth.description"),
+                    "issues-sign-in",
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(IssuesPanelEvent::SignInRequested)
+                    }),
                 ))
                 .into_any_element();
         }
@@ -1662,35 +1700,6 @@ fn parse_github_comments(body: &str) -> Result<Vec<IssueComment>, String> {
         .collect())
 }
 
-/// Parse GitHub owner/repo from a remote URL.
-/// Handles:
-///   https://github.com/owner/repo.git
-///   git@github.com:owner/repo.git
-///   ssh://git@github.com/owner/repo.git
-pub fn parse_github_owner_repo(url: &str) -> Option<(String, String)> {
-    let path = if let Some(rest) = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-    {
-        rest
-    } else if url.contains("github.com:") {
-        url.split("github.com:").nth(1)?
-    } else {
-        url.strip_prefix("ssh://")?.split("github.com/").nth(1)?
-    };
-
-    let path = path.trim_end_matches(".git").trim_end_matches('/');
-    let mut parts = path.splitn(2, '/');
-    let owner = parts.next()?.to_string();
-    let repo = parts.next()?.to_string();
-
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-
-    Some((owner, repo))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,53 +1872,6 @@ mod tests {
         );
         assert_eq!(issue.labels[0].name, "bug");
         assert_eq!(issue.comments_count, 2);
-    }
-
-    #[test]
-    fn test_parse_github_owner_repo_https() {
-        assert_eq!(
-            parse_github_owner_repo("https://github.com/owner/repo"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("https://github.com/owner/repo.git"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("http://github.com/owner/repo"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_github_owner_repo_ssh() {
-        assert_eq!(
-            parse_github_owner_repo("git@github.com:owner/repo.git"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("git@github.com:owner/repo"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("ssh://git@github.com/owner/repo"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("ssh://git@github.com/owner/repo.git"),
-            Some(("owner".to_string(), "repo".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_parse_github_owner_repo_invalid() {
-        assert_eq!(parse_github_owner_repo("https://github.com/owner"), None);
-        assert_eq!(parse_github_owner_repo("https://github.com/owner/"), None);
-        assert_eq!(parse_github_owner_repo("git@github.com:owner"), None);
-        assert_eq!(
-            parse_github_owner_repo("https://gitlab.com/owner/repo"),
-            None
-        );
     }
 }
 

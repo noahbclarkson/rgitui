@@ -197,10 +197,9 @@ impl Workspace {
             move |cx| crate::IssuesPanel::new(cx, github_data)
         });
         let workspace_weak = cx.entity().downgrade();
-        let prs_workspace = workspace_weak.clone();
-        let prs_panel =
-            cx.new(move |cx| crate::PrsPanel::new(cx, prs_workspace, github_data.clone()));
+        let prs_panel = cx.new(move |cx| crate::PrsPanel::new(cx, github_data));
         Self::subscribe_prs_panel(&prs_panel, cx);
+        Self::subscribe_issues_panel(&issues_panel, cx);
         let project_weak = project.downgrade();
         let branch_health_panel =
             cx.new(|cx| crate::BranchHealthPanel::new(cx, project_weak.clone()));

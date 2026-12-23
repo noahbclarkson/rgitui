@@ -911,7 +911,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Resolve the GitHub token for `project`'s origin remote from the auth
+    /// Resolve the GitHub token for `project`'s GitHub remotes from the auth
     /// runtime and (re)configure its Issues/PRs panels. Shared by tab creation
     /// (`open_repo`), repository refreshes and `on_settings_changed` so all
     /// read the token from one place.
@@ -925,31 +925,13 @@ impl Workspace {
         prs_panel: &Entity<crate::PrsPanel>,
         cx: &mut Context<Self>,
     ) {
-        let remote_url = {
-            let proj = project.read(cx);
-            let remotes = proj.remotes();
-            remotes
-                .iter()
-                .find(|r| r.name == "origin")
-                .or_else(|| remotes.first())
-                .and_then(|r| r.url.clone())
-        };
-        let Some(url) = remote_url else {
-            issues_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            prs_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            return;
-        };
-        let Some((owner, repo)) = crate::issues_panel::parse_github_owner_repo(&url) else {
-            issues_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            prs_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            return;
-        };
+        let remotes = crate::github_remote::GithubRemotes::new(project.read(cx).remotes());
         let token = crate::github_api::configured_github_token();
         issues_panel.update(cx, |ip, cx| {
-            ip.configure(token.clone(), owner.clone(), repo.clone(), cx);
+            ip.configure(token.clone(), remotes.clone(), cx);
         });
         prs_panel.update(cx, |pp, cx| {
-            pp.configure(token, owner, repo, cx);
+            pp.configure(token, remotes, cx);
         });
     }
 
@@ -1104,31 +1086,26 @@ impl Workspace {
 
     /// Open the GitHub PR creation dialog with the branch of the checkout in
     /// view as head — the inspected worktree's, while one is inspected, as
-    /// the toolbar shows — and "main" as the default base.
+    /// the toolbar shows — into the repository the pull request panel shows.
     pub fn open_create_pr_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let project = tab.project.read(cx);
-        let head_branch = match &tab.inspecting_worktree {
-            Some(inspecting) => project
-                .worktree_at(&inspecting.path)
-                .and_then(|worktree| worktree.branch.clone()),
-            None => project.head_branch().map(String::from),
-        };
-        let Some(head) = head_branch else { return };
-        let token = tab.prs_panel.read(cx).github_token().map(String::from);
-        let owner = tab.prs_panel.read(cx).github_owner().to_string();
-        let repo = tab.prs_panel.read(cx).github_repo().to_string();
-        let base = self
-            .active_project()
-            .and_then(|p| p.read(cx).default_branch().map(String::from))
-            .unwrap_or_else(|| "main".to_string());
-        let repo_path = self.effective_worktree_path(cx);
-        self.dialogs.create_pr_dialog.update(cx, |d, cx| {
-            d.configure(token, owner, repo, cx);
-            d.show_visible(head, base, repo_path, cx);
-        });
+        let panel = tab.prs_panel.read(cx);
+        let token = panel.github_token().map(String::from);
+        let request = crate::create_pr_dialog::NewPullRequest::from_checkout(
+            &tab.project,
+            self.effective_worktree_path(cx),
+            panel.shown_remote().cloned(),
+            cx,
+        );
+        match request {
+            Ok(request) => self
+                .dialogs
+                .create_pr_dialog
+                .update(cx, |dialog, cx| dialog.show_visible(token, request, cx)),
+            Err(reason) => self.show_toast(reason.translated(), ToastKind::Warning, cx),
+        }
     }
 
     /// Detect which panel currently has focus.

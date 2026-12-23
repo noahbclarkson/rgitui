@@ -20,6 +20,7 @@ mod github_api;
 mod github_data_service;
 mod github_device_flow;
 mod github_feed;
+mod github_remote;
 mod github_view;
 mod interactive_rebase;
 mod issues_panel;

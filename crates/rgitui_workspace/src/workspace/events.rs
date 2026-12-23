@@ -675,10 +675,11 @@ pub(super) fn subscribe_create_pr_dialog(
                 // Refresh the PR list to show the new PR, bypassing the 60s fetch
                 // cache (a plain fetch_prs would be suppressed and the new PR would
                 // not appear for up to a minute).
-                if let Some(tab) = this.tabs.get(this.active_tab) {
-                    tab.prs_panel.update(cx, |panel, cx| {
-                        panel.force_fetch_prs(cx);
-                    });
+                // The tab it was written in may not be in front any more; a hidden
+                // panel only notes to ask once it is shown.
+                for tab in &this.tabs {
+                    tab.prs_panel
+                        .update(cx, |panel, cx| panel.force_fetch_prs(cx));
                 }
                 this.show_toast(
                     rgitui_i18n::t!("workspace.pr.created", number = number),
@@ -687,6 +688,15 @@ pub(super) fn subscribe_create_pr_dialog(
                 );
                 log::info!("Created PR #{}: {}", number, url);
             }
+            CreatePrDialogEvent::Failed { branch, error } => this.show_toast(
+                rgitui_i18n::t!(
+                    "workspace.pr.failed",
+                    branch = branch,
+                    error = error.translated()
+                ),
+                ToastKind::Error,
+                cx,
+            ),
             CreatePrDialogEvent::Dismissed => {}
         },
     )
@@ -2430,11 +2440,9 @@ pub(super) fn subscribe_graph(
                         .and_then(|r| r.url.clone());
 
                     if let Some(url) = remote_url {
-                        if let Some((owner, repo)) =
-                            crate::issues_panel::parse_github_owner_repo(&url)
-                        {
+                        if let Some(repo) = crate::github_remote::parse_github_repo(&url) {
                             let github_url =
-                                format!("https://github.com/{}/{}/commit/{}", owner, repo, oid);
+                                format!("https://github.com/{}/commit/{}", repo.full_name(), oid);
                             cx.open_url(&github_url);
                             this.show_toast(
                                 rgitui_i18n::t!(
