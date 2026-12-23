@@ -29,10 +29,10 @@ TARGET_TRIPLE="${RGITUI_MAC_TARGET:-}"
 
 echo "Building rgitui $VERSION release binary..."
 if [ -n "$TARGET_TRIPLE" ]; then
-    cargo build --release --package rgitui --target "$TARGET_TRIPLE"
+    cargo build --release --locked --package rgitui --target "$TARGET_TRIPLE"
     BIN_PATH="target/$TARGET_TRIPLE/release/rgitui"
 else
-    cargo build --release --package rgitui
+    cargo build --release --locked --package rgitui
     BIN_PATH="target/release/rgitui"
 fi
 

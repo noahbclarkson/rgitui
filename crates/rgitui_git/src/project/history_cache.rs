@@ -198,13 +198,13 @@ fn store_in(root: &Path, identity: &str, history: &HistoryToSave<'_>) -> Result<
             .collect(),
     };
     let bytes = serde_json::to_vec(&cache)?;
-    std::fs::create_dir_all(root)?;
+    rgitui_settings::create_private_dir_all(root)?;
     let temp = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&temp, bytes)?;
+    rgitui_settings::write_private_file(&temp, &bytes)?;
     match std::fs::rename(&temp, &path) {
         Ok(()) => {
             prune_other_files(&path, identity);
@@ -511,5 +511,34 @@ mod tests {
         let hydrated = hydrate(parsed, "repo", 7).unwrap();
         assert_eq!(hydrated.commits.len(), 1_000);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_history_file_and_new_directory_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("history");
+        store_in(
+            &root,
+            "repo",
+            &HistoryToSave {
+                history_key: 1,
+                limit: 1,
+                commits: &[commit(0)],
+                has_more_commits: false,
+                default_branch: None,
+            },
+        )
+        .unwrap();
+        let path = cache_path(&root, "repo");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

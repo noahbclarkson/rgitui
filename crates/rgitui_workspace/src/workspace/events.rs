@@ -1280,7 +1280,7 @@ pub(super) fn subscribe_project(
                     // and only for a commit list not already looked at.
                     let fresh_list =
                         !std::sync::Weak::ptr_eq(&authors_resolved_for, &Arc::downgrade(&commits));
-                    let authors: Vec<String> = if fresh_list {
+                    let authors: Vec<String> = if fresh_list && rgitui_ui::avatars_enabled(cx) {
                         authors_resolved_for = Arc::downgrade(&commits);
                         let mut seen: std::collections::HashSet<&str> =
                             std::collections::HashSet::new();

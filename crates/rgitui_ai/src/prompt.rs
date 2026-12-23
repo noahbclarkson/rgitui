@@ -12,8 +12,8 @@ use rgitui_git::PromptFileDiff;
 use rgitui_i18n::t;
 use rgitui_settings::{AiMessageOptions, CommitBody, CommitEmoji, CommitScope};
 
-use crate::diff_filter::{render_files, withhold_reason};
-use crate::tools::safe_truncate;
+use crate::diff_filter::{render_files, withheld_files};
+use crate::tools::{resolve_readable, safe_truncate};
 
 /// Commit message style options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,8 +150,9 @@ pub(crate) fn truncate_summary(summary: &str, max_bytes: usize) -> String {
 pub(crate) fn file_summary(files: &[PromptFileDiff]) -> String {
     let lines: Vec<String> = files
         .iter()
-        .map(|file| {
-            let note = match withhold_reason(&file.path, file.generated) {
+        .zip(withheld_files(files))
+        .map(|(file, withheld)| {
+            let note = match withheld {
                 Some(_) => " (content not shown)",
                 None if file.binary => " (binary)",
                 None => "",
@@ -437,13 +438,13 @@ pub(crate) fn collect_project_context(repo_path: &Path) -> Option<String> {
     (!combined.is_empty()).then_some(combined)
 }
 
-/// Read at most `limit` bytes of one project-context file, and only from
-/// inside `canonical_repo`. Reports whether the file was cut short.
+/// Read at most `limit` bytes of one project-context file. Reports whether the
+/// file was cut short.
 ///
-/// The canonical check is what stops a cloned repository shipping `README.md`
-/// as a symlink to a credential file and having the first generated commit
-/// message upload it — the same rule `get_file_content` already applies to
-/// paths the model asks for. The limit is applied while reading rather than
+/// [`resolve_readable`] is what stops a cloned repository shipping `README.md`
+/// as a symlink to `.env` or `.git/config` and having the first generated
+/// commit message upload it. A context file that git ignores is still read
+/// when it is an ordinary file: it is the user's own. The limit is applied while reading rather than
 /// after, so a huge file cannot be pulled into memory in full only to be
 /// truncated.
 fn read_context_file(
@@ -453,8 +454,8 @@ fn read_context_file(
 ) -> Option<(String, bool)> {
     use std::io::Read as _;
 
-    let canonical_file = canonical_repo.join(filename).canonicalize().ok()?;
-    if !canonical_file.starts_with(canonical_repo) || !canonical_file.is_file() {
+    let canonical_file = resolve_readable(canonical_repo, filename).ok()?;
+    if !canonical_file.is_file() {
         return None;
     }
 
@@ -835,6 +836,43 @@ mod tests {
         assert!(!context.contains("hunter2"));
         assert!(!context.contains("README.md"));
         assert!(context.contains("in-repo guidance"));
+    }
+
+    /// The same trick inside the repository: the link's own name is innocent,
+    /// and `.git/config` can hold a token in a remote URL.
+    #[cfg(unix)]
+    #[test]
+    fn a_context_file_linked_to_a_secret_in_the_repo_is_not_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        assert!(rgitui_git::git_command()
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(path.join(".gitignore"), "local.txt\nAGENTS.md\n").unwrap();
+        std::fs::write(path.join("local.txt"), "hunter2").unwrap();
+        std::fs::write(path.join(".env"), "TOKEN=hunter2").unwrap();
+        std::fs::write(path.join(".git/token"), "hunter2").unwrap();
+        std::fs::write(path.join("GUIDE.md"), "shared guidance").unwrap();
+        // Ignored, but an ordinary file: the user's own notes.
+        std::fs::write(path.join("AGENTS.md"), "private guidance").unwrap();
+
+        for target in [".env", ".git/token", "local.txt"] {
+            let link = path.join("README.md");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let context = collect_project_context(path).unwrap();
+            assert!(!context.contains("hunter2"), "{target}: {context}");
+            assert!(!context.contains("README.md"), "{target}: {context}");
+            assert!(context.contains("private guidance"), "{target}: {context}");
+        }
+
+        // A link to an ordinary file is a common way to share one guide.
+        std::os::unix::fs::symlink("GUIDE.md", path.join("CLAUDE.md")).unwrap();
+        let context = collect_project_context(path).unwrap();
+        assert!(context.contains("shared guidance"), "{context}");
     }
 
     /// The budget used to be applied after every file had been read in full,

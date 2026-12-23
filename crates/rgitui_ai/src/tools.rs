@@ -41,7 +41,14 @@ const DENIED_FILE_NAMES: &[&str] = &[
     ".netrc",
     "_netrc",
     ".pgpass",
+    ".pypirc",
     ".htpasswd",
+    ".git-credentials",
+    ".dockercfg",
+    ".dockerconfigjson",
+    "kubeconfig",
+    "service-account.json",
+    "service_account.json",
     "id_rsa",
     "id_dsa",
     "id_ecdsa",
@@ -49,10 +56,19 @@ const DENIED_FILE_NAMES: &[&str] = &[
 ];
 
 /// Filename prefixes that are denied wherever they appear.
-const DENIED_FILE_PREFIXES: &[&str] = &[".env", "credentials", "secrets", "id_rsa", "id_ed25519"];
+const DENIED_FILE_PREFIXES: &[&str] = &[
+    ".env",
+    "credentials",
+    "secrets",
+    "id_rsa",
+    "id_ed25519",
+    "terraform.tfstate",
+];
 
-/// Extensions that carry keys or certificates.
-const DENIED_FILE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "asc"];
+/// Extensions that carry keys, certificates or the values of secrets.
+const DENIED_FILE_EXTENSIONS: &[&str] = &[
+    "pem", "key", "p12", "pfx", "jks", "keystore", "asc", "env", "tfstate", "tfvars",
+];
 
 /// Why a path was refused. Each maps to a sentence the model can act on rather
 /// than a bare I/O error.
@@ -97,6 +113,11 @@ pub fn denied_path(relative_path: &str) -> Option<DeniedReason> {
 
     let file_name = components.last()?.to_ascii_lowercase();
 
+    // Docker keeps registry logins in a file whose own name says nothing.
+    let folder = components.iter().rev().nth(1);
+    if file_name == "config.json" && folder.is_some_and(|f| f.eq_ignore_ascii_case(".docker")) {
+        return Some(DeniedReason::Credentials);
+    }
     if DENIED_FILE_NAMES.contains(&file_name.as_str()) {
         return Some(DeniedReason::Credentials);
     }
@@ -126,6 +147,41 @@ fn is_git_ignored(repo_path: &Path, relative_path: &str) -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// The file `relative_path` really names, when its content may be sent to a
+/// provider; otherwise a sentence saying why not.
+///
+/// Everything that reads a file for a prompt goes through here. The path is
+/// followed to its end first: a symlink committed under an innocent name can
+/// lead out of the repository, into `.git/`, or to an ignored file where a
+/// local secret lives.
+pub(crate) fn resolve_readable(repo_path: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    if let Some(reason) = denied_path(relative_path) {
+        return Err(reason.message(relative_path));
+    }
+    let canonical_repo = repo_path
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize repo path: {}", e))?;
+    let canonical_file = repo_path
+        .join(relative_path)
+        .canonicalize()
+        .map_err(|_| format!("File not found: {}", relative_path))?;
+    let Ok(resolved) = canonical_file.strip_prefix(&canonical_repo) else {
+        return Err(format!("Path outside repository: {}", relative_path));
+    };
+
+    let resolved_name = resolved.to_string_lossy();
+    if let Some(reason) = denied_path(&resolved_name) {
+        return Err(reason.message(relative_path));
+    }
+    if resolved != Path::new(relative_path) && is_git_ignored(repo_path, &resolved_name) {
+        return Err(format!(
+            "Refused: {} resolves to git-ignored {}, which may hold local secrets.",
+            relative_path, resolved_name
+        ));
+    }
+    Ok(canonical_file)
 }
 
 /// Truncate a string to at most `max` bytes without splitting a multi-byte
@@ -625,28 +681,7 @@ fn execute_get_file_content(repo_path: &Path, relative_path: &str) -> Result<Str
         ));
     }
 
-    let file_path = repo_path.join(relative_path);
-
-    // Security check: ensure path is within repo
-    let canonical_repo = repo_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize repo path: {}", e))?;
-    let canonical_file = file_path
-        .canonicalize()
-        .map_err(|_e| format!("File not found: {}", relative_path))?;
-
-    if !canonical_file.starts_with(&canonical_repo) {
-        return Err(format!("Path outside repository: {}", relative_path));
-    }
-
-    // The canonical path is what is actually read, so re-check it: a symlink
-    // inside the repo that resolves onto `.git/config` would otherwise pass
-    // the name check above.
-    if let Ok(resolved) = canonical_file.strip_prefix(&canonical_repo) {
-        if let Some(reason) = denied_path(&resolved.to_string_lossy()) {
-            return Err(reason.message(relative_path));
-        }
-    }
+    let canonical_file = resolve_readable(repo_path, relative_path)?;
 
     // Check file size
     let metadata = std::fs::metadata(&canonical_file)
@@ -725,20 +760,49 @@ fn execute_get_file_history(
 
 /// Get diff for staged, unstaged, or a specific commit.
 fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String, String> {
-    let args = match kind {
-        "staged" => vec!["diff", "--cached"],
-        "unstaged" => vec!["diff"],
+    // The filter finds files by git's own headers, so nothing in the user's
+    // configuration may change how those are written. A rename is shown as a
+    // deletion and an addition, so that the filter sees what left the old file
+    // and can hold it back under the new name (`withheld_files`).
+    const PLAIN_DIFF: [&str; 7] = [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--submodule=short",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    let (command, target): (&str, Vec<String>) = match kind {
+        "staged" => ("diff", vec!["--cached".into()]),
+        "unstaged" => ("diff", Vec::new()),
         "commit" => {
             if commit.is_empty() {
                 return Err("Commit SHA required when kind='commit'".to_string());
             }
-            if commit.starts_with('-') {
+            // A colon reaches a blob or tree object spec (`HEAD:.env`, `:.env`),
+            // which would make `git show` print file contents without a
+            // `diff --git` section for the filter to withhold.
+            if commit.starts_with('-') || commit.contains(':') {
                 return Err(format!("Invalid commit ref: {}", commit));
             }
-            // `--end-of-options` stops git from interpreting the revision as an
-            // option flag while still treating it as a revision (not a pathspec,
-            // which is what a bare `--` would force).
-            vec!["show", "--end-of-options", commit]
+            // Resolve the argument to a commit first so a blob, tree or tag
+            // cannot reach `git show` as something other than a commit diff.
+            let resolved = git_command()
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{commit}^{{commit}}"),
+                ])
+                .current_dir(repo_path)
+                .output()
+                .map_err(|e| format!("Failed to resolve commit: {}", e))?;
+            if !resolved.status.success() {
+                return Err(format!("Not a commit ref: {}", commit));
+            }
+            let sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+            ("show", vec!["--end-of-options".into(), sha])
         }
         _ => {
             return Err(format!(
@@ -749,7 +813,9 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
     };
 
     let output = git_command()
-        .args(&args)
+        .arg(command)
+        .args(PLAIN_DIFF)
+        .args(&target)
         .current_dir(repo_path)
         .output()
         .map_err(|e| format!("Failed to run git diff: {}", e))?;
@@ -765,6 +831,15 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
         return Ok(format!("No {} changes", kind));
     }
 
+    // A clean merge or an empty commit has a message and no files. The commit
+    // was resolved above, so there is no file content here to hold back.
+    if kind == "commit" && split_unified_diff(&stdout).1.is_empty() {
+        return Ok(format!(
+            "{}\n[no file changes of its own: a merge or an empty commit]\n",
+            safe_truncate(&stdout, MAX_DIFF_SIZE / 4).trim_end()
+        ));
+    }
+
     Ok(filter_diff_output(repo_path, &stdout))
 }
 
@@ -774,6 +849,19 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
 /// very content the prompt had just kept back.
 fn filter_diff_output(repo_path: &Path, output: &str) -> String {
     let (preamble, mut files) = split_unified_diff(output);
+    // During a conflict the index has no single version to compare, and git
+    // names the file instead of showing it.
+    let only_unmerged = output
+        .lines()
+        .all(|line| line.is_empty() || line.starts_with("* Unmerged path "));
+    if files.is_empty() && only_unmerged {
+        return output.to_string();
+    }
+    // Output with no file sections is not a diff — `git show` on a blob or tree
+    // prints raw content under a small header. Never hand it through verbatim.
+    if files.is_empty() {
+        return "[diff withheld: git output did not contain a file diff]\n".to_string();
+    }
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let generated = rgitui_git::linguist_generated_paths(repo_path, &paths);
     for file in &mut files {
@@ -848,8 +936,11 @@ fn execute_get_file_tree(
         .canonicalize()
         .map_err(|_| format!("Path not found: {}", relative_path))?;
 
-    if !canonical_base.starts_with(&canonical_repo) {
+    let Ok(resolved) = canonical_base.strip_prefix(&canonical_repo) else {
         return Err(format!("Path outside repository: {}", relative_path));
+    };
+    if let Some(reason) = denied_path(&resolved.to_string_lossy()) {
+        return Err(reason.message(relative_path));
     }
 
     let mut walk = TreeWalk {
@@ -1147,6 +1238,238 @@ mod tests {
     }
 
     #[test]
+    fn the_diff_tool_refuses_blob_specs_and_keeps_commit_diffs_filtered() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "checksum = \"abc\"\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "-f", ".env", "Cargo.lock", "main.rs"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let blob = git(&["rev-parse", "HEAD:.env"]).trim().to_string();
+
+        for spec in [":.env", "HEAD:.env", blob.as_str()] {
+            let error = execute_get_diff(dir.path(), "commit", spec).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("TOKEN"), "{error}");
+        }
+
+        // Even output that is not a file diff is withheld rather than passed on.
+        let blob_output = filter_diff_output(dir.path(), "TOKEN=hunter2\nmore secret\n");
+        assert!(!blob_output.contains("hunter2"), "{blob_output}");
+
+        let output = execute_get_diff(dir.path(), "commit", &commit).unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(!output.contains("checksum"), "{output}");
+        assert!(output.contains("[.env: 1 lines changed, content withheld]"));
+        assert!(output.contains("[Cargo.lock: 1 lines changed, lockfile, content omitted]"));
+        assert!(output.contains("+fn main() {}"), "{output}");
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> bool {
+        git_command()
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git")
+            .status
+            .success()
+    }
+
+    /// A repository on `main` with a branch `side`, whose `.env` differ.
+    fn repo_with_diverged_secrets() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let commit = |content: &str, message: &str| {
+            fs::write(path.join(".env"), content).unwrap();
+            assert!(run_git(path, &["add", "-f", "."]));
+            assert!(run_git(path, &["commit", "-qm", message]));
+        };
+        assert!(run_git(path, &["init", "-q", "-b", "main"]));
+        fs::write(path.join("a.txt"), "a\n").unwrap();
+        commit("TOKEN=base\n", "base");
+        assert!(run_git(path, &["checkout", "-qb", "side"]));
+        commit("TOKEN=hunter2side\n", "side");
+        assert!(run_git(path, &["checkout", "-q", "main"]));
+        commit("TOKEN=hunter2main\n", "main");
+        dir
+    }
+
+    #[test]
+    fn a_conflicted_secret_is_withheld_from_the_diff_tool() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        assert!(!run_git(path, &["merge", "side"]), "the merge must stop");
+        fs::write(path.join("a.txt"), "a\nb\n").unwrap();
+
+        let output = execute_get_diff(path, "unstaged", "").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("[.env: "), "{output}");
+        assert!(output.contains("+b"), "{output}");
+
+        // Resolved and committed, the merge is a combined diff as well.
+        fs::write(path.join(".env"), "TOKEN=hunter2merged\n").unwrap();
+        assert!(run_git(path, &["add", "-f", "."]));
+        assert!(run_git(path, &["commit", "-qm", "merge side"]));
+        let output = execute_get_diff(path, "commit", "HEAD").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("merge side"), "{output}");
+    }
+
+    #[test]
+    fn a_clean_merge_commit_still_shows_its_message() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        assert!(run_git(
+            path,
+            &["merge", "-q", "-s", "ours", "-m", "merge side", "side"]
+        ));
+        let output = execute_get_diff(path, "commit", "HEAD").unwrap();
+        assert!(output.contains("merge side"), "{output}");
+        assert!(output.contains("no file changes of its own"), "{output}");
+    }
+
+    #[test]
+    fn git_configuration_cannot_hide_a_secret_from_the_filter() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        for (key, value) in [("color.ui", "always"), ("diff.noprefix", "true")] {
+            assert!(run_git(path, &["config", key, value]));
+        }
+        fs::write(path.join(".env"), "TOKEN=hunter2new\n").unwrap();
+        fs::write(path.join("a.txt"), "a\nb\n").unwrap();
+        let output = execute_get_diff(path, "unstaged", "").unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(output.contains("[.env: 2 lines changed"), "{output}");
+        assert!(output.contains("+b"), "{output}");
+    }
+
+    /// Git shows a rename as one entry under the new name, which says nothing
+    /// about what the old file held.
+    #[test]
+    fn a_secret_renamed_to_an_ordinary_name_is_still_withheld() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        assert!(run_git(path, &["init", "-q", "-b", "main"]));
+        // Even with rename detection asked for in the configuration.
+        assert!(run_git(path, &["config", "diff.renames", "copies"]));
+        let shared = "A=1\nB=2\nC=3\nD=4\nE=5\nF=6\n";
+        fs::write(path.join(".env"), format!("TOKEN=hunter2\n{shared}")).unwrap();
+        assert!(run_git(path, &["add", "-f", "."]));
+        assert!(run_git(path, &["commit", "-qm", "base"]));
+        assert!(run_git(path, &["mv", ".env", "settings.txt"]));
+        fs::write(path.join("settings.txt"), format!("TOKEN=none\n{shared}")).unwrap();
+        assert!(run_git(path, &["add", "."]));
+
+        let staged = execute_get_diff(path, "staged", "").unwrap();
+        assert!(!staged.contains("hunter2"), "{staged}");
+        assert!(staged.contains("[.env: "), "{staged}");
+        assert!(staged.contains("+TOKEN=none"), "{staged}");
+
+        assert!(run_git(path, &["commit", "-qm", "rename"]));
+        let commit = execute_get_diff(path, "commit", "HEAD").unwrap();
+        assert!(!commit.contains("hunter2"), "{commit}");
+    }
+
+    /// The whole file shows up as added under its new name, secrets included.
+    #[test]
+    fn a_secret_that_only_changed_its_name_is_withheld_under_the_new_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        assert!(run_git(path, &["init", "-q", "-b", "main"]));
+        fs::write(path.join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(path.join("notes.txt"), "old\n").unwrap();
+        assert!(run_git(path, &["add", "-f", "."]));
+        assert!(run_git(path, &["commit", "-qm", "base"]));
+        assert!(run_git(path, &["mv", ".env", "settings.txt"]));
+        fs::write(path.join("notes.txt"), "new words\n").unwrap();
+        assert!(run_git(path, &["add", "."]));
+
+        let staged = execute_get_diff(path, "staged", "").unwrap();
+        let files =
+            rgitui_git::compute_prompt_diff(path, rgitui_git::PromptDiffBase::Head).unwrap();
+        let prompt = render_files(&files, 40_000);
+        assert!(run_git(path, &["commit", "-qm", "rename"]));
+        let commit = execute_get_diff(path, "commit", "HEAD").unwrap();
+        for shown in [staged, prompt, commit] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(shown.contains("[settings.txt: 1 lines changed, content withheld]"));
+            assert!(shown.contains("+new words"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_staged_diff_with_only_conflicts_names_them() {
+        let dir = repo_with_diverged_secrets();
+        let path = dir.path();
+        assert!(!run_git(path, &["merge", "side"]), "the merge must stop");
+        let output = execute_get_diff(path, "staged", "").unwrap();
+        assert!(output.contains("* Unmerged path .env"), "{output}");
+        assert!(!output.contains("hunter2"), "{output}");
+    }
+
+    /// A symlink committed to the repository can point at a file the
+    /// repository ignores, typically where a local secret lives. The name
+    /// check sees only the innocent link name, so the resolved target has to
+    /// be checked against the ignore rules too.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_symlink_to_a_git_ignored_file_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".gitignore"), "local-secret.txt\n").unwrap();
+        fs::write(
+            dir.path().join("local-secret.txt"),
+            "TOKEN=super-secret-value\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("local-secret.txt", dir.path().join("tracked-link")).unwrap();
+        git(&["add", ".gitignore", "tracked-link"]);
+
+        let error = execute_get_file_content(dir.path(), "tracked-link").unwrap_err();
+        assert!(error.contains("Refused"), "{error}");
+        assert!(error.contains("git-ignored"), "{error}");
+        assert!(!error.contains("super-secret-value"), "{error}");
+    }
+
+    #[test]
     fn non_utf8_content_is_reported_as_such_rather_than_as_an_io_error() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("blob.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
@@ -1321,6 +1644,16 @@ mod tests {
         let result = execute_get_file_tree(dir.path(), "", 1).unwrap();
         assert!(result.len() < MAX_TREE_BYTES * 2, "{}", result.len());
         assert!(result.contains("file tree truncated"));
+    }
+
+    #[test]
+    fn file_tree_does_not_list_git_internals() {
+        let dir = TempDir::new().unwrap();
+        assert!(run_git(dir.path(), &["init", "-q"]));
+        for path in [".git", ".git/refs", "./.git"] {
+            let error = execute_get_file_tree(dir.path(), path, 2).unwrap_err();
+            assert!(error.contains("Refused"), "{path}: {error}");
+        }
     }
 
     #[test]

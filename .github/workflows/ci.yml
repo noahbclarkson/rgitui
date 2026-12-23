@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 # A newer push to the same pull request makes the run in progress worthless, so
 # it is cancelled rather than left to hold runners. Pushes to `main` each finish:
 # they are what the cache is saved from.
@@ -36,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout rgitui
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -81,13 +84,13 @@ jobs:
       - name: Install Rust toolchain
         # Version comes from `rust-toolchain.toml` rather than being pinned
         # here as well; the two drifted apart once already.
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           # Only `main` writes the cache; pull requests restore it. Each PR
@@ -134,7 +137,7 @@ jobs:
 
     steps:
       - name: Checkout rgitui
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux system dependencies
         run: |
@@ -149,13 +152,13 @@ jobs:
             libxcursor-dev libdrm-dev libgbm-dev libzstd-dev vulkan-tools xvfb
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           key: perf

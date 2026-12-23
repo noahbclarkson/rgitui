@@ -91,6 +91,7 @@ md5 = "0.8"
 regex = "1"
 rust-embed = { version = "8", features = ["include-exclude"] }
 semver = "1"
+url = "2"
 urlencoding = "2"
 
 [patch.crates-io]
