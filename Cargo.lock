@@ -5625,6 +5625,7 @@ dependencies = [
  "dirs",
  "git2",
  "gpui",
+ "libc",
  "log",
  "notify",
  "parking_lot",
@@ -5654,6 +5655,7 @@ dependencies = [
  "rgitui_i18n",
  "rgitui_perf",
  "rgitui_settings",
+ "rgitui_test_support",
  "rgitui_theme",
  "rgitui_ui",
  "smallvec",
@@ -5706,6 +5708,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 
@@ -5729,6 +5732,7 @@ dependencies = [
  "rgitui_settings",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5762,6 +5766,7 @@ dependencies = [
  "md5",
  "notify",
  "pulldown-cmark",
+ "regex",
  "rfd",
  "rgitui_ai",
  "rgitui_diff",

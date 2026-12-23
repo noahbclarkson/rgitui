@@ -1,7 +1,8 @@
-//! Branch Health Panel — shows unmerged, stale, and diverged branches.
+//! Branch Health Panel — the local branches, and which of them could be tidied
+//! up: checked out, revealed in the graph or deleted from here.
 //!
-//! Displays statistics and a filterable list of local branches that need attention:
 //! - **Unmerged**: branches not yet merged into main/master
+//! - **Merged**: branches whose work is in main/master, safe to delete
 //! - **Stale**: branches with no new commits in 30+ days
 //! - **Diverged**: branches ahead AND behind their upstream
 
@@ -9,35 +10,103 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, FocusHandle, Render, SharedString,
-    UniformListScrollHandle, WeakEntity, Window,
+    div, px, relative, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter,
+    FocusHandle, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity, Window,
 };
-use rgitui_git::{BranchInfo, GitProject, GitProjectEvent};
+use rgitui_git::{trunk_branch, BranchInfo, GitProject, GitProjectEvent};
 use rgitui_i18n::t;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Icon, IconName, IconSize, Label, LabelSize, Scrollbar};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
+use rgitui_ui::{
+    ButtonSize, EmptyState, Icon, IconButton, IconName, IconSize, Label, LabelSize, Scrollbar,
+    Tooltip,
+};
 
+use crate::keymap;
+use crate::row_actions::{before_destructive, row_actions};
 use crate::time::format_relative_time_full;
+use crate::CommandId;
 
 const STALE_DAYS: i64 = 30;
 const STALE_SECONDS: i64 = STALE_DAYS * 24 * 60 * 60;
+const ROW_GROUP: &str = "branch-health-row";
 
-#[derive(Clone, Debug, PartialEq)]
+/// What a row asks for, naming the local branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchHealthEvent {
+    /// Bring its tip up in the graph.
+    Reveal(String),
+    Checkout(String),
+    Delete(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BranchHealthFilter {
     All,
     Unmerged,
+    Merged,
     Stale,
     Diverged,
 }
 
 impl BranchHealthFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Unmerged,
+        Self::Merged,
+        Self::Stale,
+        Self::Diverged,
+    ];
+
+    /// Its name in element ids.
     fn label(&self) -> &'static str {
         match self {
             BranchHealthFilter::All => "All",
             BranchHealthFilter::Unmerged => "Unmerged",
+            BranchHealthFilter::Merged => "Merged",
             BranchHealthFilter::Stale => "Stale",
             BranchHealthFilter::Diverged => "Diverged",
         }
+    }
+
+    fn title(self) -> SharedString {
+        match self {
+            Self::All => t!("common.filter.all"),
+            Self::Unmerged => t!("branch_health.unmerged"),
+            Self::Merged => t!("branch_health.merged"),
+            Self::Stale => t!("branch_health.stale"),
+            Self::Diverged => t!("branch_health.diverged"),
+        }
+    }
+
+    fn tooltip(self) -> SharedString {
+        match self {
+            Self::All => t!("branch_health.all.tooltip"),
+            Self::Unmerged => t!("branch_health.unmerged.tooltip"),
+            Self::Merged => t!("branch_health.merged.tooltip"),
+            Self::Stale => t!("branch_health.stale.tooltip", days = STALE_DAYS),
+            Self::Diverged => t!("branch_health.diverged.tooltip"),
+        }
+    }
+
+    /// What the list says when this matches nothing.
+    fn nothing_found(self) -> SharedString {
+        match self {
+            Self::All => t!("sidebar.no_local_branches"),
+            Self::Unmerged => t!("branch_health.none_unmerged"),
+            Self::Merged => t!("branch_health.none_merged"),
+            Self::Stale => t!("branch_health.none_stale"),
+            Self::Diverged => t!("branch_health.none_diverged"),
+        }
+    }
+}
+
+/// How many local branches each filter lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BranchCounts([usize; BranchHealthFilter::ALL.len()]);
+
+impl BranchCounts {
+    fn of(branches: &[BranchInfo]) -> Self {
+        Self(BranchHealthFilter::ALL.map(|filter| filter_branches(branches, &filter).len()))
     }
 }
 
@@ -45,7 +114,12 @@ pub struct BranchHealthPanel {
     filter: BranchHealthFilter,
     branches: Vec<BranchInfo>,
     filtered_branches: Arc<Vec<BranchInfo>>,
-    stats: (usize, usize, usize, usize),
+    stats: BranchCounts,
+    /// Name of the local branch the work is merged into. It is measured
+    /// against itself, so none of the labels apply to it.
+    trunk: Option<String>,
+    /// The branch the keys act on.
+    selected: Option<String>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     project: WeakEntity<GitProject>,
@@ -79,7 +153,8 @@ impl BranchHealthPanel {
             .detach();
         }
 
-        let stats = compute_branch_stats(&branches);
+        let stats = BranchCounts::of(&branches);
+        let trunk = local_trunk(&branches);
         let filtered_branches = Arc::new(
             filter_branches(&branches, &BranchHealthFilter::All)
                 .into_iter()
@@ -92,6 +167,8 @@ impl BranchHealthPanel {
             branches,
             filtered_branches,
             stats,
+            trunk,
+            selected: None,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             project,
@@ -113,7 +190,8 @@ impl BranchHealthPanel {
     }
 
     fn rebuild_view_data(&mut self) {
-        self.stats = compute_branch_stats(&self.branches);
+        self.stats = BranchCounts::of(&self.branches);
+        self.trunk = local_trunk(&self.branches);
         self.filtered_branches = Arc::new(
             filter_branches(&self.branches, &self.filter)
                 .into_iter()
@@ -128,175 +206,136 @@ impl BranchHealthPanel {
         }
         self.filter = filter;
         self.rebuild_view_data();
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected = self
+            .filtered_branches
+            .get(index)
+            .map(|branch| branch.name.clone());
+        self.scroll_handle
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn dispatch_command(&mut self, cmd: CommandId, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.filtered_branches.len().checked_sub(1) else {
+            cx.propagate();
+            return;
+        };
+        let selected = self.selected.as_ref().and_then(|name| {
+            self.filtered_branches
+                .iter()
+                .position(|branch| branch.name == *name)
+        });
+        match cmd {
+            CommandId::SelectNext => self.select(selected.map_or(0, |i| (i + 1).min(last)), cx),
+            CommandId::SelectPrev => {
+                self.select(selected.map_or(last, |i| i.saturating_sub(1)), cx)
+            }
+            CommandId::SelectFirst => self.select(0, cx),
+            CommandId::SelectLast => self.select(last, cx),
+            CommandId::Confirm => {
+                if let Some(branch) = selected.and_then(|i| self.filtered_branches.get(i)) {
+                    cx.emit(BranchHealthEvent::Reveal(branch.name.clone()));
+                }
+            }
+            _ => cx.propagate(),
+        }
+    }
+}
+
+impl EventEmitter<BranchHealthEvent> for BranchHealthPanel {}
+
+/// The trunk, when it is a local branch.
+fn local_trunk(branches: &[BranchInfo]) -> Option<String> {
+    trunk_branch(branches)
+        .filter(|branch| !branch.is_remote)
+        .map(|branch| branch.name.clone())
+}
+
+/// What a branch's row says about it, in words rather than in colour alone.
+/// Only unmerged work asks for care.
+fn branch_labels(branch: &BranchInfo, is_trunk: bool, now: i64) -> Vec<(SharedString, Color)> {
+    if branch.is_head || is_trunk {
+        return Vec::new();
+    }
+    let merged = branch.is_merged_into_main.map(|merged| {
+        if merged {
+            (t!("branch_health.merged"), Color::Muted)
+        } else {
+            (t!("branch_health.unmerged"), Color::Warning)
+        }
+    });
+    let stale = is_stale(branch, now).then(|| (t!("branch_health.stale"), Color::Muted));
+    merged.into_iter().chain(stale).collect()
+}
+
+fn is_stale(branch: &BranchInfo, now: i64) -> bool {
+    branch
+        .last_commit_time
+        .is_some_and(|time| now - time > STALE_SECONDS)
+}
+
+fn now_seconds() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl gpui::Focusable for BranchHealthPanel {
+    fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for BranchHealthPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.colors().clone();
+        let panel_bg = cx.colors().panel_background;
         let filtered = self.filtered_branches.clone();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let hover_bg = colors.ghost_element_hover;
-        let selected_bg = colors.ghost_element_selected;
+        let list = if filtered.is_empty() {
+            div()
+                .flex_1()
+                .p_4()
+                .child(EmptyState::new(self.filter.nothing_found()).icon(IconName::GitBranch))
+                .into_any_element()
+        } else {
+            self.render_list(filtered.clone(), cx)
+        };
 
         div()
             .id("branch-health-panel")
             .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "BranchHealthPanel List",
+                    &["Menu"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.panel_background)
+            .bg(panel_bg)
             .child(self.render_toolbar(cx))
-            .child(
-                uniform_list(
-                    "branch-health-list",
-                    filtered.len(),
-                    move |range: std::ops::Range<usize>, _window: &mut Window, _cx: &mut App| {
-                        range
-                            .map(|ix| {
-                                let branch = &filtered[ix];
-                                let is_head = branch.is_head;
-                                let name: SharedString = branch.name.clone().into();
-                                let relative: SharedString = branch
-                                    .last_commit_time
-                                    .map(format_relative_time_full)
-                                    .unwrap_or_else(|| t!("branch_health.unknown_age"));
-                                let is_stale = !is_head
-                                    && branch
-                                        .last_commit_time
-                                        .is_some_and(|time| now - time > STALE_SECONDS);
-
-                                // What the branch needs, in words rather than in
-                                // colour alone; only "unmerged" asks for action.
-                                let state: Option<(SharedString, Color)> = if is_head {
-                                    None
-                                } else {
-                                    match branch.is_merged_into_main {
-                                        Some(true) => {
-                                            Some((t!("branch_health.merged"), Color::Muted))
-                                        }
-                                        Some(false) => {
-                                            Some((t!("branch_health.unmerged"), Color::Warning))
-                                        }
-                                        None => None,
-                                    }
-                                };
-
-                                // Second line: where it tracks, how far it has
-                                // drifted, and when it last moved.
-                                let mut meta = Vec::new();
-                                if let Some(upstream) = &branch.upstream {
-                                    meta.push(upstream.clone());
-                                }
-                                meta.extend(crate::sidebar::ahead_behind_text(
-                                    branch.ahead_count(),
-                                    branch.behind_count(),
-                                ));
-                                meta.push(relative.to_string());
-
-                                div()
-                                    .id(ElementId::NamedInteger("bh-row".into(), ix as u64))
-                                    .h_flex()
-                                    .w_full()
-                                    .h(px(44.))
-                                    .pl_3()
-                                    .pr_3()
-                                    .gap_2()
-                                    .when(is_head, |el| el.bg(selected_bg))
-                                    .hover(move |s| {
-                                        s.bg(if is_head { selected_bg } else { hover_bg })
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(12.))
-                                            .flex_shrink_0()
-                                            .when(is_head, |el| {
-                                                el.child(
-                                                    Icon::new(IconName::Check)
-                                                        .size(IconSize::XSmall)
-                                                        .color(Color::Accent),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .h_flex()
-                                                    .gap_2()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div().min_w_0().child(
-                                                            Label::new(name)
-                                                                .size(LabelSize::Small)
-                                                                .truncate(),
-                                                        ),
-                                                    )
-                                                    .when_some(state, |el, (text, color)| {
-                                                        el.child(
-                                                            div().flex_shrink_0().child(
-                                                                Label::new(text)
-                                                                    .size(LabelSize::XSmall)
-                                                                    .color(color),
-                                                            ),
-                                                        )
-                                                    })
-                                                    .when(is_stale, |el| {
-                                                        el.child(
-                                                            div().flex_shrink_0().child(
-                                                                Label::new(t!(
-                                                                    "branch_health.stale"
-                                                                ))
-                                                                .size(LabelSize::XSmall)
-                                                                .color(Color::Muted),
-                                                            ),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                Label::new(SharedString::from(meta.join(" · ")))
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .truncate(),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            })
-                            .collect()
-                    },
+            .child(list)
+            .when(!filtered.is_empty(), |el| {
+                el.child(
+                    Scrollbar::vertical("branch-health-scrollbar", self.scroll_handle.clone())
+                        .overlay(),
                 )
-                .flex_1()
-                .size_full()
-                .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                .track_scroll(&self.scroll_handle),
-            )
-            .child(
-                Scrollbar::vertical("branch-health-scrollbar", self.scroll_handle.clone())
-                    .overlay(),
-            )
-            .into_any_element()
+            })
     }
 }
 
 /// Filter branches by the given filter.
 fn filter_branches<'a>(
     branches: &'a [BranchInfo],
-    filter: &'a BranchHealthFilter,
+    filter: &BranchHealthFilter,
 ) -> Vec<&'a BranchInfo> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = now_seconds();
+    let trunk = local_trunk(branches);
 
     branches
         .iter()
@@ -304,53 +343,214 @@ fn filter_branches<'a>(
             if b.is_remote {
                 return false;
             }
+            // The trunk and the branch in use are not there to be tidied up.
+            let in_use = b.is_head || trunk.as_deref() == Some(b.name.as_str());
             match filter {
                 BranchHealthFilter::All => true,
-                BranchHealthFilter::Unmerged => b.is_merged_into_main == Some(false) && !b.is_head,
-                BranchHealthFilter::Stale => {
-                    if let Some(time) = b.last_commit_time {
-                        (now - time) > STALE_SECONDS
-                    } else {
-                        false
-                    }
-                }
+                BranchHealthFilter::Unmerged => b.is_merged_into_main == Some(false) && !in_use,
+                BranchHealthFilter::Merged => b.is_merged_into_main == Some(true) && !in_use,
+                BranchHealthFilter::Stale => is_stale(b, now) && !in_use,
                 BranchHealthFilter::Diverged => b.ahead_count() > 0 && b.behind_count() > 0,
             }
         })
         .collect()
 }
 
-/// Compute branch health statistics: (total, unmerged, stale, diverged).
-fn compute_branch_stats(branches: &[BranchInfo]) -> (usize, usize, usize, usize) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    let local: Vec<&BranchInfo> = branches.iter().filter(|b| !b.is_remote).collect();
-    let total = local.len();
-    let unmerged = local
-        .iter()
-        .filter(|b| b.is_merged_into_main == Some(false) && !b.is_head)
-        .count();
-    let stale = local
-        .iter()
-        .filter(|b| {
-            if let Some(time) = b.last_commit_time {
-                (now - time) > STALE_SECONDS
-            } else {
-                false
-            }
-        })
-        .count();
-    let diverged = local
-        .iter()
-        .filter(|b| b.ahead_count() > 0 && b.behind_count() > 0)
-        .count();
-    (total, unmerged, stale, diverged)
-}
-
 impl BranchHealthPanel {
+    fn render_list(
+        &self,
+        branches: Arc<Vec<BranchInfo>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let colors = cx.colors();
+        let panel_bg = colors.panel_background;
+        let hover_bg = colors.ghost_element_hover;
+        let selected_bg = colors.ghost_element_selected;
+        let now = now_seconds();
+        let trunk = self.trunk.clone();
+        let selected = self.selected.clone();
+        let panel = cx.weak_entity();
+
+        uniform_list(
+            "branch-health-list",
+            branches.len(),
+            move |range: std::ops::Range<usize>, _window: &mut Window, _cx: &mut App| {
+                range
+                    .map(|ix| {
+                        let branch = &branches[ix];
+                        let is_head = branch.is_head;
+                        let is_trunk = trunk.as_ref() == Some(&branch.name);
+                        let is_selected = selected.as_ref() == Some(&branch.name);
+                        let name: SharedString = branch.name.clone().into();
+
+                        // Second line: where it tracks, how far it has
+                        // drifted, and when it last moved.
+                        let mut meta = Vec::new();
+                        meta.extend(branch.upstream.clone());
+                        meta.extend(crate::sidebar::ahead_behind_text(
+                            branch.ahead_count(),
+                            branch.behind_count(),
+                        ));
+                        meta.push(
+                            branch
+                                .last_commit_time
+                                .map(format_relative_time_full)
+                                .unwrap_or_else(|| t!("branch_health.unknown_age"))
+                                .to_string(),
+                        );
+                        let meta: SharedString = meta.join(" · ").into();
+
+                        let action =
+                            |id: &'static str,
+                             icon: IconName,
+                             color: Color,
+                             tooltip: SharedString,
+                             event: BranchHealthEvent| {
+                                let panel = panel.clone();
+                                IconButton::new(ElementId::NamedInteger(id.into(), ix as u64), icon)
+                                    .size(ButtonSize::Compact)
+                                    .color(color)
+                                    .tooltip(tooltip)
+                                    .on_click(
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            cx.stop_propagation();
+                                            let event = event.clone();
+                                            panel.update(cx, |_, cx| cx.emit(event)).ok();
+                                        },
+                                    )
+                                    .into_any_element()
+                            };
+                        let mut actions = Vec::new();
+                        if !is_head {
+                            actions.push(action(
+                                "bh-checkout",
+                                IconName::Check,
+                                Color::Muted,
+                                t!("sidebar.checkout_branch.tooltip"),
+                                BranchHealthEvent::Checkout(branch.name.clone()),
+                            ));
+                        }
+                        if !is_head && !is_trunk {
+                            actions.push(before_destructive());
+                            actions.push(action(
+                                "bh-delete",
+                                IconName::Trash,
+                                Color::Deleted,
+                                t!("sidebar.delete_branch.tooltip"),
+                                BranchHealthEvent::Delete(branch.name.clone()),
+                            ));
+                        }
+
+                        let click_panel = panel.clone();
+                        let click_name = branch.name.clone();
+                        div()
+                            .id(ElementId::NamedInteger("bh-row".into(), ix as u64))
+                            .group(ROW_GROUP)
+                            .relative()
+                            .h_flex()
+                            .w_full()
+                            .h(rems_from_px(44.))
+                            .px_3()
+                            .gap_2()
+                            .cursor_pointer()
+                            .map(|el| {
+                                if is_selected {
+                                    el.bg(selected_bg)
+                                } else {
+                                    el.hover(move |s| s.bg(hover_bg))
+                                }
+                            })
+                            .tooltip(Tooltip::with_meta(name.clone(), meta.clone()))
+                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                let name = click_name.clone();
+                                click_panel
+                                    .update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.selected = Some(name.clone());
+                                        cx.notify();
+                                        cx.emit(BranchHealthEvent::Reveal(name));
+                                    })
+                                    .ok();
+                            })
+                            .child(
+                                // Beside the name rather than between the
+                                // two lines.
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(12.))
+                                    .h(rems_from_px(20.))
+                                    .mb(rems_from_px(16.))
+                                    .flex_shrink_0()
+                                    .when(is_head, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Check)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Accent),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_height(relative(1.4))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Label::new(name)
+                                                        .size(LabelSize::Small)
+                                                        .when(is_head, |label| {
+                                                            label.weight(gpui::FontWeight::SEMIBOLD)
+                                                        })
+                                                        .truncate(),
+                                                ),
+                                            )
+                                            .children(
+                                                branch_labels(branch, is_trunk, now)
+                                                    .into_iter()
+                                                    .map(|(text, color)| {
+                                                        div().flex_shrink_0().child(
+                                                            Label::new(text)
+                                                                .size(LabelSize::XSmall)
+                                                                .color(color),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new(meta)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .when(!actions.is_empty(), |el| {
+                                el.child(row_actions(
+                                    ROW_GROUP,
+                                    panel_bg,
+                                    if is_selected { selected_bg } else { hover_bg },
+                                    actions,
+                                ))
+                            })
+                            .into_any_element()
+                    })
+                    .collect()
+            },
+        )
+        .flex_1()
+        .size_full()
+        .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+        .track_scroll(&self.scroll_handle)
+        .into_any_element()
+    }
+
     /// The filters, each carrying its own count, so the counts and the
     /// controls that act on them are one row rather than two.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -358,40 +558,28 @@ impl BranchHealthPanel {
         let hover_bg = colors.ghost_element_hover;
         let pressed_bg = colors.ghost_element_active;
         let selected_bg = colors.ghost_element_selected;
-        let (total, unmerged, stale, diverged) = self.stats;
-        let filters = [
-            (BranchHealthFilter::All, t!("common.filter.all"), total),
-            (
-                BranchHealthFilter::Unmerged,
-                t!("branch_health.unmerged"),
-                unmerged,
-            ),
-            (BranchHealthFilter::Stale, t!("branch_health.stale"), stale),
-            (
-                BranchHealthFilter::Diverged,
-                t!("branch_health.diverged"),
-                diverged,
-            ),
-        ];
+        let filters = BranchHealthFilter::ALL.into_iter().zip(self.stats.0);
 
         div()
             .id("branch-health-toolbar")
             .h_flex()
+            .flex_wrap()
             .w_full()
-            .h(px(32.))
+            .min_h(rems_from_px(32.))
             .px_1p5()
+            .py(px(4.))
             .gap_0p5()
             .flex_shrink_0()
             .border_b_1()
             .border_color(colors.border_variant)
-            .children(filters.into_iter().map(|(filter, label, count)| {
+            .children(filters.map(|(filter, count)| {
                 let active = self.filter == filter;
                 div()
                     .id(ElementId::Name(
                         format!("bh-filter-{}", filter.label()).into(),
                     ))
                     .h_flex()
-                    .h(rgitui_theme::rems_from_px(22.))
+                    .h(rems_from_px(22.))
                     .px_1p5()
                     .gap_1()
                     .rounded_medium()
@@ -399,14 +587,15 @@ impl BranchHealthPanel {
                     .when(active, |el| el.bg(selected_bg))
                     .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
                     .active(move |s| s.bg(pressed_bg))
+                    .tooltip(Tooltip::text(filter.tooltip()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_filter(filter.clone(), cx);
+                        this.set_filter(filter, cx);
                     }))
-                    .child(Label::new(label).size(LabelSize::XSmall).color(if active {
-                        Color::Default
-                    } else {
-                        Color::Muted
-                    }))
+                    .child(
+                        Label::new(filter.title())
+                            .size(LabelSize::XSmall)
+                            .color(if active { Color::Default } else { Color::Muted }),
+                    )
                     .child(
                         Label::new(SharedString::from(count.to_string()))
                             .size(LabelSize::XSmall)
@@ -444,6 +633,35 @@ mod tests {
             is_merged_into_main,
             is_merged_into_head: None,
         }
+    }
+
+    /// (total, unmerged, stale, diverged).
+    fn stats(branches: &[BranchInfo]) -> (usize, usize, usize, usize) {
+        let [total, unmerged, _, stale, diverged] = BranchCounts::of(branches).0;
+        (total, unmerged, stale, diverged)
+    }
+
+    /// The branch everything is measured against is not itself merged, stale or
+    /// a candidate for deletion, and neither is the one checked out.
+    #[test]
+    fn the_trunk_and_the_current_branch_carry_no_labels() {
+        let mut main = make_branch("main", false, false, Some(true), Some(0), 0, 0);
+        main.tip_oid = Some(git2::Oid::from_bytes(&[1; 20]).unwrap());
+        let head = make_branch("head", true, false, Some(true), Some(0), 0, 0);
+        let done = make_branch("done", false, false, Some(true), Some(0), 0, 0);
+        let branches = [main, head, done];
+        for filter in [BranchHealthFilter::Merged, BranchHealthFilter::Stale] {
+            let listed: Vec<_> = filter_branches(&branches, &filter)
+                .iter()
+                .map(|branch| branch.name.as_str())
+                .collect();
+            assert_eq!(listed, ["done"], "{filter:?}");
+        }
+        assert_eq!(local_trunk(&branches).as_deref(), Some("main"));
+        let labels = |branch, trunk| branch_labels(branch, trunk, now_seconds()).len();
+        assert_eq!(labels(&branches[0], true), 0);
+        assert_eq!(labels(&branches[1], false), 0);
+        assert_eq!(labels(&branches[2], false), 2, "merged and stale");
     }
 
     // BranchHealthFilter::label
@@ -600,7 +818,7 @@ mod tests {
             ),
         ];
 
-        let (total, unmerged, stale, diverged) = compute_branch_stats(&branches);
+        let (total, unmerged, stale, diverged) = stats(&branches);
         assert_eq!(total, 4, "4 local branches");
         assert_eq!(
             unmerged, 3,
@@ -613,7 +831,7 @@ mod tests {
     // stats — empty branch list
     #[test]
     fn stats_empty_branches() {
-        let (total, unmerged, stale, diverged) = compute_branch_stats(&[]);
+        let (total, unmerged, stale, diverged) = stats(&[]);
         assert_eq!(total, 0);
         assert_eq!(unmerged, 0);
         assert_eq!(stale, 0);
@@ -633,7 +851,7 @@ mod tests {
             make_branch("other", false, false, Some(false), Some(now), 0, 0),
         ];
 
-        let (total, unmerged, _, _) = compute_branch_stats(&branches);
+        let (total, unmerged, _, _) = stats(&branches);
         assert_eq!(total, 2, "HEAD counts in total");
         assert_eq!(unmerged, 1, "HEAD excluded from unmerged");
     }

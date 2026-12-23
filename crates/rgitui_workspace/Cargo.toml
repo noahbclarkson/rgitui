@@ -30,6 +30,7 @@ smallvec.workspace = true
 notify.workspace = true
 dirs.workspace = true
 md5.workspace = true
+regex.workspace = true
 http_client.workspace = true
 futures.workspace = true
 rfd = "0.18.0"

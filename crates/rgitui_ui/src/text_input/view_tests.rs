@@ -14,7 +14,7 @@ use super::{text_input_key_bindings, TextInput, TextInputEvent};
 actions!(text_input_test, [OuterUndo, OuterCancel]);
 
 /// The field under a root that, like the workspace, binds the same keys to
-/// something else: Ctrl+Z to a stash, Escape to closing an overlay.
+/// something else: Ctrl+Z to undoing a commit, Escape to closing an overlay.
 struct Host {
     input: Entity<TextInput>,
     outer_undo: usize,
@@ -128,7 +128,7 @@ fn undo_in_a_field_undoes_typing_and_never_reaches_the_workspace() {
     assert_eq!(
         host.read(|host, _| host.outer_undo),
         0,
-        "Ctrl+Z reached the stash shortcut"
+        "Ctrl+Z reached the workspace"
     );
 
     host.simulate_keystroke(&primary("shift-z"));
@@ -467,4 +467,76 @@ body",
         "summary",
         "a value set by the app is not undone"
     );
+}
+
+/// Right-click the field at `offset`, and wait for the menu to be up.
+fn open_menu(host: &mut ViewTest<Host>, offset: usize) {
+    let position = point_for(host, offset);
+    host.simulate_mouse_down(position, MouseButton::Right);
+    host.simulate_mouse_up(position, MouseButton::Right);
+    host.draw();
+}
+
+#[test]
+fn a_right_click_opens_an_editing_menu_the_keyboard_can_work() {
+    let mut host = open(Host::single);
+    host.simulate_input("one two");
+    host.simulate_keystroke("shift-home");
+    host.draw();
+
+    // On the selection the menu acts on it: Undo, then Cut.
+    open_menu(&mut host, 3);
+    assert_eq!(selection(&host), 0..7);
+    host.simulate_keystroke("down");
+    host.simulate_keystroke("down");
+    host.simulate_keystroke("enter");
+    host.draw();
+    assert_eq!(text(&host), "");
+    assert!(host.read(|host, cx| host.input.read(cx).menu_at.is_none()));
+
+    // Nothing left to cut or copy: Undo, then Paste.
+    open_menu(&mut host, 0);
+    host.simulate_keystroke("down");
+    host.simulate_keystroke("down");
+    host.simulate_keystroke("enter");
+    host.draw();
+    assert_eq!(text(&host), "one two");
+    assert_eq!(host.read(|host, _| (host.outer_undo, host.submits)), (0, 0));
+}
+
+#[test]
+fn escape_closes_the_editing_menu_and_nothing_else() {
+    let mut host = open(Host::single);
+    host.simulate_input("text");
+    open_menu(&mut host, 0);
+    assert_eq!(selection(&host), 0..0, "the caret goes where the click was");
+    host.simulate_input("x");
+    assert_eq!(text(&host), "text", "typing does not go past the menu");
+    host.simulate_keystroke("escape");
+    host.draw();
+    assert!(host.read(|host, cx| host.input.read(cx).menu_at.is_none()));
+    assert_eq!(host.read(|host, _| host.outer_cancel), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn a_middle_click_inserts_the_last_selection_where_it_lands() {
+    let mut host = open(Host::single);
+    host.simulate_input("one two");
+    host.draw();
+    let from = point_for(&host, 0);
+    let to = point_for(&host, 3);
+    host.simulate_mouse_down(from, MouseButton::Left);
+    host.simulate_event(gpui::MouseMoveEvent {
+        position: to,
+        modifiers: Default::default(),
+        pressed_button: Some(MouseButton::Left),
+    });
+    host.simulate_mouse_up(to, MouseButton::Left);
+    assert_eq!(selection(&host), 0..3);
+    host.draw();
+    let end = point_for(&host, 7);
+    host.simulate_mouse_down(end, MouseButton::Middle);
+    host.simulate_mouse_up(end, MouseButton::Middle);
+    assert_eq!(text(&host), "one twoone");
 }

@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use git2::{BranchType, Repository, RepositoryInitOptions, StatusOptions};
+use rgitui_i18n::msg;
+
+use crate::project::messages::error;
 
 /// What a repository looks like from the outside, without opening it as a
 /// project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoGlance {
-    /// The checked-out branch, or `None` while HEAD is detached or unborn.
+    /// The checked-out branch, or `None` while HEAD is detached. It has no
+    /// commits yet when `last_commit_time` is `None`.
     pub branch: Option<String>,
     /// Files with uncommitted changes, staged or not, untracked included.
     pub changed_files: usize,
@@ -37,11 +41,7 @@ pub fn repo_glance(path: &Path) -> Result<RepoGlance> {
         .with_context(|| format!("{} is not a Git repository", path.display()))?;
 
     let head = repo.head().ok();
-    let branch = head
-        .as_ref()
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().ok())
-        .map(str::to_owned);
+    let branch = crate::project::checked_out_branch(&repo);
     let head_commit = head.as_ref().and_then(|head| head.peel_to_commit().ok());
 
     let (ahead, behind) = match (&branch, &head_commit) {
@@ -99,14 +99,24 @@ fn upstream_divergence(repo: &Repository, branch: &str, tip: git2::Oid) -> (usiz
 /// init` would quietly reinitialise it.
 pub fn init_repository(path: &Path) -> Result<PathBuf> {
     if path.join(".git").exists() {
-        anyhow::bail!("{} is already a Git repository.", path.display());
+        return Err(error(msg!("git.init.exists", path = path.display())));
     }
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("Could not create the folder {}.", path.display()))?;
+    std::fs::create_dir_all(path).map_err(|cause| {
+        error(msg!(
+            "git.init.folder_failed",
+            path = path.display(),
+            error = cause.to_string()
+        ))
+    })?;
     let mut options = RepositoryInitOptions::new();
     options.mkdir(false);
-    let repo = Repository::init_opts(path, &options)
-        .with_context(|| format!("Could not create a repository in {}.", path.display()))?;
+    let repo = Repository::init_opts(path, &options).map_err(|cause| {
+        error(msg!(
+            "git.init.failed",
+            path = path.display(),
+            error = cause.message()
+        ))
+    })?;
     Ok(repo
         .workdir()
         .map(Path::to_path_buf)
@@ -156,6 +166,7 @@ mod tests {
     fn an_unborn_branch_has_no_commit() {
         let repo = TempRepo::init();
         let glance = repo_glance(repo.path()).expect("a repository");
+        assert_eq!(glance.branch.as_deref(), Some(TempRepo::DEFAULT_BRANCH));
         assert!(glance.last_commit_subject.is_none());
         assert!(glance.last_commit_time.is_none());
     }

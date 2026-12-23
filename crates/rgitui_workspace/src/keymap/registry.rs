@@ -31,9 +31,9 @@
 // invocation site; `always_show` is the default and is referenced through
 // `$crate`, so it is not imported here.
 use crate::command_palette::{
-    ai_ready, has_changes, has_github_token, has_multi_commit_selection, has_previous_branch,
-    has_remotes, has_staged, has_stashes, in_progress_operation, is_bisecting, worktree_clean,
-    CommandContext,
+    ai_ready, can_undo, has_changes, has_github_token, has_multi_commit_selection,
+    has_previous_branch, has_remotes, has_staged, has_stashes, has_untracked,
+    in_progress_operation, is_bisecting, worktree_clean, CommandContext,
 };
 
 /// Static description of a single command.
@@ -91,9 +91,9 @@ commands! {
         /// Unstage everything currently staged.
         UnstageAll ["secondary-shift-s", "secondary-u"] if has_changes;
         /// Stash the working tree and index.
-        StashSave "secondary-z" if has_changes;
+        StashSave "secondary-alt-s" in "Workspace && !modal && !TextInput" if has_changes;
         /// Apply the latest stash entry and drop it.
-        StashPop "secondary-shift-z" if has_stashes;
+        StashPop "secondary-alt-p" in "Workspace && !modal && !TextInput" if has_stashes;
         /// Apply the latest stash entry and keep it.
         StashApply unbound if has_stashes;
         /// Delete a stash entry.
@@ -121,7 +121,7 @@ commands! {
         /// Discard every uncommitted change.
         DiscardAll unbound if has_changes;
         /// Delete untracked files.
-        CleanUntracked unbound;
+        CleanUntracked unbound if has_untracked;
         /// Reset the working tree and index to HEAD.
         ResetHard unbound if has_changes;
         /// Abort the merge, rebase, cherry-pick or revert in progress.
@@ -176,8 +176,10 @@ commands! {
         SwitchToPreviousBranch unbound if has_previous_branch;
         /// Blame the selected file.
         Blame unbound;
+        // Not from a text field: undoing a commit instead of a typo there would
+        // come as a surprise.
         /// Undo the last git operation.
-        Undo unbound;
+        Undo "secondary-z" in "Workspace && !modal && !TextInput" if can_undo;
         /// Show the commit history of the selected file.
         FileHistory unbound;
         /// Show the reflog.
@@ -284,6 +286,10 @@ commands! {
         GraphSelectFirst ["home" in "GraphView && !modal", "g"] [hidden];
         /// Select the oldest loaded commit in the graph.
         GraphSelectLast ["end" in "GraphView && !modal", "shift-g"] [hidden];
+        /// Move down the graph by a screenful of commits.
+        GraphSelectPageDown ["pagedown" in "GraphView && !modal"] [hidden];
+        /// Move up the graph by a screenful of commits.
+        GraphSelectPageUp ["pageup" in "GraphView && !modal"] [hidden];
         /// Add the next commit in the graph to the selection.
         GraphExtendSelectionNext ["shift-down", "shift-j"] [hidden];
         /// Add the previous commit in the graph to the selection.
@@ -340,6 +346,8 @@ commands! {
         StageSelection ["s", "shift-s"] [hidden];
         /// Unstage the hunks or lines under the diff selection.
         UnstageSelection ["u", "shift-u"] [hidden];
+        /// Discard the unstaged hunks or lines under the diff selection.
+        DiscardSelection ["x", "shift-x"] [hidden];
         /// Stage the hunk under the diff cursor.
         StageCurrentHunk "alt-s" [hidden];
         /// Unstage the hunk under the diff cursor.
@@ -621,6 +629,24 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         label: "the pull requests panel",
     },
     KeyContextNode {
+        context: "BranchHealthPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the branch health panel",
+    },
+    KeyContextNode {
+        context: "StashesPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the stashes panel",
+    },
+    KeyContextNode {
+        context: "WorktreesPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the worktrees overview",
+    },
+    KeyContextNode {
         context: "WorkspaceHome List",
         parent: Some("Workspace"),
         modal: false,
@@ -635,10 +661,7 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         modal: false,
         label: "selectable text",
     },
-    // Overlays and dialogs. `modal: true` marks the ones
-    // `Workspace::any_overlay_active` counts; the three that it does not are
-    // spelled out below, so this table stays a description of what the app does
-    // rather than of what it ought to do.
+    // Overlays and dialogs, all of which `Workspace::any_overlay_active` counts.
     KeyContextNode {
         context: "CommandPalette List",
         parent: Some("Workspace"),
@@ -729,24 +752,22 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         modal: true,
         label: "the stash-branch dialog",
     },
-    // These three are not in `any_overlay_active`, so global shortcuts stay live
-    // behind them.
     KeyContextNode {
         context: "CreatePrDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the pull request dialog",
     },
     KeyContextNode {
         context: "RepoCloneDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the clone dialog",
     },
     KeyContextNode {
         context: "StashSaveDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the stash dialog",
     },
 ];

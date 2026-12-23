@@ -1,19 +1,26 @@
+mod bottom_views;
 #[cfg(feature = "perf")]
 mod census;
 mod commands;
 mod events;
+mod file_actions;
 mod focus;
 mod key_handler;
 mod layout;
 mod network_activity;
 mod operations;
+mod outcome;
+mod shown_file;
 mod state;
 mod tabs;
 mod undo;
 mod update_checker;
+#[cfg(test)]
+mod view_tests;
 mod workspaces;
 mod worktrees;
 
+pub(crate) use bottom_views::ReflogSource;
 pub(crate) use layout::open_editor;
 pub(crate) use state::*;
 pub(crate) use undo::{UndoAction, UndoStack};
@@ -22,10 +29,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{div, Bounds, Context, Entity, EventEmitter, Render, Window, WindowHandle};
+use gpui::{div, Bounds, Context, Entity, EventEmitter, Focusable, Render, Window, WindowHandle};
 use rgitui_ai::AiGenerator;
 use rgitui_git::GitProject;
-use rgitui_i18n::Message;
+use rgitui_i18n::{t, Message};
 
 use crate::{ToastKind, ToastLayer};
 
@@ -160,7 +167,7 @@ pub(super) struct ViewCaches {
     >,
     pub history: std::sync::Arc<
         std::sync::Mutex<
-            crate::cache::LruCache<ViewCacheKey, ViewCacheEntry<Vec<rgitui_git::CommitInfo>>>,
+            crate::cache::LruCache<ViewCacheKey, ViewCacheEntry<Vec<rgitui_git::FileHistoryEntry>>>,
         >,
     >,
     /// Commit diffs by commit and the options they were computed under.
@@ -182,16 +189,18 @@ const COMMIT_DIFF_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const FILE_HISTORY_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Roughly what a file history entry holds on the heap.
-fn file_history_bytes(entry: &ViewCacheEntry<Vec<rgitui_git::CommitInfo>>) -> usize {
+fn file_history_bytes(entry: &ViewCacheEntry<Vec<rgitui_git::FileHistoryEntry>>) -> usize {
     let signature =
         |signature: &rgitui_git::Signature| signature.name.capacity() + signature.email.capacity();
     match entry {
         ViewCacheEntry::Loading => 0,
         ViewCacheEntry::Unavailable(reason) => reason.capacity(),
-        ViewCacheEntry::Ready(commits) => commits
+        ViewCacheEntry::Ready(entries) => entries
             .iter()
-            .map(|commit| {
-                std::mem::size_of::<rgitui_git::CommitInfo>()
+            .map(|entry| {
+                let commit = &entry.commit;
+                std::mem::size_of::<rgitui_git::FileHistoryEntry>()
+                    + entry.path.as_os_str().len()
                     + commit.short_id.capacity()
                     + commit.summary.capacity()
                     + commit.message.capacity()
@@ -265,11 +274,20 @@ pub(super) struct ProjectTab {
     pub bottom_panel_mode: BottomPanelMode,
     pub caches: ViewCaches,
     pub inspecting_worktree: Option<InspectingWorktree>,
+    pub operations: state::TabOperations,
+    /// The change open in the diff pane, while it is one of a list.
+    pub shown_change: Option<shown_file::ShownChange>,
+    /// The file to open that commit on, once its diff is there.
+    pub wanted_file: Option<(git2::Oid, PathBuf)>,
     /// What each worktree looked like when the user last inspected or
     /// reviewed it, and which have changed since.
     pub seen_worktrees: crate::worktree_seen::SeenWorktrees,
     pub unseen_worktrees: std::collections::HashSet<PathBuf>,
     pub worktrees_panel: Entity<crate::worktrees_panel::WorktreesPanel>,
+    /// The workspace's listeners on the entities above. They hold strong
+    /// handles to one another's entities, so they go with the tab: left
+    /// behind, they would keep a closed repository open and watched.
+    pub _subscriptions: std::rc::Rc<[gpui::Subscription]>,
 }
 
 impl ProjectTab {
@@ -335,6 +353,70 @@ impl ProjectTab {
     pub(super) fn bottom_focus_stranded(&self, window: &Window, cx: &gpui::App) -> bool {
         self.bottom_view_with_focus(window, cx)
             .is_some_and(|focused| focused != self.bottom_panel_mode)
+    }
+
+    /// Which of the right column's views holds focus, whether or not it is the
+    /// one being drawn.
+    pub(super) fn right_view_with_focus(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<RightPanelMode> {
+        let views = [
+            (
+                RightPanelMode::Details,
+                self.detail_panel.read(cx).is_focused(window),
+            ),
+            (
+                RightPanelMode::Issues,
+                self.issues_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::PullRequests,
+                self.prs_panel.focus_handle(cx).contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::BranchHealth,
+                self.branch_health_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::Stashes,
+                self.stashes_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+        ];
+        views
+            .into_iter()
+            .find_map(|(mode, focused)| focused.then_some(mode))
+    }
+
+    /// Whether the right column's view changed while the one before it held
+    /// focus.
+    pub(super) fn right_focus_stranded(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.right_view_with_focus(window, cx)
+            .is_some_and(|focused| focused != self.right_panel_mode)
+    }
+
+    /// Focus the view the right column shows. Only that one is drawn; focusing
+    /// another would strand focus.
+    fn focus_right_panel(&self, window: &mut Window, cx: &mut gpui::App) {
+        let handle = match self.right_panel_mode {
+            RightPanelMode::Details => {
+                self.detail_panel
+                    .update(cx, |panel, cx| panel.focus(window, cx));
+                return;
+            }
+            RightPanelMode::Issues => self.issues_panel.focus_handle(cx),
+            RightPanelMode::PullRequests => self.prs_panel.focus_handle(cx),
+            RightPanelMode::BranchHealth => self.branch_health_panel.focus_handle(cx),
+            RightPanelMode::Stashes => self.stashes_panel.focus_handle(cx),
+        };
+        window.focus(&handle, cx);
     }
 
     pub(super) fn current_view_cache_key(&self, cx: &gpui::App) -> Option<ViewCacheKey> {
@@ -435,22 +517,26 @@ impl FocusedPanel {
 }
 
 /// Tracks a long-running git operation in progress.
+#[derive(Clone)]
 pub(super) struct ActiveOperation {
     pub id: u64,
     pub label: Message,
     pub started_at: Instant,
 }
 
-/// Stores the result of a completed git operation for display in the output bar.
+/// What git printed for an operation that succeeded, once asked for.
+#[derive(Clone)]
 pub(super) struct OperationOutput {
     pub operation: Message,
-    pub output: Message,
-    pub is_error: bool,
-    pub timestamp: Instant,
-    pub expanded: bool,
+    pub output: gpui::SharedString,
 }
 
-pub(super) const OPERATION_OUTPUT_AUTO_HIDE_SECS: u64 = 10;
+/// What the status bar says for a few seconds after something happened.
+#[derive(Clone)]
+pub(super) struct StatusMessage {
+    pub text: Message,
+    pub is_error: bool,
+}
 
 /// A pending "new release available" banner shown above the status bar.
 #[derive(Debug, Clone)]
@@ -473,7 +559,7 @@ pub struct Workspace {
     pub(super) focus: FocusState,
     pub(super) toast_layer: Entity<ToastLayer>,
     pub(super) active_workspace_id: Option<String>,
-    pub(super) status_message: Option<Message>,
+    pub(super) status_message: Option<StatusMessage>,
     pub(super) status_message_gen: u64,
     pub(super) undo_stack: UndoStack,
     pub(super) layout_save_task: Option<gpui::Task<()>>,
@@ -502,6 +588,8 @@ pub struct Workspace {
     /// Workspaces switched away from, most recent first, with their tabs
     /// still open.
     pub(super) parked_workspaces: Vec<(String, workspaces::ParkedWorkspace)>,
+    /// Repositories of the open workspace that could not be opened.
+    pub(super) unavailable_repos: Vec<tabs::UnavailableRepo>,
     /// When each project last fetched in this session, as a Unix timestamp.
     pub(super) last_fetched: std::collections::HashMap<gpui::EntityId, i64>,
 }
@@ -615,6 +703,7 @@ impl Workspace {
             content_bounds: Bounds::default(),
             right_panel_bounds: Bounds::default(),
             right_tab_scroll: gpui::ScrollHandle::new(),
+            project_tab_scroll: gpui::ScrollHandle::new(),
         };
         layout.apply(&layout_settings);
 
@@ -635,23 +724,23 @@ impl Workspace {
                 create_pr_dialog,
                 repo_clone_dialog,
                 workspace_dialog,
+                stash_target: None,
             },
             overlays: OverlayState {
                 command_palette,
                 interactive_rebase,
                 repo_opener,
+                tab_menu: None,
                 shortcuts_help,
                 theme_editor,
                 workspace_switcher,
                 ref_picker,
             },
             operations: OperationState {
-                active_git_operation: None,
-                last_failed_git_operation: None,
+                last_success: None,
                 auth_retry: None,
-                active_operations: Vec::new(),
-                last_operation_output: None,
                 ai_target: None,
+                partial_changes: Vec::new(),
             },
             focus: FocusState {
                 overlay_focus: focus::OverlayFocus::default(),
@@ -683,6 +772,7 @@ impl Workspace {
             home,
             home_visible: false,
             parked_workspaces: Vec::new(),
+            unavailable_repos: Vec::new(),
             last_fetched: Default::default(),
         }
     }
@@ -787,7 +877,16 @@ impl Workspace {
     /// as a [`Message`] and translated when drawn, so it follows a language
     /// change.
     pub(super) fn set_status_message(&mut self, message: Message, cx: &mut Context<Self>) {
-        self.status_message = Some(message);
+        self.set_status(message, false, cx);
+    }
+
+    /// [`Self::set_status_message`] for something that went wrong.
+    pub(super) fn set_status_error(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.set_status(message, true, cx);
+    }
+
+    fn set_status(&mut self, text: Message, is_error: bool, cx: &mut Context<Self>) {
+        self.status_message = Some(StatusMessage { text, is_error });
         self.status_message_gen += 1;
         let gen = self.status_message_gen;
         cx.spawn(
@@ -861,14 +960,16 @@ impl Workspace {
             }
             crate::SettingsWindowAction::AccountConnected { host } => {
                 self.on_settings_changed(cx);
-                let retry = self.operations.auth_retry.take_if(|update| {
+                let retry = self.operations.auth_retry.take_if(|(_, update)| {
                     crate::accounts::failure_host(update).is_none_or(|failed| {
                         failed.eq_ignore_ascii_case(&host)
                             || failed.ends_with(&format!(".{}", host.to_lowercase()))
                     })
                 });
-                if let Some(update) = retry {
-                    self.retry_git_operation(&update, false, cx);
+                if let Some((project, update)) = retry {
+                    if let Some(project) = project.upgrade() {
+                        self.retry_git_operation(&project, &update, cx);
+                    }
                 }
             }
         }
@@ -877,12 +978,12 @@ impl Workspace {
     /// Open (or focus) the settings window on the Accounts page, at the
     /// account for `host` when one is given.
     ///
-    /// `retry` is an operation refused for its credentials: it runs again
-    /// once an account for its host connects.
+    /// `retry` is an operation refused for its credentials, with its
+    /// repository: it runs again once an account for its host connects.
     pub(crate) fn open_accounts_settings(
         &mut self,
         host: Option<String>,
-        retry: Option<rgitui_git::GitOperationUpdate>,
+        retry: Option<(gpui::WeakEntity<GitProject>, rgitui_git::GitOperationUpdate)>,
         cx: &mut Context<Self>,
     ) {
         self.operations.auth_retry = retry;
@@ -908,7 +1009,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Resolve the GitHub token for `project`'s origin remote from the auth
+    /// Resolve the GitHub token for `project`'s GitHub remotes from the auth
     /// runtime and (re)configure its Issues/PRs panels. Shared by tab creation
     /// (`open_repo`), repository refreshes and `on_settings_changed` so all
     /// read the token from one place.
@@ -922,31 +1023,13 @@ impl Workspace {
         prs_panel: &Entity<crate::PrsPanel>,
         cx: &mut Context<Self>,
     ) {
-        let remote_url = {
-            let proj = project.read(cx);
-            let remotes = proj.remotes();
-            remotes
-                .iter()
-                .find(|r| r.name == "origin")
-                .or_else(|| remotes.first())
-                .and_then(|r| r.url.clone())
-        };
-        let Some(url) = remote_url else {
-            issues_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            prs_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            return;
-        };
-        let Some((owner, repo)) = crate::issues_panel::parse_github_owner_repo(&url) else {
-            issues_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            prs_panel.update(cx, |panel, cx| panel.clear_configuration(cx));
-            return;
-        };
+        let remotes = crate::github_remote::GithubRemotes::new(project.read(cx).remotes());
         let token = crate::github_api::configured_github_token();
         issues_panel.update(cx, |ip, cx| {
-            ip.configure(token.clone(), owner.clone(), repo.clone(), cx);
+            ip.configure(token.clone(), remotes.clone(), cx);
         });
         prs_panel.update(cx, |pp, cx| {
-            pp.configure(token, owner, repo, cx);
+            pp.configure(token, remotes, cx);
         });
     }
 
@@ -978,7 +1061,7 @@ impl Workspace {
             self.focus.crash_recovery_shown = true;
             // The workspace was already restored, just inform the user
             self.show_toast(
-                "Restored from previous session (unclean exit detected)",
+                rgitui_i18n::t!("workspace.restore.after_crash"),
                 ToastKind::Info,
                 cx,
             );
@@ -1052,12 +1135,7 @@ impl Workspace {
     }
 
     /// Show a temporary toast notification.
-    pub(super) fn show_toast(
-        &mut self,
-        text: impl Into<String>,
-        kind: ToastKind,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
         let message = text.into();
         self.toast_layer
             .update(cx, |layer, cx| layer.show_toast(message.clone(), kind, cx));
@@ -1067,6 +1145,7 @@ impl Workspace {
     ///
     /// An error that names the fix but does not offer it makes the user go
     /// find it; `[Open Settings]` and `[Retry]` belong on the toast itself.
+    /// Returns the toast's id.
     pub(super) fn show_toast_with_action(
         &mut self,
         text: impl Into<String>,
@@ -1074,12 +1153,12 @@ impl Workspace {
         action_label: impl Into<String>,
         on_action: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
         let message = text.into();
         let action_label = action_label.into();
         self.toast_layer.update(cx, |layer, cx| {
             layer.show_toast_with_action(message, kind, action_label, on_action, cx)
-        });
+        })
     }
 
     pub fn active_project(&self) -> Option<&Entity<GitProject>> {
@@ -1100,31 +1179,47 @@ impl Workspace {
 
     /// Open the GitHub PR creation dialog with the branch of the checkout in
     /// view as head — the inspected worktree's, while one is inspected, as
-    /// the toolbar shows — and "main" as the default base.
+    /// the toolbar shows — into the repository the pull request panel shows.
     pub fn open_create_pr_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let project = tab.project.read(cx);
-        let head_branch = match &tab.inspecting_worktree {
-            Some(inspecting) => project
-                .worktree_at(&inspecting.path)
-                .and_then(|worktree| worktree.branch.clone()),
-            None => project.head_branch().map(String::from),
+        let panel = tab.prs_panel.read(cx);
+        let token = panel.github_token().map(String::from);
+        let request = crate::create_pr_dialog::NewPullRequest::from_checkout(
+            &tab.project,
+            self.effective_worktree_path(cx),
+            panel.shown_remote().cloned(),
+            cx,
+        );
+        match request {
+            Ok(request) => self
+                .dialogs
+                .create_pr_dialog
+                .update(cx, |dialog, cx| dialog.show_visible(token, request, cx)),
+            Err(reason) => self.show_toast(reason.translated(), ToastKind::Warning, cx),
+        }
+    }
+
+    /// Ask for a message and stash the changes of the checkout in view.
+    pub(super) fn open_stash_save_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.active_project().map(Entity::downgrade) else {
+            return;
         };
-        let Some(head) = head_branch else { return };
-        let token = tab.prs_panel.read(cx).github_token().map(String::from);
-        let owner = tab.prs_panel.read(cx).github_owner().to_string();
-        let repo = tab.prs_panel.read(cx).github_repo().to_string();
-        let base = self
-            .active_project()
-            .and_then(|p| p.read(cx).default_branch().map(String::from))
-            .unwrap_or_else(|| "main".to_string());
-        let repo_path = self.effective_worktree_path(cx);
-        self.dialogs.create_pr_dialog.update(cx, |d, cx| {
-            d.configure(token, owner, repo, cx);
-            d.show_visible(head, base, repo_path, cx);
+        let worktree_path = self.effective_worktree_path(cx);
+        let nothing_to_stash = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            let project = tab.project.read(cx);
+            let (status, _) = events::active_worktree_status(tab, project);
+            project.has_loaded() && status.staged.is_empty() && status.unstaged.is_empty()
         });
+        if nothing_to_stash {
+            self.show_toast(t!("toolbar.stash.nothing.tooltip"), ToastKind::Info, cx);
+            return;
+        }
+        self.dialogs.stash_target = Some((project, worktree_path));
+        self.dialogs
+            .stash_save_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(cx));
     }
 
     /// Detect which panel currently has focus.
@@ -1140,7 +1235,7 @@ impl Workspace {
             if tab.graph.read(cx).is_focused(window) {
                 return Some(FocusedPanel::Graph);
             }
-            if tab.detail_panel.read(cx).is_focused(window) {
+            if tab.right_view_with_focus(window, cx).is_some() {
                 return Some(FocusedPanel::DetailPanel);
             }
             // Every view the bottom panel can show counts: with the graph hidden,
@@ -1182,9 +1277,7 @@ impl Workspace {
                 FocusedPanel::Graph => {
                     tab.graph.update(cx, |g, cx| g.focus(window, cx));
                 }
-                FocusedPanel::DetailPanel => {
-                    tab.detail_panel.update(cx, |d, cx| d.focus(window, cx));
-                }
+                FocusedPanel::DetailPanel => tab.focus_right_panel(window, cx),
                 // Only the view the bottom panel is showing is drawn; focusing
                 // any other would strand focus on an element missing from the
                 // frame.

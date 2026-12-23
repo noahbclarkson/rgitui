@@ -10,9 +10,11 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use git2::{DiffOptions, Repository};
+use rgitui_i18n::msg;
 use rgitui_settings::DiffContentOptions;
 
 use super::diff::{apply_content_options, detect_renames, parse_multi_file_diff};
+use super::messages::error;
 use crate::types::{BranchInfo, CommitDiff};
 
 /// The branch work is reviewed against: `main`, else `master`, local before
@@ -76,16 +78,16 @@ pub fn compute_review_diff(
     let resolve = |spec: &str| -> Result<git2::Oid> {
         Ok(repo
             .revparse_single(spec)
-            .with_context(|| format!("'{spec}' does not name a commit in this repository"))?
+            .map_err(|_| error(msg!("review.no_commit", name = spec)))?
             .peel_to_commit()
-            .with_context(|| format!("'{spec}' does not name a commit in this repository"))?
+            .map_err(|_| error(msg!("review.no_commit", name = spec)))?
             .id())
     };
     let base_oid = resolve(base)?;
     let head_oid = resolve(head)?;
-    let merge_base = repo.merge_base(base_oid, head_oid).with_context(|| {
-        format!("'{head}' and '{base}' share no history, so there is nothing to compare")
-    })?;
+    let merge_base = repo
+        .merge_base(base_oid, head_oid)
+        .map_err(|_| error(msg!("review.unrelated", head = head, base = base)))?;
 
     let mut walk = repo.revwalk()?;
     walk.push(head_oid)?;
@@ -145,7 +147,7 @@ pub fn compute_checkout_diff(
 fn revision_tree<'repo>(repo: &'repo Repository, spec: &str) -> Result<git2::Tree<'repo>> {
     repo.revparse_single(spec)
         .and_then(|object| object.peel_to_tree())
-        .with_context(|| format!("'{spec}' does not name a commit in this repository"))
+        .map_err(|_| error(msg!("review.no_commit", name = spec)))
 }
 
 fn tree_to_tree(

@@ -1,27 +1,73 @@
+use std::path::PathBuf;
+
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
-use rgitui_git::RepoState;
-use rgitui_i18n::{t, Message};
+use rgitui_diff::DiffOperation;
+use rgitui_git::{PartialChange, RepoState, ResetMode, StashEntry};
+use rgitui_i18n::{t, tp, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
 
-use crate::dialog_frame::{Dialog, DIALOG_WIDTH_WIDE};
+use crate::dialog_frame::{context_line, Dialog, DIALOG_WIDTH_WIDE};
 use crate::CommandId;
 
 /// The action that was confirmed (so the workspace knows what to do).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
     DiscardFile(String),
-    DiscardAll,
-    CleanUntracked,
-    ForcePush,
-    StashDrop(usize),
-    BranchDelete(String),
+    /// Discard an untracked file, which deletes it.
+    DeleteUntrackedFile(String),
+    /// Discard the unstaged changes to `paths`, all inside `folder`. The
+    /// `untracked` ones among them are deleted.
+    DiscardFiles {
+        folder: String,
+        paths: Vec<PathBuf>,
+        untracked: usize,
+    },
+    /// Discard the changes to `files` tracked files.
+    DiscardAll {
+        files: usize,
+    },
+    /// Delete `files` untracked files.
+    CleanUntracked {
+        files: usize,
+    },
+    /// Force push to `branch` on `remote`, when they are known.
+    ForcePush {
+        branch: Option<String>,
+        remote: Option<String>,
+    },
+    StashDrop {
+        oid: git2::Oid,
+        message: String,
+    },
+    BranchDelete {
+        name: String,
+        /// A branch that holds all of its commits.
+        merged_into: Option<String>,
+    },
+    /// Discard some hunks or lines of a file's unstaged diff, in `worktree`.
+    DiscardPart {
+        change: PartialChange,
+        worktree: PathBuf,
+    },
+    /// Push the branch of every open repository, given by name.
+    PushAll(Vec<String>),
+    /// Pull the branch of every open repository, given by name.
+    PullAll(Vec<String>),
     TagDelete(String),
     RemoveRemote(String),
-    ResetHard(String),
-    ResetSoft(String),
-    ResetMixed(String),
+    /// Reset the checkout at `worktree`.
+    Reset {
+        mode: ResetMode,
+        /// `None` keeps the checkout on its commit and only drops changes.
+        commit: Option<git2::Oid>,
+        /// The branch that moves; none while HEAD is detached.
+        branch: Option<String>,
+        worktree: PathBuf,
+        /// The checkout's name, when the repository has more than one.
+        worktree_name: Option<String>,
+    },
     /// Abort the merge, rebase or other operation the repository is in.
     AbortOperation(RepoState),
     WorktreeRemove(String),
@@ -31,6 +77,15 @@ pub enum ConfirmAction {
         path: String,
         branch: String,
     },
+}
+
+impl ConfirmAction {
+    pub fn drop_stash(stash: &StashEntry) -> Self {
+        Self::StashDrop {
+            oid: stash.oid,
+            message: stash.message.clone(),
+        }
+    }
 }
 
 /// Events emitted by the confirmation dialog.
@@ -118,57 +173,61 @@ impl ConfirmDialog {
         }
     }
 
-    fn is_destructive(&self) -> bool {
-        matches!(
-            &self.action,
-            Some(
-                ConfirmAction::DiscardFile(_)
-                    | ConfirmAction::DiscardAll
-                    | ConfirmAction::CleanUntracked
-                    | ConfirmAction::BranchDelete(_)
-                    | ConfirmAction::TagDelete(_)
-                    | ConfirmAction::RemoveRemote(_)
-                    | ConfirmAction::StashDrop(_)
-                    | ConfirmAction::ResetHard(_)
-                    | ConfirmAction::AbortOperation(_)
-                    | ConfirmAction::WorktreeRemove(_)
-                    | ConfirmAction::WorktreeRemoveWithBranch { .. }
-            )
+    /// Whether `action` loses something: every one but the resets that keep
+    /// the changes, and an ordinary push or pull.
+    fn is_destructive(action: &ConfirmAction) -> bool {
+        !matches!(
+            action,
+            ConfirmAction::Reset {
+                mode: ResetMode::Soft | ResetMode::Mixed,
+                ..
+            } | ConfirmAction::PushAll(_)
+                | ConfirmAction::PullAll(_)
         )
     }
 
-    fn severity_icon(&self) -> IconName {
-        match &self.action {
-            Some(ConfirmAction::ForcePush) => IconName::AlertTriangle,
-            Some(_) => IconName::Trash,
-            None => IconName::Check,
-        }
-    }
-
-    fn severity_color(&self) -> Color {
-        match &self.action {
-            Some(ConfirmAction::ForcePush) => Color::Warning,
-            Some(_) if self.is_destructive() => Color::Error,
-            _ => Color::Accent,
+    fn severity_icon(action: &ConfirmAction) -> IconName {
+        match action {
+            ConfirmAction::ForcePush { .. }
+            | ConfirmAction::AbortOperation(_)
+            | ConfirmAction::Reset {
+                mode: ResetMode::Hard,
+                ..
+            } => IconName::AlertTriangle,
+            ConfirmAction::Reset { .. } => IconName::Undo,
+            ConfirmAction::PushAll(_) => IconName::ArrowUp,
+            ConfirmAction::PullAll(_) => IconName::ArrowDown,
+            _ => IconName::Trash,
         }
     }
 
     /// The confirm button's label for `action`, in the active language.
     fn confirm_label(action: &Option<ConfirmAction>) -> SharedString {
         match action {
-            Some(ConfirmAction::DiscardFile(_) | ConfirmAction::DiscardAll) => {
+            Some(
+                ConfirmAction::DiscardFile(_)
+                | ConfirmAction::DiscardFiles { .. }
+                | ConfirmAction::DiscardPart { .. }
+                | ConfirmAction::DiscardAll { .. },
+            ) => {
                 t!("confirm.discard")
             }
-            Some(ConfirmAction::CleanUntracked) => t!("confirm.clean"),
-            Some(ConfirmAction::BranchDelete(_)) => t!("confirm.delete_branch"),
+            Some(ConfirmAction::DeleteUntrackedFile(_)) => t!("confirm.delete_file"),
+            Some(ConfirmAction::CleanUntracked { .. }) => t!("confirm.clean"),
+            Some(ConfirmAction::BranchDelete { .. }) => t!("confirm.delete_branch"),
             Some(ConfirmAction::TagDelete(_)) => t!("confirm.delete_tag"),
             Some(ConfirmAction::RemoveRemote(_)) => t!("confirm.remove"),
-            Some(ConfirmAction::StashDrop(_)) => t!("confirm.drop_stash"),
-            Some(ConfirmAction::ResetHard(_)) => t!("confirm.reset"),
-            Some(ConfirmAction::ResetSoft(_)) => t!("confirm.reset"),
-            Some(ConfirmAction::ResetMixed(_)) => t!("confirm.reset"),
+            Some(ConfirmAction::StashDrop { .. }) => t!("confirm.drop_stash"),
+            Some(ConfirmAction::Reset { commit: None, .. }) => t!("confirm.discard"),
+            Some(ConfirmAction::Reset { mode, .. }) => match mode {
+                ResetMode::Hard => t!("confirm.reset_hard"),
+                ResetMode::Mixed => t!("confirm.reset_mixed"),
+                ResetMode::Soft => t!("confirm.reset_soft"),
+            },
             Some(ConfirmAction::AbortOperation(_)) => t!("common.abort"),
-            Some(ConfirmAction::ForcePush) => t!("confirm.force_push"),
+            Some(ConfirmAction::ForcePush { .. }) => t!("confirm.force_push"),
+            Some(ConfirmAction::PushAll(_)) => t!("confirm.push_all"),
+            Some(ConfirmAction::PullAll(_)) => t!("confirm.pull_all"),
             Some(ConfirmAction::WorktreeRemove(_)) => t!("confirm.remove_worktree"),
             Some(ConfirmAction::WorktreeRemoveWithBranch { .. }) => {
                 t!("confirm.remove_worktree_branch")
@@ -184,52 +243,118 @@ impl ConfirmDialog {
                 t!("confirm.title.discard_file"),
                 t!("confirm.body.discard_file", path = path),
             ),
-            ConfirmAction::DiscardAll => (
-                t!("confirm.title.discard_all"),
-                t!("confirm.body.discard_all"),
+            ConfirmAction::DeleteUntrackedFile(path) => (
+                t!("confirm.title.delete_untracked_file"),
+                t!("confirm.body.delete_untracked_file", path = path),
             ),
-            ConfirmAction::CleanUntracked => (
-                t!("confirm.title.clean_untracked"),
-                t!("confirm.body.clean_untracked"),
+            ConfirmAction::DiscardFiles {
+                folder,
+                paths,
+                untracked,
+            } => (
+                t!("confirm.title.discard_file"),
+                if *untracked == paths.len() {
+                    tp!(
+                        "confirm.body.delete_untracked_files",
+                        *untracked,
+                        folder = folder
+                    )
+                } else if *untracked > 0 {
+                    tp!(
+                        "confirm.body.discard_files_untracked",
+                        *untracked,
+                        folder = folder
+                    )
+                } else {
+                    tp!("confirm.body.discard_files", paths.len(), folder = folder)
+                },
             ),
-            ConfirmAction::ForcePush => (
-                t!("confirm.title.force_push"),
-                t!("confirm.body.force_push"),
-            ),
-            ConfirmAction::StashDrop(index) => (
-                t!("confirm.title.drop_stash"),
-                t!(
-                    "confirm.body.drop_stash",
-                    stash = format!("stash@{{{index}}}")
+            ConfirmAction::PushAll(repositories) => (
+                t!("confirm.push_all"),
+                tp!(
+                    "confirm.body.push_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
                 ),
             ),
-            ConfirmAction::BranchDelete(name) => (
-                t!("confirm.title.delete_branch"),
-                t!("confirm.body.delete_branch", branch = name),
+            ConfirmAction::PullAll(repositories) => (
+                t!("confirm.pull_all"),
+                tp!(
+                    "confirm.body.pull_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
+                ),
+            ),
+            ConfirmAction::DiscardPart { change, .. } => (
+                DiffOperation::Discard.selection_label(&change.selection),
+                t!(
+                    "confirm.body.discard_part",
+                    path = change.displayed.path.display()
+                ),
+            ),
+            ConfirmAction::DiscardAll { files } => (
+                t!("confirm.title.discard_all"),
+                tp!("confirm.body.discard_all", *files),
+            ),
+            ConfirmAction::CleanUntracked { files } => (
+                t!("confirm.title.clean_untracked"),
+                tp!("confirm.body.clean_untracked", *files),
+            ),
+            ConfirmAction::ForcePush { branch, remote } => (
+                t!("confirm.title.force_push"),
+                match branch.as_ref().zip(remote.as_ref()) {
+                    Some((branch, remote)) => {
+                        t!(
+                            "confirm.body.force_push_to",
+                            branch = branch,
+                            remote = remote
+                        )
+                    }
+                    None => t!("confirm.body.force_push"),
+                },
+            ),
+            ConfirmAction::StashDrop { message, .. } => (
+                t!("confirm.title.drop_stash"),
+                t!("confirm.body.drop_stash", message = message),
+            ),
+            ConfirmAction::BranchDelete { name, merged_into } => (
+                t!("confirm.title.delete_branch", branch = name),
+                match merged_into {
+                    Some(into) => t!("confirm.body.delete_branch_merged", into = into),
+                    None => t!("confirm.body.delete_branch"),
+                },
             ),
             ConfirmAction::TagDelete(name) => (
-                t!("confirm.title.delete_tag"),
-                t!("confirm.body.delete_tag", tag = name),
+                t!("confirm.title.delete_tag", tag = name),
+                t!("confirm.body.delete_tag"),
             ),
             ConfirmAction::RemoveRemote(name) => (
                 t!("confirm.title.remove_remote"),
                 t!("confirm.body.remove_remote", remote = name),
             ),
-            ConfirmAction::ResetHard(target) if target == "HEAD" => (
-                t!("confirm.title.reset_hard"),
-                t!("confirm.body.reset_hard_head"),
-            ),
-            ConfirmAction::ResetHard(target) => (
-                t!("confirm.title.reset_hard"),
-                t!("confirm.body.reset_hard", commit = short_target(target)),
-            ),
-            ConfirmAction::ResetSoft(target) => (
-                t!("confirm.title.reset_soft"),
-                t!("confirm.body.reset_soft", commit = short_target(target)),
-            ),
-            ConfirmAction::ResetMixed(target) => (
-                t!("confirm.title.reset_mixed"),
-                t!("confirm.body.reset_mixed", commit = short_target(target)),
+            ConfirmAction::Reset {
+                mode,
+                commit,
+                branch,
+                ..
+            } => (
+                match (mode, commit, branch) {
+                    (_, None, _) => t!("confirm.title.discard_all"),
+                    (_, Some(commit), Some(branch)) => t!(
+                        "confirm.title.reset_branch",
+                        branch = branch,
+                        commit = short_id(commit)
+                    ),
+                    (_, Some(commit), None) => {
+                        t!("confirm.title.reset", commit = short_id(commit))
+                    }
+                },
+                match (mode, commit) {
+                    (_, None) => t!("confirm.body.reset_hard_head"),
+                    (ResetMode::Hard, _) => t!("confirm.body.reset_hard"),
+                    (ResetMode::Mixed, _) => t!("confirm.body.reset_mixed"),
+                    (ResetMode::Soft, _) => t!("confirm.body.reset_soft"),
+                },
             ),
             ConfirmAction::AbortOperation(state) => (abort_title(*state), t!("confirm.body.abort")),
             ConfirmAction::WorktreeRemove(path) => (
@@ -249,8 +374,8 @@ impl ConfirmDialog {
 }
 
 /// A commit id cut to the seven characters the graph shows.
-fn short_target(target: &str) -> &str {
-    target.get(..7).unwrap_or(target)
+fn short_id(commit: &git2::Oid) -> String {
+    format!("{commit:.7}")
 }
 
 fn abort_title(state: RepoState) -> SharedString {
@@ -283,10 +408,17 @@ impl Render for ConfirmDialog {
         }
 
         let (title, message) = self.action.as_ref().map(Self::text).unwrap_or_default();
-        let icon = self.severity_icon();
-        let color = self.severity_color();
+        let icon = self
+            .action
+            .as_ref()
+            .map_or(IconName::Check, Self::severity_icon);
         let confirm_label = Self::confirm_label(&self.action);
-        let is_destructive = self.is_destructive();
+        let is_destructive = self.action.as_ref().is_some_and(Self::is_destructive);
+
+        let worktree = match &self.action {
+            Some(ConfirmAction::Reset { worktree_name, .. }) => worktree_name.clone(),
+            _ => None,
+        };
 
         // Wide enough that the Enter/Esc hint is never cut short beside a
         // long verb such as "Force Push": here Enter runs the destructive
@@ -299,6 +431,13 @@ impl Render for ConfirmDialog {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when_some(worktree, |body, worktree| {
+                        body.child(context_line(
+                            t!("confirm.worktree"),
+                            IconName::Folder,
+                            worktree,
+                        ))
+                    })
                     .child(Label::new(message).size(LabelSize::Small))
                     .when_some(self.warning.as_ref(), |body, warning| {
                         body.child(
@@ -326,7 +465,7 @@ impl Render for ConfirmDialog {
                         if is_destructive {
                             button
                                 .style(ButtonStyle::Tinted(TintColor::Error))
-                                .color(color)
+                                .color(Color::Error)
                         } else {
                             button.style(ButtonStyle::Primary)
                         }
@@ -350,22 +489,55 @@ impl Render for ConfirmDialog {
 mod tests {
     use super::*;
 
+    fn stash_drop(id: u8) -> ConfirmAction {
+        ConfirmAction::drop_stash(&StashEntry {
+            index: 0,
+            message: "On main: parser".into(),
+            oid: git2::Oid::from_bytes(&[id; 20]).unwrap(),
+            time: None,
+        })
+    }
+
+    fn branch_delete(merged_into: Option<&str>) -> ConfirmAction {
+        ConfirmAction::BranchDelete {
+            name: "feature".into(),
+            merged_into: merged_into.map(String::from),
+        }
+    }
+
+    fn force_push() -> ConfirmAction {
+        ConfirmAction::ForcePush {
+            branch: Some("main".into()),
+            remote: Some("origin".into()),
+        }
+    }
+
+    fn reset(mode: ResetMode, commit: Option<&str>, branch: Option<&str>) -> ConfirmAction {
+        ConfirmAction::Reset {
+            mode,
+            commit: commit.map(|id| git2::Oid::from_str(id).unwrap()),
+            branch: branch.map(String::from),
+            worktree: PathBuf::from("/src/app"),
+            worktree_name: None,
+        }
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     // ConfirmAction
 
     #[test]
     fn confirm_action_all_variants_clone() {
         let actions = vec![
             ConfirmAction::DiscardFile("foo.txt".into()),
-            ConfirmAction::DiscardAll,
-            ConfirmAction::CleanUntracked,
-            ConfirmAction::ForcePush,
-            ConfirmAction::StashDrop(0),
-            ConfirmAction::BranchDelete("feature".into()),
+            ConfirmAction::DiscardAll { files: 2 },
+            ConfirmAction::CleanUntracked { files: 1 },
+            force_push(),
+            stash_drop(1),
+            branch_delete(None),
             ConfirmAction::TagDelete("v1.0".into()),
             ConfirmAction::RemoveRemote("origin".into()),
-            ConfirmAction::ResetHard("HEAD~1".into()),
-            ConfirmAction::ResetSoft("HEAD~1".into()),
-            ConfirmAction::ResetMixed("HEAD~1".into()),
+            reset(ResetMode::Hard, Some(COMMIT), Some("main")),
             ConfirmAction::AbortOperation(RepoState::Merge),
             ConfirmAction::WorktreeRemove("/path/to/worktree".into()),
         ];
@@ -377,23 +549,26 @@ mod tests {
 
     #[test]
     fn confirm_action_eq_different_variants() {
-        assert!(ConfirmAction::StashDrop(0) != ConfirmAction::StashDrop(1));
-        assert!(ConfirmAction::BranchDelete("a".into()) != ConfirmAction::BranchDelete("b".into()));
+        assert!(stash_drop(1) != stash_drop(2));
+        assert!(branch_delete(None) != branch_delete(Some("main")));
     }
 
     // ConfirmDialogEvent
 
     #[test]
     fn confirm_dialog_event_variants() {
-        let confirmed = ConfirmDialogEvent::Confirmed(ConfirmAction::StashDrop(0));
+        let confirmed = ConfirmDialogEvent::Confirmed(ConfirmAction::DiscardAll { files: 2 });
         let cancelled = ConfirmDialogEvent::Cancelled;
-        assert_eq!(format!("{:?}", confirmed), "Confirmed(StashDrop(0))");
+        assert_eq!(
+            format!("{:?}", confirmed),
+            "Confirmed(DiscardAll { files: 2 })"
+        );
         assert_eq!(format!("{:?}", cancelled), "Cancelled");
     }
 
     #[test]
     fn confirm_dialog_event_clone() {
-        let evt = ConfirmDialogEvent::Confirmed(ConfirmAction::ForcePush);
+        let evt = ConfirmDialogEvent::Confirmed(force_push());
         let clone = evt.clone();
         assert_eq!(format!("{:?}", evt), format!("{:?}", clone));
     }
@@ -401,29 +576,24 @@ mod tests {
     // is_destructive
 
     #[test]
-    fn is_destructive_true_for_destructive_actions() {
-        fn check_destructive(action: &ConfirmAction) -> bool {
-            matches!(
-                action,
-                ConfirmAction::DiscardFile(_)
-                    | ConfirmAction::DiscardAll
-                    | ConfirmAction::CleanUntracked
-                    | ConfirmAction::BranchDelete(_)
-                    | ConfirmAction::TagDelete(_)
-                    | ConfirmAction::RemoveRemote(_)
-                    | ConfirmAction::StashDrop(_)
-                    | ConfirmAction::ResetHard(_)
-                    | ConfirmAction::AbortOperation(_)
-                    | ConfirmAction::WorktreeRemove(_)
-            )
+    fn everything_but_a_reset_that_keeps_changes_is_destructive() {
+        for action in [
+            force_push(),
+            stash_drop(1),
+            branch_delete(None),
+            reset(ResetMode::Hard, None, None),
+            ConfirmAction::WorktreeRemove("/tmp/wt".into()),
+        ] {
+            assert!(ConfirmDialog::is_destructive(&action), "{action:?}");
         }
-        assert!(check_destructive(&ConfirmAction::StashDrop(0)));
-        assert!(check_destructive(&ConfirmAction::BranchDelete("x".into())));
-        assert!(check_destructive(&ConfirmAction::ResetHard("HEAD".into())));
-        assert!(check_destructive(&ConfirmAction::WorktreeRemove(
-            "/tmp/wt".into()
-        )));
-        assert!(!check_destructive(&ConfirmAction::ForcePush));
+        for action in [
+            reset(ResetMode::Soft, Some(COMMIT), None),
+            reset(ResetMode::Mixed, Some(COMMIT), None),
+            ConfirmAction::PushAll(vec!["app".into()]),
+            ConfirmAction::PullAll(vec!["app".into()]),
+        ] {
+            assert!(!ConfirmDialog::is_destructive(&action), "{action:?}");
+        }
     }
 
     // confirm_label
@@ -432,23 +602,30 @@ mod tests {
     fn confirm_label_matches_action() {
         let cases: Vec<(Option<ConfirmAction>, &'static str)> = vec![
             (Some(ConfirmAction::DiscardFile("a".into())), "Discard"),
-            (Some(ConfirmAction::DiscardAll), "Discard"),
-            (Some(ConfirmAction::CleanUntracked), "Clean"),
             (
-                Some(ConfirmAction::BranchDelete("x".into())),
-                "Delete Branch",
+                Some(ConfirmAction::DeleteUntrackedFile("a".into())),
+                "Delete File",
             ),
+            (Some(ConfirmAction::DiscardAll { files: 1 }), "Discard"),
+            (Some(ConfirmAction::CleanUntracked { files: 1 }), "Clean"),
+            (Some(branch_delete(None)), "Delete Branch"),
             (Some(ConfirmAction::TagDelete("v".into())), "Delete Tag"),
             (Some(ConfirmAction::RemoveRemote("o".into())), "Remove"),
-            (Some(ConfirmAction::StashDrop(0)), "Drop Stash"),
-            (Some(ConfirmAction::ResetHard("HEAD".into())), "Reset"),
-            (Some(ConfirmAction::ResetSoft("HEAD".into())), "Reset"),
-            (Some(ConfirmAction::ResetMixed("HEAD".into())), "Reset"),
+            (Some(stash_drop(1)), "Drop Stash"),
+            (Some(reset(ResetMode::Hard, None, None)), "Discard"),
+            (
+                Some(reset(ResetMode::Soft, Some(COMMIT), None)),
+                "Soft Reset",
+            ),
+            (
+                Some(reset(ResetMode::Mixed, Some(COMMIT), None)),
+                "Mixed Reset",
+            ),
             (
                 Some(ConfirmAction::AbortOperation(RepoState::Rebase)),
                 "Abort",
             ),
-            (Some(ConfirmAction::ForcePush), "Force Push"),
+            (Some(force_push()), "Force Push"),
             (
                 Some(ConfirmAction::WorktreeRemove("/tmp/wt".into())),
                 "Remove Worktree",
@@ -460,58 +637,29 @@ mod tests {
         }
     }
 
-    // severity_icon
-
     #[test]
-    fn severity_icon_force_push_is_alert() {
-        fn icon_for(action: &ConfirmAction) -> IconName {
-            match action {
-                ConfirmAction::ForcePush => IconName::AlertTriangle,
-                _ => IconName::Trash,
-            }
-        }
-        assert_eq!(icon_for(&ConfirmAction::ForcePush), IconName::AlertTriangle);
-        assert_eq!(icon_for(&ConfirmAction::StashDrop(0)), IconName::Trash);
+    fn push_all_names_every_repository() {
+        let action = ConfirmAction::PushAll(vec!["app (main)".into(), "docs (draft)".into()]);
+        let (_, body) = ConfirmDialog::text(&action);
+        assert!(body.contains("app (main), docs (draft)"), "got {body}");
         assert_eq!(
-            icon_for(&ConfirmAction::BranchDelete("x".into())),
-            IconName::Trash
+            ConfirmDialog::confirm_label(&Some(action)).as_ref(),
+            "Push All"
         );
     }
 
-    // severity_color
+    // severity_icon
 
     #[test]
-    fn severity_color_force_push_is_warning() {
-        fn color_for(action: &ConfirmAction) -> Color {
-            match action {
-                ConfirmAction::ForcePush => Color::Warning,
-                a => {
-                    if matches!(
-                        a,
-                        ConfirmAction::DiscardFile(_)
-                            | ConfirmAction::DiscardAll
-                            | ConfirmAction::CleanUntracked
-                            | ConfirmAction::BranchDelete(_)
-                            | ConfirmAction::TagDelete(_)
-                            | ConfirmAction::RemoveRemote(_)
-                            | ConfirmAction::StashDrop(_)
-                            | ConfirmAction::ResetHard(_)
-                            | ConfirmAction::AbortOperation(_)
-                            | ConfirmAction::WorktreeRemove(_)
-                    ) {
-                        Color::Error
-                    } else {
-                        Color::Accent
-                    }
-                }
-            }
-        }
-        assert_eq!(color_for(&ConfirmAction::ForcePush), Color::Warning);
-        assert_eq!(color_for(&ConfirmAction::StashDrop(0)), Color::Error);
+    fn a_trash_icon_is_only_for_what_is_deleted() {
+        let icon = |action| ConfirmDialog::severity_icon(&action);
+        assert_eq!(icon(force_push()), IconName::AlertTriangle);
         assert_eq!(
-            color_for(&ConfirmAction::AbortOperation(RepoState::Merge)),
-            Color::Error
+            icon(ConfirmAction::AbortOperation(RepoState::Merge)),
+            IconName::AlertTriangle
         );
+        assert_eq!(icon(stash_drop(1)), IconName::Trash);
+        assert_eq!(icon(branch_delete(None)), IconName::Trash);
     }
 
     // text
@@ -520,19 +668,14 @@ mod tests {
     fn text_names_what_the_action_touches() {
         let text = |action| ConfirmDialog::text(&action);
         assert_eq!(
-            text(ConfirmAction::StashDrop(2)).1.as_ref(),
-            "stash@{2} and the changes saved in it are deleted. This cannot be undone."
+            text(stash_drop(1)).1.as_ref(),
+            "This deletes 'On main: parser' and the changes saved in it. Undo can bring it back."
         );
         assert_eq!(
-            text(ConfirmAction::ResetHard("HEAD".into())).1.as_ref(),
-            "Hard reset to HEAD? All staged and unstaged changes will be permanently discarded."
-        );
-        assert_eq!(
-            text(ConfirmAction::ResetHard("0123456789abcdef".into()))
-                .1
+            text(reset(ResetMode::Hard, Some(COMMIT), Some("main")))
+                .0
                 .as_ref(),
-            "Hard reset the current branch to 0123456? All uncommitted changes and commits \
-             after this point will be lost."
+            "Reset main to 0123456?"
         );
         assert_eq!(
             text(ConfirmAction::AbortOperation(RepoState::RebaseInteractive))
@@ -540,11 +683,19 @@ mod tests {
                 .as_ref(),
             "Abort Rebase"
         );
+        assert_eq!(text(branch_delete(None)).0.as_ref(), "Delete feature?");
         assert_eq!(
-            text(ConfirmAction::BranchDelete("feature".into()))
-                .1
-                .as_ref(),
-            "Branch feature is deleted. Commits that are only on it will no longer be on any branch."
+            text(branch_delete(Some("main"))).1.as_ref(),
+            "It is merged into main, so no commits are lost."
         );
+        assert!(text(force_push())
+            .1
+            .starts_with("This replaces main on origin with yours."));
+        assert!(text(ConfirmAction::CleanUntracked { files: 1 })
+            .1
+            .starts_with("This deletes 1 untracked file from disk."));
+        assert!(text(ConfirmAction::DiscardAll { files: 3 })
+            .1
+            .contains("to 3 tracked files."));
     }
 }

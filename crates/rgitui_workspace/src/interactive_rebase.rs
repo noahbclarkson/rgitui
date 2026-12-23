@@ -1,14 +1,17 @@
+use std::path::PathBuf;
+
 use gpui::prelude::*;
 use gpui::{
     canvas, div, px, App, Bounds, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, SharedString,
+    FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString,
     WeakEntity, Window,
 };
 use rgitui_i18n::{key, t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize,
-    Label, LabelSize, OverlayHeader, OverlayPlacement, TextInput, Tooltip,
+    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, ContextMenu,
+    ContextMenuItem, Icon, IconName, IconSize, Label, LabelSize, OverlayHeader, OverlayPlacement,
+    TextInput, Tooltip,
 };
 
 use crate::keymap;
@@ -36,15 +39,39 @@ impl RebaseAction {
         }
     }
 
-    /// Cycle to the next action.
-    fn next(&self) -> RebaseAction {
+    /// What the action does to the commit, for the menu.
+    fn detail(&self) -> SharedString {
         match self {
-            RebaseAction::Pick => RebaseAction::Reword(String::new()),
-            RebaseAction::Reword(_) => RebaseAction::Squash,
-            RebaseAction::Squash => RebaseAction::Fixup,
-            RebaseAction::Fixup => RebaseAction::Drop,
-            RebaseAction::Drop => RebaseAction::Pick,
+            RebaseAction::Pick => t!("rebase.pick.detail"),
+            RebaseAction::Reword(_) => t!("rebase.reword.detail"),
+            RebaseAction::Squash => t!("rebase.squash.detail"),
+            RebaseAction::Fixup => t!("rebase.fixup.detail"),
+            RebaseAction::Drop => t!("rebase.drop.detail"),
         }
+    }
+
+    /// The command that sets this action on the selected commit.
+    fn command(&self) -> CommandId {
+        match self {
+            RebaseAction::Pick => CommandId::RebasePick,
+            RebaseAction::Reword(_) => CommandId::RebaseReword,
+            RebaseAction::Squash => CommandId::RebaseSquash,
+            RebaseAction::Fixup => CommandId::RebaseFixup,
+            RebaseAction::Drop => CommandId::RebaseDrop,
+        }
+    }
+
+    /// The actions the commit at `index` can take, in the order the menu lists
+    /// them, each with whether it applies there.
+    fn choices(entries: &[RebaseEntry], index: usize) -> [(RebaseAction, bool); 5] {
+        let squash = can_squash(entries, index);
+        [
+            (RebaseAction::Pick, true),
+            (RebaseAction::Reword(String::new()), true),
+            (RebaseAction::Squash, squash),
+            (RebaseAction::Fixup, squash),
+            (RebaseAction::Drop, true),
+        ]
     }
 
     /// Color for this action label.
@@ -68,10 +95,32 @@ pub struct RebaseEntry {
     pub action: RebaseAction,
 }
 
+/// Whether the entry at `index` has a kept commit before it to be melded into.
+/// Entries run newest first, so "before" is further down.
+fn can_squash(entries: &[RebaseEntry], index: usize) -> bool {
+    entries
+        .iter()
+        .skip(index + 1)
+        .any(|entry| entry.action != RebaseAction::Drop)
+}
+
+/// Whether git would accept the entries' actions: the oldest commit that is
+/// kept has nothing to be squashed into.
+fn plan_is_valid(entries: &[RebaseEntry]) -> bool {
+    !entries.iter().enumerate().any(|(index, entry)| {
+        matches!(entry.action, RebaseAction::Squash | RebaseAction::Fixup)
+            && !can_squash(entries, index)
+    })
+}
+
 /// Events emitted by the interactive rebase dialog.
 #[derive(Debug, Clone)]
 pub enum InteractiveRebaseEvent {
-    Execute(Vec<RebaseEntry>),
+    Execute {
+        entries: Vec<RebaseEntry>,
+        /// The checkout the plan was made for.
+        worktree_path: PathBuf,
+    },
     Cancel,
 }
 
@@ -79,6 +128,8 @@ pub enum InteractiveRebaseEvent {
 pub struct InteractiveRebase {
     visible: bool,
     entries: Vec<RebaseEntry>,
+    /// The checkout whose branch is being rewritten.
+    worktree_path: PathBuf,
     /// The branch being rewritten; `None` with HEAD detached.
     branch: Option<String>,
     /// Short id of the commit the entries are replayed onto; it is not rewritten.
@@ -99,6 +150,8 @@ pub struct InteractiveRebase {
     /// keeps consuming those keys instead.
     pending_focus: bool,
     focus_handle: FocusHandle,
+    /// The entry whose action menu is open, and where.
+    action_menu: Option<(usize, Point<Pixels>)>,
 
     // Drag-to-reorder state
     /// Index of the entry being dragged.
@@ -129,6 +182,7 @@ impl InteractiveRebase {
             visible: false,
             pending_focus: false,
             entries: Vec::new(),
+            worktree_path: PathBuf::new(),
             branch: None,
             base: String::new(),
             selected_index: 0,
@@ -139,6 +193,7 @@ impl InteractiveRebase {
                 input
             }),
             focus_handle: cx.focus_handle(),
+            action_menu: None,
             dragging_index: None,
             drag_hover_index: None,
             container_bounds: Bounds::default(),
@@ -152,21 +207,15 @@ impl InteractiveRebase {
     pub fn show(
         &mut self,
         entries: Vec<RebaseEntry>,
+        worktree_path: PathBuf,
         branch: Option<String>,
         base: impl Into<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.entries = entries;
-        self.branch = branch;
-        self.base = base.into();
-        self.selected_index = 0;
-        self.editing_reword = None;
-        self.dragging_index = None;
-        self.drag_hover_index = None;
-        self.visible = true;
+        self.show_visible(entries, worktree_path, branch, base, cx);
+        self.pending_focus = false;
         self.focus_handle.focus(window, cx);
-        cx.notify();
     }
 
     /// Show the dialog, taking focus on the next render (for contexts where
@@ -174,14 +223,17 @@ impl InteractiveRebase {
     pub fn show_visible(
         &mut self,
         entries: Vec<RebaseEntry>,
+        worktree_path: PathBuf,
         branch: Option<String>,
         base: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
         self.entries = entries;
+        self.worktree_path = worktree_path;
         self.branch = branch;
         self.base = base.into();
         self.selected_index = 0;
+        self.action_menu = None;
         self.editing_reword = None;
         self.dragging_index = None;
         self.drag_hover_index = None;
@@ -206,6 +258,10 @@ impl InteractiveRebase {
 
     fn execute(&mut self, cx: &mut Context<Self>) {
         self.commit_reword(cx);
+        if !plan_is_valid(&self.entries) {
+            cx.notify();
+            return;
+        }
 
         // Cancel any in-progress drag
         self.dragging_index = None;
@@ -214,7 +270,10 @@ impl InteractiveRebase {
         let entries = self.entries.clone();
         self.visible = false;
         self.entries.clear();
-        cx.emit(InteractiveRebaseEvent::Execute(entries));
+        cx.emit(InteractiveRebaseEvent::Execute {
+            entries,
+            worktree_path: self.worktree_path.clone(),
+        });
         cx.notify();
     }
 
@@ -227,12 +286,36 @@ impl InteractiveRebase {
         self.set_action_on(self.selected_index, action, window, cx);
     }
 
-    fn cycle_action(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(index) else {
-            return;
-        };
-        let next = entry.action.next();
-        self.set_action_on(index, next, None, cx);
+    /// The menu of actions for the commit whose badge was clicked.
+    fn render_action_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
+        let (index, position) = self.action_menu?;
+        let mut menu = ContextMenu::new().min_width(300.);
+        for (action, applies) in RebaseAction::choices(&self.entries, index) {
+            let entity = self.entity.clone();
+            let mut item = ContextMenuItem::new(action.label())
+                .detail(action.detail())
+                .disabled(!applies);
+            if let Some(shortcut) = keymap::shortcut(action.command(), cx) {
+                item = item.shortcut(shortcut);
+            }
+            menu = menu.item(item.on_click(move |_, window, cx| {
+                entity
+                    .update(cx, |this, cx| {
+                        this.action_menu = None;
+                        this.set_action_on(index, action.clone(), Some(window), cx);
+                    })
+                    .ok();
+            }));
+        }
+        let entity = self.entity.clone();
+        Some(menu.open_at(position, move |_, cx| {
+            entity
+                .update(cx, |this, cx| {
+                    this.action_menu = None;
+                    cx.notify();
+                })
+                .ok();
+        }))
     }
 
     /// Applies `action` to the entry at `index`, starting or stopping reword
@@ -245,23 +328,31 @@ impl InteractiveRebase {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // There is one field for all entries: what was typed for another one
+        // goes back into it before the field is used here.
+        self.commit_reword(cx);
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        let original_message = entry.original_message.clone();
-        let starts_reword = matches!(&action, RebaseAction::Reword(_));
-        entry.action = action;
 
-        if starts_reword {
+        if matches!(&action, RebaseAction::Reword(_)) {
+            // Rewording again picks up from the message given before.
+            if !matches!(entry.action, RebaseAction::Reword(_)) {
+                entry.action = action;
+            }
+            let message = match &entry.action {
+                RebaseAction::Reword(message) if !message.is_empty() => message.clone(),
+                _ => entry.original_message.clone(),
+            };
             self.editing_reword = Some(index);
             self.reword_editor.update(cx, |editor, cx| {
-                editor.set_text(original_message, cx);
+                editor.set_text(message, cx);
                 if let Some(window) = window {
                     editor.focus(window, cx);
                 }
             });
-        } else if self.editing_reword == Some(index) {
-            self.editing_reword = None;
+        } else {
+            entry.action = action;
         }
         cx.notify();
     }
@@ -278,13 +369,16 @@ impl InteractiveRebase {
         }
     }
 
-    /// Abandons reword editing, restoring the entry to `pick`.
+    /// Abandons reword editing: the entry keeps the message it was given
+    /// before, or goes back to `pick` without one.
     fn abandon_reword(&mut self, cx: &mut Context<Self>) {
         let Some(index) = self.editing_reword.take() else {
             return;
         };
         if let Some(entry) = self.entries.get_mut(index) {
-            entry.action = RebaseAction::Pick;
+            if entry.action == RebaseAction::Reword(String::new()) {
+                entry.action = RebaseAction::Pick;
+            }
         }
         cx.notify();
     }
@@ -558,6 +652,9 @@ impl Render for InteractiveRebase {
             let oid_short: SharedString =
                 SharedString::from(entry.oid[..7.min(entry.oid.len())].to_string());
 
+            let menu_open = self
+                .action_menu
+                .is_some_and(|(open_for, _)| open_for == idx);
             let action_label = entry.action.label();
             let action_color = entry.action.color();
             let is_dropped = matches!(entry.action, RebaseAction::Drop);
@@ -664,39 +761,55 @@ impl Render for InteractiveRebase {
                     ),
             );
 
-            // Action badge (clickable to cycle)
-            let idx_for_action = idx;
+            // The action, which opens the menu to change it
             row = row.child(
                 div()
                     .id(ElementId::NamedInteger("rebase-action".into(), idx as u64))
                     .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(64.))
-                    .h(px(22.))
+                    .flex_shrink_0()
+                    .justify_between()
+                    .gap_1()
+                    .min_w(rems_from_px(80.))
+                    .h(rems_from_px(22.))
                     .px(px(6.))
-                    .bg(action_bg)
+                    .bg(if menu_open {
+                        colors.element_active
+                    } else {
+                        action_bg
+                    })
                     .border_1()
                     .border_color(action_border)
                     .rounded_small()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.cycle_action(idx_for_action, cx);
+                    .hover(|s| s.bg(colors.element_hover))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.selected_index = idx;
+                        this.action_menu = Some((idx, event.position()));
+                        cx.notify();
                     }))
                     .child(
                         Label::new(action_label)
                             .size(LabelSize::XSmall)
                             .color(action_color),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
                     ),
             );
 
             // OID
             row = row.child(
-                div().w(px(56.)).flex_shrink_0().code_font_family(cx).child(
-                    Label::new(oid_short)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
+                div()
+                    .w(rems_from_px(56.))
+                    .flex_shrink_0()
+                    .code_font_family(cx)
+                    .child(
+                        Label::new(oid_short)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
             );
 
             // Message (or reword editor)
@@ -729,6 +842,8 @@ impl Render for InteractiveRebase {
             rows = rows.child(row);
         }
 
+        let plan_is_valid = plan_is_valid(&self.entries);
+
         // Build the modal
         let modal = overlay_card("interactive-rebase-modal", cx)
             .track_focus(&self.focus_handle)
@@ -760,6 +875,19 @@ impl Render for InteractiveRebase {
                     .gap_3()
                     // Commit list
                     .child(scrollable("rebase-entries-scroll", rows))
+                    .when(!plan_is_valid, |el| {
+                        el.child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::AlertTriangle)
+                                        .size(IconSize::Small)
+                                        .color(Color::Warning),
+                                )
+                                .child(Label::new(t!("rebase.nothing_to_squash_into")).caption()),
+                        )
+                    })
                     // Keyboard hints
                     .child(
                         div()
@@ -812,6 +940,7 @@ impl Render for InteractiveRebase {
                                 Button::new("rebase-start", t!("rebase.start"))
                                     .size(ButtonSize::Default)
                                     .style(ButtonStyle::Primary)
+                                    .disabled(!plan_is_valid)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.execute(cx);
                                     })),
@@ -862,6 +991,7 @@ impl Render for InteractiveRebase {
                     ),
             )
         })
+        .children(self.render_action_menu(cx))
         .into_any_element()
     }
 }
@@ -869,6 +999,7 @@ impl Render for InteractiveRebase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rgitui_test_support::ViewTest;
 
     // ── RebaseAction::label ────────────────────────────────────────
 
@@ -898,48 +1029,6 @@ mod tests {
     #[test]
     fn rebase_action_label_drop() {
         assert_eq!(RebaseAction::Drop.label().as_ref(), "Drop");
-    }
-
-    // ── RebaseAction::next ─────────────────────────────────────────
-
-    #[test]
-    fn rebase_action_next_pick() {
-        assert!(matches!(RebaseAction::Pick.next(), RebaseAction::Reword(_)));
-    }
-
-    #[test]
-    fn rebase_action_next_reword() {
-        assert!(matches!(
-            RebaseAction::Reword("msg".into()).next(),
-            RebaseAction::Squash
-        ));
-    }
-
-    #[test]
-    fn rebase_action_next_squash() {
-        assert!(matches!(RebaseAction::Squash.next(), RebaseAction::Fixup));
-    }
-
-    #[test]
-    fn rebase_action_next_fixup() {
-        assert!(matches!(RebaseAction::Fixup.next(), RebaseAction::Drop));
-    }
-
-    #[test]
-    fn rebase_action_next_drop() {
-        assert!(matches!(RebaseAction::Drop.next(), RebaseAction::Pick));
-    }
-
-    #[test]
-    fn rebase_action_next_cycles_all() {
-        // Full cycle: Pick → Reword → Squash → Fixup → Drop → Pick
-        let mut action = RebaseAction::Pick;
-        action = action.next(); // Reword
-        action = action.next(); // Squash
-        action = action.next(); // Fixup
-        action = action.next(); // Drop
-        action = action.next(); // Pick
-        assert!(matches!(action, RebaseAction::Pick));
     }
 
     // ── RebaseAction::color ────────────────────────────────────────
@@ -1014,6 +1103,73 @@ mod tests {
         } else {
             panic!("expected Reword");
         }
+    }
+
+    // ── plan validity ──────────────────────────────────────────────
+
+    fn entries_with(actions: &[RebaseAction]) -> Vec<RebaseEntry> {
+        actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| RebaseEntry {
+                oid: format!("{index:040}"),
+                original_message: format!("commit {index}"),
+                author: "A".into(),
+                action: action.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plan_whose_oldest_kept_commit_is_squashed_is_invalid() {
+        use RebaseAction::{Drop, Fixup, Pick, Squash};
+        assert!(plan_is_valid(&entries_with(&[Squash, Fixup, Pick])));
+        assert!(plan_is_valid(&entries_with(&[Pick, Drop])));
+        assert!(!plan_is_valid(&entries_with(&[Pick, Squash])));
+        assert!(!plan_is_valid(&entries_with(&[Fixup, Drop])));
+    }
+
+    #[test]
+    fn the_oldest_commit_cannot_be_squashed_from_the_menu() {
+        let entries = entries_with(&[RebaseAction::Pick, RebaseAction::Pick]);
+        let offered = |index| {
+            RebaseAction::choices(&entries, index)
+                .into_iter()
+                .filter(|(_, applies)| *applies)
+                .map(|(action, _)| action.label().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(0), ["Pick", "Reword", "Squash", "Fixup", "Drop"]);
+        assert_eq!(offered(1), ["Pick", "Reword", "Drop"]);
+    }
+
+    #[test]
+    fn a_message_being_typed_survives_rewording_another_commit() {
+        let mut test = ViewTest::open(|_, cx| InteractiveRebase::new(cx));
+        let reword = || RebaseAction::Reword(String::new());
+        test.update(|dialog, _, cx| {
+            dialog.entries = entries_with(&[RebaseAction::Pick, RebaseAction::Pick]);
+            dialog.set_action_on(0, reword(), None, cx);
+            dialog
+                .reword_editor
+                .update(cx, |editor, cx| editor.set_text("typed", cx));
+
+            dialog.set_action_on(1, reword(), None, cx);
+            assert_eq!(
+                dialog.entries[0].action,
+                RebaseAction::Reword("typed".into())
+            );
+            assert_eq!(dialog.reword_editor.read(cx).text(), "commit 1");
+
+            // Going back to it continues from there, and Esc keeps it.
+            dialog.set_action_on(0, reword(), None, cx);
+            assert_eq!(dialog.reword_editor.read(cx).text(), "typed");
+            dialog.abandon_reword(cx);
+            assert_eq!(
+                dialog.entries[0].action,
+                RebaseAction::Reword("typed".into())
+            );
+        });
     }
 
     // ── Drag-to-reorder ─────────────────────────────────────────────

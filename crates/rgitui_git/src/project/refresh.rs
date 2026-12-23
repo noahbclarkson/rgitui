@@ -3,12 +3,15 @@ use chrono::{TimeZone, Utc};
 use git2::{Repository, StatusOptions};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::types::*;
 
+use super::bisect::{first_bad_commit, BisectLogEntry};
 use super::diff::batch_diff_stats;
 use super::git_command;
 use super::history_cache::{self, HistoryToSave};
@@ -92,6 +95,8 @@ pub(super) struct RefreshCaches {
     /// The git directories as the last refresh or watcher scan found them.
     git_state: Mutex<Option<GitStateFingerprints>>,
     dirty: Mutex<Dirty>,
+    /// Checkouts whose last status walk failed, for the watcher to try again.
+    unread: Mutex<HashSet<PathBuf>>,
     /// Where the commit list is saved for the next run. `None` saves nothing.
     history_dir: Option<PathBuf>,
     history: Mutex<HistoryRecord>,
@@ -124,6 +129,27 @@ impl GraphAnswers {
         }
         if self.ahead_behind.len() > MAX_GRAPH_ANSWERS {
             self.ahead_behind.clear();
+        }
+    }
+}
+
+/// Marks taken on by a refresh in progress. See [`RefreshCaches::claim_dirty`].
+struct DirtyClaim<'a> {
+    caches: &'a RefreshCaches,
+    dirty: Dirty,
+}
+
+impl DirtyClaim<'_> {
+    /// The refresh read everything: the marks are its own now.
+    fn keep(mut self) -> Dirty {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
+impl Drop for DirtyClaim<'_> {
+    fn drop(&mut self) {
+        if !self.dirty.is_empty() {
+            self.caches.mark_dirty(std::mem::take(&mut self.dirty));
         }
     }
 }
@@ -228,8 +254,41 @@ impl RefreshCaches {
         !lock(&self.dirty).is_empty()
     }
 
+    /// Take on everything marked dirty. The marks go back unless the claim is
+    /// [kept](DirtyClaim::keep), so a refresh that fails half-way does not
+    /// leave a change nobody will read.
+    fn claim_dirty(&self) -> DirtyClaim<'_> {
+        DirtyClaim {
+            caches: self,
+            dirty: std::mem::take(&mut *lock(&self.dirty)),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn take_dirty(&self) -> Dirty {
         std::mem::take(&mut *lock(&self.dirty))
+    }
+
+    /// Mark every known checkout and the refs dirty: something may have
+    /// changed and nothing says what.
+    pub(super) fn mark_everything_dirty(&self) {
+        let roots = lock(&self.checkouts)
+            .iter()
+            .map(|(root, _)| root.clone())
+            .collect();
+        self.mark_dirty(Dirty {
+            roots,
+            repository: true,
+        });
+    }
+
+    /// Mark the checkouts whose last status walk failed dirty again.
+    pub(super) fn retry_unread(&self) {
+        let roots = std::mem::take(&mut *lock(&self.unread));
+        self.mark_dirty(Dirty {
+            roots,
+            repository: false,
+        });
     }
 
     /// Every checkout's working directory and git directory. Before a refresh
@@ -354,14 +413,15 @@ pub(super) struct RestoredHistory {
 ///
 /// Commits are immutable, so the list is fixed by where it starts and how it is
 /// cut: every branch, remote-tracking branch and tag (`--branches --remotes
-/// --tags`), HEAD (walked too when detached, and labelled on its commit) and
-/// the author filter. Replace refs and the shallow and graft files change which
+/// --tags`), HEAD (labelled on its commit), the commits checkouts are detached
+/// at (see [`detached_heads`]) and the author filter. Replace refs and the shallow and graft files change which
 /// parents git reports without moving any of those refs, so they are part of
 /// the key as well. `ref_fingerprint` is
 /// [`history_cache::ref_state_fingerprint`] of `repo`.
 fn history_key(repo: &Repository, ref_fingerprint: u64, author_filter: Option<&str>) -> u64 {
     let mut hasher = DefaultHasher::new();
     ref_fingerprint.hash(&mut hasher);
+    detached_heads(repo).hash(&mut hasher);
     if let Ok(replacements) = repo.references_glob("refs/replace/*") {
         let mut replacements: Vec<_> = replacements
             .flatten()
@@ -377,6 +437,41 @@ fn history_key(repo: &Repository, ref_fingerprint: u64, author_filter: Option<&s
     }
     author_filter.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The commits that checkouts of this repository have checked out with no
+/// branch. No ref may lead to them, so `git log` has to be given each one.
+///
+/// Read from the `HEAD` files rather than by opening every checkout: this is
+/// part of the key each refresh compares. A linked worktree whose directory is
+/// gone has nothing checked out.
+fn detached_heads(repo: &Repository) -> Vec<git2::Oid> {
+    let common = repo.commondir();
+    let linked = std::fs::read_dir(common.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| linked_checkout_exists(dir));
+    let mut heads: Vec<git2::Oid> = std::iter::once(common.to_path_buf())
+        .chain(linked)
+        .filter_map(|dir| std::fs::read_to_string(dir.join("HEAD")).ok())
+        .filter_map(|head| git2::Oid::from_str(head.trim()).ok())
+        .filter(|oid| repo.find_commit(*oid).is_ok())
+        .collect();
+    heads.sort();
+    heads.dedup();
+    heads
+}
+
+/// Whether the checkout registered in `dir`, a directory under
+/// `<common>/worktrees`, is still on disk.
+pub(super) fn linked_checkout_exists(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("gitdir")).is_ok_and(|gitdir| {
+        let gitdir = Path::new(gitdir.trim());
+        // `worktree.useRelativePaths` writes it relative to `dir`.
+        dir.join(gitdir).exists()
+    })
 }
 
 /// Files whose presence in a git directory is a checkout's merge, rebase,
@@ -405,6 +500,8 @@ fn hash_checkout_state(hasher: &mut DefaultHasher, git_dir: &Path) {
     for name in STATE_FILES {
         git_dir.join(name).exists().hash(hasher);
     }
+    // What a bisect has found is read from its log.
+    hash_file_meta(hasher, &git_dir.join("BISECT_LOG"));
 }
 
 /// Everything the branch, tag, remote, stash and worktree lists are read
@@ -435,14 +532,12 @@ fn refs_state_key(repo: &Repository, ref_fingerprint: u64) -> u64 {
     for dir in &linked {
         dir.file_name().hash(&mut hasher);
         hash_checkout_state(&mut hasher, dir);
-        let gitdir = std::fs::read_to_string(dir.join("gitdir")).ok();
+        std::fs::read_to_string(dir.join("gitdir"))
+            .ok()
+            .hash(&mut hasher);
         // Deleting a worktree's directory moves no ref, but it turns the row
         // into a missing one.
-        gitdir
-            .as_deref()
-            .map(|gitdir| Path::new(gitdir.trim()).exists())
-            .hash(&mut hasher);
-        gitdir.hash(&mut hasher);
+        linked_checkout_exists(dir).hash(&mut hasher);
         dir.join("locked").exists().hash(&mut hasher);
     }
     hasher.finish()
@@ -462,9 +557,11 @@ struct RefsSnapshot {
     /// it has not seen.
     peeled_tags: HashMap<git2::Oid, git2::Oid>,
     remotes: Vec<RemoteInfo>,
+    push_targets: HashMap<String, PushTarget>,
     stashes: Vec<StashEntry>,
     /// Without status; each refresh attaches the statuses it has.
     worktrees: Vec<WorktreeInfo>,
+    first_bad_commits: HashMap<PathBuf, BisectLogEntry>,
     default_branch: Option<String>,
     current_user_email: Option<String>,
 }
@@ -509,7 +606,9 @@ impl RefreshCaches {
     /// reuses its last status. Statuses of checkouts no longer in the list are
     /// dropped.
     ///
-    /// `None` where a walk failed: "not known", which is not the same as clean.
+    /// Where a walk fails, the last status stands and the checkout is noted
+    /// for another try; with none it is `None`, "not known", which is not the
+    /// same as clean.
     fn statuses_for(
         &self,
         worktrees: &[WorktreeInfo],
@@ -548,12 +647,16 @@ impl RefreshCaches {
             statuses[index] = match result {
                 Ok(status) => Some(status),
                 Err(e) => {
+                    let path = &worktrees[index].path;
                     log::warn!(
                         "Failed to compute status for worktree {}: {}",
-                        worktrees[index].path.display(),
+                        path.display(),
                         e
                     );
-                    None
+                    lock(&self.unread).insert(path.clone());
+                    lock(&self.worktree_status)
+                        .get(path)
+                        .map(|cached| cached.status.clone())
                 }
             };
         }
@@ -673,9 +776,9 @@ fn parse_co_authors(message: &str) -> (String, Vec<Signature>) {
 }
 
 /// Record separator that won't appear in commit messages.
-const LOG_RECORD_SEP: &str = "\x1e";
+pub(super) const LOG_RECORD_SEP: &str = "\x1e";
 /// Field separator within a single commit-log record.
-const LOG_FIELD_SEP: &str = "\x1d";
+pub(super) const LOG_FIELD_SEP: &str = "\x1d";
 
 /// The `--format` argument value for the commit-log subprocess, shared by the
 /// full-refresh loader and the incremental load-more loader so the field layout
@@ -775,7 +878,21 @@ fn worktree_identity(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Read the checked-out branch and HEAD commit of `repo`.
+/// The branch HEAD names, whether or not it has a commit yet, or `None` while
+/// HEAD is detached. On the unborn branch of a new repository `repo.head()`
+/// fails, but HEAD still says which branch the first commit goes to.
+pub(crate) fn checked_out_branch(repo: &Repository) -> Option<String> {
+    repo.find_reference("HEAD")
+        .ok()?
+        .symbolic_target()
+        .ok()
+        .flatten()?
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+}
+
+/// Read the checked-out branch and HEAD commit of `repo`. A branch with no
+/// HEAD commit is one that has no commits yet.
 ///
 /// git2's `shorthand()` returns a short OID rather than `None` on a detached
 /// HEAD, so the detached case is reported separately and `branch` left empty —
@@ -788,6 +905,7 @@ fn head_summary(repo: &Repository) -> (Option<String>, bool, Option<git2::Oid>) 
     } else {
         head.as_ref()
             .and_then(|h| h.shorthand().ok().map(String::from))
+            .or_else(|| checked_out_branch(repo))
     };
     let head_oid = head.and_then(|h| h.target());
     (branch, detached, head_oid)
@@ -828,6 +946,14 @@ pub(crate) fn previous_branch(repo: &Repository, current: Option<&str>) -> Optio
             Some(from.as_str()) != current
                 && repo.find_branch(from, git2::BranchType::Local).is_ok()
         })
+}
+
+/// The local branch the checkout at `worktree_path` was most recently
+/// switched away from, which `git switch -` would return to.
+pub fn previous_branch_in(worktree_path: &Path) -> Option<String> {
+    let repo = Repository::open(worktree_path).ok()?;
+    let (current, _, _) = head_summary(&repo);
+    previous_branch(&repo, current.as_deref())
 }
 
 /// Build a [`WorktreeInfo`] for the checkout at `path` by opening it directly.
@@ -1275,8 +1401,8 @@ impl RefreshRequest {
         // moves while this runs is still a change to the next look.
         let checkouts = caches.checkouts_or(&self.repo_path, repo.path());
         let moved = caches.observe_git_state(scan_git_state(repo.commondir(), &checkouts));
-        let mut covered = caches.take_dirty();
-        covered.merge(moved);
+        let mut covered = caches.claim_dirty();
+        covered.dirty.merge(moved);
 
         let ref_fingerprint = history_cache::ref_state_fingerprint(&repo);
         let refs =
@@ -1290,6 +1416,7 @@ impl RefreshRequest {
         // Windows path name). Compared as written, a mark would miss its
         // checkout and that checkout's status would never be read again.
         let marked: HashSet<PathBuf> = covered
+            .dirty
             .roots
             .iter()
             .chain(self.roots.iter())
@@ -1337,7 +1464,6 @@ impl RefreshRequest {
                     &self.repo_path,
                     &refs.branches,
                     &refs.tags,
-                    refs.head_detached,
                     run_limit,
                     author_filter,
                 )?;
@@ -1386,14 +1512,17 @@ impl RefreshRequest {
             branches: refs.branches.clone(),
             tags: refs.tags.clone(),
             remotes: refs.remotes.clone(),
+            push_targets: refs.push_targets.clone(),
             stashes: refs.stashes.clone(),
             worktrees,
+            first_bad_commits: refs.first_bad_commits.clone(),
             status,
             recent_commits,
             has_more_commits,
             default_branch: refs.default_branch.clone(),
             current_user_email: refs.current_user_email.clone(),
-            covered,
+            author_filter: self.author_filter.clone(),
+            covered: covered.keep(),
         })
     }
 }
@@ -1433,8 +1562,16 @@ fn read_refs(
 
     let mut branches: Vec<BranchInfo> = Vec::new();
     for branch_result in repo.branches(None)? {
-        let (branch, branch_type) = branch_result?;
-        let name = branch.name()?.unwrap_or("").to_string();
+        // One unusable ref — `main 2`, the copy a file-sync tool leaves beside
+        // `main` — is no reason to show none of the others. git skips it too.
+        let (branch, branch_type) = match branch_result {
+            Ok(found) => found,
+            Err(e) => {
+                log::warn!("Skipping a branch that could not be read: {}", e);
+                continue;
+            }
+        };
+        let name = branch.name().ok().flatten().unwrap_or("").to_string();
         if name.is_empty() {
             continue;
         }
@@ -1485,7 +1622,7 @@ fn read_refs(
         b.is_head
             .cmp(&a.is_head)
             .then(a.is_remote.cmp(&b.is_remote))
-            .then(a.name.cmp(&b.name))
+            .then_with(|| crate::natural_cmp(&a.name, &b.name))
     });
 
     let known_tags = previous.map(|previous| &previous.peeled_tags);
@@ -1513,7 +1650,7 @@ fn read_refs(
     }) {
         log::warn!("Failed to enumerate repository tags: {}", e);
     }
-    tags.sort_by(|a, b| a.name.cmp(&b.name));
+    tags.sort_by(|a, b| crate::newest_tag_first(&a.name, &b.name));
 
     let mut remotes = Vec::new();
     for name in repo
@@ -1530,6 +1667,17 @@ fn read_refs(
         }
     }
 
+    let push_targets = super::tracking::Tracking::of(repo)
+        .map(|tracking| {
+            tracking.push_targets(
+                branches
+                    .iter()
+                    .filter(|branch| !branch.is_remote)
+                    .map(|branch| branch.name.as_str()),
+            )
+        })
+        .unwrap_or_default();
+
     // `stash_foreach` needs a mutable handle.
     let mut stashes = Vec::new();
     if let Ok(mut stash_repo) = Repository::open(repo_path) {
@@ -1538,12 +1686,24 @@ fn read_refs(
                 index: stash_index,
                 message: message.to_string(),
                 oid: *oid,
+                time: repo
+                    .find_commit(*oid)
+                    .ok()
+                    .map(|commit| commit.time().seconds()),
             });
             true
         });
     }
 
     let worktrees = gather_worktrees(repo);
+    let first_bad_commits = worktrees
+        .iter()
+        .filter(|worktree| worktree.state == RepoState::Bisect)
+        .filter_map(|worktree| {
+            let found = first_bad_commit(&Repository::open(&worktree.path).ok()?)?;
+            Some((worktree.path.clone(), found))
+        })
+        .collect();
 
     let default_branch = repo
         .find_reference("refs/remotes/origin/HEAD")
@@ -1571,11 +1731,149 @@ fn read_refs(
         tags,
         peeled_tags,
         remotes,
+        push_targets,
         stashes,
         worktrees,
+        first_bad_commits,
         default_branch,
         current_user_email,
     })
+}
+
+/// The `git log` output for `count` commits after the first `skip`, starting
+/// from every branch, remote-tracking branch, tag and detached HEAD.
+///
+/// `--branches` makes git give up on the whole history when one branch points
+/// at a commit that is missing, or has a name git does not accept. Then the
+/// history is read again from the tips that can be, so one broken ref does not
+/// empty the window.
+fn git_log(
+    repo: &Repository,
+    repo_path: &Path,
+    author_filter: Option<&str>,
+    skip: usize,
+    count: usize,
+) -> Result<String> {
+    let command = || {
+        let mut cmd = git_command();
+        // `--topo-order` makes the subprocess emit commits in topological
+        // order (descendants before ancestors), the invariant the graph layout
+        // relies on. Without it git defaults to commit-date order, which is
+        // non-monotonic with topology for rebased/amended/cherry-picked or
+        // clock-skewed history and produces dangling lanes and misdrawn merges.
+        cmd.current_dir(repo_path).args([
+            "log",
+            "--topo-order",
+            &format!("--format={}", commit_log_format()),
+        ]);
+        // Preserve an active "My Commits" filter across watcher/operation
+        // refreshes; without it the filtered list would be replaced by the full
+        // unfiltered log.
+        if let Some(author) = author_filter {
+            cmd.arg("--fixed-strings");
+            cmd.arg(format!("--author={}", author));
+        }
+        if skip > 0 {
+            cmd.arg(format!("--skip={skip}"));
+        }
+        cmd.arg(format!("-{count}"));
+        cmd
+    };
+
+    let detached = detached_heads(repo);
+    let output = command()
+        .args(["--branches", "--remotes", "--tags"])
+        .args(detached.iter().map(|oid| oid.to_string()))
+        .output()
+        .context("Failed to run git log")?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    log::warn!("git log failed, reading from the refs that work: {}", said);
+
+    let mut tips = readable_tips(repo);
+    tips.extend(detached);
+    if tips.is_empty() {
+        anyhow::bail!("git log failed: {}", said);
+    }
+    let mut child = command()
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to run git log")?;
+    // git reads every tip before it prints anything, so writing them all first
+    // cannot stall.
+    if let Some(mut stdin) = child.stdin.take() {
+        for tip in &tips {
+            // git left early; what it said is below.
+            if writeln!(stdin, "{tip}").is_err() {
+                break;
+            }
+        }
+    }
+    let output = child.wait_with_output().context("Failed to run git log")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git log failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The commits that branches, remote-tracking branches and tags lead to,
+/// leaving out every ref that leads to none.
+fn readable_tips(repo: &Repository) -> Vec<git2::Oid> {
+    let Ok(references) = repo.references() else {
+        return Vec::new();
+    };
+    let mut tips: Vec<git2::Oid> = references
+        .flatten()
+        .filter(|reference| reference.is_branch() || reference.is_remote() || reference.is_tag())
+        .filter_map(|reference| reference.peel_to_commit().ok())
+        .map(|commit| commit.id())
+        .collect();
+    tips.sort();
+    tips.dedup();
+    tips
+}
+
+/// Whether the commit list reaches `oid` once enough of it is loaded: whether
+/// a branch, a remote-tracking branch, a tag or a detached HEAD leads to it,
+/// which are the tips [`git_log`] reads from.
+///
+/// A commit only the reflog remembers is in no list however long, and paging
+/// for one would read the whole history to find that out.
+pub fn commit_is_in_history(repo_path: &Path, oid: git2::Oid) -> Result<bool> {
+    let repo = Repository::open(repo_path)?;
+    if repo.find_commit(oid).is_err() {
+        return Ok(false);
+    }
+    let output = git_command()
+        .current_dir(repo_path)
+        .args(["for-each-ref", "--count=1", "--format=%(refname)"])
+        .arg(format!("--contains={oid}"))
+        .args(["refs/heads", "refs/remotes", "refs/tags"])
+        .output()
+        .context("Failed to run git for-each-ref")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if !output.stdout.is_empty() {
+        return Ok(true);
+    }
+    for head in detached_heads(&repo) {
+        if head == oid || repo.graph_descendant_of(head, oid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Run `git log` for the commit list a refresh shows.
@@ -1589,7 +1887,6 @@ fn run_commit_log(
     repo_path: &Path,
     branches: &[BranchInfo],
     tags: &[TagInfo],
-    head_detached: bool,
     limit: usize,
     author_filter: Option<&str>,
 ) -> Result<(Vec<CommitInfo>, bool)> {
@@ -1617,41 +1914,7 @@ fn run_commit_log(
             .push(RefLabel::Tag(tag.name.clone()));
     }
 
-    // `--topo-order` makes the subprocess emit commits in topological order
-    // (descendants before ancestors), the invariant the graph layout relies
-    // on. Without it git defaults to commit-date order, which is non-monotonic
-    // with topology for rebased/amended/cherry-picked or clock-skewed history
-    // and produces dangling lanes and misdrawn merges.
-    let mut log_cmd = git_command();
-    log_cmd.current_dir(repo_path).args([
-        "log",
-        "--branches",
-        "--remotes",
-        "--tags",
-        "--topo-order",
-        &format!("--format={}", commit_log_format()),
-    ]);
-    // Preserve an active "My Commits" filter across watcher/operation
-    // refreshes; without it the filtered list would be replaced by the full
-    // unfiltered log.
-    if let Some(author) = author_filter {
-        log_cmd.arg("--fixed-strings");
-        log_cmd.arg(format!("--author={}", author));
-    }
-    if head_detached {
-        log_cmd.arg("HEAD");
-    }
-    log_cmd.arg(format!("-{}", limit.saturating_add(1)));
-    let output = log_cmd.output().with_context(|| "Failed to run git log")?;
-
-    if !output.status.success() {
-        anyhow::bail!(
-            "git log failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = git_log(repo, repo_path, author_filter, 0, limit.saturating_add(1))?;
     let mut commits = parse_git_log_records(&stdout, &ref_map);
     // The subprocess requested one extra commit (`-{limit + 1}`); its
     // presence signals more history is available beyond the loaded window.
@@ -1700,12 +1963,37 @@ impl CommitLabels {
     }
 }
 
+/// What became of the first phase of a full refresh.
+enum Phase1 {
+    Applied,
+    /// The project moved on to something else.
+    Superseded,
+    /// The project changed while the snapshot was gathered: gather again, with
+    /// this request against this refresh generation.
+    Overtaken(RefreshRequest, u64),
+}
+
 impl GitProject {
     /// How many commits a refresh loads: the configured limit, or the window
     /// the user has paged in when that is longer, so a refresh never takes
     /// back history the user asked for.
     pub(super) fn window_limit(&self) -> usize {
         normalize_commit_limit(self.recent_commits.len().max(self.commit_limit))
+    }
+
+    /// The full refresh of [`Self::refresh`], as the project stands now.
+    fn full_refresh(&self) -> RefreshRequest {
+        RefreshRequest {
+            repo_path: self.repo_path.clone(),
+            limit: self.window_limit(),
+            first_batch: Some(FIRST_BATCH_SIZE.max(self.recent_commits.len())),
+            // Honour an active "My Commits" filter so the load matches the
+            // toggle instead of showing every author.
+            author_filter: self.commit_author_filter.clone(),
+            caches: self.refresh_caches.clone(),
+            rescan_all: true,
+            roots: Vec::new(),
+        }
     }
 
     /// Refresh all state asynchronously on a background thread.
@@ -1715,26 +2003,20 @@ impl GitProject {
     /// whole. Otherwise loading is two-phase: a first batch, never shorter than
     /// the list already shown, so the window is populated quickly without
     /// shrinking, then the rest of the window in the background.
+    ///
+    /// A failure is also kept (see [`Self::refresh_error`]) and reported as
+    /// [`GitProjectEvent::RefreshFailed`], so callers need not show it.
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        /// How often a refresh overtaken by another is gathered again before it
+        /// leaves the rest to the watcher.
+        const MAX_ATTEMPTS: usize = 3;
+
         self.commit_query_generation = self.commit_query_generation.wrapping_add(1);
         self.load_more_in_flight = false;
         let query_generation = self.commit_query_generation;
-        let limit = self.window_limit();
         let restore_history = self.commit_author_filter.is_none();
-        let request = RefreshRequest {
-            repo_path: self.repo_path.clone(),
-            limit,
-            first_batch: Some(FIRST_BATCH_SIZE.max(self.recent_commits.len())),
-            // Honour an active "My Commits" filter so the load matches the
-            // toggle instead of showing every author.
-            author_filter: self.commit_author_filter.clone(),
-            caches: self.refresh_caches.clone(),
-            rescan_all: true,
-            roots: Vec::new(),
-        };
-        let caches = request.caches.clone();
-        let repo_path = request.repo_path.clone();
-        let author_filter = request.author_filter.clone();
+        let mut request = self.full_refresh();
+        let mut refresh_generation = self.refresh_generation;
         let t = std::time::Instant::now();
 
         let work = self.track_background_work();
@@ -1743,45 +2025,98 @@ impl GitProject {
             // settle waits for the remaining history too, not just the first
             // batch that made the window look populated.
             let _work = work;
-            let data = cx
-                .background_executor()
-                .spawn(async move {
-                    if restore_history {
-                        request.caches.restore_saved_history(&request.repo_path);
+            let mut attempt = 1;
+            let (request, base, needs_more, labels) = loop {
+                let (gathered, sent) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if restore_history {
+                            request.caches.restore_saved_history(&request.repo_path);
+                        }
+                        (request.gather(), request)
+                    })
+                    .await;
+                request = sent;
+                let data = match gathered {
+                    Ok(data) => data,
+                    Err(e) => {
+                        cx.update(|cx| {
+                            this.update(cx, |this, cx| {
+                                if this.commit_query_generation == query_generation {
+                                    this.refresh_failed(&e, cx);
+                                }
+                            })
+                        })
+                        .ok();
+                        return Err(e);
                     }
-                    request.gather()
-                })
-                .await?;
+                };
 
-            let needs_more = data.has_more_commits && data.recent_commits.len() < limit;
-            let labels = CommitLabels::new(&data.branches, &data.tags);
-            let base = data.recent_commits.clone();
+                let needs_more =
+                    data.has_more_commits && data.recent_commits.len() < request.limit;
+                let labels = CommitLabels::new(&data.branches, &data.tags);
+                let base = data.recent_commits.clone();
 
-            let applied = cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    if this.commit_query_generation != query_generation {
-                        this.refresh_caches.mark_dirty(data.covered);
-                        return false;
+                let outcome = cx.update(|cx| {
+                    this.update(cx, |this, cx| {
+                        if this.commit_query_generation != query_generation {
+                            // A newer refresh or another filter took over; it
+                            // may not read what this one had taken on.
+                            this.refresh_caches.mark_dirty(Dirty {
+                                repository: true,
+                                ..data.covered
+                            });
+                            return Phase1::Superseded;
+                        }
+                        if this.refresh_generation != refresh_generation {
+                            // An operation finished while this was gathered,
+                            // and what it showed is newer.
+                            this.refresh_caches.mark_dirty(data.covered);
+                            if attempt >= MAX_ATTEMPTS {
+                                this.refresh_caches.mark_everything_dirty();
+                                return Phase1::Superseded;
+                            }
+                            return Phase1::Overtaken(
+                                this.full_refresh(),
+                                this.refresh_generation,
+                            );
+                        }
+                        let reached_ui = t.elapsed();
+                        this.apply_refresh_data(data);
+                        log::info!(
+                            "refresh phase 1 applied in {:?} ({:?} waiting for the UI thread): {} commits",
+                            t.elapsed(),
+                            reached_ui,
+                            this.recent_commits.len()
+                        );
+                        cx.emit(GitProjectEvent::StatusChanged);
+                        this.refresh_ahead_behind(cx);
+                        cx.notify();
+                        Phase1::Applied
+                    })
+                })?;
+                match outcome {
+                    Phase1::Applied => break (request, base, needs_more, labels),
+                    Phase1::Superseded => return Ok(()),
+                    Phase1::Overtaken(again, generation) => {
+                        attempt += 1;
+                        request = again;
+                        refresh_generation = generation;
                     }
-                    let reached_ui = t.elapsed();
-                    this.apply_refresh_data(data);
-                    log::info!(
-                        "refresh phase 1 applied in {:?} ({:?} waiting for the UI thread): {} commits",
-                        t.elapsed(),
-                        reached_ui,
-                        this.recent_commits.len()
-                    );
-                    cx.emit(GitProjectEvent::StatusChanged);
-                    this.refresh_ahead_behind(cx);
-                    cx.notify();
-                    true
-                })
-            })?;
-            if !applied || !needs_more {
+                }
+            };
+            if !needs_more {
                 return Ok(());
             }
 
             // Phase 2: the rest of the window.
+            let RefreshRequest {
+                repo_path,
+                limit,
+                author_filter,
+                caches,
+                ..
+            } = request;
             let page = limit - base.len();
             let page_base = base.clone();
             let (combined, has_more) = cx
@@ -1915,18 +2250,11 @@ pub(super) fn load_commit_page(
     labels: &CommitLabels,
     author_filter: Option<&str>,
 ) -> Result<CommitPage> {
+    let repo = Repository::open(repo_path)?;
     // Build ref-label map from the caller-supplied tips.
     let mut ref_map = HashMap::<git2::Oid, Vec<RefLabel>>::new();
-    let mut detached_head = None;
-    if let Ok(repo) = Repository::open(repo_path) {
-        if let Ok(head) = repo.head() {
-            if let Some(oid) = head.target() {
-                ref_map.entry(oid).or_default().push(RefLabel::Head);
-                if repo.head_detached().unwrap_or(false) {
-                    detached_head = Some(oid);
-                }
-            }
-        }
+    if let Some(oid) = repo.head().ok().and_then(|head| head.target()) {
+        ref_map.entry(oid).or_default().push(RefLabel::Head);
     }
     for (oid, is_remote, name) in &labels.branch_tips {
         let label = if *is_remote {
@@ -1944,37 +2272,8 @@ pub(super) fn load_commit_page(
     }
 
     let run_log = |skip: usize, count: usize| -> Result<Vec<CommitInfo>> {
-        let mut cmd = git_command();
-        cmd.current_dir(repo_path).args([
-            "log",
-            "--branches",
-            "--remotes",
-            "--tags",
-            "--topo-order",
-            &format!("--format={}", commit_log_format()),
-        ]);
-        if let Some(author) = author_filter {
-            cmd.arg("--fixed-strings");
-            cmd.arg(format!("--author={}", author));
-        }
-        if let Some(head_oid) = detached_head {
-            cmd.arg(head_oid.to_string());
-        }
-        if skip > 0 {
-            cmd.arg(format!("--skip={skip}"));
-        }
-        cmd.arg(format!("-{count}"));
-        let output = cmd.output().with_context(|| "Failed to run git log")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "git log failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Ok(parse_git_log_records(
-            &String::from_utf8_lossy(&output.stdout),
-            &ref_map,
-        ))
+        git_log(&repo, repo_path, author_filter, skip, count)
+            .map(|stdout| parse_git_log_records(&stdout, &ref_map))
     };
 
     if let (Some(cursor), Some(skip)) = (after_oid, already_loaded.checked_sub(1)) {
@@ -3349,6 +3648,152 @@ mod commit_log_reuse_tests {
     }
 
     #[test]
+    fn a_failed_gather_hands_its_changes_back() {
+        let repo = TempRepo::with_commits(1);
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+        caches.mark_root_dirty(repo.path());
+
+        let head = repo.repo().path().join("HEAD");
+        let moved = repo.repo().path().join("HEAD.moved");
+        std::fs::rename(&head, &moved).unwrap();
+        assert!(request(&repo, &caches, 10).gather().is_err());
+        std::fs::rename(&moved, &head).unwrap();
+
+        assert!(caches.has_dirty());
+    }
+
+    /// `git worktree add --detach` moves no branch, and the commits made there
+    /// are on none.
+    #[test]
+    fn commits_only_a_detached_worktree_is_on_are_listed() {
+        let repo = TempRepo::with_commits(1);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let linked_path = elsewhere.path().join("linked");
+        repo.repo().worktree("linked", &linked_path, None).unwrap();
+        let caches = Arc::new(RefreshCaches::default());
+        gather(&repo, &caches, 10);
+
+        let linked = Repository::open(&linked_path).unwrap();
+        let base = linked.head().unwrap().peel_to_commit().unwrap();
+        linked.set_head_detached(base.id()).unwrap();
+        let signature = repo.signature();
+        let detached = linked
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "on no branch",
+                &base.tree().unwrap(),
+                &[&base],
+            )
+            .unwrap();
+
+        let data = gather(&repo, &caches, 10);
+        assert!(data
+            .recent_commits
+            .iter()
+            .any(|commit| commit.oid == detached));
+
+        // Nor does the checkout going away again.
+        std::fs::remove_dir_all(&linked_path).unwrap();
+        let data = gather(&repo, &caches, 10);
+        assert!(!data
+            .recent_commits
+            .iter()
+            .any(|commit| commit.oid == detached));
+    }
+
+    #[test]
+    fn a_commit_is_in_history_while_a_ref_or_a_detached_head_leads_to_it() {
+        let repo = TempRepo::with_commits(2);
+        let git = repo.repo();
+        let tip = repo.head_oid();
+        let parent = git.find_commit(tip).unwrap().parent_id(0).unwrap();
+        let tree = git.find_commit(tip).unwrap().tree().unwrap();
+        let signature = repo.signature();
+        let base = git.find_commit(tip).unwrap();
+        let loose = git
+            .commit(
+                None,
+                &signature,
+                &signature,
+                "on no branch",
+                &tree,
+                &[&base],
+            )
+            .unwrap();
+
+        let in_history = |oid| commit_is_in_history(repo.path(), oid).unwrap();
+        assert!(in_history(tip));
+        assert!(in_history(parent));
+        assert!(!in_history(loose));
+        assert!(!in_history(git2::Oid::from_bytes(&[7; 20]).unwrap()));
+
+        git.set_head_detached(loose).unwrap();
+        assert!(in_history(loose));
+    }
+
+    /// A sync tool's duplicate of a ref file, or a branch whose commit is lost.
+    #[test]
+    fn a_ref_git_cannot_read_leaves_the_rest_readable() {
+        let repo = TempRepo::with_commits(3);
+        let heads = repo.repo().path().join("refs/heads");
+        std::fs::write(heads.join("lost"), format!("{}\n", "1".repeat(40))).unwrap();
+        std::fs::copy(
+            heads.join(TempRepo::DEFAULT_BRANCH),
+            heads.join(format!("{} 2", TempRepo::DEFAULT_BRANCH)),
+        )
+        .unwrap();
+
+        let data = gather(&repo, &Arc::new(RefreshCaches::default()), 10);
+
+        assert_eq!(data.recent_commits.len(), 3);
+        assert!(data
+            .branches
+            .iter()
+            .any(|branch| branch.name == TempRepo::DEFAULT_BRANCH));
+    }
+
+    #[test]
+    fn a_repository_without_commits_names_its_branch() {
+        let repo = TempRepo::init();
+        repo.repo().set_head("refs/heads/trunk").unwrap();
+
+        let data = gather(&repo, &Arc::new(RefreshCaches::default()), 10);
+
+        assert_eq!(data.head_branch.as_deref(), Some("trunk"));
+        assert!(!data.head_detached);
+        assert_eq!(data.worktrees[0].branch.as_deref(), Some("trunk"));
+        assert_eq!(data.worktrees[0].head_oid, None);
+        assert!(data.recent_commits.is_empty());
+    }
+
+    #[test]
+    fn branches_and_tags_are_in_number_order() {
+        let repo = TempRepo::with_commits(1);
+        for name in ["release/10", "release/9"] {
+            repo.branch(name);
+        }
+        let head = repo.repo().revparse_single("HEAD").unwrap();
+        for name in ["v1.9.0", "v1.10.0"] {
+            repo.repo().tag_lightweight(name, &head, false).unwrap();
+        }
+
+        let data = gather(&repo, &Arc::new(RefreshCaches::default()), 10);
+
+        let releases: Vec<_> = data
+            .branches
+            .iter()
+            .filter(|branch| branch.name.starts_with("release/"))
+            .map(|branch| branch.name.as_str())
+            .collect();
+        assert_eq!(releases, ["release/9", "release/10"]);
+        let tags: Vec<_> = data.tags.iter().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(tags, ["v1.10.0", "v1.9.0"], "the newest version first");
+    }
+
+    #[test]
     fn a_stale_result_hands_its_changes_back() {
         let repo = TempRepo::with_commits(1);
         let caches = Arc::new(RefreshCaches::default());
@@ -3569,5 +4014,71 @@ mod sparse_checkout_tests {
             .map(|file| file.path.clone())
             .collect();
         assert_eq!(unstaged, vec![std::path::PathBuf::from("keep/a.txt")]);
+    }
+
+    /// Checking a file out leaves it and the index with the same timestamp,
+    /// so libgit2 compares contents and sees the filtered file as changed.
+    #[test]
+    fn a_filtered_file_git_finds_unchanged_is_not_listed() {
+        let repo = crate::filters::test_support::filtered_repo();
+        repo.write_file("a.up", "hello\n");
+        crate::filters::stage(repo.repo(), &["a.up"]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("a.up"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert_eq!(status.staged.len(), 1);
+
+        repo.write_file("a.up", "edited\n");
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        assert_eq!(status.unstaged.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+    use rgitui_test_support::TempRepo;
+
+    /// The filter was switched on while an operation's refresh was reading.
+    #[test]
+    fn a_list_read_under_another_filter_does_not_replace_the_one_on_screen() {
+        let repo = TempRepo::with_commits(3);
+        let mut project = GitProject::empty_at(repo.path().to_path_buf());
+        project.apply_refresh_data(gather_refresh_data(repo.path(), 50).unwrap());
+        assert_eq!(project.recent_commits.len(), 3);
+
+        let unfiltered = gather_refresh_data(repo.path(), 50).unwrap();
+        project.set_commit_author_filter(Some("nobody@example.com".to_string()));
+        project.recent_commits = Arc::new(Vec::new());
+        project.apply_refresh_data(unfiltered);
+
+        assert!(project.recent_commits.is_empty());
+        assert!(
+            project.refresh_caches.has_dirty(),
+            "the list for the filter is still to be read against these refs"
+        );
+    }
+
+    /// More history was paged in while a refresh was reading a shorter window.
+    #[test]
+    fn a_shorter_window_does_not_take_loaded_history_away() {
+        let repo = TempRepo::with_commits(5);
+        let mut project = GitProject::empty_at(repo.path().to_path_buf());
+        let whole = gather_refresh_data(repo.path(), 50).unwrap();
+        let mut short = gather_refresh_data(repo.path(), 50).unwrap();
+        // The smallest limit is larger than this history.
+        short.recent_commits = Arc::new(short.recent_commits[..2].to_vec());
+        short.has_more_commits = true;
+
+        project.apply_refresh_data(whole);
+        project.apply_refresh_data(short);
+
+        assert_eq!(project.recent_commits.len(), 5);
     }
 }

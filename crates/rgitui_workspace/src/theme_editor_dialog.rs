@@ -11,21 +11,19 @@
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Window,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Window,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
-use rgitui_theme::contrast::{
-    contrast_ratio, MIN_INDICATOR_CONTRAST, MIN_SECONDARY_TEXT_CONTRAST, MIN_TEXT_CONTRAST,
-};
+use rgitui_theme::contrast::contrast_ratio;
 use rgitui_theme::json_theme::{delete_theme_file, save_theme_to_file};
 use rgitui_theme::{
-    builtin_theme, hex_to_hsla_strict, hsla_to_hex, is_builtin_theme, ActiveTheme, Appearance,
-    Color, StyledExt, Theme, ThemePalette, ThemeState,
+    builtin_theme, hex_to_hsla_strict, hsla_to_hex, is_builtin_theme, rems_from_px, ActiveTheme,
+    Appearance, Color, StyledExt, Theme, ThemePalette, ThemeState,
 };
 use rgitui_ui::{
-    overlay, overlay_card, scrollable, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName,
-    IconSize, Label, OverlayHeader, OverlayPlacement, TextInput, TextInputEvent, Tooltip,
+    overlay, overlay_card, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize,
+    Label, OverlayHeader, OverlayPlacement, Scrollbar, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -37,6 +35,9 @@ pub enum ThemeEditorEvent {
     Saved(Arc<Theme>),
     Closed,
 }
+
+/// Width of the column of colour names.
+const LABEL_WIDTH: f32 = 170.;
 
 /// The groups the palette's fields are shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,19 +72,19 @@ struct PaletteField {
     section: Section,
     get: fn(&ThemePalette) -> Hsla,
     set: fn(&mut ThemePalette, Hsla),
-    /// The contrast the colour is held to against the theme's surfaces, for
-    /// colours that are read; `None` for surfaces and borders.
-    floor: Option<f32>,
+    /// The colour is text, which is adjusted when it cannot be read on the
+    /// theme's surfaces.
+    read: bool,
 }
 
 fn palette_fields() -> Vec<PaletteField> {
     use Section::*;
-    let field = |label, section, get, set, floor| PaletteField {
+    let field = |label, section, get, set, read| PaletteField {
         label,
         section,
         get,
         set,
-        floor,
+        read,
     };
     vec![
         field(
@@ -91,149 +92,155 @@ fn palette_fields() -> Vec<PaletteField> {
             Surfaces,
             |p| p.background,
             |p, v| p.background = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.surface"),
             Surfaces,
             |p| p.surface,
             |p, v| p.surface = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.panel"),
             Surfaces,
             |p| p.panel,
             |p, v| p.panel = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.elevated"),
             Surfaces,
             |p| p.elevated,
             |p, v| p.elevated = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.border"),
             Surfaces,
             |p| p.border,
             |p, v| p.border = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.border_variant"),
             Surfaces,
             |p| p.border_variant,
             |p, v| p.border_variant = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.text"),
             Text,
             |p| p.text,
             |p, v| p.text = v,
-            Some(MIN_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.text_muted"),
             Text,
             |p| p.text_muted,
             |p, v| p.text_muted = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.placeholder"),
             Text,
             |p| p.text_placeholder,
             |p, v| p.text_placeholder = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.text_disabled"),
             Text,
             |p| p.text_disabled,
             |p, v| p.text_disabled = v,
-            None,
+            false,
         ),
         field(
             key!("theme_editor.accent"),
             Text,
             |p| p.accent,
             |p, v| p.accent = v,
-            Some(MIN_INDICATOR_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.error"),
             Status,
             |p| p.error,
             |p, v| p.error = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.warning"),
             Status,
             |p| p.warning,
             |p, v| p.warning = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.success"),
             Status,
             |p| p.success,
             |p, v| p.success = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.info"),
             Status,
             |p| p.info,
             |p, v| p.info = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.added"),
             VersionControl,
             |p| p.added,
             |p, v| p.added = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.modified"),
             VersionControl,
             |p| p.modified,
             |p, v| p.modified = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.deleted"),
             VersionControl,
             |p| p.deleted,
             |p, v| p.deleted = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.conflict"),
             VersionControl,
             |p| p.conflict,
             |p, v| p.conflict = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.renamed"),
             VersionControl,
             |p| p.renamed,
             |p, v| p.renamed = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
         field(
             key!("theme_editor.untracked"),
             VersionControl,
             |p| p.untracked,
             |p, v| p.untracked = v,
-            Some(MIN_SECONDARY_TEXT_CONTRAST),
+            true,
         ),
     ]
+}
+
+/// The child of the editor's body that holds field `index`: below the name,
+/// the fields before it and the headings down to its own section's.
+fn body_row(index: usize, section: Section) -> usize {
+    1 + index + section as usize + 1
 }
 
 /// The lowest contrast `color` has against the surfaces text is drawn on.
@@ -275,8 +282,13 @@ fn copy_name(name: &str) -> String {
 /// The outcome of the last save or reset, kept as data and worded in
 /// `render` so it follows a language change.
 enum SaveStatus {
-    Saved { name: String, invalid_count: usize },
+    Saved {
+        name: String,
+        invalid_count: usize,
+    },
     SaveFailed(String),
+    /// Another user theme has this name; saving again replaces it.
+    WouldReplace(String),
     Reset(String),
     ResetFailed(String),
 }
@@ -293,6 +305,7 @@ pub struct ThemeEditorDialog {
     invalid: Vec<usize>,
     save_status: Option<SaveStatus>,
     needs_focus: bool,
+    scroll: ScrollHandle,
 }
 
 impl ThemeEditorDialog {
@@ -325,6 +338,16 @@ impl ThemeEditorDialog {
 
     pub fn new(theme: Arc<Theme>, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(TextInput::new);
+        cx.subscribe(&name_input, |this: &mut Self, _, event, cx| {
+            // The question was about the name as it was.
+            if let (TextInputEvent::Changed(_), Some(SaveStatus::WouldReplace(_))) =
+                (event, &this.save_status)
+            {
+                this.save_status = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self {
             visible: false,
             base: theme,
@@ -335,6 +358,7 @@ impl ThemeEditorDialog {
             invalid: Vec::new(),
             save_status: None,
             needs_focus: false,
+            scroll: ScrollHandle::new(),
         };
         this.load_theme(cx);
         this
@@ -456,6 +480,14 @@ impl ThemeEditorDialog {
     /// wrapping inside the editor.
     fn advance_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::dialog_frame::step_focus_within(&self.focus_handle, reverse, window, cx);
+        let focused =
+            |input: &Entity<TextInput>| input.read(cx).focus_handle(cx).is_focused(window);
+        if focused(&self.name_input) {
+            self.scroll.scroll_to_item(0);
+        } else if let Some(index) = self.inputs.iter().position(focused) {
+            self.scroll
+                .scroll_to_item(body_row(index, self.fields[index].section));
+        }
     }
 
     /// Put a copy's name in the Name field, so Save writes a new theme.
@@ -483,6 +515,19 @@ impl ThemeEditorDialog {
 
         let typed = self.name_input.read(cx).text().to_string();
         let name = save_name(&typed, &self.base.name, is_builtin_theme, copy_name);
+        let confirmed =
+            matches!(&self.save_status, Some(SaveStatus::WouldReplace(asked)) if *asked == name);
+        let taken = name != self.base.name
+            && cx
+                .global::<ThemeState>()
+                .available_themes()
+                .iter()
+                .any(|theme| theme.name == name);
+        if taken && !confirmed {
+            self.save_status = Some(SaveStatus::WouldReplace(name));
+            cx.notify();
+            return;
+        }
         let theme = Theme::from_palette(name, self.base.appearance, &palette);
         let write = cx
             .background_executor()
@@ -568,6 +613,10 @@ impl ThemeEditorDialog {
                 t!("theme_editor.save_failed", error = error.clone()),
                 Color::Error,
             ),
+            Some(SaveStatus::WouldReplace(name)) => (
+                t!("theme_editor.name_taken", name = name.clone()),
+                Color::Warning,
+            ),
             Some(SaveStatus::Saved {
                 name,
                 invalid_count: 0,
@@ -602,25 +651,27 @@ impl ThemeEditorDialog {
         &self,
         index: usize,
         palette: &ThemePalette,
+        used: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.colors();
         let field = &self.fields[index];
         let input = &self.inputs[index];
         let color = (field.get)(palette);
-        let warning = field
-            .floor
-            .map(|floor| (floor, lowest_contrast(color, palette)))
-            .filter(|(floor, ratio)| ratio < floor)
-            .map(|(_, ratio)| t!("theme_editor.low_contrast", ratio = format!("{ratio:.1}")));
+        let adjusted = field.read && hsla_to_hex((field.get)(used)) != hsla_to_hex(color);
+        let warning = adjusted.then(|| {
+            let ratio = lowest_contrast(color, palette);
+            t!("theme_editor.low_contrast", ratio = format!("{ratio:.1}"))
+        });
         div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .py(px(2.))
             .child(
-                div().w(px(170.)).min_w_0().child(
+                div().w(rems_from_px(LABEL_WIDTH)).min_w_0().child(
                     Label::new(rgitui_i18n::translate(field.label))
                         .body()
                         .truncate(),
@@ -629,13 +680,18 @@ impl ThemeEditorDialog {
             .child(
                 div()
                     .flex_none()
-                    .size(px(24.))
+                    .size(rems_from_px(24.))
                     .rounded_small()
                     .border_1()
                     .border_color(colors.border)
                     .bg(color),
             )
-            .child(div().w(px(140.)).code_font_family(cx).child(input.clone()))
+            .child(
+                div()
+                    .w(rems_from_px(140.))
+                    .code_font_family(cx)
+                    .child(input.clone()),
+            )
             .when_some(warning, |row, warning| {
                 row.child(
                     div()
@@ -679,13 +735,14 @@ impl Render for ThemeEditorDialog {
         let can_reset = is_builtin_theme(&self.base.name);
 
         let name_row = div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .child(
                 div()
-                    .w(px(170.))
+                    .w(rems_from_px(LABEL_WIDTH))
                     .child(Label::new(t!("theme_editor.name")).body()),
             )
             .child(div().flex_1().min_w_0().child(self.name_input.clone()))
@@ -706,22 +763,35 @@ impl Render for ThemeEditorDialog {
                 )
             });
 
+        // What the window shows for these colours, once text that could not
+        // be read has been adjusted.
+        let derived = Theme::from_palette("", self.base.appearance, &palette);
+        let used = ThemePalette {
+            accent: derived.colors.text_accent,
+            ..derived.palette()
+        };
+        // Every row is a direct child, so the scroll handle can bring the
+        // one Tab moved to into view; see `body_row`.
         let mut body = div()
             .id("theme-editor-body")
             .v_flex()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px_4()
             .py_3()
-            .gap(px(20.))
+            .gap_1()
             .child(name_row);
         for section in Section::ALL {
-            let mut group = div()
-                .v_flex()
-                .gap_1()
-                .child(Label::new(section.title()).caption().color(Color::Muted));
+            body = body.child(
+                div()
+                    .flex_none()
+                    .pt_4()
+                    .child(Label::new(section.title()).caption().color(Color::Muted)),
+            );
             for index in (0..self.fields.len()).filter(|i| self.fields[*i].section == section) {
-                group = group.child(self.render_field(index, &palette, cx));
+                body = body.child(self.render_field(index, &palette, &used, cx));
             }
-            body = body.child(group);
         }
 
         let (status_text, status_color) = self.status_line();
@@ -750,9 +820,16 @@ impl Render for ThemeEditorDialog {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss(cx))),
             )
             .child(
-                Button::new("btn-save", t!("theme_editor.save"))
-                    .style(ButtonStyle::Primary)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+                Button::new(
+                    "btn-save",
+                    if matches!(self.save_status, Some(SaveStatus::WouldReplace(_))) {
+                        t!("theme_editor.replace")
+                    } else {
+                        t!("theme_editor.save")
+                    },
+                )
+                .style(ButtonStyle::Primary)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
 
         let card = overlay_card("theme-editor-modal", cx)
@@ -783,9 +860,15 @@ impl Render for ThemeEditorDialog {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(scrollable("theme-editor-scroll", body)),
+                    .overflow_hidden()
+                    .child(body)
+                    .child(
+                        Scrollbar::vertical("theme-editor-scrollbar", self.scroll.clone())
+                            .overlay(),
+                    ),
             )
             .child(footer);
 
@@ -854,6 +937,21 @@ mod tests {
             .palette();
         let lowest = lowest_contrast(palette.text, &palette);
         assert!(lowest <= contrast_ratio(palette.text, palette.background));
-        assert!(lowest >= MIN_TEXT_CONTRAST);
+        assert!(lowest >= rgitui_theme::contrast::MIN_TEXT_CONTRAST);
+    }
+
+    #[test]
+    fn every_field_has_its_own_row_in_the_order_the_body_lists_them() {
+        let fields = palette_fields();
+        // The body lists the sections in order and each one's fields in turn,
+        // so the rows only match if the fields come sorted by section.
+        let sections: Vec<usize> = fields.iter().map(|field| field.section as usize).collect();
+        assert!(sections.is_sorted());
+        assert_eq!(body_row(0, fields[0].section), 2);
+        let last = fields.len() - 1;
+        assert_eq!(
+            body_row(last, fields[last].section),
+            last + 1 + Section::ALL.len()
+        );
     }
 }

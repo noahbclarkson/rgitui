@@ -7,7 +7,7 @@
 //! keys are gpui actions bound in the `TextInput` key context (see
 //! [`text_input_key_bindings`]); because that context sits deeper than any
 //! panel or workspace context, a focused field always wins its own keys:
-//! Ctrl+Z undoes typing rather than reaching the workspace's stash shortcut.
+//! Ctrl+Z undoes typing rather than reaching the workspace's undo.
 //!
 //! The editing rules (selection, grapheme and word movement, undo history)
 //! are in [`editing`], free of gpui and unit-tested there. Geometry (wrapping,
@@ -21,14 +21,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rems, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
+    div, px, rems, Action, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     Rems, Render, ScrollEvent, SharedString, Subscription, UTF16Selection, Window,
 };
+use rgitui_i18n::t;
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{IconButton, IconName};
+use crate::{ContextMenu, ContextMenuItem, Icon, IconButton, IconName, IconSize};
 use editing::{EditBuffer, EditKind};
 use element::{TextElement, TextLayout};
 
@@ -266,6 +267,7 @@ pub struct TextInput {
     invalid: bool,
     clear_on_escape: bool,
     clearable: bool,
+    leading_icon: Option<IconName>,
     min_lines: usize,
     max_lines: usize,
     /// Geometry of the last paint.
@@ -279,6 +281,8 @@ pub struct TextInput {
     /// At a soft wrap, draw the caret at the end of the upper row.
     upstream: bool,
     drag: Option<Drag>,
+    /// Where the right-click menu is open.
+    menu_at: Option<Point<Pixels>>,
     blink: Blink,
     /// Focus and window-activation listeners, registered on the first render
     /// because they need a `Window`. Dropping them unsubscribes.
@@ -299,6 +303,7 @@ impl TextInput {
             invalid: false,
             clear_on_escape: false,
             clearable: false,
+            leading_icon: None,
             min_lines: 3,
             max_lines: 10,
             layout: None,
@@ -307,6 +312,7 @@ impl TextInput {
             goal_x: None,
             upstream: false,
             drag: None,
+            menu_at: None,
             blink: Blink::default(),
             subscriptions: Vec::new(),
         }
@@ -411,6 +417,12 @@ impl TextInput {
     /// For a filter: a clear button at the end of a non-empty field.
     pub fn set_clearable(&mut self, clearable: bool) {
         self.clearable = clearable;
+    }
+
+    /// An icon at the start of the field, inside its border: a magnifier for a
+    /// search or filter.
+    pub fn set_leading_icon(&mut self, icon: IconName) {
+        self.leading_icon = Some(icon);
     }
 
     /// The rows a multi-line field shows when it holds less text, and the most
@@ -837,6 +849,55 @@ impl TextInput {
         self.after_input(false, window, cx);
     }
 
+    /// A right click opens the editing menu, on the selection when it is made
+    /// inside one and at the clicked place otherwise.
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        // The menu is the field's own: not also the one of the row it is in.
+        cx.stop_propagation();
+        window.focus(&self.focus_handle, cx);
+        let (offset, upstream) = self.offset_at(event.position);
+        let selection = self.buffer.selection();
+        if !(selection.start..=selection.end).contains(&offset) {
+            self.buffer.move_to(offset, false);
+            self.upstream = upstream;
+            self.goal_x = None;
+        }
+        self.menu_at = Some(event.position);
+        self.after_input(false, window, cx);
+    }
+
+    /// The X11 and Wayland convention: a middle click inserts what was last
+    /// selected, in any application.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn on_middle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editable() {
+            return;
+        }
+        cx.stop_propagation();
+        window.focus(&self.focus_handle, cx);
+        let (offset, upstream) = self.offset_at(event.position);
+        self.buffer.move_to(offset, false);
+        self.upstream = upstream;
+        self.goal_x = None;
+        let text = cx.read_from_primary().and_then(|item| item.text());
+        self.edit(window, cx, |buffer| {
+            buffer.insert(&text.unwrap_or_default(), EditKind::Other)
+        });
+    }
+
     fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.clone() else {
             return;
@@ -864,6 +925,12 @@ impl TextInput {
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if !self.masked && self.buffer.has_selection() {
+                cx.write_to_primary(ClipboardItem::new_string(
+                    self.buffer.selected_text().to_string(),
+                ));
+            }
             cx.notify();
         }
     }
@@ -886,6 +953,61 @@ impl TextInput {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// The editing menu. Its entries go through the field's own actions, so a
+    /// view that captures one (see [`text_actions`]) handles it here too.
+    fn render_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.buffer.has_selection();
+        let copyable = selected && !self.masked;
+        let entry = |label: SharedString, enabled: bool, action: Box<dyn Action>| {
+            let input = cx.weak_entity();
+            ContextMenuItem::new(label)
+                .disabled(!enabled)
+                .on_click(move |_, window, cx| {
+                    input
+                        .update(cx, |input, cx| {
+                            input.menu_at = None;
+                            window.focus(&input.focus_handle, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    window.dispatch_action(action.boxed_clone(), cx);
+                })
+        };
+        let menu = ContextMenu::new()
+            .item(entry(
+                t!("common.undo"),
+                self.editable() && self.buffer.can_undo(),
+                Box::new(Undo),
+            ))
+            .separator()
+            .item(entry(
+                t!("text_input.menu.cut"),
+                copyable && self.editable(),
+                Box::new(Cut),
+            ))
+            .item(entry(t!("text_input.menu.copy"), copyable, Box::new(Copy)))
+            .item(entry(
+                t!("text_input.menu.paste"),
+                self.editable(),
+                Box::new(Paste),
+            ))
+            .separator()
+            .item(entry(
+                t!("text_input.menu.select_all"),
+                !self.is_empty(),
+                Box::new(SelectAll),
+            ));
+        let input = cx.weak_entity();
+        menu.open_at(position, move |_, cx| {
+            input
+                .update(cx, |input, cx| {
+                    input.menu_at = None;
+                    cx.notify();
+                })
+                .ok();
+        })
     }
 
     // ---- clipboard and history ------------------------------------------------
@@ -1369,6 +1491,13 @@ impl Render for TextInput {
                 window.show_character_palette();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .map(|el| {
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                let el =
+                    el.on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down));
+                el
+            })
             .on_scroll(cx.listener(Self::on_scroll))
             .relative()
             .flex()
@@ -1397,13 +1526,20 @@ impl Render for TextInput {
                 colors.text
             })
             .overflow_hidden()
+            .when_some(self.leading_icon, |el, icon| {
+                el.gap_2()
+                    .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            })
             .child(text_area)
+            .when_some(self.menu_at, |el, position| {
+                el.child(self.render_menu(position, cx))
+            })
             .when(show_clear, |el| {
                 el.child(
                     IconButton::new("text-input-clear", IconName::X)
                         .size(crate::ButtonSize::None)
                         .color(Color::Muted)
-                        .tooltip(rgitui_i18n::t!("common.clear"))
+                        .tooltip(t!("common.clear"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.clear_from_button(window, cx);

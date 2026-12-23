@@ -39,6 +39,8 @@ pub(crate) struct Dialog {
     tab_order: Vec<FocusHandle>,
 }
 
+impl FluentBuilder for Dialog {}
+
 impl Dialog {
     /// A dialog titled `title`. `id` must be unique among open dialogs.
     pub(crate) fn new(id: &'static str, title: impl Into<SharedString>) -> Self {

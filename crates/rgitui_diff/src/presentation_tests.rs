@@ -108,6 +108,7 @@ fn text_versions() -> FileVersions {
     FileVersions {
         old: loaded(OLD_TEXT),
         new: loaded(NEW_TEXT),
+        mode_change: None,
     }
 }
 
@@ -308,10 +309,10 @@ fn hunk_operations_in_the_whole_file_view_explain_themselves() {
             probe.nothing_to_act_on(),
             vec![NothingToActOn::NotInDiff; 3]
         );
-        assert!(!probe.events.iter().any(|event| matches!(
-            event,
-            DiffViewerEvent::HunkStageRequested(_) | DiffViewerEvent::LineStageRequested(_)
-        )));
+        assert!(!probe
+            .events
+            .iter()
+            .any(|event| matches!(event, DiffViewerEvent::PartialChangeRequested(_))));
         assert!(!probe.viewer.read(cx).partial_mode);
     });
 }
@@ -424,6 +425,7 @@ fn a_refresh_keeps_the_rows_on_screen_until_the_new_content_arrives() {
         FileVersions {
             old: loaded(OLD_TEXT),
             new: loaded("one\ntwo\nthree\nfour\nfive\nsix\nseven\n"),
+            mode_change: None,
         },
     );
     probe.read(|probe, cx| assert_eq!(probe.viewer.read(cx).row_count(), 7));
@@ -441,6 +443,7 @@ fn a_deleted_file_is_read_from_the_side_that_had_it() {
         FileVersions {
             old: loaded(OLD_TEXT),
             new: FileVersion::Missing,
+            mode_change: None,
         },
     );
     probe.read(|probe, cx| {
@@ -465,6 +468,7 @@ fn a_file_with_no_text_says_why_instead_of_listing_rows() {
         FileVersions {
             old: FileVersion::Missing,
             new: FileVersion::TooLarge { size: 9_000_000 },
+            mode_change: None,
         },
     );
     probe.read(|probe, cx| {
@@ -522,6 +526,7 @@ fn an_image_is_shown_as_a_picture_and_asks_for_its_bytes_at_once() {
         FileVersions {
             old: image_version(4, 2),
             new: image_version(8, 6),
+            mode_change: None,
         },
     );
     probe.read(|probe, cx| {
@@ -547,6 +552,7 @@ fn moving_to_another_file_releases_the_decoded_images() {
         FileVersions {
             old: FileVersion::Missing,
             new: image_version(8, 6),
+            mode_change: None,
         },
     );
     let render = probe.read(|probe, cx| match &probe.viewer.read(cx).images.new {
@@ -619,6 +625,7 @@ fn show_rendered_guide(probe: &mut ViewTest<Probe>) {
         FileVersions {
             old: loaded(OLD_GUIDE),
             new: loaded(NEW_GUIDE),
+            mode_change: None,
         },
     );
 }
@@ -715,6 +722,7 @@ fn images_a_document_embeds_are_loaded_from_the_repository_and_released_with_it(
             Ok(FileVersions {
                 old: FileVersion::Missing,
                 new: image_version(4, 4),
+                mode_change: None,
             }),
             cx,
         )
@@ -749,6 +757,7 @@ fn a_document_too_large_to_render_says_so() {
         FileVersions {
             old: loaded(OLD_GUIDE),
             new: loaded(&huge),
+            mode_change: None,
         },
     );
     probe.read(|probe, cx| {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, ClickEvent, Context, ElementId, Entity, PathPromptOptions, SharedString, Task,
+    div, px, App, ClickEvent, Context, ElementId, Entity, FontWeight, PathPromptOptions,
+    SharedString, Task,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
@@ -14,12 +15,12 @@ use rgitui_settings::{
 };
 use rgitui_theme::typography::{DEFAULT_CODE_FONT, MAX_CODE_FONT_SIZE, MIN_CODE_FONT_SIZE};
 use rgitui_theme::{
-    hex_to_hsla_strict, hsla_to_hex, resolve_theme_name, ActiveTheme, Appearance, Color, Radius,
-    StyledExt, Theme, ThemeChoice, ThemeState,
+    hex_to_hsla_strict, hsla_to_hex, rems_from_px, resolve_theme_name, ActiveTheme, Appearance,
+    Color, StyledExt, Theme, ThemeChoice, ThemeState,
 };
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, Icon, IconName, IconSize, Label, Select,
-    SelectEvent, SelectOption, TextInput, TextInputEvent,
+    Button, ButtonSize, ButtonStyle, Icon, IconName, IconSize, Label, Select, SelectEvent,
+    SelectOption, TextInput, TextInputEvent,
 };
 
 use super::events::SettingsViewEvent;
@@ -64,16 +65,50 @@ pub(super) fn normalize_accent(input: &str) -> Option<String> {
     hex_to_hsla_strict(trimmed).map(hsla_to_hex)
 }
 
+/// Whether a family's name says it is fixed width. The platforms list names
+/// only, and measuring each family would mean loading every font installed.
+pub(super) fn looks_monospace(family: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "mono",
+        "monospace",
+        "monospaced",
+        "code",
+        "console",
+        "consolas",
+        "courier",
+        "fixed",
+        "hack",
+        "inconsolata",
+        "iosevka",
+        "lilex",
+        "menlo",
+        "monaco",
+        "monaspace",
+        "nerd",
+        "terminal",
+        "typewriter",
+    ];
+    family
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .any(|word| WORDS.contains(&word.as_str()) || word.ends_with("mono"))
+}
+
 /// The families a font picker offers: the bundled ones first, then every
 /// installed family, with the configured one kept even when it is missing
-/// so the picker can show what is set.
+/// so the picker can show what is set. For code the fixed-width families come
+/// before the rest.
 pub(super) fn font_choices(
     bundled: &[&str],
     installed: &[String],
     configured: &str,
+    for_code: bool,
 ) -> Vec<String> {
     let mut choices: Vec<String> = bundled.iter().map(|family| family.to_string()).collect();
-    for family in installed {
+    let (first, rest): (Vec<_>, Vec<_>) = installed
+        .iter()
+        .partition(|family| !for_code || looks_monospace(family));
+    for family in first.into_iter().chain(rest) {
         if !choices.contains(family) {
             choices.push(family.clone());
         }
@@ -104,7 +139,8 @@ fn set_font_options(
     default: &str,
     cx: &mut App,
 ) {
-    let options = font_choices(bundled, installed, configured)
+    let for_code = default == DEFAULT_CODE_FONT;
+    let options = font_choices(bundled, installed, configured, for_code)
         .into_iter()
         .map(|family| {
             if family == default {
@@ -368,81 +404,16 @@ impl SettingsView {
         .detach();
     }
 
-    /// A title on the left, a control on the right.
-    fn appearance_row(title: SharedString, control: impl IntoElement) -> gpui::Div {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Label::new(title).body().truncate()),
-            )
-            .child(div().flex_none().w(px(240.)).child(control))
-    }
-
-    /// `-`, the value, `+`, stepping by one within `min..=max`.
-    fn stepper(
-        id: &'static str,
-        value: u32,
-        min: u32,
-        max: u32,
-        on_change: impl Fn(&mut Self, u32, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.colors();
-        let on_change = std::rc::Rc::new(on_change);
-        let dec = on_change.clone();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .child(
-                Button::new(SharedString::from(format!("{id}-dec")), "-")
-                    .style(ButtonStyle::Outlined)
-                    .size(ButtonSize::Compact)
-                    .disabled(value <= min)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        dec(this, value.saturating_sub(1).max(min), cx);
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(40.))
-                    .h(rgitui_theme::rems_from_px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(colors.editor_background)
-                    .border_1()
-                    .border_color(colors.border)
-                    .rounded(Radius::SMALL)
-                    .child(Label::new(SharedString::from(value.to_string())).body()),
-            )
-            .child(
-                Button::new(SharedString::from(format!("{id}-inc")), "+")
-                    .style(ButtonStyle::Outlined)
-                    .size(ButtonSize::Compact)
-                    .disabled(value >= max)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        on_change(this, (value + 1).min(max), cx);
-                    })),
-            )
-    }
-
     /// The themes of one appearance, the one in use for it marked.
     fn theme_list(
         &self,
         appearance: Appearance,
         settings: &AppSettings,
+        columns: u16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.colors().clone();
+        let auto = settings.appearance_mode == AppearanceMode::Auto;
         let available: Vec<Arc<Theme>> = cx.global::<ThemeState>().available_themes().to_vec();
         let choice = ThemeChoice {
             mode: match appearance {
@@ -452,15 +423,38 @@ impl SettingsView {
             ..ThemeChoice::from_settings(settings)
         };
         let current = resolve_theme_name(&choice, appearance, &available);
-        let title = match appearance {
-            Appearance::Light => t!("settings.appearance.theme.light"),
-            Appearance::Dark => t!("settings.appearance.theme.dark"),
+        let (title, when_used) = match appearance {
+            Appearance::Light => (
+                t!("settings.appearance.theme.light"),
+                t!("settings.appearance.theme.light.when_used"),
+            ),
+            Appearance::Dark => (
+                t!("settings.appearance.theme.dark"),
+                t!("settings.appearance.theme.dark.when_used"),
+            ),
         };
 
-        let mut list = div().v_flex().flex_1().min_w_0().gap_0p5().child(
+        let id = match appearance {
+            Appearance::Light => "theme-options-light",
+            Appearance::Dark => "theme-options-dark",
+        };
+        let names = available
+            .iter()
+            .filter(|theme| theme.appearance == appearance)
+            .map(|theme| theme.name.clone())
+            .collect();
+        let mut list = Self::radio_group(
             div()
-                .pb_1()
-                .child(Label::new(title).caption().color(Color::Muted)),
+                .id(id)
+                .grid()
+                .grid_cols(columns)
+                .gap_0p5()
+                .p(px(1.))
+                .rounded_medium(),
+            names,
+            current.clone(),
+            move |this, name, cx| this.pick_theme(appearance, name, cx),
+            cx,
         );
         for (idx, theme) in available
             .iter()
@@ -478,7 +472,7 @@ impl SettingsView {
                 .flex_none()
                 .gap_0p5()
                 .px_1()
-                .h(px(18.))
+                .h(rems_from_px(18.))
                 .rounded_small()
                 .border_1()
                 .border_color(theme.colors.border)
@@ -497,7 +491,7 @@ impl SettingsView {
                     .flex_row()
                     .items_center()
                     .w_full()
-                    .h(rgitui_theme::rems_from_px(30.))
+                    .h(rems_from_px(30.))
                     .px_2()
                     .gap_2()
                     .rounded_medium()
@@ -525,7 +519,17 @@ impl SettingsView {
                     }),
             );
         }
-        list
+        div()
+            .v_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(Label::new(title).body().weight(FontWeight::MEDIUM))
+            .when(auto, |el| {
+                el.child(Label::new(when_used).caption().color(Color::Muted))
+            })
+            .child(list)
     }
 
     fn accent_card(&self, settings: &AppSettings, cx: &mut Context<Self>) -> impl IntoElement {
@@ -559,12 +563,23 @@ impl SettingsView {
                 .child(div().size_full().rounded_full().bg(color))
         };
 
-        let mut swatches = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.));
+        let mut accents = vec![String::new()];
+        accents.extend(ACCENT_SWATCHES.iter().map(|hex| hex.to_string()));
+        let mut swatches = Self::radio_group(
+            div()
+                .id("accent-swatches")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .p(px(2.))
+                .rounded_medium(),
+            accents,
+            current.clone(),
+            Self::set_accent,
+            cx,
+        );
         swatches = swatches.child(
             swatch(
                 "accent-theme-default".into(),
@@ -595,11 +610,18 @@ impl SettingsView {
                 })),
             );
         }
-        swatches = swatches.child(
-            div()
-                .w(px(120.))
-                .child(self.appearance.accent_input.clone()),
-        );
+        let swatches = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(swatches)
+            .child(
+                div()
+                    .w(rems_from_px(120.))
+                    .child(self.appearance.accent_input.clone()),
+            );
 
         let mut card = Self::setting_card(cx).child(Self::setting_label(
             t!("settings.appearance.accent.title"),
@@ -621,128 +643,135 @@ impl SettingsView {
         let code_size = settings.code_font_size;
         Self::setting_card(cx)
             .child(Label::new(t!("settings.appearance.fonts.title")).title())
-            .child(Self::appearance_row(
+            .child(Self::setting_row(
                 t!("settings.appearance.fonts.ui_font"),
-                self.appearance.ui_font_select.clone(),
+                None,
+                div()
+                    .w(rems_from_px(240.))
+                    .child(self.appearance.ui_font_select.clone()),
             ))
-            .child(Self::appearance_row(
+            .child(Self::setting_row(
                 t!("settings.font_size.title"),
+                None,
                 Self::stepper(
                     "ui-font-size",
-                    self.font_size,
-                    MIN_UI_FONT_SIZE,
-                    MAX_UI_FONT_SIZE,
-                    |this, size, cx| {
-                        this.font_size = size;
+                    self.font_size.to_string(),
+                    (
+                        self.font_size <= MIN_UI_FONT_SIZE,
+                        self.font_size >= MAX_UI_FONT_SIZE,
+                    ),
+                    |this, step, cx| {
+                        this.font_size = this
+                            .font_size
+                            .saturating_add_signed(step)
+                            .clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
                         this.save_settings(cx);
                     },
                     cx,
                 ),
             ))
             .child(Self::section_divider(cx))
-            .child(Self::appearance_row(
+            .child(Self::setting_row(
                 t!("settings.appearance.fonts.code_font"),
-                self.appearance.code_font_select.clone(),
+                None,
+                div()
+                    .w(rems_from_px(240.))
+                    .child(self.appearance.code_font_select.clone()),
             ))
-            .child(Self::appearance_row(
+            .child(Self::setting_row(
                 t!("settings.appearance.fonts.code_size"),
+                None,
                 Self::stepper(
                     "code-font-size",
-                    code_size,
-                    MIN_CODE_FONT_SIZE,
-                    MAX_CODE_FONT_SIZE,
-                    |this, size, cx| this.set_code_font_size(size, cx),
+                    code_size.to_string(),
+                    (
+                        code_size <= MIN_CODE_FONT_SIZE,
+                        code_size >= MAX_CODE_FONT_SIZE,
+                    ),
+                    move |this, step, cx| {
+                        let size = code_size
+                            .saturating_add_signed(step)
+                            .clamp(MIN_CODE_FONT_SIZE, MAX_CODE_FONT_SIZE);
+                        this.set_code_font_size(size, cx)
+                    },
                     cx,
                 ),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .gap(px(12.))
-                    .child(div().flex_1().min_w_0().child(Self::setting_label(
-                        t!("settings.appearance.fonts.ligatures"),
-                        t!("settings.appearance.fonts.ligatures.description"),
-                    )))
-                    .child(
-                        Checkbox::new(
-                            "code-ligatures-toggle",
-                            if ligatures {
-                                CheckState::Checked
-                            } else {
-                                CheckState::Unchecked
-                            },
-                        )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.toggle_code_ligatures(cx);
-                            },
-                        )),
-                    ),
-            )
+            .child(Self::toggle_row(
+                "code-ligatures-toggle",
+                t!("settings.appearance.fonts.ligatures"),
+                Some(t!("settings.appearance.fonts.ligatures.description")),
+                ligatures,
+                |this, cx| this.toggle_code_ligatures(cx),
+                cx,
+            ))
     }
 
     fn layout_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce_motion = self.reduce_motion;
         let show_subject = self.show_subject_column;
         Self::setting_card(cx)
-            .child(Label::new(t!("settings.ui_density.title")).title())
-            .child(self.pill_group(
-                "ui-density",
-                &[
-                    (Compactness::Compact, t!("settings.ui_density.compact")),
-                    (Compactness::Default, t!("settings.ui_density.default")),
-                    (
-                        Compactness::Comfortable,
-                        t!("settings.ui_density.comfortable"),
-                    ),
-                ],
-                self.compactness,
-                |this, value, cx| {
-                    this.compactness = value;
-                    this.save_settings(cx);
-                },
-                cx,
+            .child(Self::setting_row(
+                t!("settings.ui_density.title"),
+                None,
+                self.pill_group(
+                    "ui-density",
+                    &[
+                        (Compactness::Compact, t!("settings.ui_density.compact")),
+                        (Compactness::Default, t!("settings.ui_density.default")),
+                        (
+                            Compactness::Comfortable,
+                            t!("settings.ui_density.comfortable"),
+                        ),
+                    ],
+                    self.compactness,
+                    |this, value, cx| {
+                        this.compactness = value;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ),
             ))
             .child(Self::section_divider(cx))
-            .child(Label::new(t!("settings.graph.title")).body())
-            .child(self.pill_group(
-                "graph-style",
-                &[
-                    (GraphStyle::Rails, t!("settings.graph.rails")),
-                    (GraphStyle::Curved, t!("settings.graph.curved")),
-                    (GraphStyle::Angular, t!("settings.graph.angular")),
-                ],
-                self.graph_style,
-                |this, value, cx| {
-                    this.graph_style = value;
-                    this.save_settings(cx);
-                },
-                cx,
+            .child(Self::setting_row(
+                t!("settings.graph.title"),
+                None,
+                self.pill_group(
+                    "graph-style",
+                    &[
+                        (GraphStyle::Rails, t!("settings.graph.rails")),
+                        (GraphStyle::Curved, t!("settings.graph.curved")),
+                        (GraphStyle::Angular, t!("settings.graph.angular")),
+                    ],
+                    self.graph_style,
+                    |this, value, cx| {
+                        this.graph_style = value;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ),
             ))
-            .child(Self::setting_label(
+            .child(Self::setting_row(
                 t!("settings.graph.nodes.title"),
-                t!("settings.graph.nodes.description"),
+                Some(t!("settings.graph.nodes.description")),
+                self.pill_group(
+                    "graph-node-style",
+                    &[
+                        (
+                            GraphNodeStyle::Avatars,
+                            t!("graph.display.node_style.avatars"),
+                        ),
+                        (GraphNodeStyle::Dots, t!("graph.display.node_style.dots")),
+                    ],
+                    self.graph_node_style,
+                    |this, value, cx| {
+                        this.graph_node_style = value;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ),
             ))
-            .child(self.pill_group(
-                "graph-node-style",
-                &[
-                    (
-                        GraphNodeStyle::Avatars,
-                        t!("graph.display.node_style.avatars"),
-                    ),
-                    (GraphNodeStyle::Dots, t!("graph.display.node_style.dots")),
-                ],
-                self.graph_node_style,
-                |this, value, cx| {
-                    this.graph_node_style = value;
-                    this.save_settings(cx);
-                },
-                cx,
-            ))
-            .child(Self::check_row(
+            .child(Self::toggle_row(
                 "show-subject-toggle",
                 t!("settings.show_subject.title"),
                 None,
@@ -754,7 +783,7 @@ impl SettingsView {
                 cx,
             ))
             .child(Self::section_divider(cx))
-            .child(Self::check_row(
+            .child(Self::toggle_row(
                 "reduce-motion-toggle",
                 t!("settings.reduce_motion.title"),
                 Some(t!("settings.reduce_motion.description")),
@@ -767,110 +796,47 @@ impl SettingsView {
             ))
     }
 
-    /// A title (and optional description) with a checkbox on the right.
-    fn check_row(
-        id: &'static str,
-        title: SharedString,
-        description: Option<SharedString>,
-        checked: bool,
-        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .gap(px(12.))
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(Label::new(title).body())
-                    .when_some(description, |col, description| {
-                        col.child(Label::new(description).caption().color(Color::Muted))
-                    }),
-            )
-            .child(
-                Checkbox::new(
-                    id,
-                    if checked {
-                        CheckState::Checked
-                    } else {
-                        CheckState::Unchecked
-                    },
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    on_toggle(this, cx);
-                })),
-            )
-    }
-
     fn theme_tools_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         Self::setting_card(cx)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .gap(px(12.))
-                    .child(div().flex_1().min_w_0().child(Self::setting_label(
-                        t!("settings.appearance.theme_editor.label"),
-                        t!("settings.appearance.theme_editor.description"),
-                    )))
-                    .child(
-                        Button::new(
-                            "open-theme-editor",
-                            t!("settings.appearance.theme_editor.button"),
-                        )
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Outlined)
-                        .on_click(cx.listener(
-                            |_, _: &ClickEvent, _, cx| {
-                                SettingsWindowActionGlobal::try_send(
-                                    cx,
-                                    SettingsWindowAction::OpenThemeEditor,
-                                );
-                            },
-                        )),
-                    ),
-            )
+            .child(Self::setting_row(
+                t!("settings.appearance.theme_editor.label"),
+                Some(t!("settings.appearance.theme_editor.description")),
+                Button::new(
+                    "open-theme-editor",
+                    t!("settings.appearance.theme_editor.button"),
+                )
+                .size(ButtonSize::Compact)
+                .style(ButtonStyle::Outlined)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    SettingsWindowActionGlobal::try_send(cx, SettingsWindowAction::OpenThemeEditor);
+                })),
+            ))
             .child(Self::section_divider(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .w_full()
-                    .gap(px(12.))
-                    .child(div().flex_1().min_w_0().child(Self::setting_label(
-                        t!("settings.appearance.import.title"),
-                        t!("settings.appearance.import.description"),
-                    )))
-                    .child(
-                        Button::new("import-zed-theme", t!("settings.appearance.import.button"))
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.import_zed_theme(cx);
-                            })),
-                    ),
-            )
+            .child(Self::setting_row(
+                t!("settings.appearance.import.title"),
+                Some(t!("settings.appearance.import.description")),
+                Button::new("import-zed-theme", t!("settings.appearance.import.button"))
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Outlined)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.import_zed_theme(cx);
+                    })),
+            ))
     }
 
-    pub(super) fn render_appearance_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `wide` when the page has room for two columns of theme names.
+    pub(super) fn render_appearance_section(
+        &self,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let settings = cx.global::<SettingsState>().settings().clone();
         let mode = settings.appearance_mode;
 
-        let mode_card = Self::setting_card(cx)
-            .child(Self::setting_label(
-                t!("settings.appearance.mode.label"),
-                t!("settings.appearance.mode.description"),
-            ))
-            .child(self.pill_group(
+        let mode_card = Self::setting_card(cx).child(Self::setting_row(
+            t!("settings.appearance.mode.label"),
+            Some(t!("settings.appearance.mode.description")),
+            self.pill_group(
                 "appearance-mode",
                 &[
                     (AppearanceMode::Auto, t!("settings.appearance.mode.auto")),
@@ -880,24 +846,31 @@ impl SettingsView {
                 mode,
                 |this, mode, cx| this.set_appearance_mode(mode, cx),
                 cx,
-            ));
+            ),
+        ));
 
         let lists = match mode {
             AppearanceMode::Auto => vec![Appearance::Light, Appearance::Dark],
             AppearanceMode::Light => vec![Appearance::Light],
             AppearanceMode::Dark => vec![Appearance::Dark],
         };
-        let mut themes = div().flex().flex_row().items_start().w_full().gap(px(16.));
+        let mut themes = div()
+            .flex()
+            .when(!wide, |el| el.flex_col())
+            .items_start()
+            .w_full()
+            .gap(px(16.));
+        // With both lists shown they share the row; one alone gets both columns.
+        let columns = if wide && lists.len() == 1 { 2 } else { 1 };
         for appearance in lists {
-            themes = themes.child(self.theme_list(appearance, &settings, cx));
+            themes = themes.child(self.theme_list(appearance, &settings, columns, cx));
         }
-        let theme_card = Self::setting_card(cx).child(themes);
+        let theme_card = mode_card.child(Self::section_divider(cx)).child(themes);
 
         div()
             .v_flex()
             .w_full()
             .gap(px(16.))
-            .child(mode_card)
             .child(theme_card)
             .child(self.accent_card(&settings, cx))
             .child(self.fonts_card(&settings, cx))
@@ -931,17 +904,40 @@ mod tests {
     fn font_choices_put_bundled_families_first_and_keep_a_missing_configured_one() {
         let installed = vec!["Arial".to_string(), "Lilex".to_string()];
         assert_eq!(
-            font_choices(&["Lilex", "JetBrains Mono"], &installed, ""),
+            font_choices(&["Lilex", "JetBrains Mono"], &installed, "", false),
             ["Lilex", "JetBrains Mono", "Arial"]
         );
         assert_eq!(
-            font_choices(&["Lilex"], &installed, "Gone Mono"),
+            font_choices(&["Lilex"], &installed, "Gone Mono", false),
             ["Lilex", "Gone Mono", "Arial"]
         );
         assert_eq!(
-            font_choices(&["Lilex"], &installed, "Arial"),
+            font_choices(&["Lilex"], &installed, "Arial", false),
             ["Lilex", "Arial"]
         );
+    }
+
+    #[test]
+    fn the_code_font_picker_lists_fixed_width_families_first() {
+        let installed: Vec<String> = ["Arial", "Courier New", "DejaVu Sans", "DejaVu Sans Mono"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            font_choices(&["Lilex"], &installed, "", true),
+            [
+                "Lilex",
+                "Courier New",
+                "DejaVu Sans Mono",
+                "Arial",
+                "DejaVu Sans"
+            ]
+        );
+        for family in ["PT Mono", "Fira Code", "SF Mono", "UbuntuMono Nerd Font"] {
+            assert!(looks_monospace(family), "{family}");
+        }
+        for family in ["Monotype Corsiva", "Barcode Sans", "Codec Pro"] {
+            assert!(!looks_monospace(family), "{family}");
+        }
     }
 
     #[test]

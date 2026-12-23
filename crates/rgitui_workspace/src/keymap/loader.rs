@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{App, KeyBinding, KeyBindingContextPredicate, SharedString};
+use rgitui_i18n::t;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -200,10 +201,7 @@ fn parse_user_specs(content: &str) -> (Vec<PendingBinding>, Vec<String>) {
     let sections: Vec<KeymapSection> = match serde_json_lenient::from_str(content) {
         Ok(sections) => sections,
         Err(error) => {
-            problems.push(format!(
-                "keymap.json is not valid JSON, so no custom keybindings were loaded: {error}. \
-                 Fix the syntax error and save the file to reload."
-            ));
+            problems.push(t!("keymap.problem.invalid_json", error = error).to_string());
             return (Vec::new(), problems);
         }
     };
@@ -214,10 +212,15 @@ fn parse_user_specs(content: &str) -> (Vec<PendingBinding>, Vec<String>) {
 
         if let Some(context) = context.as_deref() {
             if let Err(error) = KeyBindingContextPredicate::parse(context) {
-                problems.push(format!(
-                    "keymap.json: the context `{context}` could not be parsed, so that section \
-                     was skipped: {error}."
-                ));
+                problems.push(
+                    t!(
+                        "keymap.problem.context",
+                        source = BindingSource::User,
+                        context = context,
+                        error = error
+                    )
+                    .to_string(),
+                );
                 continue;
             }
         }
@@ -234,9 +237,15 @@ fn parse_user_specs(content: &str) -> (Vec<PendingBinding>, Vec<String>) {
                     input,
                     use_key_equivalents: section.use_key_equivalents,
                 }),
-                Err(error) => problems.push(format!(
-                    "keymap.json: the binding for `{keystrokes}` was skipped: {error}"
-                )),
+                Err(error) => problems.push(
+                    t!(
+                        "keymap.problem.skipped",
+                        source = BindingSource::User,
+                        keystrokes = keystrokes,
+                        error = error
+                    )
+                    .to_string(),
+                ),
             }
         }
     }
@@ -298,30 +307,43 @@ fn plan_bindings(
         }
 
         if let Err(error) = resolve_action(&entry.spec.action, entry.input.as_ref()) {
-            plan.problems.push(format!(
-                "{}: the binding for `{}` was skipped: {error} \
-                 See docs/KEYBINDINGS.md for the list of action names.",
-                entry.spec.source, entry.spec.keystrokes
-            ));
+            plan.problems.push(
+                t!(
+                    "keymap.problem.unknown_action",
+                    source = entry.spec.source,
+                    keystrokes = entry.spec.keystrokes,
+                    error = error
+                )
+                .to_string(),
+            );
             continue;
         }
 
         if let Some(context) = entry.spec.context.as_deref() {
             if let Err(error) = KeyBindingContextPredicate::parse(context) {
-                plan.problems.push(format!(
-                    "{}: the context `{context}` could not be parsed, so the binding for `{}` \
-                     was skipped: {error}.",
-                    entry.spec.source, entry.spec.keystrokes
-                ));
+                plan.problems.push(
+                    t!(
+                        "keymap.problem.context",
+                        source = entry.spec.source,
+                        context = context,
+                        error = error
+                    )
+                    .to_string(),
+                );
                 continue;
             }
         }
 
         if let Err(error) = parse_keystrokes(&entry.spec.keystrokes) {
-            plan.problems.push(format!(
-                "{}: the binding for `{}` was skipped: {error}",
-                entry.spec.source, entry.spec.keystrokes
-            ));
+            plan.problems.push(
+                t!(
+                    "keymap.problem.skipped",
+                    source = entry.spec.source,
+                    keystrokes = entry.spec.keystrokes,
+                    error = error
+                )
+                .to_string(),
+            );
             continue;
         }
 
@@ -419,10 +441,15 @@ fn build_bindings(
             cx,
         ) {
             Ok(binding) => bindings.push(binding),
-            Err(error) => problems.push(format!(
-                "{}: the binding for `{}` was skipped: {error}",
-                entry.spec.source, entry.spec.keystrokes
-            )),
+            Err(error) => problems.push(
+                t!(
+                    "keymap.problem.skipped",
+                    source = entry.spec.source,
+                    keystrokes = entry.spec.keystrokes,
+                    error = error
+                )
+                .to_string(),
+            ),
         }
     }
 
@@ -436,10 +463,12 @@ fn read_user_keymap(path: &Path) -> (String, Vec<String>) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), Vec::new()),
         Err(error) => (
             String::new(),
-            vec![format!(
-                "Could not read {}: {error}. Custom keybindings were not applied.",
-                path.display()
-            )],
+            vec![t!(
+                "keymap.problem.unreadable",
+                path = path.display(),
+                error = error
+            )
+            .to_string()],
         ),
     }
 }

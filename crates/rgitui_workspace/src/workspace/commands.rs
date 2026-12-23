@@ -1,15 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
-use gpui::{BorrowAppContext, Context, Entity, Window};
-use rgitui_i18n::{msg, t, tp};
+use gpui::{App, BorrowAppContext, Context, Entity, Window};
+use rgitui_i18n::{msg, t};
 
 use crate::ref_picker::{
     local_branch_for, PickedRef, RefKind, RefPicker, RefPickerEvent, RefPickerMode, RefSource,
 };
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
-use rgitui_git::PullLocalChanges;
+use rgitui_git::{
+    BisectMark, BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions, ResetMode,
+    WorkingTreeStatus,
+};
 use rgitui_graph::GraphViewEvent;
 
 use super::{
@@ -21,6 +25,75 @@ use super::{
 const DETAIL_PANEL_STEP: f32 = 20.0;
 /// Pixels the diff viewer grows or shrinks by per keystroke.
 const DIFF_VIEWER_STEP: f32 = 30.0;
+
+/// Which branch holds every commit of `branch`, and otherwise which one was
+/// checked and does not: the current branch or the trunk.
+fn branch_merge_status(
+    branch: Option<&BranchInfo>,
+    head: Option<&str>,
+    trunk: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(branch) = branch else {
+        return (None, None);
+    };
+    let checks = [
+        (branch.is_merged_into_head, head),
+        (branch.is_merged_into_main, trunk),
+    ];
+    let first = |merged: bool| {
+        checks
+            .iter()
+            .find(|(answer, into)| {
+                *answer == Some(merged) && into.is_some_and(|into| into != branch.name)
+            })
+            .and_then(|(_, into)| into.map(String::from))
+    };
+    match first(true) {
+        Some(into) => (Some(into), None),
+        None => (None, first(false)),
+    }
+}
+
+/// How many tracked and untracked files `status` lists. A file with staged and
+/// unstaged changes is one file.
+fn count_changed_files(status: &WorkingTreeStatus) -> (usize, usize) {
+    let mut tracked: HashSet<&Path> = status.staged.iter().map(|f| f.path.as_path()).collect();
+    let mut untracked = 0;
+    for file in &status.unstaged {
+        if file.kind == FileChangeKind::Untracked {
+            untracked += 1;
+        } else {
+            tracked.insert(&file.path);
+        }
+    }
+    (tracked.len(), untracked)
+}
+
+/// Whether `cmd` is about the repository in front, so running it from the home
+/// screen goes back to that repository first. Run behind the home screen it
+/// would seem to do nothing.
+fn acts_on_open_tab(cmd: CommandId) -> bool {
+    !matches!(
+        cmd,
+        CommandId::CommandPalette
+            | CommandId::Settings
+            | CommandId::OpenKeymap
+            | CommandId::OpenThemeEditor
+            | CommandId::Shortcuts
+            | CommandId::Quit
+            | CommandId::Undo
+            | CommandId::OpenRepo
+            | CommandId::PushAll
+            | CommandId::PullAll
+            | CommandId::WorkspaceHome
+            | CommandId::RestoreLastWorkspace
+            | CommandId::SwitchWorkspace
+            | CommandId::NewWorkspace
+            | CommandId::RenameWorkspace
+            | CommandId::DeleteWorkspace
+            | CommandId::DuplicateWorkspace
+    )
+}
 
 impl Workspace {
     /// Entry point for keyboard-invoked commands.
@@ -35,6 +108,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The home screen has no panels to move between.
+        if self.home_shown() && matches!(cmd, CommandId::FocusNextPanel | CommandId::FocusPrevPanel)
+        {
+            return;
+        }
+        if acts_on_open_tab(cmd) && cmd != CommandId::CloseTab {
+            self.hide_home(cx);
+        }
         match cmd {
             CommandId::CommandPalette => {
                 self.overlays.command_palette.update(cx, |palette, cx| {
@@ -96,6 +177,8 @@ impl Workspace {
             CommandId::GraphSelectPrev => graph.select_prev_row(cx),
             CommandId::GraphSelectFirst => graph.select_first_row(cx),
             CommandId::GraphSelectLast => graph.select_last_row(cx),
+            CommandId::GraphSelectPageDown => graph.select_page_down(cx),
+            CommandId::GraphSelectPageUp => graph.select_page_up(cx),
             CommandId::GraphExtendSelectionNext => graph.extend_selection_next(cx),
             CommandId::GraphExtendSelectionPrev => graph.extend_selection_prev(cx),
             CommandId::GraphCancel => graph.cancel(window, cx),
@@ -124,22 +207,23 @@ impl Workspace {
         else {
             return;
         };
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_rebase(
                     proj.recent_commits(),
                     head_oid,
-                    proj.head_branch(),
+                    branch.as_deref(),
                     target,
                 )
             })
         };
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -174,18 +258,19 @@ impl Workspace {
         let project = tab.project.clone();
         let selected = graph.read(cx).selected_commit_oids();
 
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_squash(proj.recent_commits(), head_oid, &selected)
             })
         };
 
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -236,6 +321,7 @@ impl Workspace {
             CommandId::TogglePartialSelection => diff.toggle_partial_mode(cx),
             CommandId::StageSelection => diff.stage_selection(cx),
             CommandId::UnstageSelection => diff.unstage_selection(cx),
+            CommandId::DiscardSelection => diff.discard_selection(cx),
             CommandId::StageCurrentHunk => diff.stage_current_hunk(cx),
             CommandId::UnstageCurrentHunk => diff.unstage_current_hunk(cx),
             CommandId::ApplySelection => diff.apply_selection(cx),
@@ -363,17 +449,48 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Checks out the branch HEAD was on before, like `git switch -`.
+    /// Checks out the branch the checkout in view was on before, like
+    /// `git switch -`.
     pub(super) fn switch_to_previous_branch(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         let project = tab.project.clone();
-        let Some(branch) = project.read(cx).previous_branch().map(str::to_owned) else {
+        let worktree_path = self.effective_worktree_path(cx);
+        if tab.inspecting_worktree.is_none() {
+            let branch = project.read(cx).previous_branch().map(str::to_owned);
+            self.switch_back(&project, branch, &worktree_path, cx);
+            return;
+        }
+        // The project caches the previous branch of its own checkout only.
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let path = worktree_path.clone();
+            let branch = cx
+                .background_executor()
+                .spawn(async move { rgitui_git::previous_branch_in(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.switch_back(&project, branch, &worktree_path, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_back(
+        &mut self,
+        project: &Entity<GitProject>,
+        branch: Option<String>,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(branch) = branch else {
             self.show_toast(t!("workspace.previous_branch.none"), ToastKind::Info, cx);
             return;
         };
-        project.update(cx, |proj, cx| proj.checkout_branch(&branch, cx).detach());
+        project.update(cx, |proj, cx| {
+            proj.checkout_branch_at(&branch, worktree_path, cx).detach()
+        });
     }
 
     /// Shows the commit graph with HEAD's commit selected, scrolled into view and
@@ -408,16 +525,18 @@ impl Workspace {
     }
 
     pub(super) fn execute_command(&mut self, cmd: CommandId, cx: &mut Context<Self>) {
+        if self.home_shown() && acts_on_open_tab(cmd) {
+            self.hide_home(cx);
+            // The tab was out of sight: show what would be closed instead.
+            if cmd == CommandId::CloseTab {
+                return;
+            }
+        }
         match cmd {
             CommandId::Settings => {
                 self.open_or_focus_settings(cx);
             }
-            CommandId::CreateBranch => {
-                let taken = self.local_branch_names(cx);
-                self.dialogs.branch_dialog.update(cx, |bd, cx| {
-                    bd.show_visible(None, taken, cx);
-                });
-            }
+            CommandId::CreateBranch => self.open_branch_dialog(None, cx),
             CommandId::OpenRepo => {
                 self.overlays.repo_opener.update(cx, |ro, cx| {
                     ro.toggle_visible(cx);
@@ -440,40 +559,10 @@ impl Workspace {
                 self.execute_undo(cx);
             }
             CommandId::PushAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.push_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.push_default_at(false, &worktree_path, cx).detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PushAll, cx);
             }
             CommandId::PullAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.pull_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                let local_changes = Self::pull_local_changes_setting(cx);
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.pull_default_at(local_changes, &worktree_path, cx)
-                            .detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PullAll, cx);
             }
             CommandId::OpenThemeEditor => {
                 self.overlays.theme_editor.update(cx, |te, cx| {
@@ -545,6 +634,23 @@ impl Workspace {
         }
     }
 
+    /// Show `view` in the right column, bringing the column back if it is
+    /// hidden, or go back to the details if it is showing already. Returns
+    /// whether `view` is now shown.
+    fn toggle_right_view(&mut self, view: RightPanelMode, cx: &mut Context<Self>) -> bool {
+        let hidden = self.layout.visibility.right_panel_hidden;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        let shown = hidden || tab.right_panel_mode != view;
+        tab.right_panel_mode = if shown { view } else { RightPanelMode::Details };
+        if hidden {
+            self.toggle_right_panel(cx);
+        }
+        cx.notify();
+        shown
+    }
+
     pub(super) fn execute_tab_command(
         &mut self,
         cmd: CommandId,
@@ -588,18 +694,20 @@ impl Workspace {
                     .update(cx, |diff, cx| diff.toggle_whitespace(cx));
             }
             CommandId::Pull => {
-                let local_changes = Self::pull_local_changes_setting(cx);
+                let options = Self::pull_options_setting(cx);
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(local_changes, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::PullAutostash => {
+                let options = PullOptions {
+                    local_changes: PullLocalChanges::Autostash,
+                    ..Self::pull_options_setting(cx)
+                };
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(PullLocalChanges::Autostash, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::Push => {
@@ -630,15 +738,10 @@ impl Workspace {
                 });
             }
             CommandId::StashSave => {
-                self.dialogs.stash_save_dialog.update(cx, |d, cx| {
-                    d.show_visible(cx);
-                });
+                self.open_stash_save_dialog(cx);
             }
             CommandId::StashPop => {
-                let worktree_path = tab.effective_repo_path(cx);
-                tab.project.update(cx, |proj, cx| {
-                    proj.stash_pop_at(0, &worktree_path, cx).detach();
-                });
+                self.pop_latest_stash(cx);
             }
             CommandId::ToggleDiffMode => {
                 tab.diff_viewer.update(cx, |dv, cx| {
@@ -691,39 +794,47 @@ impl Workspace {
                 self.open_interactive_rebase(target, cx);
             }
             CommandId::StashDrop => {
-                let has_stashes = !tab.project.read(cx).stashes().is_empty();
-                if has_stashes {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.stash_drop(0, cx).detach();
+                let latest = tab.project.read(cx).stashes().first();
+                if let Some(action) = latest.map(ConfirmAction::drop_stash) {
+                    self.dialogs.confirm_dialog.update(cx, |cd, cx| {
+                        cd.show_visible(action, cx);
                     });
                 } else {
                     self.show_toast(t!("workspace.stash.none_to_drop"), ToastKind::Warning, cx);
                 }
             }
             CommandId::StashApply => {
-                let has_stashes = !tab.project.read(cx).stashes().is_empty();
-                if has_stashes {
+                let latest = tab.project.read(cx).stashes().first().map(|s| s.oid);
+                if let Some(oid) = latest {
                     let worktree_path = tab.effective_repo_path(cx);
                     tab.project.update(cx, |proj, cx| {
-                        proj.stash_apply_at(0, &worktree_path, cx).detach();
+                        proj.stash_apply_at(oid, &worktree_path, cx).detach();
                     });
                 } else {
                     self.show_toast(t!("workspace.stash.none_to_apply"), ToastKind::Warning, cx);
                 }
             }
             CommandId::ForcePush => {
-                self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ForcePush, cx);
-                });
+                self.confirm_force_push(cx);
             }
             CommandId::DiscardAll => {
+                let (tracked, _) = self.changed_file_counts(cx);
+                if tracked == 0 {
+                    self.show_toast(t!("git.error.nothing_to_discard"), ToastKind::Info, cx);
+                    return;
+                }
                 self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::DiscardAll, cx);
+                    cd.show_visible(ConfirmAction::DiscardAll { files: tracked }, cx);
                 });
             }
             CommandId::CleanUntracked => {
+                let (_, untracked) = self.changed_file_counts(cx);
+                if untracked == 0 {
+                    self.show_toast(t!("palette.unavailable.untracked"), ToastKind::Info, cx);
+                    return;
+                }
                 self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::CleanUntracked, cx);
+                    cd.show_visible(ConfirmAction::CleanUntracked { files: untracked }, cx);
                 });
             }
             CommandId::AbortOperation => {
@@ -763,6 +874,16 @@ impl Workspace {
                     );
                 } else if tab.project.read(cx).has_conflicts_at(&worktree_path) {
                     self.show_toast(t!("workspace.continue.conflicts"), ToastKind::Error, cx);
+                } else if matches!(
+                    state,
+                    rgitui_git::RepoState::Merge
+                        | rgitui_git::RepoState::CherryPick
+                        | rgitui_git::RepoState::Revert
+                ) && tab.commit_panel.update(cx, |panel, cx| {
+                    panel.commits_to(&worktree_path) && panel.request_commit(cx)
+                }) {
+                    // One commit concludes these, and the panel holds its
+                    // message, so Continue is the panel's Commit button.
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.continue_operation_at(&worktree_path, cx).detach();
@@ -770,36 +891,21 @@ impl Workspace {
                 }
             }
             CommandId::CreateTag => {
-                let proj = tab.project.read(cx);
-                if let Some(head) = proj.recent_commits().first() {
-                    let oid = head.oid;
-                    let taken = self.tag_names(cx);
-                    self.dialogs.tag_dialog.update(cx, |td, cx| {
-                        td.show_visible(oid, taken, cx);
-                    });
+                let worktree_path = self.effective_worktree_path(cx);
+                if let Some(oid) = tab.project.read(cx).head_oid_at(&worktree_path) {
+                    self.open_tag_dialog(oid, cx);
                 } else {
                     self.show_toast(t!("workspace.tag.no_head"), ToastKind::Error, cx);
                 }
             }
-            CommandId::CreateWorktree => {
-                let proj = tab.project.read(cx);
-                let branch = proj.head_branch().map(String::from);
-                self.dialogs.worktree_dialog.update(cx, |wd, cx| {
-                    wd.show_visible(branch, cx);
-                });
-            }
+            CommandId::CreateWorktree => self.open_worktree_dialog(cx),
             CommandId::CreatePr => {
                 self.open_create_pr_dialog(cx);
             }
-            CommandId::ResetHard => {
-                self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ResetHard("HEAD".to_string()), cx);
-                });
-            }
+            CommandId::ResetHard => self.confirm_reset(ResetMode::Hard, None, cx),
             CommandId::RenameBranch => {
-                let proj = tab.project.read(cx);
-                if let Some(head) = proj.head_branch() {
-                    let name = head.to_string();
+                let worktree_path = self.effective_worktree_path(cx);
+                if let Some(name) = tab.project.read(cx).head_branch_at(&worktree_path) {
                     let taken = self.local_branch_names(cx);
                     self.dialogs.rename_dialog.update(cx, |rd, cx| {
                         rd.show_visible(name, taken, cx);
@@ -820,18 +926,12 @@ impl Workspace {
             CommandId::FileHistory => {
                 self.toggle_file_history_view(tab, cx);
             }
-            CommandId::Reflog => {
-                self.toggle_reflog_view(tab, cx);
-            }
+            CommandId::Reflog => self.toggle_listed_view(BottomPanelMode::Reflog, cx),
             CommandId::WorktreesOverview => self.toggle_worktrees_overview(cx),
             CommandId::ReviewChanges => self.review_checkout_in_view(cx),
             CommandId::PruneWorktrees => self.prune_worktrees(cx),
-            CommandId::Bisect => {
-                self.toggle_bisect_view(tab, cx);
-            }
-            CommandId::Submodules => {
-                self.toggle_submodule_view(tab, cx);
-            }
+            CommandId::Bisect => self.toggle_listed_view(BottomPanelMode::Bisect, cx),
+            CommandId::Submodules => self.toggle_listed_view(BottomPanelMode::Submodules, cx),
             CommandId::GlobalSearch => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                     if tab.bottom_panel_mode == BottomPanelMode::GlobalSearch {
@@ -846,102 +946,26 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            CommandId::BisectStart => {
-                let state = tab.project.read(cx).repo_state();
-                if matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.already"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_start(cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectGood => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_good(None, cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectBad => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_bad(None, cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectReset => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_reset(cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectSkip => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_skip(None, cx).detach();
-                    });
-                }
-            }
+            CommandId::BisectStart => self.start_bisect(cx),
+            CommandId::BisectGood => self.mark_bisect(BisectMark::Good, None, cx),
+            CommandId::BisectBad => self.mark_bisect(BisectMark::Bad, None, cx),
+            CommandId::BisectSkip => self.mark_bisect(BisectMark::Skip, None, cx),
+            CommandId::BisectReset => self.end_bisect(cx),
             CommandId::ToggleIssues => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::Issues {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::Issues;
-                    }
-                    cx.notify();
-                }
+                self.toggle_right_view(RightPanelMode::Issues, cx);
             }
             CommandId::TogglePullRequests => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::PullRequests {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::PullRequests;
-                    }
-                    cx.notify();
-                }
+                self.toggle_right_view(RightPanelMode::PullRequests, cx);
             }
             CommandId::ToggleBranchHealth => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::BranchHealth {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::BranchHealth;
-                        let bh = active_tab.branch_health_panel.clone();
-                        bh.update(cx, |panel, cx| {
-                            panel.refresh(cx);
-                        });
-                    }
-                    cx.notify();
+                if self.toggle_right_view(RightPanelMode::BranchHealth, cx) {
+                    tab.branch_health_panel
+                        .update(cx, |panel, cx| panel.refresh(cx));
                 }
             }
             CommandId::ToggleStashes => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::Stashes {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::Stashes;
-                        let sp = active_tab.stashes_panel.clone();
-                        sp.update(cx, |panel, cx| {
-                            panel.refresh(cx);
-                        });
-                    }
-                    cx.notify();
+                if self.toggle_right_view(RightPanelMode::Stashes, cx) {
+                    tab.stashes_panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
             }
             CommandId::StashBranch => {
@@ -997,6 +1021,8 @@ impl Workspace {
             | CommandId::GraphSelectPrev
             | CommandId::GraphSelectFirst
             | CommandId::GraphSelectLast
+            | CommandId::GraphSelectPageDown
+            | CommandId::GraphSelectPageUp
             | CommandId::GraphExtendSelectionNext
             | CommandId::GraphExtendSelectionPrev
             | CommandId::SquashSelected
@@ -1018,6 +1044,7 @@ impl Workspace {
             | CommandId::TogglePartialSelection
             | CommandId::StageSelection
             | CommandId::UnstageSelection
+            | CommandId::DiscardSelection
             | CommandId::StageCurrentHunk
             | CommandId::UnstageCurrentHunk
             | CommandId::ApplySelection
@@ -1176,144 +1203,6 @@ impl Workspace {
         }
     }
 
-    fn toggle_reflog_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Reflog {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        let project = tab.project.clone();
-        let reflog_view = tab.reflog_view.clone();
-        let active_tab_index = self.active_tab;
-
-        let task = project.update(cx, |proj, cx| proj.reflog_async("HEAD".to_string(), cx));
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(entries) => {
-                    cx.update(|cx| {
-                        reflog_view.update(cx, |rv, cx| {
-                            rv.set_entries(entries, cx);
-                        });
-                        let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Reflog;
-                            }
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.reflog.failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
-    }
-
-    fn toggle_submodule_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Submodules {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        let project = tab.project.clone();
-        let submodule_view = tab.submodule_view.clone();
-        let active_tab_index = self.active_tab;
-
-        let task = project.update(cx, |proj, cx| proj.submodules_async(cx));
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(submodules) => {
-                    cx.update(|cx| {
-                        submodule_view.update(cx, |sv, cx| {
-                            sv.set_submodules(submodules, cx);
-                        });
-                        let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Submodules;
-                            }
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.submodules.failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
-    }
-
-    fn toggle_bisect_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Bisect {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        let project = tab.project.clone();
-        let bisect_view = tab.bisect_view.clone();
-        let active_tab_index = self.active_tab;
-
-        let task = project.update(cx, |proj, cx| proj.bisect_log_async(cx));
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(entries) => {
-                    cx.update(|cx| {
-                        bisect_view.update(cx, |bv, cx| {
-                            bv.set_entries(entries, cx);
-                        });
-                        let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Bisect;
-                            }
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.bisect.log_failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
-    }
-
     /// Bring an open Blame or History view up to date with the blame and
     /// history just computed for `key`.
     ///
@@ -1415,14 +1304,16 @@ impl Workspace {
                             return;
                         }
                         let entry = if invalid_commit {
-                            ViewCacheEntry::Unavailable("Invalid commit identifier".to_string())
+                            ViewCacheEntry::Unavailable(t!("blame.no_commit").to_string())
                         } else {
                             match rgitui_git::compute_blame(&repo1, &blame_path, commit_oid) {
                                 Ok(lines) if !lines.is_empty() => ViewCacheEntry::Ready(lines),
-                                Ok(_) => ViewCacheEntry::Unavailable(
-                                    "The file has no blameable lines".to_string(),
+                                Ok(_) => {
+                                    ViewCacheEntry::Unavailable(t!("blame.no_lines").to_string())
+                                }
+                                Err(error) => ViewCacheEntry::Unavailable(
+                                    rgitui_git::error_text(&error).to_string(),
                                 ),
-                                Err(error) => ViewCacheEntry::Unavailable(error.to_string()),
                             }
                         };
                         if let Ok(mut cache) = cache.lock() {
@@ -1438,7 +1329,7 @@ impl Workspace {
                             return;
                         }
                         let entry = if invalid_commit {
-                            ViewCacheEntry::Unavailable("Invalid commit identifier".to_string())
+                            ViewCacheEntry::Unavailable(t!("blame.no_commit").to_string())
                         } else {
                             match rgitui_git::compute_file_history_at(
                                 &repo2,
@@ -1450,9 +1341,11 @@ impl Workspace {
                                     ViewCacheEntry::Ready(commits)
                                 }
                                 Ok(_) => ViewCacheEntry::Unavailable(
-                                    "The file has no committed history".to_string(),
+                                    t!("file_history.no_commits").to_string(),
                                 ),
-                                Err(error) => ViewCacheEntry::Unavailable(error.to_string()),
+                                Err(error) => ViewCacheEntry::Unavailable(
+                                    rgitui_git::error_text(&error).to_string(),
+                                ),
                             }
                         };
                         if let Ok(mut cache) = cache.lock() {
@@ -1493,6 +1386,106 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// What the checkout at `worktree` is on, for a dialog: `main (c22de99)`,
+    /// or the commit alone while HEAD is detached.
+    fn head_label(project: &rgitui_git::GitProject, worktree: &std::path::Path) -> String {
+        let commit = project.head_oid_at(worktree).map(|oid| format!("{oid:.7}"));
+        match (project.head_branch_at(worktree), commit) {
+            (Some(branch), Some(commit)) => format!("{branch} ({commit})"),
+            (Some(branch), None) => branch,
+            (None, commit) => commit.unwrap_or_default(),
+        }
+    }
+
+    /// Ask for the name of a branch starting at `commit`, or at the HEAD of
+    /// the checkout in view.
+    pub(super) fn open_branch_dialog(&mut self, commit: Option<git2::Oid>, cx: &mut Context<Self>) {
+        let worktree = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let base = match commit {
+            Some(oid) => crate::branch_dialog::BranchBase {
+                revision: oid.to_string(),
+                label: match project.recent_commits().iter().find(|c| c.oid == oid) {
+                    Some(commit) => format!("{oid:.7} {}", commit.summary),
+                    None => format!("{oid:.7}"),
+                },
+                is_branch: false,
+            },
+            None => crate::branch_dialog::BranchBase {
+                revision: "HEAD".to_string(),
+                label: Self::head_label(project, &worktree),
+                is_branch: project.head_branch_at(&worktree).is_some(),
+            },
+        };
+        let taken = self.local_branch_names(cx);
+        self.dialogs
+            .branch_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(base, taken, cx));
+    }
+
+    /// Ask what worktree to make from the checkout in view.
+    pub(super) fn open_worktree_dialog(&mut self, cx: &mut Context<Self>) {
+        let checkout = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let checked_out_at = |branch: &str| {
+            project
+                .worktrees()
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch))
+                .map(|worktree| worktree.path.clone())
+        };
+        let source = crate::worktree_dialog::WorktreeSource {
+            repo_name: project.repo_name().to_string(),
+            head: Self::head_label(project, &checkout),
+            branches: project
+                .branches()
+                .iter()
+                .filter(|branch| !branch.is_remote)
+                .map(|branch| (branch.name.clone(), checked_out_at(&branch.name)))
+                .collect(),
+            checkout,
+        };
+        self.dialogs
+            .worktree_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(source, cx));
+    }
+
+    /// Ask before resetting the checkout in view to `commit`, or to the commit
+    /// it is on without one, naming the branch and the checkout.
+    pub(super) fn confirm_reset(
+        &mut self,
+        mode: ResetMode,
+        commit: Option<git2::Oid>,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let action = ConfirmAction::Reset {
+            mode,
+            commit,
+            branch: project.head_branch_at(&worktree),
+            worktree_name: (project.worktrees().len() > 1).then(|| {
+                worktree
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| worktree.display().to_string())
+            }),
+            worktree,
+        };
+        self.dialogs
+            .confirm_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(action, cx));
+    }
+
     /// The active repository's tag names.
     pub(crate) fn tag_names(&self, cx: &gpui::App) -> Vec<String> {
         self.tabs
@@ -1511,34 +1504,58 @@ impl Workspace {
 
 /// Branches and their pull requests.
 impl Workspace {
-    pub(super) fn subscribe_prs_panel(panel: &Entity<crate::PrsPanel>, cx: &mut Context<Self>) {
-        cx.subscribe(panel, |this, panel, event: &crate::PrsPanelEvent, cx| {
-            if let crate::PrsPanelEvent::BranchPullRequestsChanged = event {
-                let active = this
-                    .tabs
-                    .get(this.active_tab)
-                    .is_some_and(|tab| tab.prs_panel == panel);
-                if active {
-                    super::events::update_toolbar_for_active_worktree(this, cx);
-                }
-                // The branch rows show each open pull request's number.
-                if let Some(sidebar) = this
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.prs_panel == panel)
-                    .map(|tab| tab.sidebar.clone())
-                {
-                    let numbers = panel
-                        .read(cx)
-                        .branch_pull_requests()
+    pub(super) fn subscribe_prs_panel(
+        panel: &Entity<crate::PrsPanel>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(
+            panel,
+            |this, panel, event: &crate::PrsPanelEvent, cx| match event {
+                crate::PrsPanelEvent::CreatePrRequested => this.open_create_pr_dialog(cx),
+                crate::PrsPanelEvent::SignInRequested => this.open_github_sign_in(cx),
+                crate::PrsPanelEvent::BranchPullRequestsChanged => {
+                    let active = this
+                        .tabs
+                        .get(this.active_tab)
+                        .is_some_and(|tab| tab.prs_panel == panel);
+                    if active {
+                        super::events::update_toolbar_for_active_worktree(this, cx);
+                    }
+                    // The branch rows show each open pull request's number.
+                    if let Some(sidebar) = this
+                        .tabs
                         .iter()
-                        .map(|(branch, pr)| (branch.clone(), pr.number))
-                        .collect();
-                    sidebar.update(cx, |sidebar, cx| sidebar.set_pull_requests(numbers, cx));
+                        .find(|tab| tab.prs_panel == panel)
+                        .map(|tab| tab.sidebar.clone())
+                    {
+                        let numbers = panel
+                            .read(cx)
+                            .branch_pull_requests()
+                            .iter()
+                            .map(|(branch, pr)| (branch.clone(), pr.number))
+                            .collect();
+                        sidebar.update(cx, |sidebar, cx| sidebar.set_pull_requests(numbers, cx));
+                    }
                 }
+                crate::PrsPanelEvent::PrSelected(..)
+                | crate::PrsPanelEvent::ReviewSubmitted { .. } => {}
+            },
+        )
+    }
+
+    pub(super) fn subscribe_issues_panel(
+        panel: &Entity<crate::IssuesPanel>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(panel, |this, _, event: &crate::IssuesPanelEvent, cx| {
+            if let crate::IssuesPanelEvent::SignInRequested = event {
+                this.open_github_sign_in(cx);
             }
         })
-        .detach();
+    }
+
+    fn open_github_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.open_accounts_settings(Some("github.com".into()), None, cx);
     }
 
     /// Each branch of the active repository that has an open pull request,
@@ -1603,7 +1620,24 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens the ref picker on the active repository's branches and tags.
+    /// Opens the tag dialog for `oid`, naming the commit where it is loaded.
+    pub(super) fn open_tag_dialog(&mut self, oid: git2::Oid, cx: &mut Context<Self>) {
+        let summary = self.tabs.get(self.active_tab).and_then(|tab| {
+            tab.project
+                .read(cx)
+                .recent_commits()
+                .iter()
+                .find(|commit| commit.oid == oid)
+                .map(|commit| commit.summary.clone())
+        });
+        let taken = self.tag_names(cx);
+        self.dialogs.tag_dialog.update(cx, |dialog, cx| {
+            dialog.show_visible(oid, summary, taken, cx);
+        });
+    }
+
+    /// Opens the ref picker on the active repository's branches and tags, for
+    /// the checkout in view.
     pub(super) fn open_ref_picker(&mut self, mode: RefPickerMode, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -1611,7 +1645,11 @@ impl Workspace {
         let project = tab.project.read(cx);
         let branches = project.branches().to_vec();
         let tags = project.tags().to_vec();
-        let head = project.head_branch().map(str::to_owned);
+        let head = project.head_branch_at(&self.effective_worktree_path(cx));
+        let worktree = tab
+            .inspecting_worktree
+            .as_ref()
+            .map(|worktree| worktree.name.clone());
         let tag_oids: HashSet<git2::Oid> = tags.iter().map(|tag| tag.oid).collect();
         let tag_times: HashMap<git2::Oid, i64> = project
             .recent_commits()
@@ -1624,6 +1662,7 @@ impl Workspace {
             branches: &branches,
             tags: &tags,
             head: head.as_deref(),
+            worktree: worktree.as_deref(),
             tag_time: &tag_time,
         };
         self.overlays
@@ -1640,9 +1679,13 @@ impl Workspace {
         else {
             return;
         };
+        let worktree_path = self.effective_worktree_path(cx);
         match mode {
             RefPickerMode::Switch if picked.kind == RefKind::Tag => {
-                project.update(cx, |proj, cx| proj.checkout_tag(&picked.name, cx).detach());
+                project.update(cx, |proj, cx| {
+                    proj.checkout_tag_at(&picked.name, &worktree_path, cx)
+                        .detach()
+                });
             }
             RefPickerMode::Switch => {
                 // A remote branch with a local branch tracking it already is
@@ -1650,30 +1693,88 @@ impl Workspace {
                 let target = local_branch_for(picked, project.read(cx).branches())
                     .unwrap_or(picked.name.as_str())
                     .to_owned();
-                project.update(cx, |proj, cx| proj.checkout_branch(&target, cx).detach());
+                project.update(cx, |proj, cx| {
+                    proj.checkout_branch_at(&target, &worktree_path, cx)
+                        .detach()
+                });
             }
-            RefPickerMode::Merge => {
-                project.update(cx, |proj, cx| proj.merge_branch(&picked.name, cx).detach());
-            }
+            RefPickerMode::Merge => self.merge(&project, picked.name.clone(), cx),
             RefPickerMode::Delete => self.confirm_branch_delete(picked.name.clone(), cx),
         }
     }
 
-    /// Asks to confirm deleting local branch `name`, warning when it holds
-    /// commits the current branch does not.
+    /// Asks to confirm deleting local branch `name`, saying which branch holds
+    /// its commits, or warning when the current one does not.
     pub(super) fn confirm_branch_delete(&mut self, name: String, cx: &mut Context<Self>) {
-        let unmerged = self.tabs.get(self.active_tab).is_some_and(|tab| {
-            tab.project
-                .read(cx)
-                .branches()
-                .iter()
-                .find(|branch| !branch.is_remote && branch.name == name)
-                .is_some_and(|branch| branch.is_merged_into_head == Some(false))
+        let (merged_into, unmerged_from) =
+            self.tabs.get(self.active_tab).map_or((None, None), |tab| {
+                let project = tab.project.read(cx);
+                let head = project.branches().iter().find(|branch| branch.is_head);
+                branch_merge_status(
+                    project
+                        .branches()
+                        .iter()
+                        .find(|branch| !branch.is_remote && branch.name == name),
+                    head.map(|branch| branch.name.as_str()),
+                    project.trunk_branch().map(|branch| branch.name.as_str()),
+                )
+            });
+        let warning = unmerged_from.map(|into| {
+            msg!(
+                "confirm.warning.unmerged_branch",
+                branch = &name,
+                into = into
+            )
         });
-        let warning = unmerged.then(|| msg!("confirm.warning.unmerged_branch", branch = &name));
         self.dialogs.confirm_dialog.update(cx, |dialog, cx| {
-            dialog.show_with_warning(ConfirmAction::BranchDelete(name), warning, cx);
+            dialog.show_with_warning(
+                ConfirmAction::BranchDelete { name, merged_into },
+                warning,
+                cx,
+            );
         });
+    }
+
+    /// Pops the latest stash into the checkout in view.
+    pub(super) fn pop_latest_stash(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.active_project().cloned() else {
+            return;
+        };
+        let Some(oid) = project.read(cx).stashes().first().map(|stash| stash.oid) else {
+            self.show_toast(t!("workspace.stash.none_to_apply"), ToastKind::Warning, cx);
+            return;
+        };
+        let worktree_path = self.effective_worktree_path(cx);
+        project.update(cx, |proj, cx| {
+            proj.stash_pop_at(oid, &worktree_path, cx).detach();
+        });
+    }
+
+    /// Asks to confirm a force push, naming the branch it overwrites when the
+    /// current one tracks an upstream.
+    fn confirm_force_push(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let (branch, remote) = tab
+            .project
+            .read(cx)
+            .push_target_at(&tab.effective_repo_path(cx))
+            .map(|target| (target.branch.clone(), target.remote.clone()))
+            .unzip();
+        self.dialogs.confirm_dialog.update(cx, |dialog, cx| {
+            dialog.show_visible(ConfirmAction::ForcePush { branch, remote }, cx);
+        });
+    }
+
+    /// How many tracked and untracked files have changes in the checkout in
+    /// view.
+    pub(super) fn changed_file_counts(&self, cx: &App) -> (usize, usize) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return (0, 0);
+        };
+        let (status, _) = super::events::active_worktree_status(tab, tab.project.read(cx));
+        count_changed_files(&status)
     }
 
     /// Cherry-picks or reverts the commit selected in the graph, through the
@@ -1699,5 +1800,73 @@ impl Workspace {
             GraphViewEvent::RevertCommit(oid)
         };
         tab.graph.update(cx, |_, cx| cx.emit(event));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgitui_git::FileStatus;
+
+    fn file(path: &str, kind: FileChangeKind) -> FileStatus {
+        FileStatus {
+            path: path.into(),
+            kind,
+            old_path: None,
+            additions: 0,
+            deletions: 0,
+        }
+    }
+
+    #[test]
+    fn a_file_with_staged_and_unstaged_changes_is_counted_once() {
+        let status = WorkingTreeStatus {
+            staged: vec![file("a.rs", FileChangeKind::Modified)],
+            unstaged: vec![
+                file("a.rs", FileChangeKind::Modified),
+                file("b.rs", FileChangeKind::Deleted),
+                file("new.rs", FileChangeKind::Untracked),
+            ],
+            last_modified: None,
+        };
+        assert_eq!(count_changed_files(&status), (2, 1));
+    }
+
+    #[test]
+    fn a_branch_is_merged_when_the_current_branch_or_the_trunk_holds_it() {
+        let branch = |into_head, into_trunk| BranchInfo {
+            name: "topic".into(),
+            is_head: false,
+            is_remote: false,
+            upstream: None,
+            ahead: None,
+            behind: None,
+            tip_oid: None,
+            author_email: None,
+            last_commit_time: None,
+            is_merged_into_main: into_trunk,
+            is_merged_into_head: into_head,
+        };
+        let status = |branch: &BranchInfo, head: Option<&str>| {
+            branch_merge_status(Some(branch), head, Some("main"))
+        };
+        let dev = Some("dev");
+
+        let merged = |into: &str| (Some(into.to_string()), None);
+        assert_eq!(status(&branch(Some(true), None), dev), merged("dev"));
+        assert_eq!(
+            status(&branch(Some(false), Some(true)), dev),
+            merged("main")
+        );
+        assert_eq!(
+            status(&branch(Some(false), Some(false)), dev),
+            (None, Some("dev".to_string()))
+        );
+        assert_eq!(status(&branch(None, None), dev), (None, None));
+        // The branch checked out in the main checkout holds itself.
+        assert_eq!(
+            status(&branch(Some(true), None), Some("topic")),
+            (None, None)
+        );
     }
 }

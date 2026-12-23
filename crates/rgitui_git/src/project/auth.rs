@@ -1,45 +1,70 @@
 use anyhow::{Context as _, Result};
-use rgitui_i18n::Message;
+use rgitui_i18n::{msg, Message};
 use rgitui_settings::{current_git_auth_runtime, GitAuthRuntime, GitProviderRuntime};
 
 use super::argsafe::sh_quote;
 use super::failure::{failure, AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
+use super::messages::error;
+use super::process::{network_output, OperationCancel};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Run a git network command via system git.
 ///
 /// If the command fails with an SSH auth error and HTTPS credentials are
 /// available (provider token, system credential helper like `gh`), the
-/// command is automatically retried with SSH-to-HTTPS URL rewriting.
+/// command is automatically retried with SSH-to-HTTPS URL rewriting. When that
+/// fails too, the SSH failure is the one reported: it is about the remote as
+/// configured, where the rewritten URL may name a host that does not exist
+/// (an `~/.ssh/config` alias).
 ///
 /// A failure caused by credentials carries an [`AuthFailure`] naming the host
 /// and what went wrong; its text is still git's own output.
-pub(crate) fn run_git_network_command(repo_path: &Path, args: &[&str]) -> Result<Option<String>> {
-    let auth = current_git_auth_runtime();
+///
+/// `cancel` stops it, except in the part of a pull that changes the working
+/// tree.
+pub(crate) fn run_git_network_command(
+    repo_path: &Path,
+    args: &[&str],
+    cancel: &OperationCancel,
+) -> Result<Option<String>> {
     let remote_url = resolve_remote_url(repo_path, args);
+    run_git_network_command_to(repo_path, args, remote_url, cancel)
+}
+
+/// [`run_git_network_command`] for a command whose arguments name no remote:
+/// `remote_url` is where it will connect to.
+pub(crate) fn run_git_network_command_to(
+    repo_path: &Path,
+    args: &[&str],
+    remote_url: Option<String>,
+    cancel: &OperationCancel,
+) -> Result<Option<String>> {
+    let auth = current_git_auth_runtime();
 
     // --- First attempt: run as-is (with SSH key / HTTPS token if configured) ---
-    let result = run_git_command(repo_path, args, &auth, &remote_url, false);
+    let result = run_git_command(repo_path, args, &auth, &remote_url, false, cancel);
 
     // --- If SSH auth failed, retry with HTTPS rewriting ---
-    let (result, effective_url) = match result {
+    let result = match result {
         Err(e) if is_ssh_auth_error(&e.to_string()) => match remote_url.as_deref() {
             Some(url) if is_ssh_url(url) && can_use_https(repo_path, &auth, url) => {
-                log::info!("SSH auth failed, retrying with HTTPS rewriting for {}", url);
-                (
-                    run_git_command(repo_path, args, &auth, &remote_url, true),
-                    ssh_to_https(url),
+                log::info!("SSH auth failed, retrying over HTTPS");
+                run_git_command(repo_path, args, &auth, &remote_url, true, cancel).map_err(
+                    |retry| {
+                        log::warn!("the HTTPS retry failed too: {retry}");
+                        e
+                    },
                 )
             }
-            _ => (Err(e), remote_url.clone()),
+            _ => Err(e),
         },
-        other => (other, remote_url.clone()),
+        other => other,
     };
 
     result.map_err(|e| {
         let text = e.to_string();
-        match classify_auth_failure(&text, effective_url.as_deref()) {
+        match classify_auth_failure(&text, remote_url.as_deref()) {
             Some(auth_failure) => failure(
                 OperationFailure::Auth(auth_failure),
                 Message::verbatim(text),
@@ -153,10 +178,10 @@ fn run_git_command(
     auth: &GitAuthRuntime,
     remote_url: &Option<String>,
     force_https: bool,
+    cancel: &OperationCancel,
 ) -> Result<Option<String>> {
-    // Bound network inactivity for both HTTP and SSH transports. Git still owns
-    // the child process, but these limits prevent a dead peer from hanging an
-    // operation indefinitely when no explicit UI cancellation token exists.
+    // Bound network inactivity for both HTTP and SSH transports, so a dead
+    // peer does not hang an operation nobody is there to cancel.
     let mut config_args: Vec<String> =
         vec!["http.lowSpeedLimit=1".into(), "http.lowSpeedTime=30".into()];
     let mut cmd = super::git_command();
@@ -175,7 +200,11 @@ fn run_git_command(
         } else if !force_https {
             // Normal mode: use SSH key or HTTPS credentials as appropriate.
             if is_ssh_url(url) {
-                cmd.env("GIT_SSH_COMMAND", ssh_command(auth.ssh_key_path.as_deref()));
+                let key = auth.ssh_key_path.as_deref().filter(|path| path.exists());
+                let configured = key.is_none().then(|| SshSetup::of(repo_path));
+                if let Some(command) = ssh_command(key, configured.as_ref()) {
+                    cmd.env("GIT_SSH_COMMAND", command);
+                }
             } else {
                 // HTTPS remote - inject credentials.
                 inject_https_credentials(&mut cmd, auth, url);
@@ -197,9 +226,15 @@ fn run_git_command(
         cmd.args(rest);
     }
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("Failed to run system git command: git {}", args.join(" ")))?;
+    // With no standard input and no terminal, nothing git starts can wait for
+    // an answer nobody is asked for.
+    cmd.stdin(Stdio::null());
+    // `git fetch`, which a pull runs first, says where it fetched from once it
+    // has everything; the merge or rebase starts after that.
+    let seal_at = (args.first() == Some(&"pull")).then_some("From ");
+    let output = network_output(cmd, cancel, seal_at)
+        .with_context(|| format!("Failed to run system git command: git {}", args.join(" ")))?
+        .ok_or_else(|| error(msg!("git.network.cancelled")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -230,16 +265,69 @@ fn run_git_command(
     }
 }
 
-fn ssh_command(key_path: Option<&Path>) -> String {
-    let mut command =
-        String::from("ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2");
-    if let Some(key_path) = key_path.filter(|path| path.exists()) {
-        command.push_str(&format!(
-            " -i {} -o IdentitiesOnly=yes",
-            sh_quote(key_path.to_string_lossy().as_ref())
+/// How the user has told git to run ssh, in the order git looks.
+#[derive(Debug, Default)]
+struct SshSetup {
+    /// `GIT_SSH_COMMAND`, or `core.sshCommand` without it.
+    command: Option<String>,
+    /// `GIT_SSH`: a program rather than a command line, used when there is no
+    /// command.
+    program: bool,
+}
+
+impl SshSetup {
+    fn of(repo_path: &Path) -> Self {
+        Self {
+            command: std::env::var("GIT_SSH_COMMAND")
+                .ok()
+                .filter(|command| !command.trim().is_empty())
+                // Asked of git rather than libgit2, which does not follow
+                // every `includeIf` condition.
+                .or_else(|| git_config(repo_path, "core.sshCommand")),
+            program: std::env::var_os("GIT_SSH").is_some(),
+        }
+    }
+}
+
+fn git_config(repo_path: &Path, key: &str) -> Option<String> {
+    let output = super::git_command()
+        .args(["config", "--get", key])
+        .current_dir(repo_path)
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !value.is_empty()).then_some(value)
+}
+
+/// The `GIT_SSH_COMMAND` to run git with, or `None` to leave git to the user's
+/// own setup.
+///
+/// A key chosen in rgitui decides the command. Otherwise the user's command
+/// keeps its options, which come first because ssh takes the first value it is
+/// given for each, and gains the timeouts. Something other than plain `ssh`
+/// (PuTTY, a wrapper) may not understand them and is left alone.
+fn ssh_command(key: Option<&Path>, configured: Option<&SshSetup>) -> Option<String> {
+    const TIMEOUTS: &str =
+        "-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2";
+    if let Some(key) = key {
+        return Some(format!(
+            "ssh {TIMEOUTS} -i {} -o IdentitiesOnly=yes",
+            sh_quote(key.to_string_lossy().as_ref())
         ));
     }
-    command
+    match configured.and_then(|setup| setup.command.as_deref()) {
+        Some(command) => is_plain_ssh(command).then(|| format!("{} {TIMEOUTS}", command.trim())),
+        None if configured.is_some_and(|setup| setup.program) => None,
+        None => Some(format!("ssh {TIMEOUTS}")),
+    }
+}
+
+/// Whether `command` is one run of OpenSSH that options can be added to the
+/// end of, rather than another program or a longer shell script.
+fn is_plain_ssh(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let name = program.rsplit('/').next().unwrap_or_default();
+    (name == "ssh" || name == "ssh.exe") && !command.contains([';', '|', '&', '#', '\n', '<', '>'])
 }
 
 /// Check if an error message indicates SSH authentication failure.
@@ -260,23 +348,76 @@ fn can_use_https(repo_path: &Path, auth: &GitAuthRuntime, ssh_url: &str) -> bool
         || has_credential_helper_for_host(repo_path, &https_url)
 }
 
+/// Give `cmd`, a git command whose subcommand has not been added yet, the
+/// credentials saved for the host of `remote_url`.
+///
+/// They are offered through a credential helper configured for that host
+/// alone, so git itself decides who gets them. The environment reaches every
+/// git the command starts, and those may talk to other hosts: a submodule's, a
+/// redirect's, a `git-lfs` server's. Nothing is offered over plain `http://`,
+/// where the token could be read on the way.
 pub(crate) fn inject_https_credentials(cmd: &mut Command, auth: &GitAuthRuntime, remote_url: &str) {
-    let (username, token) = match find_https_credentials(auth, remote_url) {
-        Some(creds) => creds,
-        None => return,
+    let Some(host) = https_host_and_port(remote_url) else {
+        return;
     };
-
-    let askpass_path = match ensure_askpass_script() {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("Could not create HTTPS askpass helper: {e}");
-            return;
-        }
+    let Some((username, token)) = find_https_credentials(auth, remote_url) else {
+        return;
     };
+    remove_old_askpass_script();
 
-    cmd.env("GIT_ASKPASS", &askpass_path);
-    cmd.env("RGITUI_GIT_USER", username);
+    cmd.arg("-c").arg(format!(
+        "credential.https://{host}.helper={CREDENTIAL_HELPER}"
+    ));
+    // The user the URL names is the one git asks for a password for.
+    cmd.env(
+        "RGITUI_GIT_USER",
+        extract_user(remote_url).unwrap_or(&username),
+    );
     cmd.env("RGITUI_GIT_TOKEN", token);
+}
+
+/// Answers git's request for credentials from the environment. Git runs it
+/// through `sh` on every platform. The token never appears on a command line.
+const CREDENTIAL_HELPER: &str = "!f() { test \"$1\" = get && \
+     printf 'username=%s\\npassword=%s\\n' \"$RGITUI_GIT_USER\" \"$RGITUI_GIT_TOKEN\"; }; f";
+
+/// `host` or `host:port` of an `https://` URL, as git matches a
+/// `credential.<url>` setting against it.
+fn https_host_and_port(url: &str) -> Option<&str> {
+    let authority = url.trim().strip_prefix("https://")?.split('/').next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Versions up to 0.6.1 answered git through a script in the settings folder
+/// that gave the token to any host that asked.
+fn remove_old_askpass_script() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // A test has no business in the settings folder of whoever runs it.
+    if cfg!(test) {
+        return;
+    }
+    ONCE.call_once(|| {
+        for name in ["askpass.sh", "askpass.cmd"] {
+            let _ = std::fs::remove_file(rgitui_settings::config_dir().join(name));
+        }
+    });
+}
+
+/// `url` without the user name and password it may carry, for showing. The
+/// `git@` of an SSH URL is not a secret and stays.
+pub fn url_without_credentials(url: &str) -> String {
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            let end = rest.find('/').unwrap_or(rest.len());
+            if let Some(at) = rest[..end].rfind('@') {
+                return format!("{scheme}{}", &rest[at + 1..]);
+            }
+        }
+    }
+    url.to_string()
 }
 
 /// Extract the bare host from an HTTP(S) URL for credential matching.
@@ -370,11 +511,18 @@ fn host_matches(provider_host: &str, remote_host: &str) -> bool {
     !ph.is_empty() && (ph == rh || rh.ends_with(&format!(".{ph}")))
 }
 
+/// The URL the command in `args` talks to: a push goes to the remote's
+/// `pushurl` when it has one.
 fn resolve_remote_url(repo_path: &Path, args: &[&str]) -> Option<String> {
     let remote_name = extract_remote_name(args)?;
     let repo = git2::Repository::open(repo_path).ok()?;
     let remote = repo.find_remote(&remote_name).ok()?;
-    remote.url().ok().map(str::to_string)
+    let push_url = if args.first() == Some(&"push") {
+        remote.pushurl().ok().flatten().map(str::to_string)
+    } else {
+        None
+    };
+    push_url.or_else(|| remote.url().ok().map(str::to_string))
 }
 
 fn extract_remote_name(args: &[&str]) -> Option<String> {
@@ -391,55 +539,6 @@ fn extract_remote_name(args: &[&str]) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn ensure_askpass_script() -> Result<std::path::PathBuf> {
-    let dir = rgitui_settings::config_dir();
-    std::fs::create_dir_all(&dir)?;
-
-    #[cfg(windows)]
-    let script_path = dir.join("askpass.cmd");
-    #[cfg(not(windows))]
-    let script_path = dir.join("askpass.sh");
-
-    let needs_write = match std::fs::metadata(&script_path) {
-        Ok(m) => m.len() == 0,
-        Err(_) => true,
-    };
-
-    if needs_write {
-        #[cfg(windows)]
-        {
-            // Batch helper invoked by git as `askpass.cmd "<prompt>"`. Delayed
-            // expansion (`!VAR!`) avoids re-parsing token characters such as
-            // `& | < > ^`, and CRLF line endings keep cmd.exe happy.
-            let script = "@echo off\r\n\
-                setlocal enabledelayedexpansion\r\n\
-                echo %~1 | findstr /B /I \"Username\" >nul\r\n\
-                if not errorlevel 1 (\r\n\
-                \x20   echo !RGITUI_GIT_USER!\r\n\
-                ) else (\r\n\
-                \x20   echo !RGITUI_GIT_TOKEN!\r\n\
-                )\r\n";
-            std::fs::write(&script_path, script)?;
-        }
-        #[cfg(not(windows))]
-        {
-            let script = "#!/usr/bin/env bash\n\
-                case \"$1\" in\n\
-                \x20   Username*|username*) echo \"$RGITUI_GIT_USER\" ;;\n\
-                \x20   *) echo \"$RGITUI_GIT_TOKEN\" ;;\n\
-                esac\n";
-            std::fs::write(&script_path, script)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
-            }
-        }
-    }
-
-    Ok(script_path)
 }
 
 fn is_ssh_url(url: &str) -> bool {
@@ -921,11 +1020,232 @@ mod tests {
         assert_eq!(insteadof_pair("https://github.com/user/repo.git"), None);
     }
 
+    // ─── ssh_command ───────────────────────────────────────────────────────
+
+    fn setup(command: &str) -> SshSetup {
+        SshSetup {
+            command: Some(command.to_string()),
+            program: false,
+        }
+    }
+
     #[test]
     fn ssh_transport_has_bounded_connect_and_idle_timeouts() {
-        let command = ssh_command(None);
-        assert!(command.contains("ConnectTimeout=15"));
+        let command = ssh_command(None, Some(&SshSetup::default())).unwrap();
+        assert!(command.starts_with("ssh -o ConnectTimeout=15"));
         assert!(command.contains("ServerAliveInterval=15"));
         assert!(command.contains("ServerAliveCountMax=2"));
+    }
+
+    #[test]
+    fn the_users_own_ssh_command_keeps_its_options_first() {
+        let command = ssh_command(
+            None,
+            Some(&setup("ssh -i ~/.ssh/work -o ConnectTimeout=60")),
+        );
+        assert!(command
+            .unwrap()
+            .starts_with("ssh -i ~/.ssh/work -o ConnectTimeout=60 -o ConnectTimeout=15"));
+        assert!(ssh_command(None, Some(&setup("/usr/bin/ssh -F cfg"))).is_some());
+    }
+
+    #[test]
+    fn an_ssh_command_that_is_not_plain_ssh_is_left_alone() {
+        for command in [
+            "plink -batch",
+            "my-ssh-wrapper",
+            "FOO=1 ssh",
+            "ssh-add key; ssh",
+            "ssh -v 2>/tmp/log",
+            "\"C:/Program Files/PuTTY/plink.exe\" -agent",
+        ] {
+            assert_eq!(ssh_command(None, Some(&setup(command))), None, "{command}");
+        }
+        let program = SshSetup {
+            command: None,
+            program: true,
+        };
+        assert_eq!(ssh_command(None, Some(&program)), None);
+    }
+
+    #[test]
+    fn a_key_chosen_in_the_app_decides_the_command() {
+        let command = ssh_command(Some(Path::new("/keys/it's")), None).unwrap();
+        assert!(command.ends_with(r"-i '/keys/it'\''s' -o IdentitiesOnly=yes"));
+    }
+
+    // ─── the credential helper ─────────────────────────────────────────────
+
+    /// What git finds when it needs credentials for `asked`, run as a command
+    /// against `remote_url` is.
+    fn credentials_for(remote_url: &str, asked: &str) -> Option<String> {
+        use std::io::Write as _;
+
+        let auth = GitAuthRuntime {
+            providers: vec![
+                account("hub", "github.com", "", None),
+                account("corp", "git.corp.com", "deploy", None),
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let mut cmd = super::super::git_command();
+        cmd.current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", &empty)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", dir.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS");
+        inject_https_credentials(&mut cmd, &auth, remote_url);
+        let mut child = cmd
+            .args(["credential", "fill"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "url={asked}\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::to_string)
+        };
+        output
+            .status
+            .success()
+            .then(|| Some(format!("{}:{}", field("username=")?, field("password=")?)))
+            .flatten()
+    }
+
+    #[test]
+    fn git_gets_the_token_for_the_remotes_own_host() {
+        assert_eq!(
+            credentials_for("https://github.com/o/r.git", "https://github.com/o/r.git").as_deref(),
+            Some("x-access-token:hub-token")
+        );
+        assert_eq!(
+            credentials_for(
+                "https://git.corp.com:8443/o/r.git",
+                "https://git.corp.com:8443/o/other.git"
+            )
+            .as_deref(),
+            Some("deploy:corp-token")
+        );
+        assert_eq!(
+            credentials_for(
+                "https://alice@github.com/o/r.git",
+                "https://alice@github.com/o/r.git"
+            )
+            .as_deref(),
+            Some("alice:hub-token")
+        );
+    }
+
+    /// A submodule, a redirect or an LFS server can name any host, in the
+    /// middle of a command that was given a token for another.
+    #[test]
+    fn git_gets_no_token_for_any_other_host() {
+        for asked in [
+            "https://evil.example/o/r.git",
+            "https://github.com.evil.example/o/r.git",
+            "https://sub.github.com/o/r.git",
+            "https://github.com:8443/o/r.git",
+            "http://github.com/o/r.git",
+            "https://github.com%2F@evil.example/o/r.git",
+        ] {
+            assert_eq!(
+                credentials_for("https://github.com/o/r.git", asked),
+                None,
+                "for {asked}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_token_is_offered_over_plain_http() {
+        for asked in ["http://github.com/o/r.git", "https://github.com/o/r.git"] {
+            assert_eq!(credentials_for("http://github.com/o/r.git", asked), None);
+        }
+    }
+
+    // ─── against a repository ──────────────────────────────────────────────
+
+    #[test]
+    fn a_push_uses_the_remotes_push_url() {
+        let repo = rgitui_test_support::TempRepo::init();
+        let git = repo.repo();
+        git.remote("origin", "https://github.com/o/r.git").unwrap();
+        let push = ["push", "origin", "HEAD:refs/heads/main"];
+        assert_eq!(
+            resolve_remote_url(repo.path(), &push).as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+        git.remote_set_pushurl("origin", Some("git@git.corp.com:o/r.git"))
+            .unwrap();
+        assert_eq!(
+            resolve_remote_url(repo.path(), &push).as_deref(),
+            Some("git@git.corp.com:o/r.git")
+        );
+        assert_eq!(
+            resolve_remote_url(repo.path(), &["fetch", "--prune", "origin"]).as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+    }
+
+    /// `github-work` is an alias only ssh knows, so the HTTPS retry has no
+    /// host to reach. Its error must not hide the one that matters.
+    #[test]
+    fn a_failed_https_retry_reports_the_ssh_failure() {
+        let repo = rgitui_test_support::TempRepo::init();
+        repo.repo()
+            .remote("origin", "git@github-work.invalid:o/r.git")
+            .unwrap();
+        let mut config = repo.repo().config().unwrap();
+        config
+            .set_str(
+                "core.sshCommand",
+                "echo 'git@github-work: Permission denied (publickey).' >&2; exit 255; #",
+            )
+            .unwrap();
+        config.set_str("credential.helper", "none").unwrap();
+        // Refused at once, whatever proxy or network the machine has.
+        config.set_str("http.proxy", "http://127.0.0.1:1").unwrap();
+
+        let error = run_git_network_command(
+            repo.path(),
+            &["fetch", "origin"],
+            &OperationCancel::default(),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("Permission denied (publickey)"),
+            "got {error}"
+        );
+        assert!(matches!(
+            super::super::failure::failure_of(&error),
+            Some(OperationFailure::Auth(AuthFailure {
+                reason: AuthFailureReason::PublicKeyDenied,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_shown_url_carries_no_credentials() {
+        for (url, shown) in [
+            ("https://alice:s3cret@host/o/r.git", "https://host/o/r.git"),
+            ("https://ghp_token@github.com/o/r", "https://github.com/o/r"),
+            ("http://a:p@ss@host:8080/r", "http://host:8080/r"),
+            ("https://host/o/a@b.git", "https://host/o/a@b.git"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+        ] {
+            assert_eq!(url_without_credentials(url), shown);
+        }
     }
 }

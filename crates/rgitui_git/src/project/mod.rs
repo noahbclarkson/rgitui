@@ -5,24 +5,33 @@ mod bisect;
 mod blame;
 #[cfg(feature = "perf")]
 mod census;
+mod checkout;
+mod conflict_sides;
 mod content;
 mod diff;
 mod failure;
 mod file_history;
+mod file_ops;
 mod history_cache;
 mod hooks;
 mod identity;
+mod ignore;
 mod local_ops;
-mod messages;
+pub(crate) mod messages;
 mod network;
+mod process;
 mod prompt_diff;
 mod rebase;
 mod reflog;
 mod refresh;
+mod reversal;
 mod review;
 mod search;
+mod sequencer;
 mod signing;
+mod staging;
 mod submodule;
+mod tracking;
 mod watcher;
 mod worktree_patch;
 
@@ -39,7 +48,7 @@ use std::sync::Arc;
 
 use crate::types::*;
 
-use argsafe::{validate_branch_name, validate_remote_name};
+use tracking::default_remote_name;
 
 /// Normalize UNC paths (`\\server\share\…` → `//server/share/…`) for libgit2
 /// on Windows. No-op on other platforms.
@@ -141,56 +150,53 @@ fn english_messages_env(
     changes
 }
 
-pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, BisectLogEntry};
+pub use auth::url_without_credentials;
+pub use bisect::{compute_bisect_log, BisectDecision, BisectLogEntry, BisectMark};
 pub use blame::{compute_blame, BlameEntry, BlameLine};
-pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
+pub use content::{
+    content_stamp, is_binary, read_file_versions, FileRevision, FileVersion, FileVersions,
+};
 pub use diff::{
     compute_commit_diff, compute_file_diff, compute_stash_diff, compute_three_way_conflict_diff,
 };
 pub use failure::{AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
-pub use file_history::{compute_file_history, compute_file_history_at};
+pub use file_history::{compute_file_history, compute_file_history_at, FileHistoryEntry};
 pub use identity::{
     credential_helpers, default_ssh_dir, default_ssh_identity, github_noreply_email,
     list_ssh_public_keys, read_identity, write_global_identity, write_repository_identity,
     GlobalConfig, Identity, IdentityInfo, SshPublicKey,
 };
 pub use local_ops::CommitOptions;
+pub use messages::error_text;
 pub use prompt_diff::{
     compute_prompt_diff, compute_range_prompt, linguist_generated_paths, recent_commit_subjects,
     PromptDiffBase, PromptFileDiff, RangePrompt,
 };
 pub use reflog::{compute_reflog, ReflogEntryInfo};
-pub use refresh::gather_refresh_data;
-pub use refresh::{enrich_commit_info, extract_co_authors};
+pub(crate) use refresh::checked_out_branch;
+pub use refresh::{commit_is_in_history, enrich_commit_info, extract_co_authors};
+pub use refresh::{gather_refresh_data, previous_branch_in};
+pub use reversal::{
+    DeletedBranch, DeletedTag, DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
+    ReversalError, UndoneCommit,
+};
 pub use review::{
     compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
     ReviewSummary,
 };
-pub use search::git_grep;
+pub use search::{git_grep, SearchOptions};
+pub use sequencer::{head_commit_message, prepared_commit_message};
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
     GpgSecretKey, SignPlan, SignatureFormat,
 };
-pub use submodule::{
-    compute_submodules, submodule_init, submodule_init_all, submodule_update, submodule_update_all,
-    SubmoduleInfo,
-};
+pub use staging::{apply_partial_change, DiffSelection, PartialAction, PartialChange};
+pub use submodule::{compute_submodules, SubmoduleInfo};
 pub use worktree_patch::{
     apply_worktree_patch, restore_worktree_files, snapshots_fit_undo_stack,
     WorktreeFilePermissions, WorktreeFileSnapshot, WorktreeFileState, WorktreePatchDirection,
     WorktreePatchOutcome, WorktreePatchScope, WorktreePatchSource, MAX_UNDO_SNAPSHOT_BYTES,
 };
-
-fn parse_remote_tracking_ref(name: &str) -> Option<(String, String)> {
-    let trimmed = name.strip_prefix("refs/remotes/").unwrap_or(name);
-    let mut parts = trimmed.splitn(2, '/');
-    let remote = parts.next()?.trim();
-    let branch = parts.next()?.trim();
-    if remote.is_empty() || branch.is_empty() {
-        return None;
-    }
-    Some((remote.to_string(), branch.to_string()))
-}
 
 fn head_branch_name(repo: &Repository) -> Result<String> {
     let head = repo.head()?;
@@ -208,13 +214,10 @@ fn head_branch_name(repo: &Repository) -> Result<String> {
 /// untracked file as "dirty" made a single un-ignored scratch file block branch
 /// switching entirely, with no way to proceed short of deleting it.
 ///
-/// This is only safe because every operation gated on it refuses on its own,
-/// and names the file, when it would actually overwrite an untracked file: the
-/// CLI-backed operations (pull, rebase) do so natively, and the git2-backed
-/// checkout and fast-forward merge paths go through
-/// [`local_ops::checkout_tree_safe`], which never force-checkouts. Any new
-/// caller must hold to that — a forced checkout behind this relaxed guard
-/// silently destroys untracked files.
+/// This is only safe because the operations gated on it (pull, rebase) run
+/// git, which refuses on its own, and names the file, when it would actually
+/// overwrite an untracked file. Any new caller must hold to that — a forced
+/// checkout behind this relaxed guard silently destroys untracked files.
 fn repo_has_worktree_changes(repo: &Repository) -> Result<bool> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(false)
@@ -235,96 +238,6 @@ fn ensure_clean_worktree(repo: &Repository, operation: Message) -> Result<()> {
     Ok(())
 }
 
-fn default_remote_name(repo: &Repository) -> Result<String> {
-    if let Ok(branch_name) = head_branch_name(repo) {
-        if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-            if let Ok(upstream) = branch.upstream() {
-                if let Some(upstream_name) = upstream.name()?.and_then(parse_remote_tracking_ref) {
-                    validate_remote_name(&upstream_name.0)?;
-                    return Ok(upstream_name.0);
-                }
-            }
-        }
-    }
-
-    let remote_names = repo.remotes()?;
-    if remote_names.is_empty() {
-        return Err(error(msg!("git.error.no_remotes")));
-    }
-
-    if remote_names
-        .iter()
-        .filter_map(|name| name.ok().flatten())
-        .any(|name| name == "origin")
-    {
-        return Ok("origin".to_string());
-    }
-
-    let name = remote_names
-        .iter()
-        .find_map(|name| name.ok().flatten())
-        .map(str::to_string)
-        .ok_or_else(|| error(msg!("git.error.no_usable_remotes")))?;
-    // Read straight out of .git/config, which git does not validate.
-    validate_remote_name(&name)?;
-    Ok(name)
-}
-
-fn pull_target(repo: &Repository, preferred_remote: Option<&str>) -> Result<(String, String)> {
-    let branch_name = head_branch_name(repo)?;
-    if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-        if let Ok(upstream) = branch.upstream() {
-            if let Some(upstream_name) = upstream.name()?.and_then(parse_remote_tracking_ref) {
-                if preferred_remote
-                    .map(|remote| remote == upstream_name.0)
-                    .unwrap_or(true)
-                {
-                    validate_remote_name(&upstream_name.0)?;
-                    validate_branch_name(&upstream_name.1)?;
-                    return Ok(upstream_name);
-                }
-            }
-        }
-    }
-
-    let remote_name = preferred_remote
-        .map(str::to_string)
-        .unwrap_or(default_remote_name(repo)?);
-    validate_remote_name(&remote_name)?;
-    validate_branch_name(&branch_name)?;
-    Ok((remote_name, branch_name))
-}
-
-fn push_target(
-    repo: &Repository,
-    preferred_remote: Option<&str>,
-) -> Result<(String, String, bool)> {
-    let branch_name = head_branch_name(repo)?;
-    if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-        if let Ok(upstream) = branch.upstream() {
-            if let Some((remote_name, remote_branch)) =
-                upstream.name()?.and_then(parse_remote_tracking_ref)
-            {
-                if preferred_remote
-                    .map(|remote| remote == remote_name)
-                    .unwrap_or(true)
-                {
-                    validate_remote_name(&remote_name)?;
-                    validate_branch_name(&remote_branch)?;
-                    return Ok((remote_name, remote_branch, false));
-                }
-            }
-        }
-    }
-
-    let remote_name = preferred_remote
-        .map(str::to_string)
-        .unwrap_or(default_remote_name(repo)?);
-    validate_remote_name(&remote_name)?;
-    validate_branch_name(&branch_name)?;
-    Ok((remote_name, branch_name, true))
-}
-
 /// All the data gathered during a refresh, designed to be Send so it can
 /// be computed on a background thread and then applied on the main thread.
 pub struct RefreshData {
@@ -337,8 +250,12 @@ pub struct RefreshData {
     pub branches: Vec<BranchInfo>,
     pub tags: Vec<TagInfo>,
     pub remotes: Vec<RemoteInfo>,
+    /// Where pushing each local branch goes, by branch name.
+    pub push_targets: std::collections::HashMap<String, PushTarget>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<WorktreeInfo>,
+    /// The commit each checkout's finished bisect found, by working directory.
+    pub first_bad_commits: std::collections::HashMap<PathBuf, BisectLogEntry>,
     /// The current checkout's status, the same `Arc` its entry in `worktrees`
     /// holds.
     pub status: Arc<WorkingTreeStatus>,
@@ -353,6 +270,8 @@ pub struct RefreshData {
     /// Current Git user email, read from repo config then global config.
     /// Used for "My Branches" / "My Commits" filtering.
     pub current_user_email: Option<String>,
+    /// The author filter `recent_commits` was loaded under.
+    author_filter: Option<String>,
     /// The changes this refresh took responsibility for. A result that is
     /// thrown away as stale hands them back, so the next refresh reads them.
     covered: refresh::Dirty,
@@ -367,10 +286,16 @@ pub enum GitProjectEvent {
     StatusChanged,
     HeadChanged,
     RefsChanged,
+    /// The repository could not be read, or could not be read again. What was
+    /// read last is still shown.
+    RefreshFailed(Message),
+    /// The filesystem watcher could not be started, or stopped seeing part of
+    /// the tree, so changes made outside the app may go unnoticed.
+    WatchFailed(Message),
     /// Emitted after ahead/behind for all branches has been recomputed in the background.
     AheadBehindRefreshed,
     OperationUpdated(GitOperationUpdate),
-    /// An apply/revert rewrote working-tree files on disk. Carries what those
+    /// An apply, a revert or a partial discard rewrote working-tree files on disk. Carries what those
     /// files held beforehand, which is the only record of it: the previous
     /// contents are not recoverable from git state.
     WorktreePatchApplied {
@@ -397,8 +322,10 @@ pub struct GitProject {
     branches: Vec<BranchInfo>,
     tags: Vec<TagInfo>,
     remotes: Vec<RemoteInfo>,
+    push_targets: std::collections::HashMap<String, PushTarget>,
     stashes: Vec<StashEntry>,
     worktrees: Vec<WorktreeInfo>,
+    first_bad_commits: std::collections::HashMap<PathBuf, BisectLogEntry>,
     status: Arc<WorkingTreeStatus>,
     recent_commits: Arc<Vec<CommitInfo>>,
     /// Whether the repository has more commits beyond the loaded set.
@@ -410,8 +337,8 @@ pub struct GitProject {
     /// checkout rather than to whatever is on screen when the failure lands.
     operation_worktrees: std::collections::HashMap<u64, PathBuf>,
     /// The running operations that can be stopped, by id: a commit, whose
-    /// hooks may run for minutes.
-    cancellable_operations: std::collections::HashMap<u64, hooks::HookCancel>,
+    /// hooks may run for minutes, and what waits for a remote.
+    cancellable_operations: std::collections::HashMap<u64, process::OperationCancel>,
     /// Remote default branch (e.g. "main"), from `refs/remotes/origin/HEAD`.
     default_branch: Option<String>,
     /// Each worktree's commits ahead of and behind the trunk, by path, with
@@ -449,6 +376,8 @@ pub struct GitProject {
     /// `Drop`: a task cancelled by a newer refresh has to lower the count too,
     /// or anything waiting for the project to go quiet would wait forever.
     background_work: Arc<AtomicUsize>,
+    /// Why the last refresh failed, until one succeeds.
+    refresh_error: Option<Message>,
     /// What the watcher loop reads about this project. The loop holds it
     /// weakly and stops once the project is dropped.
     watch: Arc<watcher::WatchState>,
@@ -488,8 +417,10 @@ impl GitProject {
             branches: Vec::new(),
             tags: Vec::new(),
             remotes: Vec::new(),
+            push_targets: std::collections::HashMap::new(),
             stashes: Vec::new(),
             worktrees: Vec::new(),
+            first_bad_commits: std::collections::HashMap::new(),
             status: Arc::new(WorkingTreeStatus::default()),
             recent_commits: Arc::new(Vec::new()),
             has_more_commits: false,
@@ -508,6 +439,7 @@ impl GitProject {
             load_more_in_flight: false,
             inspected_worktree: None,
             background_work: Arc::new(AtomicUsize::new(0)),
+            refresh_error: None,
             watch: Arc::new(watcher::WatchState::new(watcher::WatchConfig::default())),
             watch_all_worktrees: false,
             watch_all_requested: false,
@@ -608,6 +540,37 @@ impl GitProject {
     /// refreshes once it is brought forward again.
     pub fn set_active(&mut self, active: bool) {
         self.watch.set_active(active);
+    }
+
+    /// Something outside the app may have changed the checkouts in view, as
+    /// when the user comes back to the window: read them again soon, whether
+    /// or not the filesystem watcher noticed anything.
+    pub fn recheck_checkouts_in_view(&self) {
+        let roots = std::iter::once(self.repo_path.clone())
+            .chain(self.inspected_worktree.clone())
+            .collect();
+        self.refresh_caches.mark_dirty(refresh::Dirty {
+            roots,
+            repository: false,
+        });
+    }
+
+    /// Why the last refresh failed, if it did.
+    pub fn refresh_error(&self) -> Option<&Message> {
+        self.refresh_error.as_ref()
+    }
+
+    /// Keep and report why a refresh failed.
+    pub(crate) fn refresh_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        log::warn!(
+            "refresh of {} failed: {:#}",
+            self.repo_path.display(),
+            error
+        );
+        let message = error_message(error);
+        self.refresh_error = Some(message.clone());
+        cx.emit(GitProjectEvent::RefreshFailed(message));
+        cx.notify();
     }
 
     /// Whether the project's tab is the one in front.
@@ -768,13 +731,24 @@ impl GitProject {
         }));
     }
 
-    /// Whether operation `id` is running and can be stopped.
-    pub fn can_cancel_operation(&self, id: u64) -> bool {
-        self.cancellable_operations.contains_key(&id)
+    /// Let operation `id` be stopped with [`Self::cancel_operation`] until it
+    /// is taken out of `cancellable_operations`.
+    fn make_cancellable(&mut self, id: u64) -> process::OperationCancel {
+        let cancel = process::OperationCancel::default();
+        self.cancellable_operations.insert(id, cancel.clone());
+        cancel
     }
 
-    /// Stop operation `id`: a commit's running hook is killed, and the commit
-    /// reports as cancelled unless it was already written. Does nothing for an
+    /// Whether operation `id` is running and can be stopped.
+    pub fn can_cancel_operation(&self, id: u64) -> bool {
+        self.cancellable_operations
+            .get(&id)
+            .is_some_and(process::OperationCancel::can_cancel)
+    }
+
+    /// Stop operation `id`: the process it is waiting for, a commit's hook or
+    /// a git command talking to a remote, is stopped, and it reports as
+    /// cancelled unless it had already finished. Does nothing for an
     /// operation that cannot be stopped or has finished.
     pub fn cancel_operation(&self, id: u64) {
         if let Some(cancel) = self.cancellable_operations.get(&id) {
@@ -849,7 +823,8 @@ impl GitProject {
             .unwrap_or("unknown")
     }
 
-    /// The checked-out branch, or `None` when HEAD is detached or unborn.
+    /// The checked-out branch, or `None` when HEAD is detached. In a new
+    /// repository it has no commits yet, and [`Self::head_oid`] is `None`.
     pub fn head_branch(&self) -> Option<&str> {
         self.head_branch.as_deref()
     }
@@ -930,6 +905,12 @@ impl GitProject {
 
     pub fn remotes(&self) -> &[RemoteInfo] {
         &self.remotes
+    }
+
+    /// Where pushing the branch checked out in `worktree_path` goes, as of the
+    /// last refresh. `None` with HEAD detached, or with no remote to push to.
+    pub fn push_target_at(&self, worktree_path: &Path) -> Option<&PushTarget> {
+        self.push_targets.get(&self.head_branch_at(worktree_path)?)
     }
 
     /// The remote a default fetch should use for `worktree_path`.
@@ -1083,15 +1064,34 @@ impl GitProject {
         self.branches = carry_forward_branch_graph_state(&self.branches, data.branches);
         self.tags = data.tags;
         self.remotes = data.remotes;
+        self.push_targets = data.push_targets;
         self.stashes = data.stashes;
         self.worktrees = data.worktrees;
+        self.first_bad_commits = data.first_bad_commits;
         self.status = data.status;
-        self.recent_commits = data.recent_commits;
-        self.has_more_commits = data.has_more_commits;
         self.default_branch = data.default_branch;
         self.current_user_email = data.current_user_email;
-        // Reset offset — the full refresh replaces all commits.
-        self.commit_offset = self.recent_commits.len();
+        self.refresh_error = None;
+        // The filter was switched, or more history paged in, after this
+        // snapshot was asked for: its list is not the one on screen. Keep that
+        // one, and have the watcher load the right list against the new refs. A
+        // list restored from the last run was not asked for, so the first
+        // refresh always replaces it.
+        let other_filter = data.author_filter != self.commit_author_filter;
+        let shorter_window = self.has_loaded()
+            && data.has_more_commits
+            && data.recent_commits.len() < self.recent_commits.len();
+        if other_filter || shorter_window {
+            self.refresh_caches.mark_dirty(refresh::Dirty {
+                repository: true,
+                ..Default::default()
+            });
+        } else {
+            self.recent_commits = data.recent_commits;
+            self.has_more_commits = data.has_more_commits;
+            // Reset offset — the full refresh replaces all commits.
+            self.commit_offset = self.recent_commits.len();
+        }
         // Advance the refresh generation so an in-flight watcher snapshot that
         // started before this apply discards its now-stale result.
         self.refresh_generation = self.refresh_generation.wrapping_add(1);

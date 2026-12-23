@@ -230,6 +230,66 @@ fn count_chip(
         .into_any_element()
 }
 
+/// About how wide [`render_row_refs`] draws `refs`, at the default UI font
+/// size and with the space after them. Used to guess whether a subject is cut.
+pub(crate) fn row_refs_width(refs: &[RowRef], detached_text: &SharedString) -> f32 {
+    /// A chip's padding, outline, icon and gaps.
+    const CHIP_FRAME: f32 = 32.0;
+    const CHAR: f32 = 6.0;
+    const WIDEST_CHIP: f32 = 14.0 * 16.0;
+    const COUNT_CHIP: f32 = 30.0;
+    let Some((primary, hidden)) = refs.split_first() else {
+        return 0.0;
+    };
+    let name = match &primary.label.label {
+        RefLabel::Head => detached_text.as_ref(),
+        other => other.display_name(),
+    };
+    let chip = (CHIP_FRAME + CHAR * name.chars().count() as f32).min(WIDEST_CHIP);
+    chip + if hidden.is_empty() { 0.0 } else { COUNT_CHIP }
+}
+
+/// The chip naming the worktree a pending-changes row belongs to, in the colour
+/// of the lane its commit is on.
+pub(crate) fn worktree_chip(
+    id: ElementId,
+    name: String,
+    tooltip: SharedString,
+    lane: Hsla,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        // The row's other text gives way first: the name says whose changes.
+        .flex_none()
+        .max_w(rems(14.))
+        .h(rems(1.125))
+        .px_1()
+        .gap_1()
+        .rounded_small()
+        .border_1()
+        .border_color(lane.opacity(0.28))
+        .bg(lane.opacity(0.08))
+        .overflow_hidden()
+        .tooltip(Tooltip::text(tooltip))
+        .child(
+            Icon::new(IconName::Folder)
+                .size(IconSize::XSmall)
+                .color(Color::Custom(lane)),
+        )
+        .child(
+            div().min_w_0().child(
+                Label::new(name)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Default)
+                    .truncate(),
+            ),
+        )
+        .into_any_element()
+}
+
 /// The chips for one row: the highest-priority ref, then a `+N` chip for the
 /// rest. Empty when the commit has no refs.
 pub(crate) fn render_row_refs(

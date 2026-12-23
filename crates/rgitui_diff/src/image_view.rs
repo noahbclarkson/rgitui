@@ -20,7 +20,7 @@ use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use rgitui_git::{FileChangeKind, FileVersion, FileVersions};
 use rgitui_i18n::t;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Spinner};
+use rgitui_ui::{EmptyState, Label, LabelSize, Spinner};
 
 use crate::content::{format_bytes, FileKind, ImageKind, MAX_IMAGE_BYTES};
 use crate::views::ContentState;
@@ -455,23 +455,13 @@ impl DiffViewer {
                       zoom: ImageZoom,
                       cx: &mut Context<Self>| {
             let selected = current == zoom;
-            Button::new(id, label)
-                .size(ButtonSize::Compact)
-                .style(if selected {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .selected(selected)
-                .color(Color::Muted)
+            crate::segment(id, label, selected)
                 .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint("z")))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_image_zoom(zoom, cx);
                 }))
         };
-        div()
-            .h_flex()
-            .gap_0p5()
+        crate::segmented_control(cx)
             .child(option(
                 "image-zoom-fit",
                 t!("diff.image.fit"),

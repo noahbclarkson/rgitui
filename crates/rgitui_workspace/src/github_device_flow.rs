@@ -4,7 +4,7 @@
 //! The OAuth app is registered with github.com, so this flow only signs in to
 //! github.com. A GitHub Enterprise Server host needs a token pasted instead.
 
-use futures::AsyncReadExt;
+use crate::github_api::send_to_github;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -79,21 +79,12 @@ pub async fn request_device_code(
         .method(Method::POST)
         .uri(GITHUB_DEVICE_CODE_URL)
         .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(AsyncBody::from(device_code_request_body().into_bytes()))
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-
-    let mut response = http
-        .send(request)
+        .header("Content-Type", "application/x-www-form-urlencoded");
+    let body = AsyncBody::from(device_code_request_body().into_bytes());
+    let (_, answer) = send_to_github(&http, request, body)
         .await
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-    let mut buf = Vec::new();
-    response
-        .body_mut()
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-    serde_json::from_slice(&buf).map_err(|e| DeviceFlowError::Transport(e.to_string()))
+        .map_err(|e| DeviceFlowError::Transport(format!("{e:#}")))?;
+    serde_json::from_str(&answer).map_err(|e| DeviceFlowError::Transport(e.to_string()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,6 +111,12 @@ fn token_poll_response_to_result(poll: TokenPollResponse) -> Result<PollResult, 
     }
 }
 
+/// Ask once whether the user has entered the code.
+///
+/// A poll that gets no answer, or one that is not GitHub's, leaves the
+/// question open: the code is still good, and the user may be entering it on
+/// a phone while this machine changes network. The caller stops when the code
+/// runs out.
 pub async fn poll_for_token(
     http: Arc<dyn HttpClient>,
     device_code: &str,
@@ -133,25 +130,21 @@ pub async fn poll_for_token(
         .method(Method::POST)
         .uri(GITHUB_TOKEN_URL)
         .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(AsyncBody::from(body.into_bytes()))
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-
-    let mut response = http
-        .send(request)
-        .await
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-    let mut buf = Vec::new();
-    response
-        .body_mut()
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-
-    let poll: TokenPollResponse =
-        serde_json::from_slice(&buf).map_err(|e| DeviceFlowError::Transport(e.to_string()))?;
-
-    token_poll_response_to_result(poll)
+        .header("Content-Type", "application/x-www-form-urlencoded");
+    let answer = match send_to_github(&http, request, AsyncBody::from(body.into_bytes())).await {
+        Ok((_, answer)) => answer,
+        Err(error) => {
+            log::warn!("GitHub sign-in: a poll got no answer: {error:#}");
+            return Ok(PollResult::Pending);
+        }
+    };
+    match serde_json::from_str::<TokenPollResponse>(&answer) {
+        Ok(poll) => token_poll_response_to_result(poll),
+        Err(error) => {
+            log::warn!("GitHub sign-in: a poll got an unreadable answer: {error}");
+            Ok(PollResult::Pending)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -295,5 +288,54 @@ mod tests {
         }"#;
         let poll: TokenPollResponse = serde_json::from_str(json).unwrap();
         assert_eq!(poll.error.as_deref(), Some("access_denied"));
+    }
+
+    /// Gives every request the same answer, or none, as a dropped network does.
+    struct Stub(Option<&'static str>);
+
+    impl HttpClient for Stub {
+        fn user_agent(&self) -> Option<&gpui::http_client::http::HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&gpui::http_client::Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            _: Request<AsyncBody>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            anyhow::Result<gpui::http_client::Response<AsyncBody>>,
+        > {
+            let answer = self.0;
+            Box::pin(async move {
+                match answer {
+                    Some(answer) => Ok(gpui::http_client::Response::new(answer.into())),
+                    None => Err(anyhow::anyhow!("network is unreachable")),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn a_dropped_poll_leaves_the_code_waiting() {
+        let poll = |answer| {
+            futures::executor::block_on(poll_for_token(Arc::new(Stub(answer)), "device-code"))
+        };
+        assert_eq!(poll(None), Ok(PollResult::Pending));
+        assert_eq!(
+            poll(Some("<html>Sign in to hotel wifi</html>")),
+            Ok(PollResult::Pending)
+        );
+        assert_eq!(
+            poll(Some(r#"{"error":"access_denied"}"#)),
+            Err(DeviceFlowError::Denied)
+        );
+        assert_eq!(
+            poll(Some(r#"{"access_token":"gho_x","token_type":"bearer"}"#)),
+            Ok(PollResult::Token("gho_x".into()))
+        );
     }
 }

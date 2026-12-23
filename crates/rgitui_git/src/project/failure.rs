@@ -6,6 +6,9 @@
 
 use rgitui_i18n::Message;
 use std::fmt;
+use std::path::PathBuf;
+
+use crate::types::CheckoutTarget;
 
 /// How git reached the remote that refused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +51,33 @@ pub enum OperationFailure {
     /// `user.name` or `user.email` is not set, so there is no one to commit
     /// as.
     IdentityMissing,
+    /// The remote branch has commits the pushed one does not, so git would not
+    /// overwrite it. Pulling them first gets past it.
+    PushRejected,
+    /// Both sides of a pull have new commits and git was not told whether to
+    /// merge or rebase, or was told only to fast-forward.
+    PullDiverged,
     /// A git hook exited with an error and stopped the operation.
     HookRejected {
         hook: String,
     },
+    /// Git would have had to overwrite uncommitted work, and touched nothing.
+    LocalChangesInTheWay {
+        files: Vec<String>,
+        /// Some of `files` are untracked, so a plain stash would leave them.
+        untracked: bool,
+        /// What was being checked out, when it was a checkout: the same one
+        /// goes through once the changes are stashed.
+        checkout: Option<CheckoutTarget>,
+    },
+    /// The branch to check out is checked out in another worktree.
+    BranchInOtherWorktree {
+        branch: String,
+        path: PathBuf,
+    },
+    /// Nothing went wrong: the merge, rebase, cherry-pick or revert waits for
+    /// its conflicts to be resolved, and then goes on.
+    StoppedOnConflict,
 }
 
 /// An error carrying its [`OperationFailure`]. Its text is `message`.

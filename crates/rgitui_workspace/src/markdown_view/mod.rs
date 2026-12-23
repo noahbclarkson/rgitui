@@ -2,9 +2,11 @@
 //! comments, and (through `render_markdown_with`) full documents.
 //!
 //! * [`parse`] turns source into a small block tree, cached per source text.
+//! * [`commit`] does the same for a commit message, keeping what it says.
 //! * [`render`] lays the tree out with explicit colours and a type scale.
 //! * [`markdown_selection`] makes the rendered text selectable and copyable.
 
+mod commit;
 mod markdown_selection;
 mod parse;
 mod render;
@@ -21,15 +23,16 @@ use parse::Document;
 use render::Renderer;
 
 pub use markdown_selection::{MarkdownSelection, SelectionScope};
-pub use render::{GithubRepoRef, ImageResolver, MarkdownOptions, MarkdownScale};
+pub use render::{GithubRepoRef, ImageResolver, MarkdownFlavor, MarkdownOptions, MarkdownScale};
 
 const MARKDOWN_CACHE_MAX_ENTRIES: usize = 128;
 const MARKDOWN_CACHE_MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Parsed documents keyed by their source, so a body is parsed once however
-/// often the view showing it renders.
+/// often the view showing it renders. One per flavour.
 #[derive(Default)]
 struct MarkdownCache {
+    flavor: MarkdownFlavor,
     entries: HashMap<String, Arc<Document>>,
     recency: VecDeque<String>,
     source_bytes: usize,
@@ -42,7 +45,11 @@ impl MarkdownCache {
             return document;
         }
 
-        let document = Arc::new(parse::parse(text));
+        let document = Arc::new(match self.flavor {
+            MarkdownFlavor::Document => parse::parse(text),
+            MarkdownFlavor::Comment => parse::parse_comment(text),
+            MarkdownFlavor::CommitMessage => commit::parse(text),
+        });
         if text.len() > MARKDOWN_CACHE_MAX_SOURCE_BYTES {
             return document;
         }
@@ -72,11 +79,21 @@ impl MarkdownCache {
 }
 
 thread_local! {
-    static MARKDOWN_CACHE: RefCell<MarkdownCache> = RefCell::new(MarkdownCache::default());
+    static MARKDOWN_CACHES: RefCell<HashMap<MarkdownFlavor, MarkdownCache>> =
+        RefCell::new(HashMap::new());
 }
 
-fn cached_document(text: &str) -> Arc<Document> {
-    MARKDOWN_CACHE.with(|cache| cache.borrow_mut().get_or_parse(text))
+fn cached_document(text: &str, flavor: MarkdownFlavor) -> Arc<Document> {
+    MARKDOWN_CACHES.with(|caches| {
+        caches
+            .borrow_mut()
+            .entry(flavor)
+            .or_insert_with(|| MarkdownCache {
+                flavor,
+                ..MarkdownCache::default()
+            })
+            .get_or_parse(text)
+    })
 }
 
 /// Render `text` as Markdown at the compact (side panel) scale, not
@@ -93,7 +110,7 @@ pub fn render_markdown_with(text: &str, options: &MarkdownOptions, cx: &App) -> 
     if text.trim().is_empty() {
         return div().into_any_element();
     }
-    let document = cached_document(text);
+    let document = cached_document(text, options.flavor);
     if document.blocks.is_empty() {
         return div().into_any_element();
     }
@@ -118,7 +135,7 @@ pub fn render_plain_text(text: &str, options: &MarkdownOptions, cx: &App) -> Any
 /// `text` with the Markdown stripped: what the rendered body reads as, one
 /// paragraph, list item or table row per line.
 pub fn markdown_plain_text(text: &str) -> String {
-    parse::plain_text(&cached_document(text))
+    parse::plain_text(&cached_document(text, MarkdownFlavor::Document))
 }
 
 #[cfg(test)]
@@ -142,6 +159,14 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), MARKDOWN_CACHE_MAX_ENTRIES);
         assert!(!cache.entries.contains_key("body 0"));
+    }
+
+    #[test]
+    fn the_same_text_reads_differently_by_flavour() {
+        let shown = |flavor| parse::plain_text(&cached_document("a <T>\nb", flavor));
+        assert_eq!(shown(MarkdownFlavor::Document), "a  b");
+        assert_eq!(shown(MarkdownFlavor::Comment), "a \nb");
+        assert_eq!(shown(MarkdownFlavor::CommitMessage), "a <T>\nb");
     }
 
     #[test]

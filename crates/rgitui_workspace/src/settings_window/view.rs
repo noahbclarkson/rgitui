@@ -22,17 +22,18 @@ use rgitui_ai::catalog::{CatalogSource, ModelInfo};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
     config_dir, AiProvider, AutoFetchInterval, Compactness, GraphNodeStyle, GraphStyle,
-    PullLocalChanges, SettingsState,
+    PullDiverged, PullLocalChanges, SettingsState,
 };
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Icon,
-    IconName, IconSize, Label, LabelSize, Picker, Scrollbar, TextInput, TextInputEvent,
+    IconButton, IconName, IconSize, Label, LabelSize, Picker, Scrollbar, TextInput, TextInputEvent,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::events::SettingsViewEvent;
 use super::{SettingsWindowAction, SettingsWindowActionGlobal};
+use crate::settings_problems::secret_error_text;
 use crate::CommandId;
 
 /// The commands the General section shows a keystroke for, each with the
@@ -61,24 +62,44 @@ const QUICK_REFERENCE_COMMANDS: &[(CommandId, &str)] = &[
 /// `Disclosure` all already supported it.
 pub(super) const SETTINGS_TAB_INDEX_BASE: isize = 100;
 
+/// How many recent repositories can be kept.
+const MIN_RECENT_REPOS: usize = 5;
+const MAX_RECENT_REPOS: usize = 50;
+
 const SETTINGS_SIDEBAR_WIDTH: f32 = 220.;
+
+fn auto_fetch_options() -> Vec<rgitui_ui::SelectOption> {
+    AutoFetchInterval::ALL
+        .iter()
+        .map(|interval| {
+            let label = match interval.minutes() {
+                0 => t!("settings.auto_fetch.off"),
+                minutes => tp!("settings.auto_fetch.minutes", minutes),
+            };
+            rgitui_ui::SelectOption::new(interval.to_string(), label)
+        })
+        .collect()
+}
 const SETTINGS_CONTENT_PADDING: f32 = 28.;
+const SETTINGS_CONTENT_WIDTH: f32 = 840.;
+/// The page width from which theme names fit in two columns.
+const THEME_COLUMNS_WIDTH: f32 = 480.;
 
 /// Clean up a secret pasted from the clipboard, or say why it was refused.
 ///
 /// Pure and testable. The old code took `text.lines().next()`, so a key that
 /// arrived wrapped across lines was silently truncated while the UI reported a
 /// successful import — and then failed with a 401 at request time.
-pub(super) fn sanitize_pasted_secret(text: &str) -> Result<String, &'static str> {
+pub(super) fn sanitize_pasted_secret(text: &str) -> Result<String, SharedString> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("The clipboard did not contain any text.");
+        return Err(t!("settings.secret.empty"));
     }
     if trimmed.lines().count() > 1 {
-        return Err("That looks like more than one line. Copy just the key and try again.");
+        return Err(t!("settings.secret.lines"));
     }
     if trimmed.contains(char::is_whitespace) {
-        return Err("That contains spaces. Copy just the key and try again.");
+        return Err(t!("settings.secret.spaces"));
     }
     Ok(trimmed.to_string())
 }
@@ -119,7 +140,7 @@ pub(super) fn relative_age(elapsed: std::time::Duration) -> SharedString {
 ///
 /// Clamps rather than wrapping: a radio group that jumps from the last option
 /// back to the first makes it easy to overshoot a setting without noticing.
-pub(super) fn adjacent_option<T: Copy + PartialEq>(
+pub(super) fn adjacent_option<T: Clone + PartialEq>(
     options: &[T],
     selected: T,
     delta: isize,
@@ -129,7 +150,7 @@ pub(super) fn adjacent_option<T: Copy + PartialEq>(
     if next < 0 || next >= options.len() as isize {
         return None;
     }
-    options.get(next as usize).copied()
+    options.get(next as usize).cloned()
 }
 
 /// The name of the OS credential store, for the reassurance line under the key
@@ -392,6 +413,8 @@ pub struct SettingsView {
     /// Result of the last connection test, per provider.
     pub(super) ai_connection: BTreeMap<AiProvider, ConnectionState>,
     pub(super) ai_connection_error: BTreeMap<AiProvider, String>,
+    /// Why the key typed for a provider is not saved.
+    pub(super) ai_key_save_error: BTreeMap<AiProvider, SharedString>,
     /// The running connection test per provider. A single slot dropped — and
     /// so cancelled — the test another row was still showing as in progress.
     pub(super) ai_test_tasks: BTreeMap<AiProvider, Task<()>>,
@@ -449,6 +472,7 @@ pub struct SettingsView {
     pub(super) show_subject_column: bool,
     auto_fetch_interval: AutoFetchInterval,
     pull_local_changes: PullLocalChanges,
+    pull_diverged: PullDiverged,
     confirm_destructive_operations: bool,
     auto_check_updates: bool,
     watch_all_worktrees: bool,
@@ -459,8 +483,8 @@ pub struct SettingsView {
     detection_complete: bool,
     selected_terminal_index: Option<usize>,
     selected_editor_index: Option<usize>,
-    feedback_message: Option<String>,
-    feedback_is_error: bool,
+    pub(super) feedback_message: Option<String>,
+    pub(super) feedback_is_error: bool,
     /// Monotonic id for the current feedback message. An auto-clear timer
     /// captures the generation it was scheduled for and only clears the
     /// banner if it is still the active message, so a newer message is never
@@ -555,15 +579,7 @@ impl SettingsView {
 
         let auto_fetch_select = cx.new(|cx| {
             let mut select = rgitui_ui::Select::new("auto-fetch-select", cx);
-            select.set_options(
-                AutoFetchInterval::ALL
-                    .iter()
-                    .map(|interval| {
-                        rgitui_ui::SelectOption::new(interval.to_string(), interval.to_string())
-                    })
-                    .collect(),
-                cx,
-            );
+            select.set_options(auto_fetch_options(), cx);
             select.set_selected(Some(settings.auto_fetch_interval.to_string().into()), cx);
             select
         });
@@ -735,6 +751,9 @@ impl SettingsView {
         cx.observe_global::<rgitui_i18n::ActiveLanguage>(|this, cx| {
             this.translate_placeholders(cx);
             this.sync_model_picker(cx);
+            this.auto_fetch_select.update(cx, |select, cx| {
+                select.set_options(auto_fetch_options(), cx)
+            });
         })
         .detach();
 
@@ -763,6 +782,7 @@ impl SettingsView {
             ai_base_url_editor,
             ai_connection: BTreeMap::new(),
             ai_connection_error: BTreeMap::new(),
+            ai_key_save_error: BTreeMap::new(),
             ai_test_tasks: BTreeMap::new(),
             ai_test_generation: 0,
             ai_test_in_flight: BTreeMap::new(),
@@ -788,6 +808,7 @@ impl SettingsView {
             auto_fetch_interval: settings.auto_fetch_interval,
             auto_fetch_select,
             pull_local_changes: settings.pull_local_changes,
+            pull_diverged: settings.pull_diverged,
             confirm_destructive_operations: settings.confirm_destructive_operations,
             auto_check_updates: settings.auto_check_updates,
             watch_all_worktrees: settings.watch_all_worktrees,
@@ -833,6 +854,7 @@ impl SettingsView {
             self.show_subject_column = s.show_subject_column;
             self.auto_fetch_interval = s.auto_fetch_interval;
             self.pull_local_changes = s.pull_local_changes;
+            self.pull_diverged = s.pull_diverged;
             self.confirm_destructive_operations = s.confirm_destructive_operations;
             self.auto_check_updates = s.auto_check_updates;
             self.watch_all_worktrees = s.watch_all_worktrees;
@@ -951,22 +973,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Close whatever is open in front of the page — the model list or a
-    /// dropdown — returning whether anything was.
+    /// Close the model list if it is open in front of the page, returning
+    /// whether it was.
     ///
     /// Esc is bound to the settings window's Cancel, and gpui runs a binding
     /// before any key listener inside the page, so without this Esc would close
-    /// the whole window rather than the list or dropdown the user is in.
+    /// the whole window rather than the list. (An open `Select` takes Esc
+    /// before the bindings do.)
     pub(super) fn dismiss_open_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dismiss_model_picker(cx) {
-            return true;
-        }
-        let select_open = self.auto_fetch_select.read(cx).is_open();
-        if select_open {
-            self.auto_fetch_select
-                .update(cx, |select, cx| select.close(cx));
-        }
-        select_open
+        self.dismiss_model_picker(cx)
     }
 
     /// Commit any text fields that have not yet been submitted via Enter and
@@ -998,20 +1013,21 @@ impl SettingsView {
         let terminal_command = self.terminal_command_editor.read(cx).text().to_string();
         let editor_command = self.editor_command_editor.read(cx).text().to_string();
 
-        let result = cx.update_global::<SettingsState, _>(|state, _cx| -> anyhow::Result<()> {
-            // Every keychain write happens first. Mutating the global before
-            // the write meant a failed `set_password` left the in-memory
-            // provider pointing at one vendor while the resolved key was still
-            // the previous vendor's — and the next request sent that live
-            // credential to the wrong host.
-            for (provider, key) in &changed_keys {
-                state
-                    .set_ai_api_key_for(*provider, Some(key.as_str()).filter(|k| !k.is_empty()))?;
+        let mut stored_keys = Vec::new();
+        let mut refused_keys = Vec::new();
+        let result = cx.update_global::<SettingsState, _>(|state, _cx| {
+            // A key the keyring does not take holds up neither the other keys
+            // nor the settings that have nothing to do with it.
+            for (provider, key) in changed_keys {
+                let secret = Some(key.as_str()).filter(|key| !key.is_empty());
+                match state.set_ai_api_key_for(provider, secret) {
+                    Ok(()) => stored_keys.push((provider, key)),
+                    Err(error) => refused_keys.push((provider, error)),
+                }
             }
 
             {
                 let ai = &mut state.settings_mut().ai;
-                ai.legacy_api_key = None;
                 ai.provider = self.ai_provider;
                 ai.model = self.ai_model.clone();
                 ai.models_by_provider
@@ -1026,7 +1042,7 @@ impl SettingsView {
                 // keychain actually accepted.
                 ai.has_api_key = ai.has_key_for(self.ai_provider);
             }
-            state.settings_mut().max_recent_repos = self.max_recent_repos;
+            state.set_max_recent_repos(self.max_recent_repos);
             state.settings_mut().compactness = self.compactness;
             state.settings_mut().font_size = self.font_size;
             state.settings_mut().graph_style = self.graph_style;
@@ -1035,27 +1051,34 @@ impl SettingsView {
             state.settings_mut().show_subject_column = self.show_subject_column;
             state.settings_mut().auto_fetch_interval = self.auto_fetch_interval;
             state.settings_mut().pull_local_changes = self.pull_local_changes;
+            state.settings_mut().pull_diverged = self.pull_diverged;
             state.settings_mut().confirm_destructive_operations =
                 self.confirm_destructive_operations;
             state.settings_mut().auto_check_updates = self.auto_check_updates;
             state.settings_mut().watch_all_worktrees = self.watch_all_worktrees;
             state.settings_mut().terminal_command = terminal_command.trim().to_string();
             state.settings_mut().editor_command = editor_command.trim().to_string();
-            state.save()?;
-            Ok(())
+            state.save()
         });
+
+        // Only a key the keychain accepted becomes the "loaded" baseline, so
+        // one it refused is tried again with the next save.
+        for (provider, key) in stored_keys {
+            self.ai_key_save_error.remove(&provider);
+            self.ai_keys_loaded.insert(provider, key);
+        }
+        let keys_stored = refused_keys.is_empty();
+        for (provider, error) in refused_keys {
+            log::error!("Failed to save the {} key: {error}", provider.id());
+            self.ai_key_save_error
+                .insert(provider, secret_error_text(&error));
+        }
 
         let succeeded = match result {
             Ok(()) => {
-                // Only now that the keychain accepted them does the "loaded"
-                // baseline move, so a failed write is retried next save rather
-                // than being skipped as unchanged.
-                for (provider, key) in changed_keys {
-                    self.ai_keys_loaded.insert(provider, key);
-                }
                 self.clear_feedback(cx);
                 SettingsWindowActionGlobal::try_send(cx, SettingsWindowAction::SettingsChanged);
-                true
+                keys_stored
             }
             Err(error) => {
                 log::error!("Failed to save settings: {}", error);
@@ -1092,12 +1115,12 @@ impl SettingsView {
 
     pub(super) fn import_from_clipboard(&mut self, field: MaskedField, cx: &mut Context<Self>) {
         let Some(clipboard) = cx.read_from_clipboard() else {
-            self.set_feedback("Clipboard did not contain text.", true, cx);
+            self.set_feedback(t!("settings.secret.empty"), true, cx);
             return;
         };
 
         let Some(text) = clipboard.text() else {
-            self.set_feedback("Clipboard did not contain text.", true, cx);
+            self.set_feedback(t!("settings.secret.empty"), true, cx);
             return;
         };
 
@@ -1120,7 +1143,7 @@ impl SettingsView {
         }
 
         self.feedback_generation = self.feedback_generation.wrapping_add(1);
-        self.feedback_message = Some("Imported secret from clipboard.".into());
+        self.feedback_message = Some(t!("settings.secret.imported").to_string());
         self.feedback_is_error = false;
         self.save_settings(cx);
     }
@@ -1161,11 +1184,149 @@ impl SettingsView {
             .child(Label::new(description).caption().color(Color::Muted))
     }
 
-    // ── Helper: pill toggle group ───────────────────────────────────────
+    /// One setting: its name and what it does on the left, its control on the
+    /// right, or under the text when the page is too narrow for both.
+    pub(super) fn setting_row(
+        title: impl Into<SharedString>,
+        description: Option<SharedString>,
+        control: impl IntoElement,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap_x(px(16.))
+            .gap_y(px(8.))
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w(rems_from_px(240.))
+                    .gap(px(2.))
+                    .child(Label::new(title).body().weight(FontWeight::MEDIUM))
+                    .when_some(description, |el, description| {
+                        el.child(Label::new(description).caption().color(Color::Muted))
+                    }),
+            )
+            .child(div().flex_shrink_0().max_w_full().child(control))
+    }
+
+    /// A setting that is on or off. The whole row toggles it.
+    pub(super) fn toggle_row(
+        id: &'static str,
+        title: impl Into<SharedString>,
+        description: Option<SharedString>,
+        checked: bool,
+        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on_toggle = std::rc::Rc::new(on_toggle);
+        let toggle = on_toggle.clone();
+        let checkbox = Checkbox::new(
+            id,
+            if checked {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            },
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            toggle(this, cx);
+        }));
+        Self::setting_row(title, description, checkbox)
+            .id(SharedString::from(format!("{id}-row")))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle(this, cx)))
+    }
+
+    /// `-`, the value, `+`. `on_step` gets -1 or 1; a button whose end of the
+    /// range is reached is disabled.
+    pub(super) fn stepper(
+        id: &'static str,
+        value: impl Into<SharedString>,
+        (at_min, at_max): (bool, bool),
+        on_step: impl Fn(&mut Self, i32, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let on_step = std::rc::Rc::new(on_step);
+        let button = |suffix: &str, icon: IconName, step: i32, disabled: bool| {
+            let on_step = on_step.clone();
+            IconButton::new(SharedString::from(format!("{id}-{suffix}")), icon)
+                .style(ButtonStyle::Outlined)
+                .size(ButtonSize::Compact)
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_step(this, step, cx)))
+        };
+        let down = button("dec", IconName::Minus, -1, at_min);
+        let up = button("inc", IconName::Plus, 1, at_max);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(down)
+            .child(
+                div()
+                    .min_w(rems_from_px(40.))
+                    .px(px(6.))
+                    .h(rems_from_px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(colors.editor_background)
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded_small()
+                    .child(Label::new(value).body()),
+            )
+            .child(up)
+    }
+
+    /// Has `group`, which holds one element for each of `options`, choose
+    /// between them from the keyboard.
     ///
-    /// The container is a single tab stop and Left/Right move within it, which
-    /// is the radio-group convention — putting every pill in the tab order
-    /// would make a four-option row cost four tabs to skip.
+    /// The container is a single tab stop and the arrow keys move within it,
+    /// which is the radio-group convention — putting every option in the tab
+    /// order would make a four-option row cost four tabs to skip. It gets a
+    /// border, which shows while the keyboard is on it.
+    pub(super) fn radio_group<T: Clone + PartialEq + 'static>(
+        group: gpui::Stateful<gpui::Div>,
+        options: Vec<T>,
+        selected: T,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focused = cx.colors().border_focused;
+        group
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |style: gpui::StyleRefinement| style.border_color(focused))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let delta: isize = match event.keystroke.key.as_str() {
+                    "left" | "up" => -1,
+                    "right" | "down" => 1,
+                    _ => return,
+                };
+                let next = if options.contains(&selected) {
+                    adjacent_option(&options, selected.clone(), delta)
+                } else {
+                    options.first().cloned()
+                };
+                let Some(next) = next else {
+                    return;
+                };
+                cx.stop_propagation();
+                on_select(this, next, cx);
+            }))
+    }
+
+    // ── Helper: pill toggle group ───────────────────────────────────────
     /// A row of mutually exclusive pills. Each option pairs the value it
     /// selects with the label it shows, so the label can be translated without
     /// the selection depending on its text.
@@ -1191,7 +1352,7 @@ impl SettingsView {
         let keyboard_options: Vec<T> = options.iter().map(|(value, _)| *value).collect();
         let keyboard_select = on_select.clone();
 
-        let mut row = div()
+        let row = div()
             .id(ElementId::Name(SharedString::from(format!(
                 "pill-group-{group_id}"
             ))))
@@ -1202,26 +1363,14 @@ impl SettingsView {
             .gap(px(4.))
             .p(px(3.))
             .rounded_medium()
-            .bg(colors.element_background)
-            .tab_index(0)
-            .focus_visible({
-                let focused = colors.border_focused;
-                move |style: gpui::StyleRefinement| style.border_color(focused)
-            })
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                let delta: isize = match event.keystroke.key.as_str() {
-                    "left" | "up" => -1,
-                    "right" | "down" => 1,
-                    _ => return,
-                };
-                let Some(next) = adjacent_option(&keyboard_options, selected, delta) else {
-                    return;
-                };
-                cx.stop_propagation();
-                keyboard_select(this, next, cx);
-            }));
+            .bg(colors.element_background);
+        let mut row = Self::radio_group(
+            row,
+            keyboard_options,
+            selected,
+            move |this, value, cx| keyboard_select(this, value, cx),
+            cx,
+        );
 
         for (idx, (value, label)) in options.iter().cloned().enumerate() {
             let is_selected = value == selected;
@@ -1234,7 +1383,7 @@ impl SettingsView {
                         idx as u64,
                     ))
                     .h_flex()
-                    .h(rgitui_theme::rems_from_px(28.))
+                    .h(rems_from_px(28.))
                     .px(px(12.))
                     .items_center()
                     .justify_center()
@@ -1309,7 +1458,8 @@ impl SettingsView {
         let mut sidebar = div()
             .id("settings-sidebar")
             .v_flex()
-            .w(px(SETTINGS_SIDEBAR_WIDTH))
+            .w(rems_from_px(SETTINGS_SIDEBAR_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .bg(colors.surface_background)
             .border_r_1()
@@ -1352,11 +1502,13 @@ impl SettingsView {
                     ))))
                     .h_flex()
                     .w_full()
-                    .h(rgitui_theme::rems_from_px(36.))
+                    .h(rems_from_px(36.))
                     .px(px(10.))
                     .gap(px(8.))
                     .items_center()
                     .rounded_medium()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .cursor_pointer()
                     // The nav comes before the page body in the tab order, so
                     // Tab from the top reaches the sections first.
@@ -1365,11 +1517,7 @@ impl SettingsView {
                         let focused = colors.border_focused;
                         move |style: gpui::StyleRefinement| style.border_color(focused)
                     })
-                    .when(is_active, |el| {
-                        el.bg(colors.ghost_element_selected)
-                            .border_l_2()
-                            .border_color(colors.border_focused)
-                    })
+                    .when(is_active, |el| el.bg(colors.ghost_element_selected))
                     .when(!is_active, |el| {
                         el.hover(|s| s.bg(colors.ghost_element_hover))
                             .active(|s| s.bg(colors.ghost_element_active))
@@ -1446,7 +1594,26 @@ impl SettingsView {
         };
         let selected = rgitui_i18n::language_selection();
 
-        let mut options = div().v_flex().w_full().gap(px(6.));
+        let mut selections = vec![rgitui_i18n::SYSTEM_LANGUAGE.to_string()];
+        selections.extend(
+            rgitui_i18n::available_locales()
+                .iter()
+                .map(|locale| locale.id.to_string()),
+        );
+        let options = div()
+            .id("language-options")
+            .v_flex()
+            .w_full()
+            .gap(px(6.))
+            .p(px(2.))
+            .rounded_medium();
+        let mut options = Self::radio_group(
+            options,
+            selections,
+            selected.to_string(),
+            Self::apply_language,
+            cx,
+        );
         options = options.child(self.language_option(
             0,
             rgitui_i18n::SYSTEM_LANGUAGE,
@@ -1548,251 +1715,134 @@ impl SettingsView {
     // ── General section ─────────────────────────────────────────────────
     fn render_general_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
-        let current_max = self.max_recent_repos;
 
         let mut section = div().v_flex().w_full().gap(px(16.));
 
-        // Recent repos card
-        let mut repos_card = Self::setting_card(cx);
-        repos_card = repos_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(Label::new(t!("settings.max_recent.title")).title()),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap(px(4.))
-                        .items_center()
-                        .child(
-                            Button::new("max-repos-dec", "-")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .disabled(current_max <= 5)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.max_recent_repos > 5 {
-                                        this.max_recent_repos -= 5;
-                                        this.save_settings(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(rgitui_theme::rems_from_px(40.))
-                                .h(rgitui_theme::rems_from_px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(colors.editor_background)
-                                .border_1()
-                                .border_color(colors.border)
-                                .rounded_small()
-                                .child(
-                                    Label::new(SharedString::from(current_max.to_string()))
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD),
-                                ),
-                        )
-                        .child(
-                            Button::new("max-repos-inc", "+")
-                                .style(ButtonStyle::Outlined)
-                                .size(ButtonSize::Compact)
-                                .disabled(current_max >= 50)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.max_recent_repos < 50 {
-                                        this.max_recent_repos += 5;
-                                        this.save_settings(cx);
-                                    }
-                                })),
+        section = section.child(
+            Self::setting_card(cx)
+                .child(Self::setting_row(
+                    t!("settings.max_recent.title"),
+                    None,
+                    Self::stepper(
+                        "max-repos",
+                        self.max_recent_repos.to_string(),
+                        (
+                            self.max_recent_repos <= MIN_RECENT_REPOS,
+                            self.max_recent_repos >= MAX_RECENT_REPOS,
                         ),
-                ),
-        );
-        section = section.child(repos_card);
-
-        section = section.child(Self::section_divider(cx));
-
-        // Auto-fetch interval card
-        let mut fetch_card = Self::setting_card(cx);
-        fetch_card = fetch_card.child(
-            div()
-                .v_flex()
-                .gap(px(8.))
-                .child(Self::setting_label(
+                        |this, step, cx| {
+                            this.max_recent_repos = this
+                                .max_recent_repos
+                                .saturating_add_signed(step as isize * 5)
+                                .clamp(MIN_RECENT_REPOS, MAX_RECENT_REPOS);
+                            this.save_settings(cx);
+                        },
+                        cx,
+                    ),
+                ))
+                .child(Self::section_divider(cx))
+                .child(Self::setting_row(
                     t!("settings.auto_fetch.title"),
-                    t!("settings.auto_fetch.description"),
-                ))
-                // A `Select`, not a pill row: five fixed-width pills is the
-                // widest closed choice on the page, and unlike commit style
-                // there is nothing to compare side by side.
-                .child(self.auto_fetch_select.clone()),
+                    Some(t!("settings.auto_fetch.description")),
+                    // A `Select`, not a pill row: the widest closed choice on
+                    // the page, with nothing to compare side by side.
+                    div()
+                        .w(rems_from_px(200.))
+                        .child(self.auto_fetch_select.clone()),
+                )),
         );
-        section = section.child(fetch_card);
 
-        // Pull with uncommitted changes card
-        let mut pull_card = Self::setting_card(cx);
-        pull_card = pull_card.child(
-            div()
-                .v_flex()
-                .gap(px(8.))
-                .child(Self::setting_label(
+        section = section.child(
+            Self::setting_card(cx)
+                .child(Self::setting_row(
                     t!("settings.pull_local_changes.title"),
-                    t!("settings.pull_local_changes.description"),
+                    Some(t!("settings.pull_local_changes.description")),
+                    self.pill_group(
+                        "pull-local-changes",
+                        &[
+                            (
+                                PullLocalChanges::GitDecides,
+                                t!("settings.pull_local_changes.git_decides"),
+                            ),
+                            (
+                                PullLocalChanges::Autostash,
+                                t!("settings.pull_local_changes.autostash"),
+                            ),
+                            (
+                                PullLocalChanges::RequireClean,
+                                t!("settings.pull_local_changes.require_clean"),
+                            ),
+                        ],
+                        self.pull_local_changes,
+                        |this, value, cx| {
+                            this.pull_local_changes = value;
+                            this.save_settings(cx);
+                        },
+                        cx,
+                    ),
                 ))
-                .child(self.pill_group(
-                    "pull-local-changes",
-                    &[
-                        (
-                            PullLocalChanges::GitDecides,
-                            t!("settings.pull_local_changes.git_decides"),
-                        ),
-                        (
-                            PullLocalChanges::Autostash,
-                            t!("settings.pull_local_changes.autostash"),
-                        ),
-                        (
-                            PullLocalChanges::RequireClean,
-                            t!("settings.pull_local_changes.require_clean"),
-                        ),
-                    ],
-                    self.pull_local_changes,
-                    |this, value, cx| {
-                        this.pull_local_changes = value;
+                .child(Self::section_divider(cx))
+                .child(Self::setting_row(
+                    t!("settings.pull_diverged.title"),
+                    Some(t!("settings.pull_diverged.description")),
+                    self.pill_group(
+                        "pull-diverged",
+                        &[
+                            (
+                                PullDiverged::GitConfig,
+                                t!("settings.pull_diverged.git_config"),
+                            ),
+                            (PullDiverged::Merge, t!("settings.pull_diverged.merge")),
+                            (PullDiverged::Rebase, t!("settings.pull_diverged.rebase")),
+                        ],
+                        self.pull_diverged,
+                        |this, value, cx| {
+                            this.pull_diverged = value;
+                            this.save_settings(cx);
+                        },
+                        cx,
+                    ),
+                )),
+        );
+
+        section = section.child(
+            Self::setting_card(cx)
+                .child(Self::toggle_row(
+                    "confirm-destructive-toggle",
+                    t!("settings.confirm_destructive.title"),
+                    Some(t!("settings.confirm_destructive.description")),
+                    self.confirm_destructive_operations,
+                    |this, cx| {
+                        this.confirm_destructive_operations = !this.confirm_destructive_operations;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ))
+                .child(Self::section_divider(cx))
+                .child(Self::toggle_row(
+                    "auto-check-updates-toggle",
+                    t!("settings.check_updates.title"),
+                    Some(t!("settings.check_updates.description")),
+                    self.auto_check_updates,
+                    |this, cx| {
+                        this.auto_check_updates = !this.auto_check_updates;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ))
+                .child(Self::section_divider(cx))
+                .child(Self::toggle_row(
+                    "watch-all-worktrees-toggle",
+                    t!("settings.watch_worktrees.title"),
+                    Some(t!("settings.watch_worktrees.description")),
+                    self.watch_all_worktrees,
+                    |this, cx| {
+                        this.watch_all_worktrees = !this.watch_all_worktrees;
                         this.save_settings(cx);
                     },
                     cx,
                 )),
         );
-        section = section.child(pull_card);
-
-        // Confirm destructive operations card
-        let confirm_destructive = self.confirm_destructive_operations;
-        let mut confirm_card = Self::setting_card(cx);
-        confirm_card = confirm_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(Label::new(t!("settings.confirm_destructive.title")).title())
-                        .child(
-                            Label::new(t!("settings.confirm_destructive.description"))
-                                .caption()
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    Checkbox::new(
-                        "confirm-destructive-toggle",
-                        if confirm_destructive {
-                            CheckState::Checked
-                        } else {
-                            CheckState::Unchecked
-                        },
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.confirm_destructive_operations =
-                                !this.confirm_destructive_operations;
-                            this.save_settings(cx);
-                        },
-                    )),
-                ),
-        );
-        section = section.child(confirm_card);
-
-        // Auto-check updates card
-        let auto_check_updates = self.auto_check_updates;
-        let mut updates_card = Self::setting_card(cx);
-        updates_card = updates_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(Label::new(t!("settings.check_updates.title")).title())
-                        .child(
-                            Label::new(t!("settings.check_updates.description"))
-                                .caption()
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    Checkbox::new(
-                        "auto-check-updates-toggle",
-                        if auto_check_updates {
-                            CheckState::Checked
-                        } else {
-                            CheckState::Unchecked
-                        },
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.auto_check_updates = !this.auto_check_updates;
-                            this.save_settings(cx);
-                        },
-                    )),
-                ),
-        );
-        section = section.child(updates_card);
-
-        // Watch all worktrees card
-        let watch_all_worktrees = self.watch_all_worktrees;
-        let mut watch_card = Self::setting_card(cx);
-        watch_card = watch_card.child(
-            div()
-                .h_flex()
-                .w_full()
-                .items_center()
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(Label::new(t!("settings.watch_worktrees.title")).title())
-                        .child(
-                            Label::new(t!("settings.watch_worktrees.description"))
-                                .caption()
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(
-                    Checkbox::new(
-                        "watch-all-worktrees-toggle",
-                        if watch_all_worktrees {
-                            CheckState::Checked
-                        } else {
-                            CheckState::Unchecked
-                        },
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.watch_all_worktrees = !this.watch_all_worktrees;
-                            this.save_settings(cx);
-                        },
-                    )),
-                ),
-        );
-        section = section.child(watch_card);
-        section = section.child(Self::section_divider(cx));
 
         // External tools card
         let mut tools_card = Self::setting_card(cx);
@@ -1817,9 +1867,9 @@ impl SettingsView {
 
         if self.detected_terminals.is_empty() {
             let msg = if self.detection_complete {
-                "No terminals detected on this system."
+                t!("settings.terminal.none")
             } else {
-                "Detecting available terminals..."
+                t!("settings.terminal.detecting")
             };
             terminal_section =
                 terminal_section.child(Label::new(msg).size(LabelSize::XSmall).color(Color::Muted));
@@ -1914,9 +1964,9 @@ impl SettingsView {
 
         if self.detected_editors.is_empty() {
             let msg = if self.detection_complete {
-                "No editors detected on this system."
+                t!("settings.editor.none")
             } else {
-                "Detecting available editors..."
+                t!("settings.editor.detecting")
             };
             editor_section =
                 editor_section.child(Label::new(msg).size(LabelSize::XSmall).color(Color::Muted));
@@ -2011,7 +2061,6 @@ impl SettingsView {
                 .child(editor_section),
         );
         section = section.child(tools_card);
-        section = section.child(Self::section_divider(cx));
 
         // Keyboard shortcuts quick reference, read from the keymap in force so
         // it follows the user's keymap.json instead of quoting a default.
@@ -2026,7 +2075,6 @@ impl SettingsView {
         shortcuts_list = shortcuts_list.child(Self::keymap_file_row(cx));
         shortcuts_card = shortcuts_card.child(shortcuts_list);
         section = section.child(shortcuts_card);
-        section = section.child(Self::section_divider(cx));
 
         let config_path = rgitui_settings::settings_path();
         let config_path_display = config_path.display().to_string();
@@ -2131,7 +2179,7 @@ impl SettingsView {
             .child(
                 div()
                     .h_flex()
-                    .h(rgitui_theme::rems_from_px(22.))
+                    .h(rems_from_px(22.))
                     .px(px(8.))
                     .rounded_small()
                     .bg(colors.hint_background)
@@ -2212,12 +2260,19 @@ impl SettingsView {
         // Give wrapping text a definite width during GPUI's measurement pass.
         // A percentage width beneath the scroll container is resolved too late
         // by the macOS text system and can cache a one-glyph wrap width.
-        let page_width = (window.bounds().size.width - px(SETTINGS_SIDEBAR_WIDTH)).max(px(0.));
-        let content_width = (page_width - px(SETTINGS_CONTENT_PADDING * 2.)).max(px(0.));
+        let rem = window.rem_size();
+        let page_width =
+            (window.bounds().size.width - scaled_px(SETTINGS_SIDEBAR_WIDTH, rem)).max(px(0.));
+        // Kept narrow enough that a control stays near the text it belongs to.
+        let content_width = (page_width - px(SETTINGS_CONTENT_PADDING * 2.))
+            .clamp(px(0.), scaled_px(SETTINGS_CONTENT_WIDTH, rem));
         let mut content_container = div().v_flex().w(content_width).min_w_0().gap(px(16.));
 
         let content = match self.active_section {
-            SettingsSection::Theme => self.render_appearance_section(cx).into_any_element(),
+            SettingsSection::Theme => {
+                let wide = content_width >= scaled_px(THEME_COLUMNS_WIDTH, rem);
+                self.render_appearance_section(wide, cx).into_any_element()
+            }
             SettingsSection::EditorDiff => self.render_diff_section(cx).into_any_element(),
             SettingsSection::Ai => self.render_ai_section(cx).into_any_element(),
             SettingsSection::Auth => self.render_accounts_section(cx).into_any_element(),
@@ -2250,56 +2305,6 @@ impl SettingsView {
             ),
         };
 
-        let title_row = div()
-            .h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(16.))
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(Label::new(page_title).heading())
-                    // Wraps rather than truncates, so a long description in a
-                    // narrow window never loses its end beside the save
-                    // feedback slot.
-                    .child(
-                        Label::new(page_subtitle)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            )
-            // The feedback slot sits beside the title, in the header outside
-            // the scroll body, so a message never pushes the page down. It
-            // shows the message itself — a sign-in code, a reason a paste was
-            // refused — and wraps rather than cutting it off.
-            //
-            // There is no Save button: every control on this page commits on
-            // change, and text inputs now flush on Enter and on blur. A
-            // prominent button devoted to one input's event wiring described a
-            // bug rather than a feature.
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .flex_shrink_0()
-                    .max_w(px(360.))
-                    .min_h(px(20.))
-                    .when_some(self.feedback_message.clone(), |el, message| {
-                        let is_error = self.feedback_is_error;
-                        el.child(
-                            Label::new(message)
-                                .size(LabelSize::XSmall)
-                                .color(if is_error { Color::Error } else { Color::Muted }),
-                        )
-                    }),
-            );
-
         let mut header = div()
             .v_flex()
             .w_full()
@@ -2309,14 +2314,61 @@ impl SettingsView {
             .bg(colors.surface_background)
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(title_row);
+            .child(
+                div()
+                    .v_flex()
+                    .w(content_width)
+                    .gap(px(2.))
+                    .child(Label::new(page_title).heading())
+                    .child(
+                        Label::new(page_subtitle)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            // There is no Save button: every control on this page commits on
+            // change, and text inputs flush on Enter and on blur. What is left
+            // to say — a sign-in code, a reason a paste was refused — gets a
+            // row of its own, so it never squeezes the description.
+            .when_some(self.feedback_message.clone(), |el, message| {
+                let (icon, color) = if self.feedback_is_error {
+                    (IconName::AlertTriangle, Color::Error)
+                } else {
+                    (IconName::Info, Color::Muted)
+                };
+                el.child(
+                    div()
+                        .id("settings-feedback")
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .w(content_width)
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(2.))
+                                .child(Icon::new(icon).size(IconSize::Small).color(color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Label::new(message).caption().color(color)),
+                        ),
+                )
+            });
 
         // The sticky status strip lives here, in the header block outside the
         // scroll child, so it never scrolls away and never shifts the layout.
         // The inline banner it replaces was injected into this column and
         // pushed the whole scroll body down on every save.
         if self.active_section == SettingsSection::Ai {
-            header = header.child(self.render_ai_status_strip(cx));
+            header = header.child(
+                div()
+                    .w(content_width)
+                    .child(self.render_ai_status_strip(cx)),
+            );
         }
 
         div()
@@ -2352,6 +2404,14 @@ impl SettingsView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// The page is drawn by [`super::SettingsWindow`]; a test opens it alone.
+#[cfg(test)]
+impl gpui::Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_window_body(window, cx)
     }
 }
 
@@ -2500,5 +2560,58 @@ mod tests {
     #[test]
     fn the_credential_store_is_named_for_this_platform() {
         assert!(!credential_store_name().is_empty());
+    }
+
+    mod headless {
+        use rgitui_test_support::ViewTest;
+
+        use super::*;
+
+        fn open(init: fn(&mut gpui::App)) -> ViewTest<SettingsView> {
+            ViewTest::open(move |_, cx| {
+                init(cx);
+                SettingsView::new(cx)
+            })
+        }
+
+        fn type_key(view: &mut ViewTest<SettingsView>, key: &str) -> bool {
+            view.update(|view, _, cx| {
+                let editor = view.ai_key_editors[&AiProvider::Anthropic].clone();
+                editor.update(cx, |editor, cx| editor.set_text(key, cx));
+                view.save_settings(cx)
+            })
+        }
+
+        #[test]
+        fn a_key_the_keyring_refuses_is_reported_and_holds_up_no_other_setting() {
+            let mut view = open(rgitui_settings::init_test_without_keyring);
+            view.update(|view, _, _| view.confirm_destructive_operations = false);
+            assert!(!type_key(&mut view, "sk-ant-1"));
+            view.read(|view, cx| {
+                let settings = cx.global::<SettingsState>().settings();
+                assert!(!settings.confirm_destructive_operations, "saved anyway");
+                assert!(!settings.ai.has_key_for(AiProvider::Anthropic));
+                assert!(view.ai_key_save_error.contains_key(&AiProvider::Anthropic));
+                assert_ne!(
+                    view.ai_keys_loaded.get(&AiProvider::Anthropic),
+                    Some(&"sk-ant-1".to_string()),
+                    "tried again with the next save"
+                );
+            });
+        }
+
+        #[test]
+        fn a_stored_key_reports_nothing() {
+            let mut view = open(rgitui_settings::init_test);
+            assert!(type_key(&mut view, "sk-ant-1"));
+            view.read(|view, cx| {
+                assert!(view.ai_key_save_error.is_empty());
+                assert!(cx
+                    .global::<SettingsState>()
+                    .settings()
+                    .ai
+                    .has_key_for(AiProvider::Anthropic));
+            });
+        }
     }
 }

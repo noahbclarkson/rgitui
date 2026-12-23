@@ -1,7 +1,8 @@
 use gpui::prelude::*;
 use gpui::SharedString;
 use gpui::{div, px, ClickEvent, Context, EventEmitter, Render, Window};
-use rgitui_i18n::{key, t};
+use rgitui_git::PushTarget;
+use rgitui_i18n::t;
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -17,8 +18,7 @@ type TooltipFactory = Box<dyn Fn(&mut gpui::Window, &mut gpui::App) -> gpui::Any
 struct ToolbarButtonState {
     disabled: bool,
     loading: bool,
-    /// Message key of the tooltip, translated when the button renders.
-    tooltip_text: &'static str,
+    tooltip_text: SharedString,
     /// The command the button runs, if it is one a keystroke can reach. The
     /// tooltip shows that command's current binding rather than a literal.
     command: Option<CommandId>,
@@ -44,10 +44,56 @@ pub enum ToolbarEvent {
     OpenEditor,
 }
 
+/// The push button's label and tooltip. A push that creates the branch on the
+/// remote, or gives it an upstream, is called publishing.
+fn push_button_text(target: Option<&(String, PushTarget)>) -> (SharedString, SharedString) {
+    match target {
+        Some((branch, target)) if target.set_upstream => (
+            t!("toolbar.publish"),
+            t!(
+                "toolbar.publish.tooltip",
+                branch = branch,
+                remote = &target.remote
+            ),
+        ),
+        Some((_, target)) => (
+            t!("toolbar.push"),
+            t!(
+                "toolbar.push.tooltip",
+                upstream = format!("{}/{}", target.remote, target.branch)
+            ),
+        ),
+        None => (t!("toolbar.push"), t!("common.push_remote.tooltip")),
+    }
+}
+
+/// Which buttons have room for their labels beside their icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolbarLabels {
+    /// Fetch, Pull and Push.
+    network: bool,
+    /// Branch, Stash, Pop and the pull request.
+    actions: bool,
+}
+
+impl ToolbarLabels {
+    /// For a toolbar `width` rems wide. The labels drop out before the buttons
+    /// at the end, Settings among them, are pushed out of the window; the
+    /// tooltips still say what each button does.
+    fn for_width(width: f32) -> Self {
+        Self {
+            network: width >= 38.,
+            actions: width >= 54.,
+        }
+    }
+}
+
 /// The main toolbar with quick action buttons.
 pub struct Toolbar {
-    can_push: bool,
-    can_pull: bool,
+    /// There is a remote to fetch from, pull from and push to.
+    has_remote: bool,
+    /// HEAD has a commit to branch from.
+    has_commits: bool,
     has_stashes: bool,
     has_changes: bool,
     is_fetching: bool,
@@ -56,6 +102,8 @@ pub struct Toolbar {
     has_github_token: bool,
     ahead: usize,
     behind: usize,
+    /// The branch checked out and where a push sends it, when known.
+    push_target: Option<(String, PushTarget)>,
     /// The number of the current branch's open pull request, when the
     /// pull requests GitHub last sent include one.
     open_pr: Option<u64>,
@@ -72,8 +120,8 @@ impl Default for Toolbar {
 impl Toolbar {
     pub fn new() -> Self {
         Self {
-            can_push: true,
-            can_pull: true,
+            has_remote: true,
+            has_commits: true,
             has_stashes: false,
             has_changes: false,
             is_fetching: false,
@@ -82,6 +130,7 @@ impl Toolbar {
             has_github_token: false,
             ahead: 0,
             behind: 0,
+            push_target: None,
             open_pr: None,
         }
     }
@@ -97,23 +146,23 @@ impl Toolbar {
 
     pub fn set_state(
         &mut self,
-        can_push: bool,
-        can_pull: bool,
+        has_remote: bool,
+        has_commits: bool,
         has_stashes: bool,
         has_changes: bool,
         has_github_token: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.can_push == can_push
-            && self.can_pull == can_pull
+        if self.has_remote == has_remote
+            && self.has_commits == has_commits
             && self.has_stashes == has_stashes
             && self.has_changes == has_changes
             && self.has_github_token == has_github_token
         {
             return;
         }
-        self.can_push = can_push;
-        self.can_pull = can_pull;
+        self.has_remote = has_remote;
+        self.has_commits = has_commits;
         self.has_stashes = has_stashes;
         self.has_changes = has_changes;
         self.has_github_token = has_github_token;
@@ -127,6 +176,19 @@ impl Toolbar {
         self.ahead = ahead;
         self.behind = behind;
         cx.notify();
+    }
+
+    /// The branch checked out and where a push sends it, which the push button
+    /// says.
+    pub fn set_push_target(
+        &mut self,
+        push_target: Option<(String, PushTarget)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.push_target != push_target {
+            self.push_target = push_target;
+            cx.notify();
+        }
     }
 
     pub fn set_fetching(&mut self, fetching: bool, cx: &mut Context<Self>) {
@@ -173,7 +235,7 @@ impl Toolbar {
     fn network_button(
         id: &'static str,
         icon: IconName,
-        label: SharedString,
+        label: Option<SharedString>,
         count: Option<usize>,
         state: ToolbarButtonState,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -192,8 +254,7 @@ impl Toolbar {
             Color::Default
         };
 
-        let tooltip_fn =
-            Self::build_tooltip(rgitui_i18n::translate(state.tooltip_text), state.command);
+        let tooltip_fn = Self::build_tooltip(state.tooltip_text, state.command);
 
         div()
             .id(id)
@@ -219,7 +280,9 @@ impl Toolbar {
                     el.child(Icon::new(icon).size(IconSize::Small).color(text_color))
                 }
             })
-            .child(Label::new(label).size(LabelSize::Small).color(text_color))
+            .when_some(label, |el, label| {
+                el.child(Label::new(label).size(LabelSize::Small).color(text_color))
+            })
             // The count stays while the operation runs: taking it away would
             // shift every button to its right.
             .when_some(count, |el, count| {
@@ -248,12 +311,39 @@ impl Toolbar {
             .tooltip(move |window, cx| tooltip_fn(window, cx))
     }
 
-    fn render_left_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    /// A button that is its icon alone where there is no room for its label.
+    fn action_button(
+        id: &'static str,
+        icon: IconName,
+        label: Option<SharedString>,
+        disabled: bool,
+        tooltip: impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::AnyElement {
+        match label {
+            Some(label) => Button::new(id, label)
+                .icon(icon)
+                .disabled(disabled)
+                .tooltip_fn(tooltip)
+                .on_click(on_click)
+                .into_any_element(),
+            None => IconButton::new(id, icon)
+                .disabled(disabled)
+                .tooltip_fn(tooltip)
+                .on_click(on_click)
+                .into_any_element(),
+        }
+    }
+
+    fn render_left_group(&mut self, labels: ToolbarLabels, cx: &mut Context<Self>) -> gpui::Div {
         // The labels stay put while an operation runs, so nothing to their
         // right shifts; the spinner and the tooltip say it is running.
-        let in_progress = |running: bool, idle: &'static str, busy: &'static str| {
+        let has_remote = self.has_remote;
+        let in_progress = |running: bool, idle: SharedString, busy: SharedString| {
             if running {
                 busy
+            } else if !has_remote {
+                t!("toolbar.no_remote.tooltip")
             } else {
                 idle
             }
@@ -262,15 +352,15 @@ impl Toolbar {
         let fetch = Self::network_button(
             "tb-fetch",
             IconName::Fetch,
-            t!("toolbar.fetch"),
+            labels.network.then(|| t!("toolbar.fetch")),
             None,
             ToolbarButtonState {
-                disabled: false,
+                disabled: !has_remote,
                 loading: self.is_fetching,
                 tooltip_text: in_progress(
                     self.is_fetching,
-                    key!("common.fetch_remote.tooltip"),
-                    key!("toolbar.fetching"),
+                    t!("common.fetch_remote.tooltip"),
+                    t!("toolbar.fetching"),
                 ),
                 command: Some(CommandId::Fetch),
             },
@@ -280,34 +370,31 @@ impl Toolbar {
         let pull = Self::network_button(
             "tb-pull",
             IconName::ArrowDown,
-            t!("toolbar.pull"),
+            labels.network.then(|| t!("toolbar.pull")),
             (self.behind > 0).then_some(self.behind),
             ToolbarButtonState {
-                disabled: !self.can_pull,
+                disabled: !has_remote,
                 loading: self.is_pulling,
                 tooltip_text: in_progress(
                     self.is_pulling,
-                    key!("common.pull_remote.tooltip"),
-                    key!("toolbar.pulling"),
+                    t!("common.pull_remote.tooltip"),
+                    t!("toolbar.pulling"),
                 ),
                 command: Some(CommandId::Pull),
             },
             cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Pull)),
             cx,
         );
+        let (push_label, push_tooltip) = push_button_text(self.push_target.as_ref());
         let push = Self::network_button(
             "tb-push",
             IconName::ArrowUp,
-            t!("toolbar.push"),
+            labels.network.then_some(push_label),
             (self.ahead > 0).then_some(self.ahead),
             ToolbarButtonState {
-                disabled: !self.can_push,
+                disabled: !has_remote,
                 loading: self.is_pushing,
-                tooltip_text: in_progress(
-                    self.is_pushing,
-                    key!("common.push_remote.tooltip"),
-                    key!("toolbar.pushing"),
-                ),
+                tooltip_text: in_progress(self.is_pushing, push_tooltip, t!("toolbar.pushing")),
                 command: Some(CommandId::Push),
             },
             cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Push)),
@@ -316,6 +403,8 @@ impl Toolbar {
 
         div()
             .h_flex()
+            .min_w_0()
+            .overflow_hidden()
             .gap(px(2.))
             // Network operations group
             .child(
@@ -328,85 +417,95 @@ impl Toolbar {
             )
             .child(VerticalDivider::new())
             // Branch operations group
-            .child(
-                Button::new("tb-branch", t!("toolbar.branch"))
-                    .icon(IconName::GitBranch)
-                    .tooltip_fn(keymap::command_tooltip(
-                        t!("toolbar.branch.tooltip"),
-                        CommandId::CreateBranch,
-                    ))
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Branch)),
-                    ),
-            )
+            .child(Self::action_button(
+                "tb-branch",
+                IconName::GitBranch,
+                labels.actions.then(|| t!("toolbar.branch")),
+                !self.has_commits,
+                keymap::command_tooltip(
+                    if self.has_commits {
+                        t!("toolbar.branch.tooltip")
+                    } else {
+                        t!("toolbar.branch.no_commits.tooltip")
+                    },
+                    CommandId::CreateBranch,
+                ),
+                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Branch)),
+            ))
             .child(VerticalDivider::new())
             // Stash operations group
             .child(
                 div()
                     .h_flex()
                     .gap(px(2.))
-                    .child(
-                        Button::new("tb-stash", t!("toolbar.stash"))
-                            .icon(IconName::Stash)
-                            .disabled(!self.has_changes)
-                            .tooltip_fn(keymap::command_tooltip(
-                                if self.has_changes {
-                                    t!("toolbar.stash.tooltip")
-                                } else {
-                                    t!("toolbar.stash.nothing.tooltip")
-                                },
-                                CommandId::StashSave,
-                            ))
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(ToolbarEvent::StashSave)
-                            })),
-                    )
-                    .child(
-                        Button::new("tb-pop", t!("toolbar.pop"))
-                            .icon(IconName::Undo)
-                            .disabled(!self.has_stashes)
-                            .tooltip_fn(keymap::command_tooltip(
-                                if self.has_stashes {
-                                    t!("toolbar.pop.tooltip")
-                                } else {
-                                    t!("toolbar.pop.nothing.tooltip")
-                                },
-                                CommandId::StashPop,
-                            ))
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(ToolbarEvent::StashPop)
-                            })),
-                    ),
+                    .child(Self::action_button(
+                        "tb-stash",
+                        IconName::Stash,
+                        labels.actions.then(|| t!("toolbar.stash")),
+                        !self.has_changes,
+                        keymap::command_tooltip(
+                            if self.has_changes {
+                                t!("toolbar.stash.tooltip")
+                            } else {
+                                t!("toolbar.stash.nothing.tooltip")
+                            },
+                            CommandId::StashSave,
+                        ),
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::StashSave)),
+                    ))
+                    .child(Self::action_button(
+                        "tb-pop",
+                        IconName::Undo,
+                        labels.actions.then(|| t!("toolbar.pop")),
+                        !self.has_stashes,
+                        keymap::command_tooltip(
+                            if self.has_stashes {
+                                t!("toolbar.pop.tooltip")
+                            } else {
+                                t!("toolbar.pop.nothing.tooltip")
+                            },
+                            CommandId::StashPop,
+                        ),
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::StashPop)),
+                    )),
             )
             .child(VerticalDivider::new())
             // Pull request group: the branch's open pull request, or a new one
             .child(match self.open_pr {
-                Some(number) => Button::new("tb-pr", t!("toolbar.view_pr", number = number))
-                    .icon(IconName::GitPullRequest)
-                    .tooltip(t!("toolbar.view_pr.tooltip", number = number))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                Some(number) => Self::action_button(
+                    "tb-pr",
+                    IconName::GitPullRequest,
+                    labels
+                        .actions
+                        .then(|| t!("toolbar.view_pr", number = number)),
+                    false,
+                    Tooltip::text(t!("toolbar.view_pr.tooltip", number = number)),
+                    cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(ToolbarEvent::ViewPr(number))
-                    })),
-                None => Button::new("tb-pr", t!("toolbar.create_pr"))
-                    .icon(IconName::GitPullRequest)
-                    .disabled(!self.has_github_token)
-                    .tooltip_fn(keymap::command_tooltip(
+                    }),
+                ),
+                None => Self::action_button(
+                    "tb-pr",
+                    IconName::GitPullRequest,
+                    labels.actions.then(|| t!("toolbar.create_pr")),
+                    !self.has_github_token,
+                    keymap::command_tooltip(
                         if self.has_github_token {
                             t!("toolbar.create_pr.tooltip")
                         } else {
                             t!("toolbar.create_pr.signed_out.tooltip")
                         },
                         CommandId::CreatePr,
-                    ))
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::CreatePr)),
                     ),
+                    cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::CreatePr)),
+                ),
             })
     }
 
     fn render_right_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .h_flex()
+            .flex_shrink_0()
             .gap(px(2.))
             // External tools group
             .child(
@@ -482,13 +581,15 @@ impl Toolbar {
 }
 
 impl Render for Toolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let toolbar_h = compactness.spacing(36.0);
         let toolbar_bg = cx.colors().toolbar_background;
         let border_color = cx.colors().border_variant;
 
-        let left = self.render_left_group(cx);
+        // The toolbar runs the whole width of the window.
+        let labels = ToolbarLabels::for_width(window.viewport_size().width / window.rem_size());
+        let left = self.render_left_group(labels, cx);
         let right = self.render_right_group(cx);
 
         div()
@@ -508,6 +609,40 @@ impl Render for Toolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_give_way_as_the_window_narrows_or_its_text_grows() {
+        let shown = |window: f32, font_size: f32| {
+            let labels = ToolbarLabels::for_width(window / (font_size * 16. / 14.));
+            (labels.network, labels.actions)
+        };
+        assert_eq!(shown(1200., 14.), (true, true));
+        assert_eq!(shown(800., 14.), (true, false));
+        assert_eq!(shown(800., 18.), (true, false));
+        assert_eq!(shown(500., 14.), (false, false));
+        assert_eq!(shown(1200., 24.), (true, false));
+    }
+
+    #[test]
+    fn the_push_button_says_where_the_push_goes() {
+        let text = |set_upstream| {
+            let (label, tooltip) = push_button_text(Some(&(
+                "topic".to_string(),
+                PushTarget {
+                    remote: "fork".into(),
+                    branch: "topic".into(),
+                    set_upstream,
+                },
+            )));
+            (label.to_string(), tooltip.to_string())
+        };
+        assert_eq!(text(false), ("Push".into(), "Push to fork/topic".into()));
+        assert_eq!(
+            text(true),
+            ("Publish".into(), "Push topic and track it on fork".into())
+        );
+        assert_eq!(push_button_text(None).0.as_ref(), "Push");
+    }
 
     #[test]
     fn test_toolbar_event_debug() {

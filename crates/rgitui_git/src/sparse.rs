@@ -10,8 +10,7 @@
 //! disk, and a checkout refuses to touch a file that is not there.
 //!
 //! Status readers filter the false deletions out with [`StatusFilter`]; the
-//! operations that write the working tree go through the git CLI instead
-//! while [`is_sparse`] says the checkout has such entries.
+//! operations that write the working tree go through the git CLI.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -23,14 +22,6 @@ pub(crate) fn is_skip_worktree(entry: &IndexEntry) -> bool {
     IndexEntryExtendedFlag::from_bits_truncate(entry.flags_extended).is_skip_worktree()
 }
 
-/// Whether any entry of `repo`'s index is kept out of the working tree: a
-/// sparse checkout, or a file marked with `git update-index --skip-worktree`.
-/// A repository without an index (bare, or unreadable) is not sparse.
-pub(crate) fn is_sparse(repo: &Repository) -> bool {
-    repo.index()
-        .is_ok_and(|index| index.iter().any(|entry| is_skip_worktree(&entry)))
-}
-
 /// The paths, as the index stores them, that git keeps out of the working tree.
 pub(crate) fn skip_worktree_paths(index: &Index) -> HashSet<Vec<u8>> {
     index
@@ -40,12 +31,15 @@ pub(crate) fn skip_worktree_paths(index: &Index) -> HashSet<Vec<u8>> {
         .collect()
 }
 
-/// Takes the deletions libgit2 reports for skip-worktree files out of a status
-/// walk, so it says what `git status` says.
+/// Takes the deletions libgit2 reports for skip-worktree files, and the changes
+/// it sees in files it cannot run the filters of (see [`crate::filters`]), out
+/// of a status walk, so it says what `git status` says.
 pub(crate) struct StatusFilter {
     /// Read only when the walk reports a deletion: without one there is
     /// nothing to take out, and a large index is not worth reading for it.
     index: Option<Index>,
+    /// Files reported as modified that git finds unchanged.
+    unchanged: HashSet<String>,
 }
 
 impl StatusFilter {
@@ -55,13 +49,19 @@ impl StatusFilter {
             .any(|entry| entry.status().contains(Status::WT_DELETED));
         Self {
             index: any_deleted.then(|| repo.index().ok()).flatten(),
+            unchanged: crate::filters::unchanged_paths(repo, statuses),
         }
     }
 
-    /// `entry`'s status, without a working-tree deletion git would not report.
-    /// Empty when that deletion was all there was.
+    /// `entry`'s status, without a working-tree change git would not report.
+    /// Empty when that change was all there was.
     pub(crate) fn status(&self, entry: &StatusEntry<'_>) -> Status {
-        let status = entry.status();
+        let mut status = entry.status();
+        if status.contains(Status::WT_MODIFIED)
+            && entry.path().is_ok_and(|path| self.unchanged.contains(path))
+        {
+            status -= Status::WT_MODIFIED;
+        }
         if !status.contains(Status::WT_DELETED) {
             return status;
         }
@@ -140,17 +140,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::sparse_repo;
     use super::*;
-    use rgitui_test_support::TempRepo;
-
-    #[test]
-    fn a_sparse_checkout_is_sparse_and_an_ordinary_one_is_not() {
-        let sparse = sparse_repo();
-        assert!(is_sparse(&Repository::open(sparse.path()).unwrap()));
-
-        let plain = TempRepo::init();
-        plain.commit_file("a.txt", "a\n", "initial");
-        assert!(!is_sparse(&Repository::open(plain.path()).unwrap()));
-    }
 
     #[test]
     fn the_files_a_sparse_checkout_leaves_out_are_not_deleted() {

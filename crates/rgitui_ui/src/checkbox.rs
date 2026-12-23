@@ -5,7 +5,7 @@ use gpui::{
     div, px, App, ClickEvent, CursorStyle, ElementId, FocusHandle, KeyDownEvent, SharedString,
     Window,
 };
-use rgitui_theme::{ActiveTheme, Radius};
+use rgitui_theme::{rems_from_px, ActiveTheme, Radius};
 
 use crate::{Icon, IconName, IconSize, Label, LabelSize};
 
@@ -106,8 +106,10 @@ impl RenderOnce for Checkbox {
             .flex()
             .items_center()
             .justify_center()
-            .w(px(16.))
-            .h(px(16.))
+            // Whole even in a row short of space: a squeezed box no longer
+            // shows whether it is checked.
+            .flex_none()
+            .size(rems_from_px(16.))
             .rounded(Radius::SMALL)
             .bg(bg)
             .border_1()
@@ -129,13 +131,20 @@ impl RenderOnce for Checkbox {
                 .gap_2()
                 .px(px(6.))
                 .py(px(4.))
+                // The padding is for the pointer; the box itself lines up with
+                // the fields above it.
+                .ml(px(-7.))
                 .rounded(Radius::MEDIUM)
                 // Transparent until keyboard focus arrives, so the focus ring
                 // does not move the row.
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .child(box_el)
-                .child(Label::new(label).size(LabelSize::Small));
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(Label::new(label).size(LabelSize::Small)),
+                );
 
             if self.disabled {
                 row = row.opacity(0.5);
@@ -170,8 +179,7 @@ impl RenderOnce for Checkbox {
             return row.into_any_element();
         }
 
-        // Bare variant: kept visually identical (16x16, no padding) so existing
-        // inline usages retain their layout.
+        // Bare variant: the box alone, for a row that brings its own label.
         let mut container = box_el.id(self.id);
 
         if self.disabled {

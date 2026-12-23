@@ -18,22 +18,49 @@ const MAX_GREP_MATCHES: usize = 5_000;
 /// minified file cannot fill the whole list.
 const MAX_GREP_MATCHES_PER_FILE: usize = 200;
 
-impl GitProject {
-    /// Run `git grep` synchronously.
-    pub fn git_grep(&self, pattern: &str) -> Result<SearchResults> {
-        git_grep(self.repo_path(), pattern)
+/// How a query is matched. By default it is plain text, and one without
+/// capitals matches in any case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Match the case of the query even when it has no capitals.
+    pub match_case: bool,
+    pub whole_word: bool,
+    /// Read the query as an extended regular expression.
+    pub regex: bool,
+}
+
+impl SearchOptions {
+    /// Whether `query` matches text in any case.
+    pub fn ignores_case(&self, query: &str) -> bool {
+        !self.match_case && !query.chars().any(char::is_uppercase)
     }
 
-    /// Run `git grep` asynchronously.
-    pub fn git_grep_async(
+    fn args(&self, query: &str) -> Vec<&'static str> {
+        let mut args = vec![if self.regex { "-E" } else { "-F" }];
+        if self.ignores_case(query) {
+            args.push("-i");
+        }
+        if self.whole_word {
+            args.push("-w");
+        }
+        args
+    }
+}
+
+impl GitProject {
+    /// Run `git grep` over the checkout at `worktree_path`, on a background
+    /// thread.
+    pub fn git_grep_async_at(
         &self,
         pattern: String,
+        options: SearchOptions,
+        worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<SearchResults>> {
-        let repo_path = self.repo_path().to_path_buf();
+        let repo_path = worktree_path.to_path_buf();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
-                .spawn(async move { git_grep(&repo_path, &pattern) })
+                .spawn(async move { git_grep(&repo_path, &pattern, options) })
                 .await
         })
     }
@@ -41,7 +68,9 @@ impl GitProject {
 
 /// Run `git grep` in the given repository, reading its output as it arrives
 /// and stopping git once [`MAX_GREP_MATCHES`] matches are in.
-pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<SearchResults> {
+///
+/// New files git does not track yet are searched too; ignored ones are not.
+pub fn git_grep(repo_path: &Path, pattern: &str, options: SearchOptions) -> Result<SearchResults> {
     let mut child = super::git_command()
         .current_dir(repo_path)
         // `-z` separates path, line number and content with NUL, the one
@@ -49,8 +78,22 @@ pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<SearchResults> {
         // files, whose "matches" are no line anyone can read. `-e` keeps a
         // pattern starting with `-` from being parsed as an option (searching
         // for "-v" or "-f/etc/passwd" would otherwise change what the command
-        // does); the trailing `--` closes the empty pathspec list.
-        .args(["grep", "-n", "-z", "-I", "-e", pattern, "--"])
+        // does); the trailing `--` closes the empty pathspec list. The rest
+        // undoes what the user's own configuration may add to a line, or take
+        // from what is searched.
+        .args([
+            "grep",
+            "-n",
+            "-z",
+            "-I",
+            "--no-color",
+            "--no-column",
+            "--full-name",
+            "--no-recurse-submodules",
+            "--untracked",
+        ])
+        .args(options.args(pattern))
+        .args(["-e", pattern, "--"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -183,6 +226,71 @@ mod tests {
         (path.to_string(), line_number, content.to_string())
     }
 
+    fn grep(repo: &TempRepo, pattern: &str) -> Result<SearchResults> {
+        git_grep(repo.path(), pattern, SearchOptions::default())
+    }
+
+    /// The lines `query` finds in a file with one of `text` on each.
+    fn found(text: &str, query: &str, options: SearchOptions) -> Vec<String> {
+        let repo = TempRepo::init();
+        repo.commit_file("text.txt", text, "add");
+        git_grep(repo.path(), query, options)
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|found| found.content)
+            .collect()
+    }
+
+    #[test]
+    fn a_query_is_plain_text_unless_asked_otherwise() {
+        let text = "foo.bar[0]\nfooxbar0\n";
+        let plain = SearchOptions::default();
+        assert_eq!(found(text, "foo.bar[0]", plain), ["foo.bar[0]"]);
+        let regex = SearchOptions {
+            regex: true,
+            ..plain
+        };
+        assert_eq!(found(text, "foo.bar[0]", regex), ["fooxbar0"]);
+    }
+
+    #[test]
+    fn a_lower_case_query_matches_any_case() {
+        let text = "TODO one\ntodo two\n";
+        let smart = SearchOptions::default();
+        assert_eq!(found(text, "todo", smart).len(), 2);
+        assert_eq!(found(text, "TODO", smart), ["TODO one"]);
+        let exact = SearchOptions {
+            match_case: true,
+            ..smart
+        };
+        assert_eq!(found(text, "todo", exact), ["todo two"]);
+    }
+
+    #[test]
+    fn whole_word_leaves_out_parts_of_words() {
+        let options = SearchOptions {
+            whole_word: true,
+            ..SearchOptions::default()
+        };
+        assert_eq!(found("scale\nscaled\n", "scale", options), ["scale"]);
+    }
+
+    #[test]
+    fn new_files_are_searched_and_ignored_ones_are_not() {
+        let repo = TempRepo::init();
+        repo.commit_file(".gitignore", "ignored.txt\n", "ignore");
+        repo.write_file("new.txt", "needle\n");
+        repo.write_file("ignored.txt", "needle\n");
+        let paths: Vec<_> = grep(&repo, "needle")
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|found| found.path)
+            .collect();
+        assert_eq!(paths, [PathBuf::from("new.txt")]);
+    }
+
     #[test]
     fn parses_one_match_per_line() {
         assert_eq!(
@@ -272,13 +380,13 @@ mod tests {
             "initial\n",
         );
 
-        let results = git_grep(repo.path(), "8080").unwrap().matches;
+        let results = grep(&repo, "8080").unwrap().matches;
         assert_eq!(results.len(), 1, "got {results:?}");
         assert_eq!(results[0].path, std::path::PathBuf::from("ports.txt"));
         assert_eq!(results[0].line_number, 1);
         assert_eq!(results[0].content, "port: 8080: open");
 
-        let results = git_grep(repo.path(), "started").unwrap().matches;
+        let results = grep(&repo, "started").unwrap().matches;
         assert_eq!(results.len(), 1, "got {results:?}");
         assert_eq!(results[0].line_number, 2);
         assert_eq!(results[0].content, "started at 09:30:45: ok");
@@ -297,7 +405,7 @@ mod tests {
     #[test]
     fn git_grep_finds_match() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "println").unwrap().matches;
+        let results = grep(&repo, "println").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
         assert_eq!(
             results[0].line_number, 2,
@@ -314,14 +422,14 @@ mod tests {
     #[test]
     fn git_grep_multiple_matches() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "fn").unwrap().matches;
+        let results = grep(&repo, "fn").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
     }
 
     #[test]
     fn git_grep_no_matches() {
         let repo = make_test_repo();
-        let results = git_grep(repo.path(), "xyzzy").unwrap().matches;
+        let results = grep(&repo, "xyzzy").unwrap().matches;
         assert_eq!(results.len(), 0);
     }
 
@@ -332,26 +440,36 @@ mod tests {
         let repo = TempRepo::init();
         repo.commit_file("flags.txt", "run with -v for verbose\n", "initial\n");
 
-        let results = git_grep(repo.path(), "-v").unwrap().matches;
+        let results = grep(&repo, "-v").unwrap().matches;
         assert_eq!(results.len(), 1, "expected 1 match, got {:?}", results);
         assert!(results[0].content.contains("-v"));
 
         // An option-shaped pattern with no match is simply "no results", not an
         // error from git rejecting an unknown flag.
-        assert_eq!(
-            git_grep(repo.path(), "--upload-pack=echo")
-                .unwrap()
-                .matches
-                .len(),
-            0
-        );
-        assert_eq!(
-            git_grep(repo.path(), "-f/etc/passwd")
-                .unwrap()
-                .matches
-                .len(),
-            0
-        );
+        assert_eq!(grep(&repo, "--upload-pack=echo").unwrap().matches.len(), 0);
+        assert_eq!(grep(&repo, "-f/etc/passwd").unwrap().matches.len(), 0);
+    }
+
+    /// `color.ui=always` put escape codes around the path, which then opened
+    /// nothing, and `grep.column` a number in front of the text.
+    #[test]
+    fn the_users_grep_configuration_does_not_change_the_results() {
+        let repo = TempRepo::init();
+        repo.commit_file("src/a.rs", "let needle = 1;\n", "initial\n");
+        let mut config = repo.repo().config().unwrap();
+        for (key, value) in [
+            ("color.ui", "always"),
+            ("grep.column", "true"),
+            ("grep.fullName", "false"),
+        ] {
+            config.set_str(key, value).unwrap();
+        }
+
+        let results = grep(&repo, "needle").unwrap().matches;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, PathBuf::from("src/a.rs"));
+        assert_eq!(results[0].line_number, 1);
+        assert_eq!(results[0].content, "let needle = 1;");
     }
 
     #[test]
@@ -424,7 +542,7 @@ mod tests {
         repo.stage("text.txt");
         repo.commit("initial");
 
-        let results = git_grep(repo.path(), "needle").unwrap();
+        let results = grep(&repo, "needle").unwrap();
         assert_eq!(results.matches.len(), 1, "got {results:?}");
         assert_eq!(results.matches[0].path, PathBuf::from("text.txt"));
     }

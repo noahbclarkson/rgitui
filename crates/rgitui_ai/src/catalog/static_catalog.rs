@@ -77,9 +77,7 @@ const GEMINI: &[StaticModel] = &[
     ),
 ];
 
-// `o3` and `o4-mini` are deliberately absent: the o-series rejects both
-// `max_tokens` and a non-default `temperature`, so every request this app
-// builds 400s against them, and they are being retired regardless.
+// `o3` and `o4-mini` are deliberately absent: they are being retired.
 const OPENAI: &[StaticModel] = &[
     model(
         "gpt-5.6-luna",
@@ -115,6 +113,27 @@ const OPENAI: &[StaticModel] = &[
 // `claude-sonnet-4-5-20241022` is deliberately absent: `20241022` is the Claude
 // 3.5 snapshot date attached to a 4.5 name, so it was a guaranteed 404.
 const ANTHROPIC: &[StaticModel] = &[
+    model(
+        "claude-haiku-5-5",
+        "Claude Haiku 5.5",
+        1_000_000,
+        128_000,
+        ToolSupport::Supported,
+    ),
+    model(
+        "claude-sonnet-5-6",
+        "Claude Sonnet 5.6",
+        1_000_000,
+        128_000,
+        ToolSupport::Supported,
+    ),
+    model(
+        "claude-opus-5-6",
+        "Claude Opus 5.6",
+        1_000_000,
+        128_000,
+        ToolSupport::Supported,
+    ),
     model(
         "claude-haiku-4-5",
         "Claude Haiku 4.5",

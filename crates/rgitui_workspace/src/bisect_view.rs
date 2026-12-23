@@ -11,7 +11,9 @@ use rgitui_git::{BisectDecision, BisectLogEntry};
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
-use rgitui_ui::{EmptyState, Label, LabelSize, Scrollbar, Tooltip};
+use rgitui_ui::{
+    Button, ButtonSize, ButtonStyle, EmptyState, Label, LabelSize, Scrollbar, Tooltip,
+};
 
 use crate::keymap;
 use crate::CommandId;
@@ -23,14 +25,8 @@ pub enum BisectViewEvent {
     CommitSelected(String),
     /// User pressed Escape — dismiss the panel.
     Dismissed,
-    /// Copy the OID to clipboard.
-    CopyOID(String),
-    /// Mark the commit as good.
-    Good(String),
-    /// Mark the commit as bad.
-    Bad(String),
-    /// Skip this commit.
-    Skip(String),
+    /// End the bisect and go back to where it was started.
+    End,
 }
 
 /// A bisect viewer panel that shows the git bisect log.
@@ -54,9 +50,16 @@ impl BisectView {
     }
 
     pub fn set_entries(&mut self, entries: Vec<BisectLogEntry>, cx: &mut Context<Self>) {
+        // Steps are only added at the end while a bisect runs.
+        let continued = entries.starts_with(&self.entries);
+        if !continued {
+            self.highlighted_row = None;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        } else if entries.len() > self.entries.len() {
+            self.scroll_handle
+                .scroll_to_item(entries.len() - 1, ScrollStrategy::Bottom);
+        }
         self.entries = Arc::new(entries);
-        self.highlighted_row = None;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -91,6 +94,7 @@ impl BisectView {
                 BisectDecision::Bad => bad += 1,
                 BisectDecision::Skip => skip += 1,
                 BisectDecision::Start => start += 1,
+                BisectDecision::FirstBad | BisectDecision::PossibleFirstBad => {}
             }
         }
         (good, bad, skip, start)
@@ -186,6 +190,15 @@ impl BisectView {
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
                 )
+                .child(
+                    Button::new("bisect-end", t!("bisect.end"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .tooltip(t!("bisect.end.tooltip"))
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(BisectViewEvent::End);
+                        })),
+                )
             })
     }
 
@@ -193,6 +206,16 @@ impl BisectView {
         let editor_bg = cx.colors().editor_background;
         div()
             .id("bisect-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "BisectView List",
+                    &["Menu", "BisectView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
             .bg(editor_bg)
@@ -222,6 +245,7 @@ impl Render for BisectView {
         let active_bg = cx.colors().ghost_element_active;
         let highlight_bg = cx.colors().ghost_element_selected;
         let error_hsla = cx.status().error;
+        let error_bg = cx.status().error_background;
         let success_hsla = cx.status().success;
         let warning_hsla = cx.status().warning;
 
@@ -234,8 +258,11 @@ impl Render for BisectView {
                         let entry = &entries[i];
 
                         let is_highlighted = highlighted_row == Some(i);
+                        let is_result = entry.decision == BisectDecision::FirstBad;
                         let effective_bg = if is_highlighted {
                             highlight_bg
+                        } else if is_result {
+                            error_bg
                         } else {
                             editor_bg
                         };
@@ -248,13 +275,17 @@ impl Render for BisectView {
                             BisectDecision::Good => t!("bisect.decision.good"),
                             BisectDecision::Bad => t!("bisect.decision.bad"),
                             BisectDecision::Skip => t!("bisect.decision.skip"),
+                            BisectDecision::FirstBad => t!("bisect.decision.first_bad"),
+                            BisectDecision::PossibleFirstBad => {
+                                t!("bisect.decision.possible_first_bad")
+                            }
                         };
 
                         let decision_color = match entry.decision {
                             BisectDecision::Start => text_muted,
                             BisectDecision::Good => success_hsla,
-                            BisectDecision::Bad => error_hsla,
-                            BisectDecision::Skip => warning_hsla,
+                            BisectDecision::Bad | BisectDecision::FirstBad => error_hsla,
+                            BisectDecision::Skip | BisectDecision::PossibleFirstBad => warning_hsla,
                         };
 
                         let subject_display: SharedString =
@@ -303,7 +334,7 @@ impl Render for BisectView {
                             )
                             .child(
                                 div()
-                                    .w(rems_from_px(56.))
+                                    .w(rems_from_px(96.))
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(decision_color)

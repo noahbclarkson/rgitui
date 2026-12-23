@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use gpui::{
     FontWeight, HighlightStyle, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
-use rgitui_i18n::{key, t, tp};
+use rgitui_i18n::{key, t, tp, Message};
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     overlay, overlay_card, KeyBinding, Label, LabelSize, OverlayPlacement, Scrollbar, TextInput,
@@ -50,6 +51,10 @@ pub struct CommandContext {
     /// True when HEAD was switched away from a local branch that still exists,
     /// so there is a branch to switch back to.
     pub has_previous_branch: bool,
+    /// True when a recent operation can be undone.
+    pub can_undo: bool,
+    /// True when the worktree in view has untracked files.
+    pub has_untracked: bool,
 }
 
 impl CommandContext {
@@ -68,12 +73,26 @@ impl CommandContext {
             has_multi_commit_selection: false,
             ai_ready: false,
             has_previous_branch: false,
+            can_undo: false,
+            has_untracked: false,
         }
     }
 
     /// Records whether there is a previous branch to switch back to.
     pub fn with_previous_branch(mut self, has_previous_branch: bool) -> Self {
         self.has_previous_branch = has_previous_branch;
+        self
+    }
+
+    /// Records whether there is an operation to undo.
+    pub fn with_undo(mut self, can_undo: bool) -> Self {
+        self.can_undo = can_undo;
+        self
+    }
+
+    /// Records whether the worktree in view has untracked files.
+    pub fn with_untracked(mut self, has_untracked: bool) -> Self {
+        self.has_untracked = has_untracked;
         self
     }
 
@@ -129,6 +148,8 @@ impl CommandContext {
             has_multi_commit_selection: false,
             ai_ready: false,
             has_previous_branch: false,
+            can_undo: false,
+            has_untracked: false,
         }
     }
 }
@@ -156,6 +177,16 @@ pub(crate) const fn has_changes(ctx: CommandContext) -> bool {
 /// Show only when there is a previous branch to switch back to.
 pub(crate) const fn has_previous_branch(ctx: CommandContext) -> bool {
     ctx.has_previous_branch
+}
+
+/// Show only when a recent operation can be undone.
+pub(crate) const fn can_undo(ctx: CommandContext) -> bool {
+    ctx.can_undo
+}
+
+/// Show only when there are untracked files.
+pub(crate) const fn has_untracked(ctx: CommandContext) -> bool {
+    ctx.has_untracked
 }
 
 /// Show only when the repository worktree is clean (no uncommitted changes).
@@ -294,6 +325,8 @@ pub struct CommandPalette {
     focus_handle: FocusHandle,
     /// Pre-computed git context for context-sensitive command filtering.
     context: CommandContext,
+    /// What Undo would take back, shown in place of its description.
+    undo_label: Option<Message>,
     /// Commands run from the palette this session, most recent first. They
     /// lead the list when the query is empty, as in Zed's palette, so running
     /// the same command again is Ctrl+Shift+P, Enter.
@@ -508,7 +541,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             key!("palette.command.clean_untracked"),
             key!("palette.description.clean_untracked"),
             key!("palette.category.git"),
-        ),
+        )
+        .with_predicate(has_untracked),
         PaletteCommand::new(
             CommandId::ResetHard,
             key!("palette.command.reset_hard"),
@@ -722,7 +756,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             key!("palette.command.undo"),
             key!("palette.description.undo"),
             key!("palette.category.edit"),
-        ),
+        )
+        .with_predicate(can_undo),
         PaletteCommand::new(
             CommandId::BisectStart,
             key!("palette.command.bisect_start"),
@@ -847,7 +882,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
 /// order they were run, then the rest in the order the palette declares them.
 /// With a query: the available matches best first, then the matches that
 /// cannot run right now, best first, so they never push a runnable command
-/// down.
+/// down — unless a command is named by the query and nothing that can run is:
+/// Enter would then run something the user did not ask for.
 fn filter_commands(
     commands: &[PaletteCommand],
     context: CommandContext,
@@ -894,15 +930,38 @@ fn filter_commands(
             })
         })
         .collect();
-    // Available before unavailable, then the best rank first; the sort is
-    // stable, so equal ranks keep the declared order.
-    scored.sort_by_key(|(row, rank)| (!row.available, std::cmp::Reverse(*rank)));
+    let runnable_is_named = scored
+        .iter()
+        .any(|(row, rank)| row.available && rank.0 >= TIER_WORD);
+    let group = |row: &PaletteMatch, rank: &MatchRank| {
+        if row.available {
+            1
+        } else if rank.0 >= TIER_WORD && !runnable_is_named {
+            0
+        } else {
+            2
+        }
+    };
+    // The best rank first within each group; the sort is stable, so equal
+    // ranks keep the declared order.
+    scored.sort_by_key(|(row, rank)| (group(row, rank), Reverse(*rank)));
     scored.into_iter().map(|(row, _)| row).collect()
 }
 
 /// How well a command matches the query. Compared as a tuple: the tier first,
-/// then the fuzzy score within it.
-type MatchRank = (u8, usize);
+/// then the shorter name where the name is what matched, then the fuzzy score.
+type MatchRank = (u8, Reverse<usize>, usize);
+
+/// The letters appear in order, scattered.
+const TIER_SCATTERED: u8 = 0;
+/// The label or id contains the query somewhere.
+const TIER_CONTAINS: u8 = 1;
+/// A word of the name starts with the query.
+const TIER_WORD: u8 = 2;
+/// The name starts with the query.
+const TIER_PREFIX: u8 = 3;
+/// The query is the name.
+const TIER_EXACT: u8 = 4;
 
 /// The name part of a palette label: `"Git: Stash"` is `"Stash"`.
 fn command_name(label: &str) -> &str {
@@ -920,13 +979,33 @@ fn word_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Where in `name` each word of a query of several words starts a word, in
+/// order; `None` when one does not. "hard reset" finds "Reset Hard".
+fn word_matches(query: &str, name: &str) -> Option<Vec<Range<usize>>> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(words.len());
+    for word in words {
+        let start = word_starts(name).find(|&start| {
+            name[start..].starts_with(word)
+                && !ranges
+                    .iter()
+                    .any(|taken: &Range<usize>| taken.contains(&start))
+        })?;
+        ranges.push(start..start + word.len());
+    }
+    ranges.sort_by_key(|range| range.start);
+    Some(ranges)
+}
+
 /// Ranks `command` for `query` (lower-cased), or `None` when it does not match.
 ///
 /// A scattered-letter match alone ranked "Workspace: Restore Last" above
 /// "Git: Stash" for "sta". Typed text is nearly always the start of a word in
-/// the name, so the tiers are: the name starts with the query, then a word of
-/// the name does, then the label or id contains it anywhere, then the letters
-/// appear in order.
+/// the name, so what matched decides first, and among names it is the shortest:
+/// "push" is Push before it is Push All.
 fn rank_command(command: &PaletteCommand, query: &str) -> Option<MatchRank> {
     let label = command.label().to_lowercase();
     let name = command_name(&label);
@@ -935,17 +1014,25 @@ fn rank_command(command: &PaletteCommand, query: &str) -> Option<MatchRank> {
     let fuzzy = [label.as_str(), id.as_str(), category.as_str()]
         .iter()
         .filter_map(|target| rgitui_ui::fuzzy_score(query, target))
-        .max()?;
-    let tier = if name.starts_with(query) {
-        3
+        .max();
+    let every_word = word_matches(query, name).is_some();
+    if fuzzy.is_none() && !every_word {
+        return None;
+    }
+    let query = query.trim_end();
+    let tier = if name == query {
+        TIER_EXACT
+    } else if name.starts_with(query) {
+        TIER_PREFIX
     } else if word_starts(name).any(|start| name[start..].starts_with(query)) {
-        2
-    } else if label.contains(query) || id.contains(query) {
-        1
+        TIER_WORD
+    } else if every_word || label.contains(query) || id.contains(query) {
+        TIER_CONTAINS
     } else {
-        0
+        TIER_SCATTERED
     };
-    Some((tier, fuzzy))
+    let length = if tier >= TIER_WORD { name.len() } else { 0 };
+    Some((tier, Reverse(length), fuzzy.unwrap_or(0)))
 }
 
 /// The byte ranges of `target` to highlight for `query`.
@@ -968,6 +1055,12 @@ fn match_ranges(query: &str, target: &str) -> Vec<Range<usize>> {
         if let Some(start) = at_word.or_else(|| name.find(query)) {
             let start = name_start + start;
             return std::iter::once(start..start + query.len()).collect();
+        }
+        if let Some(ranges) = word_matches(&query.to_lowercase(), name) {
+            return ranges
+                .into_iter()
+                .map(|range| name_start + range.start..name_start + range.end)
+                .collect();
         }
     }
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -998,7 +1091,7 @@ fn unavailable_reason(
 ) -> Option<SharedString> {
     use std::ptr::fn_addr_eq;
     type Predicate = fn(CommandContext) -> bool;
-    let reasons: [(Predicate, &'static str); 11] = [
+    let reasons: [(Predicate, &'static str); 13] = [
         (has_remotes, key!("palette.unavailable.remotes")),
         (has_changes, key!("palette.unavailable.changes")),
         (has_staged, key!("palette.unavailable.staged")),
@@ -1019,6 +1112,8 @@ fn unavailable_reason(
             key!("palette.unavailable.multi_selection"),
         ),
         (ai_ready, key!("palette.unavailable.ai")),
+        (can_undo, key!("palette.unavailable.undo")),
+        (has_untracked, key!("palette.unavailable.untracked")),
     ];
     if fn_addr_eq(predicate, ai_ready as Predicate) && !context.has_staged {
         return Some(t!("palette.unavailable.staged"));
@@ -1067,6 +1162,7 @@ impl CommandPalette {
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             context: CommandContext::none(),
+            undo_label: None,
             recent: Vec::new(),
         }
     }
@@ -1100,6 +1196,11 @@ impl CommandPalette {
     /// Called by the workspace whenever the project state changes.
     pub fn set_context(&mut self, context: CommandContext) {
         self.context = context;
+    }
+
+    /// Say what Undo would take back.
+    pub fn set_undo_label(&mut self, label: Option<Message>) {
+        self.undo_label = label;
     }
 
     fn update_filter(&mut self, cx: &mut Context<Self>) {
@@ -1229,6 +1330,7 @@ impl Render for CommandPalette {
             let hover_bg = colors.ghost_element_hover;
             let accent = colors.text_accent;
             let context = self.context;
+            let undo_label = self.undo_label.clone();
 
             let commands: Arc<Vec<PaletteCommand>> = Arc::new(self.commands.clone());
             let filtered: Arc<Vec<PaletteMatch>> = Arc::new(self.filtered.clone());
@@ -1271,7 +1373,10 @@ impl Render for CommandPalette {
                                     .collect();
 
                             let secondary: Option<SharedString> = if row.available {
-                                Some(cmd.description())
+                                Some(match &undo_label {
+                                    Some(label) if cmd.id == CommandId::Undo => label.translated(),
+                                    _ => cmd.description(),
+                                })
                             } else {
                                 unavailable_reason(cmd.predicate, context)
                             };
@@ -1392,9 +1497,13 @@ impl Render for CommandPalette {
                         .color(Color::Placeholder),
                 )
                 .child(
-                    Label::new(t!("palette.hint.dismiss"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
+                    Label::new(if self.query_editor.read(cx).is_empty() {
+                        t!("palette.hint.dismiss")
+                    } else {
+                        t!("palette.hint.clear")
+                    })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
                 )
                 .when(!query.is_empty() && filtered_count > 0, |footer| {
                     let available = self.filtered.iter().filter(|row| row.available).count();
@@ -1705,6 +1814,50 @@ mod filter_tests {
             .all(|row| !row.available));
     }
 
+    /// Everything a repository needs for the common commands to be available.
+    fn context_with_everything() -> CommandContext {
+        CommandContext {
+            has_changes: true,
+            has_staged: true,
+            has_stashes: true,
+            has_remotes: true,
+            ..CommandContext::none()
+        }
+    }
+
+    /// "push" and Enter used to publish every open repository's branch.
+    #[test]
+    fn typing_a_command_s_name_selects_that_command() {
+        let commands = palette_commands();
+        let context = context_with_everything();
+        for (query, expected) in [
+            ("push", CommandId::Push),
+            ("pull", CommandId::Pull),
+            ("stash", CommandId::StashSave),
+            ("reset", CommandId::ResetHard),
+            ("push all", CommandId::PushAll),
+        ] {
+            let rows = filter_commands(&commands, context, query, &[]);
+            assert_eq!(commands[rows[0].index].id, expected, "for \"{query}\"");
+        }
+    }
+
+    #[test]
+    fn a_command_named_but_not_available_is_not_replaced_by_a_weak_match() {
+        let commands = palette_commands();
+        let clean = CommandContext {
+            has_remotes: true,
+            ..CommandContext::none()
+        };
+        let rows = filter_commands(&commands, clean, "reset", &[]);
+        assert_eq!(commands[rows[0].index].id, CommandId::ResetHard);
+        assert!(!rows[0].available);
+
+        // Something runnable is named too, so it leads.
+        let rows = filter_commands(&commands, clean, "sta", &[]);
+        assert!(rows[0].available, "{:?}", commands[rows[0].index].id);
+    }
+
     #[test]
     fn an_unavailable_command_says_why() {
         let context = context_without_remotes();
@@ -1728,6 +1881,22 @@ mod filter_tests {
         assert_eq!(match_ranges("sta", "Git: Stash"), vec![5..8]);
         assert_eq!(match_ranges("bra", "Git: Create Branch"), vec![12..15]);
         assert_eq!(match_ranges("gf", "Git: Fetch"), vec![0..1, 5..6]);
+    }
+
+    #[test]
+    fn the_words_of_a_name_match_in_any_order() {
+        let commands = palette_commands();
+        let hard = commands
+            .iter()
+            .find(|command| command.id == CommandId::ResetHard)
+            .unwrap();
+        assert!(rank_command(hard, "hard reset").is_some());
+        assert!(rank_command(hard, "hard rebase").is_none());
+        assert_eq!(
+            match_ranges("hard reset", "Git: Reset Hard"),
+            [5..10, 11..15]
+        );
+        assert!(word_matches("stash stash", "stash").is_none());
     }
 
     #[test]

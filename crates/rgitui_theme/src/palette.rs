@@ -219,19 +219,65 @@ fn darker(a: Hsla, b: Hsla) -> Hsla {
     }
 }
 
+/// What coloured text is drawn on.
+struct TextGrounds {
+    /// Where most of it sits: the side panels and the main content.
+    panels: [Hsla; 2],
+    /// Every surface, plain and with a selected row's overlay.
+    all: [Hsla; 8],
+}
+
+impl TextGrounds {
+    fn new(background: Hsla, surface: Hsla, panel: Hsla, elevated: Hsla, selected: Hsla) -> Self {
+        let plain = [background, surface, panel, elevated];
+        Self {
+            panels: [surface, panel],
+            all: std::array::from_fn(|i| match plain.get(i) {
+                Some(ground) => *ground,
+                None => plain[i - plain.len()].blend(selected),
+            }),
+        }
+    }
+
+    /// `color` as text: body-text contrast in the panels, and enough to be
+    /// read on a selected row and on the other surfaces.
+    fn readable(&self, color: Hsla, lighten: bool) -> Hsla {
+        ensure_by(color, lighten, |color| {
+            let reaches = |min: f32| move |ground: &Hsla| contrast_ratio(color, *ground) >= min;
+            self.panels.iter().all(reaches(MIN_TEXT_CONTRAST))
+                && self.all.iter().all(reaches(MIN_SECONDARY_TEXT_CONTRAST))
+        })
+    }
+}
+
+/// Alpha of the tint a chip lays under text of the same colour.
+pub const CHIP_TINT_ALPHA: f32 = 0.15;
+/// Alpha of the tint behind the line number and sign of a changed line, the
+/// strongest one the diff lays under muted text.
+const DIFF_GUTTER_ALPHA: f32 = 0.20;
+
+/// `color` as text on a tint of itself (see [`CHIP_TINT_ALPHA`]) over the
+/// panels of a theme: moved just far enough from the tint to be read.
+pub fn text_on_own_tint(color: Hsla, colors: &ThemeColors) -> Hsla {
+    let grounds = [colors.surface_background, colors.panel_background]
+        .map(|ground| mix(ground, color, CHIP_TINT_ALPHA));
+    let lighten = crate::contrast::relative_luminance(colors.panel_background) < 0.18;
+    ensure_contrast(color, &grounds, MIN_TEXT_CONTRAST, lighten)
+}
+
 /// The accent tokens for `accent` on a theme whose text sits on `grounds`.
-pub(crate) struct AccentTokens {
+struct AccentTokens {
     pub fill: Hsla,
     pub hover: Hsla,
     pub active: Hsla,
     pub on_accent: Hsla,
-    /// The accent as text and as a focus ring, held to the indicator floor.
+    /// The accent as text and as a focus ring.
     pub foreground: Hsla,
 }
 
-pub(crate) fn accent_tokens(
+fn accent_tokens(
     accent: Hsla,
-    grounds: &[Hsla],
+    grounds: &TextGrounds,
     darkest: Hsla,
     lighten: bool,
 ) -> AccentTokens {
@@ -255,7 +301,7 @@ pub(crate) fn accent_tokens(
         hover: mix(accent, towards, ACCENT_HOVER_MIX),
         active: mix(accent, towards, ACCENT_ACTIVE_MIX),
         on_accent: label,
-        foreground: ensure_contrast(accent, grounds, MIN_INDICATOR_CONTRAST, lighten),
+        foreground: grounds.readable(accent, lighten),
     }
 }
 
@@ -345,7 +391,27 @@ pub fn derive(palette: &ThemePalette, appearance: Appearance) -> (ThemeColors, S
         lighten,
     );
 
-    let text_muted = floor(p.text_muted, MIN_SECONDARY_TEXT_CONTRAST);
+    let text_grounds = TextGrounds::new(
+        p.background,
+        p.surface,
+        p.panel,
+        p.elevated,
+        overlay(selected),
+    );
+    let readable = |color: Hsla| text_grounds.readable(color, lighten);
+    let vc_added = readable(p.added);
+    let vc_deleted = readable(p.deleted);
+    // Muted text carries content too: authors, dates, descriptions, and the
+    // line numbers on the tinted gutter of a changed line.
+    let gutters = [vc_added, vc_deleted].map(|tint| mix(p.panel, tint, DIFF_GUTTER_ALPHA));
+    let text_muted = ensure_by(readable(p.text_muted), lighten, |muted| {
+        grounds
+            .iter()
+            .all(|ground| contrast_ratio(muted, *ground) >= MIN_TEXT_CONTRAST)
+            && gutters
+                .iter()
+                .all(|gutter| contrast_ratio(muted, *gutter) >= MIN_SECONDARY_TEXT_CONTRAST)
+    });
     let text_placeholder = floor(p.text_placeholder, MIN_SECONDARY_TEXT_CONTRAST);
     let text_disabled = ensure_contrast(
         p.text_disabled,
@@ -354,9 +420,8 @@ pub fn derive(palette: &ThemePalette, appearance: Appearance) -> (ThemeColors, S
         lighten,
     );
     let darkest = darker(p.background, p.text);
-    let accent = accent_tokens(p.accent, &grounds, darkest, lighten);
+    let accent = accent_tokens(p.accent, &text_grounds, darkest, lighten);
 
-    let readable = |color: Hsla| floor(color, MIN_SECONDARY_TEXT_CONTRAST);
     let lanes = p.lanes.map(|lane| {
         ensure_contrast(
             lane,
@@ -423,9 +488,9 @@ pub fn derive(palette: &ThemePalette, appearance: Appearance) -> (ThemeColors, S
 
         hint_background: with_alpha(info, hint_alpha),
 
-        vc_added: readable(p.added),
+        vc_added,
         vc_modified: readable(p.modified),
-        vc_deleted: readable(p.deleted),
+        vc_deleted,
         vc_conflict: readable(p.conflict),
         vc_renamed: readable(p.renamed),
         vc_untracked: readable(p.untracked),
@@ -451,12 +516,13 @@ pub fn derive(palette: &ThemePalette, appearance: Appearance) -> (ThemeColors, S
 /// `colors` with their accent replaced by `accent`: the primary button, the
 /// focus ring, selected labels and text selection all follow it.
 pub fn apply_accent(colors: &mut ThemeColors, accent: Hsla, appearance: Appearance) {
-    let grounds = [
+    let grounds = TextGrounds::new(
         colors.background,
         colors.surface_background,
         colors.panel_background,
         colors.elevated_surface_background,
-    ];
+        colors.ghost_element_selected,
+    );
     let darkest = darker(colors.background, colors.text);
     let tokens = accent_tokens(
         Hsla { a: 1.0, ..accent },

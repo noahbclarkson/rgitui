@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use rgitui_i18n::{msg, Message};
-pub use rgitui_settings::PullLocalChanges;
+pub use rgitui_settings::{PullDiverged, PullLocalChanges};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -148,6 +148,28 @@ pub fn commit_checkout(refs: &[RefLabel], head_branch: Option<&str>) -> CommitCh
         })
 }
 
+/// Something HEAD can be moved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutTarget {
+    /// A local branch, or a remote-tracking one (`origin/main`) to create a
+    /// local branch for.
+    Branch(String),
+    /// A commit, with HEAD detached at it.
+    Commit(git2::Oid),
+    /// A tag's commit, with HEAD detached at it.
+    Tag(String),
+}
+
+impl CheckoutTarget {
+    /// The branch or tag name, or the commit's short id.
+    pub fn label(&self) -> String {
+        match self {
+            CheckoutTarget::Branch(name) | CheckoutTarget::Tag(name) => name.clone(),
+            CheckoutTarget::Commit(oid) => format!("{oid:.7}"),
+        }
+    }
+}
+
 /// Information about a single commit.
 #[derive(Debug, Clone)]
 pub struct CommitInfo {
@@ -228,6 +250,17 @@ pub struct RemoteInfo {
     pub push_url: Option<String>,
 }
 
+/// Where a push sends a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    pub remote: String,
+    /// The branch on the remote.
+    pub branch: String,
+    /// The push also makes the branch track its target: it has no upstream
+    /// yet, or one with a different name.
+    pub set_upstream: bool,
+}
+
 /// Information about a worktree attached to this repository.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorktreeInfo {
@@ -272,6 +305,55 @@ pub struct StashEntry {
     pub index: usize,
     pub message: String,
     pub oid: git2::Oid,
+    /// When it was made, as a Unix timestamp.
+    pub time: Option<i64>,
+}
+
+impl StashEntry {
+    /// The stash's message without the "On main:" git puts before it. A stash
+    /// saved without a message is named after the commit it was made on, as
+    /// `WIP: <subject>`.
+    pub fn name(&self) -> String {
+        let line = self.message.lines().next().unwrap_or_default().trim();
+        let name = match split_stash_message(line) {
+            Some((_, rest, false)) => rest.to_string(),
+            Some((_, rest, true)) => {
+                let subject = match rest.split_once(' ') {
+                    Some((id, subject)) if id.chars().all(|c| c.is_ascii_hexdigit()) => subject,
+                    _ => rest,
+                };
+                format!("WIP: {}", subject.trim())
+            }
+            None => line.to_string(),
+        };
+        if name.is_empty() {
+            format!("stash@{{{}}}", self.index)
+        } else {
+            name
+        }
+    }
+
+    /// The branch the stash was made on; `None` when HEAD was detached or the
+    /// message does not say.
+    pub fn branch(&self) -> Option<&str> {
+        let (branch, _, _) = split_stash_message(self.message.lines().next()?.trim())?;
+        (branch != "(no branch)").then_some(branch)
+    }
+}
+
+/// Splits git's "On <branch>: <message>" and "WIP on <branch>: <id> <subject>"
+/// into the branch, the rest, and whether it is the second.
+fn split_stash_message(line: &str) -> Option<(&str, &str, bool)> {
+    let (rest, unnamed) = match line.strip_prefix("WIP on ") {
+        Some(rest) => (rest, true),
+        None => (line.strip_prefix("On ")?, false),
+    };
+    let (branch, rest) = rest.split_once(": ")?;
+    // A branch name has no spaces, so this is a message that starts with "On".
+    if branch.contains(' ') && branch != "(no branch)" {
+        return None;
+    }
+    Some((branch, rest.trim(), unnamed))
 }
 
 /// Status of a file in the working tree.
@@ -596,6 +678,24 @@ pub struct ThreeWayFileDiff {
     pub is_special_file: bool,
     /// File mode selected by libgit2 for an assembled text result.
     pub result_mode: u32,
+    /// What the two sides are called.
+    pub sides: ConflictSides,
+}
+
+/// Where one side of a conflict came from, as far as it is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictSide {
+    /// The branch the side is on.
+    pub name: Option<String>,
+    pub oid: Option<git2::Oid>,
+}
+
+/// Where the current ("ours") and incoming ("theirs") sides of a conflict came
+/// from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictSides {
+    pub current: ConflictSide,
+    pub incoming: ConflictSide,
 }
 
 impl ThreeWayFileDiff {
@@ -668,6 +768,17 @@ impl RepoState {
         }
     }
 
+    /// The `git` subcommand whose `--skip` leaves out the commit this state is
+    /// stopped at and carries on with the rest, or `None` where there is no
+    /// rest: a merge, or a single cherry-pick or revert, which is skipped by
+    /// aborting it.
+    pub fn skip_subcommand(&self) -> Option<&'static str> {
+        match self {
+            RepoState::Merge | RepoState::Revert | RepoState::CherryPick => None,
+            _ => self.continue_subcommand(),
+        }
+    }
+
     /// The operation kind this state belongs to, so continuing or aborting it
     /// is reported under the same kind that started it.
     pub fn operation_kind(&self) -> GitOperationKind {
@@ -685,7 +796,7 @@ impl RepoState {
         }
     }
 
-    /// The state as a label: "Merging", "Rebasing (interactive)".
+    /// The state as a label: "Merging", "Rebasing".
     pub fn label(&self) -> Message {
         match self {
             RepoState::Clean => msg!("git.state.clean"),
@@ -696,7 +807,8 @@ impl RepoState {
             RepoState::CherryPickSequence => msg!("git.state.cherry_picking"),
             RepoState::Bisect => msg!("git.state.bisecting"),
             RepoState::Rebase => msg!("git.state.rebasing"),
-            RepoState::RebaseInteractive => msg!("git.state.rebasing_interactive"),
+            // Also what a plain `git rebase` leaves behind when it stops.
+            RepoState::RebaseInteractive => msg!("git.state.rebasing"),
             RepoState::RebaseMerge => msg!("git.state.rebasing"),
             RepoState::ApplyMailbox => msg!("git.state.applying_patches"),
             RepoState::ApplyMailboxOrRebase => msg!("git.state.applying_patches"),
@@ -726,6 +838,7 @@ impl RepoState {
 #[derive(Debug, Clone)]
 pub enum RebaseEntryAction {
     Pick,
+    /// Give the commit this subject, keeping the rest of its message.
     Reword(String),
     Squash,
     Fixup,
@@ -738,6 +851,17 @@ pub struct RebasePlanEntry {
     pub oid: String,
     pub message: String,
     pub action: RebaseEntryAction,
+}
+
+/// What a reset does with the changes between HEAD and the commit it goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetMode {
+    /// Leave them staged.
+    Soft,
+    /// Leave them in the working tree, unstaged.
+    Mixed,
+    /// Discard them, and every uncommitted change to a tracked file.
+    Hard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -761,9 +885,12 @@ pub enum GitOperationKind {
     Branch,
     Tag,
     Discard,
+    /// Adding a path to `.gitignore`.
+    Ignore,
     Rebase,
     Bisect,
     Worktree,
+    Submodule,
     ResolveConflict,
     Clean,
     Clone,
@@ -771,6 +898,8 @@ pub enum GitOperationKind {
     ApplyToWorktree,
     /// Removing diff content from another revision out of the working tree.
     RevertInWorktree,
+    /// Taking back an earlier operation.
+    Undo,
 }
 
 impl GitOperationKind {
@@ -814,14 +943,17 @@ impl GitOperationKind {
             GitOperationKind::Branch => msg!("git.operation.branch"),
             GitOperationKind::Tag => msg!("git.operation.tag"),
             GitOperationKind::Discard => msg!("git.operation.discard"),
+            GitOperationKind::Ignore => msg!("git.operation.ignore"),
             GitOperationKind::Rebase => msg!("git.operation.rebase"),
             GitOperationKind::Bisect => msg!("git.operation.bisect"),
             GitOperationKind::Worktree => msg!("git.operation.worktree"),
+            GitOperationKind::Submodule => msg!("git.operation.submodule"),
             GitOperationKind::ResolveConflict => msg!("git.operation.resolve_conflict"),
             GitOperationKind::Clean => msg!("git.operation.clean"),
             GitOperationKind::Clone => msg!("git.operation.clone"),
             GitOperationKind::ApplyToWorktree => msg!("git.operation.apply_to_worktree"),
             GitOperationKind::RevertInWorktree => msg!("git.operation.revert_in_worktree"),
+            GitOperationKind::Undo => msg!("git.operation.undo"),
         }
     }
 }
@@ -861,13 +993,22 @@ pub struct GitOperationUpdate {
     pub failure: Option<crate::OperationFailure>,
 }
 
-/// What a finished pull was asked to do about uncommitted changes, and whether
-/// they are what stopped it.
+/// How a pull treats the cases it cannot just fast-forward through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PullOptions {
+    /// What to do about uncommitted changes.
+    pub local_changes: PullLocalChanges,
+    /// What to do when both sides have new commits.
+    pub diverged: PullDiverged,
+}
+
+/// How a finished pull was asked to run, and whether uncommitted changes are
+/// what stopped it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullAttempt {
-    /// How the pull treated uncommitted changes, so that a pull the user ran
-    /// with autostash is not retried without.
-    pub local_changes: PullLocalChanges,
+    /// What the pull was run with, so that one the user ran with autostash or
+    /// chose to rebase is not retried without.
+    pub options: PullOptions,
     /// The pull was refused because of uncommitted changes to tracked files
     /// and for no other reason, so the same pull with autostash gets past it.
     pub blocked_by_local_changes: bool,
@@ -875,6 +1016,34 @@ pub struct PullAttempt {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stash_is_named_by_its_message_or_the_commit_it_was_made_on() {
+        let stash = |message: &str| StashEntry {
+            index: 2,
+            message: message.into(),
+            oid: git2::Oid::ZERO_SHA1,
+            time: None,
+        };
+        let named = stash("On feature/login: try a different epoch");
+        assert_eq!(named.name(), "try a different epoch");
+        assert_eq!(named.branch(), Some("feature/login"));
+
+        let unnamed = stash("WIP on main: 104db9e chore: vendor lib");
+        assert_eq!(unnamed.name(), "WIP: chore: vendor lib");
+        assert_eq!(unnamed.branch(), Some("main"));
+
+        let detached = stash("WIP on (no branch): 104db9e chore: vendor lib");
+        assert_eq!(detached.name(), "WIP: chore: vendor lib");
+        assert_eq!(detached.branch(), None);
+
+        let own_words = stash("On second thought: keep this");
+        assert_eq!(own_words.name(), "On second thought: keep this");
+        assert_eq!(own_words.branch(), None);
+
+        assert_eq!(stash("autostash").name(), "autostash");
+        assert_eq!(stash("").name(), "stash@{2}");
+    }
+
     #[test]
     fn a_change_summary_counts_each_file_once_and_adds_its_lines() {
         use super::{ChangeSummary, FileChangeKind, FileStatus, WorkingTreeStatus};
@@ -952,6 +1121,26 @@ mod tests {
             RepoState::ApplyMailboxOrRebase.continue_subcommand(),
             Some("am")
         );
+    }
+
+    #[test]
+    fn only_a_run_of_commits_can_skip_one() {
+        assert_eq!(
+            RepoState::RebaseInteractive.skip_subcommand(),
+            Some("rebase")
+        );
+        assert_eq!(
+            RepoState::CherryPickSequence.skip_subcommand(),
+            Some("cherry-pick")
+        );
+        for state in [
+            RepoState::Clean,
+            RepoState::Merge,
+            RepoState::CherryPick,
+            RepoState::Bisect,
+        ] {
+            assert_eq!(state.skip_subcommand(), None);
+        }
     }
 
     #[test]
@@ -1143,10 +1332,7 @@ mod tests {
         );
         assert_eq!(RepoState::Bisect.label().english(), "Bisecting");
         assert_eq!(RepoState::Rebase.label().english(), "Rebasing");
-        assert_eq!(
-            RepoState::RebaseInteractive.label().english(),
-            "Rebasing (interactive)"
-        );
+        assert_eq!(RepoState::RebaseInteractive.label().english(), "Rebasing");
         assert_eq!(RepoState::RebaseMerge.label().english(), "Rebasing");
         assert_eq!(
             RepoState::ApplyMailbox.label().english(),

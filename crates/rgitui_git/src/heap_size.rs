@@ -11,7 +11,8 @@ use rgitui_perf::{Census, HeapSize};
 
 use crate::graph::{GraphEdge, GraphRow};
 use crate::project::{
-    BlameEntry, BlameLine, ReflogEntryInfo, WorktreeFileSnapshot, WorktreeFileState,
+    BlameEntry, BlameLine, FileHistoryEntry, ReflogEntryInfo, WorktreeFileSnapshot,
+    WorktreeFileState,
 };
 use crate::types::{
     BranchInfo, CommitDiff, CommitInfo, DiffHunk, DiffLine, FileChangeKind, FileDiff, FileStatus,
@@ -166,6 +167,14 @@ impl HeapSize for BlameEntry {
         self.short_id.heap_size(census)
             + self.author.heap_size(census)
             + self.email.heap_size(census)
+            + self.summary.heap_size(census)
+            + self.path.heap_size(census)
+    }
+}
+
+impl HeapSize for FileHistoryEntry {
+    fn heap_size(&self, census: &mut Census) -> usize {
+        self.commit.heap_size(census) + self.path.heap_size(census)
     }
 }
 

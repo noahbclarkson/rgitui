@@ -1,6 +1,14 @@
+use super::auth::run_git_network_command_to;
+use super::checkout::{git_output, git_said};
+use super::messages::error;
+use super::process::OperationCancel;
+use super::{GitProject, GitProjectEvent};
+use crate::types::GitOperationKind;
 use anyhow::{Context as _, Result};
-use git2::{Repository, SubmoduleUpdateOptions};
-use std::path::PathBuf;
+use git2::Repository;
+use gpui::{AsyncApp, Context, Task, WeakEntity};
+use rgitui_i18n::{msg, Message};
+use std::path::{Path, PathBuf};
 
 /// Information about a submodule in the repository.
 #[derive(Debug, Clone)]
@@ -73,177 +81,229 @@ pub fn compute_submodules(repo: &Repository) -> Result<Vec<SubmoduleInfo>> {
     Ok(result)
 }
 
-/// Initialize a submodule by name.
-/// This copies submodule info from .gitmodules to .git/config.
-pub fn submodule_init(repo: &Repository, name: &str) -> Result<()> {
-    let submodules = repo
-        .submodules()
-        .context("Failed to enumerate submodules")?;
-
-    for mut submodule in submodules {
-        if submodule
-            .name()
-            .is_ok_and(|submodule_name| submodule_name == name)
-        {
-            submodule
-                .init(false)
-                .context("Failed to initialize submodule")?;
-            return Ok(());
-        }
+/// Bring the submodule `name` at `path` in the checkout at `worktree_path` to
+/// the commit the checkout records for it, cloning it first if need be, and its
+/// own submodules with it.
+///
+/// git does all of it: libgit2 is built without the network transports. It
+/// refuses to touch a submodule whose uncommitted changes are in the way.
+/// `options` go before the subcommand.
+fn update_submodule(worktree_path: &Path, name: &str, path: &Path, options: &[&str]) -> Result<()> {
+    let path = path
+        .to_str()
+        .with_context(|| format!("The path of the submodule {name} is not valid UTF-8."))?;
+    // This writes the URL the clone will use into the configuration, with a
+    // relative one in `.gitmodules` resolved: the host to have credentials for.
+    let init = git_output(
+        worktree_path,
+        &["--literal-pathspecs", "submodule", "init", "--", path],
+    )?;
+    if !init.status.success() {
+        return Err(error(Message::verbatim(git_said(&init))));
     }
-
-    anyhow::bail!("Submodule '{}' not found", name)
+    let url = Repository::open(worktree_path)?
+        .config()?
+        .get_string(&format!("submodule.{name}.url"))
+        .ok();
+    let args = [
+        options,
+        &[
+            "--literal-pathspecs",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+            "--",
+            path,
+        ],
+    ]
+    .concat();
+    run_git_network_command_to(worktree_path, &args, url, &OperationCancel::default())?;
+    Ok(())
 }
 
-/// Update a submodule by name.
-/// This fetches and checks out the submodule to the expected commit.
-pub fn submodule_update(repo: &Repository, name: &str, init: bool) -> Result<()> {
-    let submodules = repo
-        .submodules()
-        .context("Failed to enumerate submodules")?;
-
-    for mut submodule in submodules {
-        if submodule
-            .name()
-            .is_ok_and(|submodule_name| submodule_name == name)
-        {
-            let mut opts = SubmoduleUpdateOptions::new();
-            submodule
-                .update(init, Some(&mut opts))
-                .context("Failed to update submodule")?;
-            return Ok(());
-        }
+/// [`update_submodule`] for the submodule called `name`, or for all of them.
+/// One that fails does not keep the others from being updated.
+fn update_submodules(worktree_path: &Path, name: Option<&str>, options: &[&str]) -> Result<()> {
+    let wanted: Vec<SubmoduleInfo> = compute_submodules(&Repository::open(worktree_path)?)?
+        .into_iter()
+        .filter(|submodule| name.is_none_or(|name| submodule.name == name))
+        .collect();
+    if let (Some(name), true) = (name, wanted.is_empty()) {
+        return Err(error(msg!("git.error.no_submodule", name = name)));
     }
-
-    anyhow::bail!("Submodule '{}' not found", name)
-}
-
-/// Initialize all submodules.
-pub fn submodule_init_all(repo: &Repository) -> Result<Vec<String>> {
-    let submodules = repo
-        .submodules()
-        .context("Failed to enumerate submodules")?;
-
-    let mut initialized = Vec::new();
-    for mut submodule in submodules {
-        let name = submodule.name().unwrap_or("unknown").to_string();
-        submodule
-            .init(false)
-            .context(format!("Failed to initialize submodule '{}'", name))?;
-        initialized.push(name);
+    let mut failures: Vec<(String, anyhow::Error)> = wanted
+        .into_iter()
+        .filter_map(|submodule| {
+            update_submodule(worktree_path, &submodule.name, &submodule.path, options)
+                .err()
+                .map(|error| (submodule.name, error))
+        })
+        .collect();
+    match failures.len() {
+        0 => Ok(()),
+        // On its own it keeps its cause, which may be credentials to set up.
+        1 => Err(failures.remove(0).1),
+        _ => Err(error(Message::verbatim(
+            failures
+                .iter()
+                .map(|(name, error)| format!("{name}: {error}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))),
     }
-
-    Ok(initialized)
 }
-
-/// Update all submodules.
-pub fn submodule_update_all(repo: &Repository, init: bool) -> Result<Vec<String>> {
-    let submodules = repo
-        .submodules()
-        .context("Failed to enumerate submodules")?;
-
-    let mut updated = Vec::new();
-    for mut submodule in submodules {
-        let name = submodule.name().unwrap_or("unknown").to_string();
-        let mut opts = SubmoduleUpdateOptions::new();
-        submodule
-            .update(init, Some(&mut opts))
-            .context(format!("Failed to update submodule '{}'", name))?;
-        updated.push(name);
-    }
-
-    Ok(updated)
-}
-
-use gpui::{AsyncApp, Context, Task, WeakEntity};
-
-use super::GitProject;
 
 impl GitProject {
-    /// Get submodule status synchronously.
-    pub fn submodules(&self) -> Result<Vec<SubmoduleInfo>> {
-        let repo = self.open_repo()?;
-        compute_submodules(&repo)
-    }
-
-    /// Get submodule status asynchronously.
-    pub fn submodules_async(&self, cx: &mut Context<Self>) -> Task<Result<Vec<SubmoduleInfo>>> {
-        let repo_path = self.repo_path().to_path_buf();
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path).context("Failed to open repository")?;
-                    compute_submodules(&repo)
-                })
-                .await
-        })
-    }
-
-    /// Initialize a submodule by name (async).
-    pub fn submodule_init_async(&self, name: String, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let repo_path = self.repo_path().to_path_buf();
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path).context("Failed to open repository")?;
-                    submodule_init(&repo, &name)
-                })
-                .await
-        })
-    }
-
-    /// Update a submodule by name (async).
-    pub fn submodule_update_async(
+    /// The submodules of the checkout at `worktree_path`, read on a background
+    /// thread.
+    pub fn submodules_async_at(
         &self,
-        name: String,
-        init: bool,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<SubmoduleInfo>>> {
+        let worktree_path = worktree_path.to_path_buf();
+        cx.background_executor().spawn(async move {
+            let repo = Repository::open(&worktree_path).context("Failed to open repository")?;
+            compute_submodules(&repo)
+        })
+    }
+
+    /// Clone, if need be, and check out the submodule `name` of the checkout at
+    /// `worktree_path`, or all its submodules, at the commit the checkout
+    /// records.
+    pub fn submodule_update_at(
+        &mut self,
+        name: Option<String>,
+        worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let repo_path = self.repo_path().to_path_buf();
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
+        let kind = GitOperationKind::Submodule;
+        let (running, done, failed) = match &name {
+            Some(name) => (
+                msg!("git.submodule_update.running", name = name),
+                msg!("git.submodule_update.done", name = name),
+                msg!("git.submodule_update.failed", name = name),
+            ),
+            None => (
+                msg!("git.submodule_update.all_running"),
+                msg!("git.submodule_update.all_done"),
+                msg!("git.submodule_update.all_failed"),
+            ),
+        };
+        log::info!("{} ({})", running, worktree_path.display());
+        let refresh = self.operation_refresh(worktree_path);
+        let operation_id = self.begin_operation(kind, running, None, None, cx);
+        self.note_operation_worktree(operation_id, worktree_path);
+        let worktree_path = worktree_path.to_path_buf();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (result, data) = cx
+                .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&repo_path).context("Failed to open repository")?;
-                    submodule_update(&repo, &name, init)
+                    let result = update_submodules(&worktree_path, name.as_deref(), &[]);
+                    // Some may have been updated before one failed.
+                    (result, refresh.gather())
                 })
-                .await
-        })
-    }
+                .await;
 
-    /// Initialize all submodules (async).
-    pub fn submodule_init_all_async(&self, cx: &mut Context<Self>) -> Task<Result<Vec<String>>> {
-        let repo_path = self.repo_path().to_path_buf();
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path).context("Failed to open repository")?;
-                    submodule_init_all(&repo)
+            cx.update(|cx| {
+                this.update(cx, |this, cx| {
+                    match data {
+                        Ok(data) => this.apply_operation_refresh(data, cx),
+                        Err(e) => log::warn!("refresh after updating submodules failed: {e:#}"),
+                    }
+                    match &result {
+                        Ok(()) => {
+                            this.complete_op(operation_id, kind, done, (None, None, None), cx)
+                        }
+                        Err(e) => this.fail_op_with_error(
+                            operation_id,
+                            kind,
+                            failed,
+                            e,
+                            (None, None, false),
+                            cx,
+                        ),
+                    }
+                    cx.emit(GitProjectEvent::RepositoryChanged);
+                    cx.notify();
+                    result
                 })
-                .await
-        })
-    }
-
-    /// Update all submodules (async).
-    pub fn submodule_update_all_async(
-        &self,
-        init: bool,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Vec<String>>> {
-        let repo_path = self.repo_path().to_path_buf();
-        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path).context("Failed to open repository")?;
-                    submodule_update_all(&repo, init)
-                })
-                .await
+            })?
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SubmoduleInfo;
+    use super::*;
+    use rgitui_test_support::TempRepo;
+
+    /// git refuses to clone a submodule from a local path otherwise.
+    const LOCAL_CLONES: &[&str] = &["-c", "protocol.file.allow=always"];
+
+    fn git(repo: &TempRepo, args: &[&str]) {
+        let output = git_output(repo.path(), args).unwrap();
+        assert!(output.status.success(), "{}", git_said(&output));
+    }
+
+    /// A clone of a repository whose submodules `one` and `two` are at `libs/`
+    /// and not initialised, and the source of `one`.
+    fn uninitialised() -> (tempfile::TempDir, PathBuf, TempRepo) {
+        let one = TempRepo::init();
+        one.commit_file("one.txt", "one", "one");
+        let two = TempRepo::init();
+        two.commit_file("two.txt", "two", "two");
+        let outer = TempRepo::init();
+        outer.commit_file("a.txt", "a", "init");
+        for (source, path) in [(&one, "libs/one"), (&two, "libs/two")] {
+            let source = source.path().to_string_lossy().replace('\\', "/");
+            git(
+                &outer,
+                &[LOCAL_CLONES, &["submodule", "add", &source, path]].concat(),
+            );
+        }
+        git(&outer, &["commit", "-m", "add submodules"]);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let clone = dir.path().join("clone");
+        git(&outer, &["clone", ".", &clone.to_string_lossy()]);
+        // `two` can no longer be cloned.
+        drop(two);
+        (dir, clone, one)
+    }
+
+    #[test]
+    fn updating_a_submodule_clones_and_checks_it_out() {
+        let (_dir, clone, _source) = uninitialised();
+        let state = || compute_submodules(&Repository::open(&clone).unwrap()).unwrap();
+        assert!(state().iter().all(|submodule| !submodule.is_initialized));
+
+        update_submodules(&clone, Some("libs/one"), LOCAL_CLONES).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(clone.join("libs/one/one.txt")).unwrap(),
+            "one"
+        );
+        let after = state();
+        let status = |name: &str| after.iter().find(|s| s.name == name).unwrap().status();
+        assert_eq!(status("libs/one"), "up to date");
+        assert_eq!(status("libs/two"), "not initialized");
+    }
+
+    #[test]
+    fn one_submodule_failing_does_not_stop_the_others() {
+        let (_dir, clone, _source) = uninitialised();
+        let error = update_submodules(&clone, None, LOCAL_CLONES).unwrap_err();
+        assert!(error.to_string().contains("libs/two"), "{error}");
+        assert!(clone.join("libs/one/one.txt").exists());
+    }
+
+    #[test]
+    fn an_unknown_submodule_is_an_error() {
+        let (_dir, clone, _source) = uninitialised();
+        assert!(update_submodules(&clone, Some("nope"), LOCAL_CLONES).is_err());
+    }
 
     fn make_submodule(
         is_initialized: bool,

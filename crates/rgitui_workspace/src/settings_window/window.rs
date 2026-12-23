@@ -25,7 +25,7 @@ pub struct SettingsWindow {
 }
 
 use crate::keymap;
-use crate::CommandId;
+use crate::{CommandId, Workspace};
 
 impl SettingsWindow {
     /// Construct a `SettingsWindow`. Must be called inside the new window's
@@ -155,6 +155,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.persist_bounds_if_changed(window, cx);
 
+        // As the main window does: the interface font size is this window's too.
+        window.set_rem_size(Workspace::rem_size(cx));
+
         let background = cx.colors().background;
         let ui_font = self.ui_font.font(cx);
         let body = self
@@ -163,6 +166,7 @@ impl Render for SettingsWindow {
 
         div()
             .id("settings-window-root")
+            .map(rgitui_ui::track_presses)
             .track_focus(&self.focus)
             .map(|el| {
                 keymap::bind_actions(el, "SettingsWindow", &["Menu"], cx, Self::dispatch_command)

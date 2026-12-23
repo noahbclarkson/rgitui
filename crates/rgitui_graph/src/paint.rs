@@ -22,7 +22,10 @@
 //! Unrounded, borderless quads take the shader's no-antialiasing fast path, so
 //! line segments in adjacent rows tile without a seam.
 
-use gpui::{point, px, size, BorderStyle, Bounds, Hsla, Pixels, Point, Window};
+use gpui::{
+    point, px, size, Background, BorderStyle, Bounds, Hsla, PathBuilder, Pixels, Point, Window,
+};
+use rgitui_settings::GraphStyle;
 
 /// The square that circumscribes a circle of `radius` about `center`.
 pub(crate) fn circle_bounds(center: Point<Pixels>, radius: Pixels) -> Bounds<Pixels> {
@@ -72,9 +75,156 @@ pub(crate) fn paint_ring(
     ));
 }
 
+/// Which end of a line that changes lanes is at the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneChange {
+    /// Down its lane from the top of the row, then across into the node.
+    IntoNode,
+    /// Out of the node and across, then down the other lane to the bottom.
+    OutOfNode,
+}
+
+/// Radius of the corner a curved line turns between a lane and the crossing.
+const CORNER_RADIUS: f32 = 16.0;
+/// Straight pieces a corner is drawn with.
+const CORNER_SEGMENTS: usize = 12;
+
+/// The points of a line from `from` to `to`, which are on different lanes.
+///
+/// It runs along its lanes and straight across between them, turning in a
+/// corner no wider than [`CORNER_RADIUS`]: a corner as wide as the crossing
+/// would cut a far-away lane's line diagonally over every lane between.
+fn lane_change_points(
+    style: GraphStyle,
+    change: LaneChange,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+) -> Vec<Point<Pixels>> {
+    let mut points = Vec::with_capacity(CORNER_SEGMENTS + 3);
+    points.push(from);
+    match (style, change) {
+        (GraphStyle::Curved, _) => {
+            let radius = (to.y - from.y)
+                .min((to.x - from.x).abs())
+                .min(px(CORNER_RADIUS));
+            let towards = if to.x < from.x { -1.0 } else { 1.0 };
+            // Where the vertical and the horizontal piece would meet.
+            let (corner, vertical, horizontal) = match change {
+                LaneChange::IntoNode => (point(from.x, to.y), -1.0, towards),
+                LaneChange::OutOfNode => (point(to.x, from.y), 1.0, -towards),
+            };
+            let centre = point(corner.x + radius * horizontal, corner.y + radius * vertical);
+            for step in 0..=CORNER_SEGMENTS {
+                let turned = step as f32 / CORNER_SEGMENTS as f32;
+                // From beside the centre to below or above it, or back.
+                let angle = std::f32::consts::FRAC_PI_2
+                    * match change {
+                        LaneChange::IntoNode => turned,
+                        LaneChange::OutOfNode => 1.0 - turned,
+                    };
+                points.push(point(
+                    centre.x - radius * horizontal * angle.cos(),
+                    centre.y - radius * vertical * angle.sin(),
+                ));
+            }
+        }
+        (GraphStyle::Rails, LaneChange::OutOfNode) => {
+            let across = from.y + (to.y - from.y) / 2.0;
+            points.push(point(from.x, across));
+            points.push(point(to.x, across));
+        }
+        (GraphStyle::Rails | GraphStyle::Angular, LaneChange::IntoNode) => {
+            points.push(point(from.x, to.y));
+        }
+        (GraphStyle::Angular, LaneChange::OutOfNode) => points.push(point(to.x, from.y)),
+    }
+    points.push(to);
+    points
+}
+
+/// Paints a line `width` wide from `from` to `to`, which are on different
+/// lanes. The one thing in the graph that has to be a path.
+pub(crate) fn paint_lane_change(
+    window: &mut Window,
+    style: GraphStyle,
+    change: LaneChange,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    width: Pixels,
+    background: Background,
+) {
+    let mut path = PathBuilder::stroke(width);
+    let mut points = lane_change_points(style, change, from, to).into_iter();
+    if let Some(start) = points.next() {
+        path.move_to(start);
+    }
+    for next in points {
+        path.line_to(next);
+    }
+    if let Ok(built) = path.build() {
+        window.paint_path(built, background);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STYLES: [GraphStyle; 3] = [GraphStyle::Curved, GraphStyle::Rails, GraphStyle::Angular];
+
+    /// A lane change in a row 32px high, `lanes` lanes to the left or right.
+    fn lane_change(change: LaneChange, lanes: f32) -> (Point<Pixels>, Point<Pixels>) {
+        let (top, bottom) = match change {
+            LaneChange::IntoNode => (0.0, 16.0),
+            LaneChange::OutOfNode => (16.0, 32.0),
+        };
+        (
+            point(px(200.0), px(top)),
+            point(px(200.0 + 20.0 * lanes), px(bottom)),
+        )
+    }
+
+    #[test]
+    fn a_lane_change_stays_between_its_ends() {
+        for style in STYLES {
+            for change in [LaneChange::IntoNode, LaneChange::OutOfNode] {
+                for lanes in [-8.0, -1.0, 1.0, 8.0] {
+                    let (from, to) = lane_change(change, lanes);
+                    let points = lane_change_points(style, change, from, to);
+                    assert_eq!(points.first(), Some(&from));
+                    assert_eq!(points.last(), Some(&to));
+                    let slack = px(0.01);
+                    for at in &points {
+                        assert!(
+                            at.x >= from.x.min(to.x) - slack && at.x <= from.x.max(to.x) + slack,
+                            "{style:?} {change:?} {lanes}: {at:?}"
+                        );
+                        assert!(
+                            at.y >= from.y - slack && at.y <= to.y + slack,
+                            "{style:?} {change:?} {lanes}: {at:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A line from many lanes away used to slope across all of them.
+    #[test]
+    fn a_curved_line_crosses_other_lanes_level_with_the_node() {
+        for (change, node_y) in [(LaneChange::IntoNode, 16.0), (LaneChange::OutOfNode, 16.0)] {
+            let (from, to) = lane_change(change, -6.0);
+            let lane_x = match change {
+                LaneChange::IntoNode => from.x,
+                LaneChange::OutOfNode => to.x,
+            };
+            for at in lane_change_points(GraphStyle::Curved, change, from, to) {
+                if (at.x - lane_x).abs() > px(CORNER_RADIUS + 0.01) {
+                    assert!((at.y - px(node_y)).abs() < px(0.01), "{change:?}: {at:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn circle_bounds_are_the_circumscribed_square() {

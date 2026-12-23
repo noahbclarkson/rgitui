@@ -6,8 +6,8 @@ use gpui::{
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    resize_handle, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, Scrollbar, Tab, TabBar, Tooltip,
+    resize_handle, Button, ButtonSize, ButtonStyle, ContextMenu, ContextMenuItem, Icon, IconButton,
+    IconName, IconSize, Label, LabelSize, Tab, TabBar, Tooltip,
 };
 
 use crate::keymap;
@@ -64,12 +64,12 @@ fn clamp_diff_viewer_height(height: f32, available_height: f32) -> f32 {
 
 /// What the title and status bars call a checkout's HEAD: its branch, or the
 /// short id of the commit a detached HEAD sits on, so the bars say where HEAD
-/// is rather than only that it has left every branch.
+/// is rather than only that it has left every branch. Empty until HEAD is read.
 fn head_display_name(branch: Option<&str>, head_oid: Option<git2::Oid>) -> String {
     match (branch, head_oid) {
         (Some(branch), _) => branch.to_owned(),
         (None, Some(oid)) => format!("{oid:.7}"),
-        (None, None) => "detached".to_owned(),
+        (None, None) => String::new(),
     }
 }
 
@@ -237,6 +237,15 @@ impl Workspace {
         px(clamped as f32 * BASELINE_REM_SIZE / DEFAULT_UI_FONT_SIZE as f32)
     }
 
+    /// The rem size every window uses, from the interface font size setting.
+    pub(crate) fn rem_size(cx: &gpui::App) -> gpui::Pixels {
+        Self::rem_size_for_font_size(
+            cx.try_global::<rgitui_settings::SettingsState>()
+                .map(|s| s.settings().font_size)
+                .unwrap_or(DEFAULT_UI_FONT_SIZE),
+        )
+    }
+
     /// `height` clamped to what the content area, as last measured, has room
     /// for in the bottom panel.
     ///
@@ -252,14 +261,38 @@ impl Workspace {
     ///
     /// `modal` is added while any overlay or dialog is open. Deriving it here
     /// rather than from the overlays' own contexts means `!modal` holds even for
-    /// dialogs that do not take focus, matching the old `any_overlay_active`
-    /// gate exactly.
+    /// dialogs that do not take focus.
     fn workspace_key_context(&self, cx: &Context<Self>) -> &'static str {
         if self.any_overlay_active(cx) {
             WORKSPACE_MODAL_KEY_CONTEXT
         } else {
             WORKSPACE_KEY_CONTEXT
         }
+    }
+
+    /// Every overlay and dialog, lowest first, for the home screen and the open
+    /// tabs alike: one missing here would open without being seen. The palette
+    /// and the pickers come last because their shortcuts work over a dialog.
+    fn overlay_layers(&self) -> Vec<gpui::AnyView> {
+        vec![
+            self.overlays.interactive_rebase.clone().into(),
+            self.overlays.theme_editor.clone().into(),
+            self.dialogs.branch_dialog.clone().into(),
+            self.dialogs.tag_dialog.clone().into(),
+            self.dialogs.worktree_dialog.clone().into(),
+            self.dialogs.rename_dialog.clone().into(),
+            self.dialogs.stash_save_dialog.clone().into(),
+            self.dialogs.stash_branch_dialog.clone().into(),
+            self.dialogs.repo_clone_dialog.clone().into(),
+            self.dialogs.create_pr_dialog.clone().into(),
+            self.dialogs.confirm_dialog.clone().into(),
+            self.dialogs.workspace_dialog.clone().into(),
+            self.overlays.workspace_switcher.clone().into(),
+            self.overlays.ref_picker.clone().into(),
+            self.overlays.repo_opener.clone().into(),
+            self.overlays.shortcuts_help.clone().into(),
+            self.overlays.command_palette.clone().into(),
+        ]
     }
 
     /// The workspace root element, carrying the `Workspace` key context and one
@@ -281,6 +314,7 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         let mut root = div()
             .id("workspace-root")
+            .map(rgitui_ui::track_presses)
             .key_context(self.workspace_key_context(cx))
             .size_full()
             .font(ui_font)
@@ -378,7 +412,7 @@ impl Render for Workspace {
         if self.tabs.get(self.active_tab).is_some_and(|tab| {
             (hidden.graph_hidden && tab.graph.read(cx).contains_focus(window, cx))
                 || (hidden.sidebar_hidden && tab.sidebar.read(cx).is_focused(window))
-                || (hidden.right_panel_hidden && tab.detail_panel.read(cx).is_focused(window))
+                || (hidden.right_panel_hidden && tab.right_view_with_focus(window, cx).is_some())
         }) {
             self.focus_panel(FocusedPanel::DiffViewer, window, cx);
         }
@@ -394,6 +428,16 @@ impl Render for Workspace {
                 .is_some_and(|tab| tab.bottom_focus_stranded(window, cx))
         {
             self.focus_panel(FocusedPanel::DiffViewer, window, cx);
+        }
+
+        // The right column draws one view at a time as well.
+        if !self.any_overlay_active(cx)
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.right_focus_stranded(window, cx))
+        {
+            self.focus_panel(FocusedPanel::DetailPanel, window, cx);
         }
 
         // Every route that changes the right column's view ends in a render,
@@ -412,11 +456,7 @@ impl Render for Workspace {
         // Apply the configured UI font size. Every `rgitui_ui` component sizes
         // itself in `rems`, so setting the window's rem size scales the whole
         // interface from this one call.
-        window.set_rem_size(Self::rem_size_for_font_size(
-            cx.try_global::<rgitui_settings::SettingsState>()
-                .map(|s| s.settings().font_size)
-                .unwrap_or(DEFAULT_UI_FONT_SIZE),
-        ));
+        window.set_rem_size(Self::rem_size(cx));
 
         let colors = cx.colors().clone();
 
@@ -436,8 +476,7 @@ impl Render for Workspace {
             // claimed when nothing here has it. An overlay that has just
             // opened is left alone: the field it focused is not in the last
             // drawn frame yet, so it would read as focus held elsewhere.
-            if !self.any_overlay_visible(cx) && !self.focus.home_focus.contains_focused(window, cx)
-            {
+            if !self.any_overlay_active(cx) && !self.focus.home_focus.contains_focused(window, cx) {
                 window.focus(&self.focus.home_focus, cx);
             }
             let root = self
@@ -451,22 +490,12 @@ impl Render for Workspace {
                 .w_full()
                 .child(self.home.clone())
                 .child(self.toast_layer.clone())
-                .child(self.overlays.command_palette.clone())
-                .child(self.overlays.interactive_rebase.clone())
-                .child(self.overlays.theme_editor.clone())
-                .child(self.dialogs.branch_dialog.clone())
-                .child(self.dialogs.tag_dialog.clone())
-                .child(self.dialogs.worktree_dialog.clone())
-                .child(self.dialogs.rename_dialog.clone())
-                .child(self.dialogs.stash_save_dialog.clone())
-                .child(self.dialogs.stash_branch_dialog.clone())
-                .child(self.dialogs.create_pr_dialog.clone())
-                .child(self.overlays.repo_opener.clone())
-                .child(self.dialogs.repo_clone_dialog.clone())
-                .child(self.overlays.shortcuts_help.clone())
-                .child(self.overlays.workspace_switcher.clone())
-                .child(self.dialogs.workspace_dialog.clone());
-            let title_bar = self.title_bar_chrome(TitleBar::home(), cx);
+                .children(self.overlay_layers());
+            let title_bar = self
+                .title_bar_chrome(TitleBar::home(), cx)
+                .on_settings(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.dispatch_command(CommandId::Settings, window, cx)
+                }));
             return root
                 .v_flex()
                 .child(title_bar)
@@ -553,15 +582,22 @@ impl Render for Workspace {
             Some(worktree) => worktree.state,
             None => project.repo_state(),
         };
+        let first_bad_commit = project
+            .first_bad_commit_at(&active_tab.effective_repo_path(cx))
+            .cloned();
         // From the same checkout `repo_state` came from. Counting the main
         // repository's conflicts while the banner is up because a linked
         // worktree is mid-merge would announce "all conflicts resolved" over
         // the top of conflicts, and offer a Continue that `ContinueMerge` then
         // refuses.
-        let conflict_count = match inspected {
-            Some(worktree) => project.conflicted_files_at(&worktree.path).len(),
-            None => project.conflicted_files().len(),
+        let conflicts = match inspected {
+            Some(worktree) => project.conflicted_files_at(&worktree.path),
+            None => project.conflicted_files(),
         };
+        let conflict_count = conflicts.len();
+        let first_conflict = conflicts
+            .first()
+            .map(|file| file.path.display().to_string());
         // Only the main checkout's detached HEAD gets this banner. An inspected
         // worktree's is already named by the inspection banner, and a rebase or
         // bisect detaches HEAD as part of an operation its own banner covers.
@@ -583,7 +619,7 @@ impl Render for Workspace {
             None => project.repo_path().display().to_string(),
         }
         .into();
-        let overlays_active = self.any_overlay_visible(cx);
+        let overlays_active = self.any_overlay_active(cx);
 
         // Detect which panel has keyboard focus for visual indicators
         let sidebar_focused = active_tab.sidebar.read(cx).is_focused(window);
@@ -614,7 +650,17 @@ impl Render for Workspace {
         // the strip only appears once there is a second to switch to; Home
         // and Open Repository live in the title bar either way.
         let show_tab_bar = self.tabs.len() > 1;
-        let mut tab_bar = TabBar::new();
+        let tab_scroll = &self.layout.project_tab_scroll;
+        if show_tab_bar && tab_scroll.bounds().size.width == px(0.) {
+            // A scroll asked for before the strip was first drawn is lost.
+            let tab_scroll = tab_scroll.clone();
+            let active = self.active_tab;
+            cx.on_next_frame(window, move |_, _, cx| {
+                tab_scroll.scroll_to_item(active);
+                cx.notify();
+            });
+        }
+        let mut tab_bar = TabBar::new().track_scroll(tab_scroll);
         let workspace_handle = cx.entity().downgrade();
         for (i, tab) in self.tabs.iter().enumerate() {
             let tab_name: SharedString = tab.name.clone().into();
@@ -638,6 +684,17 @@ impl Render for Workspace {
                 .on_click(move |_event, _window, cx| {
                     ws.update(cx, |ws, cx| ws.set_active_tab(i, cx)).ok();
                 })
+                .on_secondary_click({
+                    let ws = workspace_handle.clone();
+                    let project = tab.project.entity_id();
+                    move |event, _window, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.overlays.tab_menu = Some((project, event.position));
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
                 .on_close(move |_event, _window, cx| {
                     ws_close
                         .update(cx, |ws, cx| {
@@ -650,6 +707,7 @@ impl Render for Workspace {
 
         // Status bar with operation message and state indicators
         let path_to_copy = repo_path_display.clone();
+        let operations = &active_tab.operations;
         let mut status_bar = StatusBar::new()
             .ahead_behind(ahead, behind)
             .last_fetched(self.last_fetched(&active_tab.project))
@@ -660,17 +718,20 @@ impl Render for Workspace {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(path_to_copy.to_string()));
                 this.show_toast(t!("status_bar.path_copied"), ToastKind::Info, cx);
             }))
-            .loading(!self.operations.active_operations.is_empty())
+            .loading(!operations.active_operations.is_empty())
             .error(
-                self.operations.last_failed_git_operation.is_some()
-                    && self.operations.active_operations.is_empty(),
+                operations.active_operations.is_empty()
+                    && self
+                        .status_message
+                        .as_ref()
+                        .is_some_and(|message| message.is_error),
             );
 
         // A running operation is reported here, in the status bar, for as long
         // as it runs; the transient status message expires after a few seconds
         // and would leave a slow fetch with nothing saying it is still going.
         // Nothing else in the window changes size while it runs.
-        let running_label = self.operations.active_operations.last().map(|op| {
+        let running_label = operations.active_operations.last().map(|op| {
             let label = op.label.translated();
             let elapsed = op.started_at.elapsed().as_secs();
             if elapsed >= 2 {
@@ -679,21 +740,13 @@ impl Render for Workspace {
                 label
             }
         });
-        // A commit whose hooks are running can be stopped from here.
-        if let Some(id) = self
-            .operations
+        // The operation named here can be stopped from here while it waits for
+        // a commit's hooks or for a remote.
+        if let Some(id) = operations
             .active_operations
             .last()
             .map(|op| op.id)
-            .filter(|id| {
-                self.operations
-                    .active_git_operation
-                    .as_ref()
-                    .is_some_and(|op| {
-                        op.id == *id && op.kind == rgitui_git::GitOperationKind::Commit
-                    })
-                    && active_tab.project.read(cx).can_cancel_operation(*id)
-            })
+            .filter(|id| active_tab.project.read(cx).can_cancel_operation(*id))
         {
             let project = active_tab.project.downgrade();
             status_bar = status_bar.on_cancel(move |_, _, cx| {
@@ -704,165 +757,199 @@ impl Render for Workspace {
         }
         if let Some(label) = running_label {
             status_bar = status_bar.operation_message(label.to_string());
-        } else if !self.operations.active_operations.is_empty() {
+        } else if !operations.active_operations.is_empty() {
             status_bar = status_bar.operation_message(t!("workspace.loading").to_string());
         } else if let Some(msg) = &self.status_message {
-            status_bar = status_bar.operation_message(msg.translated().to_string());
+            status_bar = status_bar.operation_message(msg.text.translated().to_string());
         }
 
         // Only a failure gets a banner: it has a retry to offer and has to stay
         // until dealt with. Progress lives in the status bar and the toolbar,
         // where it does not push the panels down and back up again. The banner
         // steps aside while another operation, such as its own retry, runs.
-        let operation_banner = if let Some(update) = self
-            .operations
+        let operation_banner = if let Some(update) = operations
             .last_failed_git_operation
             .clone()
-            .filter(|_| self.operations.active_git_operation.is_none())
+            .filter(|_| operations.active_git_operation.is_none())
         {
-            let raw_details = update.details.as_ref().map(|details| details.translated());
-            // A refusal of credentials reads as a sentence; git's own output
-            // stays one click away under Copy details.
-            let details = match &update.failure {
-                Some(rgitui_git::OperationFailure::Auth(auth)) => {
-                    Some(crate::accounts::auth_failure_message(auth))
-                }
-                _ => raw_details.clone(),
-            };
+            let raw_details = update
+                .details
+                .as_ref()
+                .map(|details| details.translated())
+                .unwrap_or_default();
+            let text = super::outcome::FailureText::of(update.failure.as_ref(), &raw_details);
+            let details_open = operations.failure_details_open;
             let failure_action = update
                 .failure
                 .as_ref()
                 .and_then(crate::accounts::banner_action);
-            let offers_autostash = update
-                .pull
-                .is_some_and(|pull| pull.blocked_by_local_changes);
+            let recoveries = super::operations::recoveries(&update);
+            let project = active_tab.project.clone();
 
-            Some(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .min_h(px(30.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .gap(px(6.))
-                    .items_center()
-                    .bg(cx.status().error_background)
-                    .border_b_1()
-                    .border_color(cx.status().error)
-                    .child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                Label::new(update.summary.translated())
-                                    .size(LabelSize::Small)
-                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate(),
-                            )
-                            .when_some(details, |el, details| {
-                                el.child(
-                                    Label::new(details)
+            let summary_row = div()
+                .h_flex()
+                .w_full()
+                .min_h(rgitui_theme::rems_from_px(30.))
+                .px(px(10.))
+                .py(px(4.))
+                .gap(px(6.))
+                .child(
+                    Icon::new(IconName::XCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Error),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            Label::new(update.summary.translated())
+                                .size(LabelSize::Small)
+                                .weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate(),
+                        )
+                        .when(!text.reason.is_empty(), |el| {
+                            // Two lines hold a sentence in a narrow
+                            // window; the whole of a longer one is behind
+                            // Show details.
+                            el.child(
+                                div().line_clamp(2).child(
+                                    Label::new(text.reason)
                                         .size(LabelSize::XSmall)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                )
-                            }),
-                    )
-                    .when_some(failure_action, |el, action| {
-                        let retry_update = update.clone();
-                        let label = match &action {
-                            crate::accounts::BannerAction::SignIn { host: Some(host) } => {
-                                t!("workspace.auth.sign_in_to", host = host)
-                            }
-                            crate::accounts::BannerAction::SignIn { host: None } => {
-                                t!("workspace.auth.sign_in")
-                            }
-                            crate::accounts::BannerAction::SshKeys => t!("workspace.auth.ssh_keys"),
-                            crate::accounts::BannerAction::SetUpIdentity => {
-                                t!("workspace.auth.set_up_identity")
-                            }
-                        };
-                        el.child(
-                            Button::new("operation-failure-action", label)
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    match &action {
-                                        crate::accounts::BannerAction::SignIn { host } => this
-                                            .open_accounts_settings(
-                                                host.clone(),
-                                                Some(retry_update.clone()),
-                                                cx,
-                                            ),
-                                        _ => this.open_accounts_settings(None, None, cx),
-                                    }
-                                })),
-                        )
-                    })
-                    .when(update.failure.is_some(), |el| {
-                        let copied = raw_details.clone().unwrap_or_default();
-                        el.child(
-                            Button::new(
-                                "operation-copy-details",
-                                t!("workspace.auth.copy_details"),
+                                        .color(Color::Muted),
+                                ),
                             )
+                        }),
+                )
+                .when_some(failure_action, |el, action| {
+                    let retry = (project.downgrade(), update.clone());
+                    let project = project.clone();
+                    let label = action.label();
+                    el.child(
+                        Button::new("operation-failure-action", label)
                             .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(
-                                move |_, _: &gpui::ClickEvent, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copied.to_string(),
-                                    ));
-                                },
-                            )),
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                match &action {
+                                    crate::accounts::BannerAction::SignIn { host } => this
+                                        .open_accounts_settings(
+                                            host.clone(),
+                                            Some(retry.clone()),
+                                            cx,
+                                        ),
+                                    crate::accounts::BannerAction::StashAndSwitch(target) => this
+                                        .stash_and_checkout(&project, &retry.1, target.clone(), cx),
+                                    crate::accounts::BannerAction::OpenWorktree(path) => {
+                                        this.dismiss_failed_operation(&project);
+                                        this.inspect_worktree_at(path, cx);
+                                    }
+                                    crate::accounts::BannerAction::SshKeys
+                                    | crate::accounts::BannerAction::SetUpIdentity => {
+                                        this.open_accounts_settings(None, None, cx)
+                                    }
+                                }
+                            })),
+                    )
+                })
+                // Repeating an operation that something is in the way of
+                // fails the same way however often it is tried, so the
+                // banner leads with what gets past it.
+                .children(recoveries.iter().enumerate().map(|(index, recovery)| {
+                    let recovery = *recovery;
+                    let project = project.clone();
+                    let failed = update.clone();
+                    Button::new(("operation-recovery", index), recovery.label())
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Filled)
+                        .when_some(recovery.tooltip(), |button, tooltip| {
+                            button.tooltip(tooltip)
+                        })
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            this.recover_git_operation(&project, &failed, recovery, cx);
+                        }))
+                }))
+                .when(update.retryable, |el| {
+                    let project = project.clone();
+                    let retry_update = update.clone();
+                    let leads = recoveries.is_empty() && update.failure.is_none();
+                    el.child(
+                        Button::new("operation-retry", t!("common.retry"))
+                            .size(ButtonSize::Compact)
+                            .style(if !leads {
+                                ButtonStyle::Outlined
+                            } else {
+                                ButtonStyle::Filled
+                            })
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                this.retry_git_operation(&project, &retry_update, cx);
+                            })),
+                    )
+                })
+                .when(text.full.is_some(), |el| {
+                    el.child(
+                        Button::new(
+                            "operation-details",
+                            if details_open {
+                                t!("workspace.operation.hide_details")
+                            } else {
+                                t!("workspace.operation.show_details")
+                            },
                         )
-                    })
-                    // A pull stopped by uncommitted changes fails the same way
-                    // however often it is retried, so the banner leads with the
-                    // one retry that gets past them.
-                    .when(offers_autostash, |el| {
-                        let retry_update = update.clone();
-                        el.child(
-                            Button::new("operation-pull-autostash", t!("common.pull_autostash"))
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    this.retry_git_operation(&retry_update, true, cx);
-                                })),
-                        )
-                    })
-                    .when(update.retryable, |el| {
-                        let retry_update = update.clone();
-                        let leads = !offers_autostash && update.failure.is_none();
-                        el.child(
-                            Button::new("operation-retry", t!("common.retry"))
-                                .size(ButtonSize::Compact)
-                                .style(if !leads {
-                                    ButtonStyle::Outlined
-                                } else {
-                                    ButtonStyle::Filled
-                                })
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    this.retry_git_operation(&retry_update, false, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        IconButton::new("operation-dismiss", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(
+                            |this, _: &gpui::ClickEvent, _, cx| {
+                                if let Some(operations) = this.active_operations_mut() {
+                                    operations.failure_details_open =
+                                        !operations.failure_details_open;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                })
+                .when(!raw_details.is_empty(), |el| {
+                    el.child(
+                        IconButton::new("operation-copy-details", IconName::Copy)
                             .size(ButtonSize::Compact)
                             .color(Color::Muted)
-                            .tooltip(t!("common.dismiss"))
-                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                this.operations.last_failed_git_operation = None;
-                                cx.notify();
-                            })),
-                    ),
+                            .tooltip(t!("workspace.operation.copy_details"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    raw_details.to_string(),
+                                ));
+                            }),
+                    )
+                })
+                .child(
+                    IconButton::new("operation-dismiss", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("common.dismiss"))
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                            if let Some(operations) = this.active_operations_mut() {
+                                operations.clear_failure();
+                            }
+                            cx.notify();
+                        })),
+                );
+            Some(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .map(|el| {
+                        banner_ground(el, cx.status().error, cx.status().error_background, cx)
+                    })
+                    .child(summary_row)
+                    .when_some(text.full.filter(|_| details_open), |el, full| {
+                        el.child(super::operations::render_git_output(
+                            "operation-failure-output",
+                            full.into(),
+                            cx,
+                        ))
+                    }),
             )
         } else {
             None
@@ -936,7 +1023,32 @@ impl Render for Workspace {
                 let tone = InProgressTone::of(repo_state, conflict_count);
                 let has_conflicts = tone == InProgressTone::Conflicts;
                 let state_label = repo_state.label().translated();
-                let detail_msg = in_progress_detail(repo_state, conflict_count);
+                let bisecting = tone == InProgressTone::Bisecting;
+                let first_bad = first_bad_commit;
+                let detail_msg = match &first_bad {
+                    Some(commit) => t!(
+                        "workspace.in_progress.bisect_found",
+                        commit = &commit.sha[..commit.sha.len().min(7)],
+                        subject = commit.subject.as_deref().unwrap_or_default(),
+                    ),
+                    None => in_progress_detail(repo_state, conflict_count),
+                };
+                // Ending a bisect loses nothing, so it asks for no confirmation.
+                let (abort_label, abort_command) = if bisecting {
+                    (t!("bisect.end"), CommandId::BisectReset)
+                } else {
+                    (t!("common.abort"), CommandId::AbortOperation)
+                };
+                let show_first_bad = first_bad.map(|commit| {
+                    Button::new("bisect-show", t!("workspace.bisect.show"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            this.show_commit_in_graph(&commit.sha, cx);
+                        }))
+                });
+                // Once the commit is found there is nothing left to judge.
+                let judge = bisecting && show_first_bad.is_none();
 
                 el.child(
                     div()
@@ -947,16 +1059,18 @@ impl Render for Workspace {
                         .py(px(4.))
                         .gap(px(6.))
                         .items_center()
-                        .bg(match tone {
-                            InProgressTone::Conflicts => cx.status().warning_background,
-                            InProgressTone::Ready => cx.status().success_background,
-                            InProgressTone::Bisecting => cx.status().info_background,
-                        })
-                        .border_b_1()
-                        .border_color(match tone {
-                            InProgressTone::Conflicts => cx.status().warning,
-                            InProgressTone::Ready => cx.status().success,
-                            InProgressTone::Bisecting => cx.status().info,
+                        .map(|el| {
+                            let status = cx.status();
+                            let (color, tint) = match tone {
+                                InProgressTone::Conflicts => {
+                                    (status.warning, status.warning_background)
+                                }
+                                InProgressTone::Ready => {
+                                    (status.success, status.success_background)
+                                }
+                                InProgressTone::Bisecting => (status.info, status.info_background),
+                            };
+                            banner_ground(el, color, tint, cx)
                         })
                         .child(
                             Icon::new(match tone {
@@ -989,28 +1103,102 @@ impl Render for Workspace {
                                         .truncate(),
                                 ),
                         )
-                        // Bisect has no continuation — it advances by judging
-                        // the checked-out commit — so it gets no button rather
-                        // than one that can only report why it did nothing.
+                        // Bisect has no continuation: it advances by judging
+                        // the checked-out commit.
+                        .children(
+                            judge
+                                .then(|| {
+                                    [
+                                        (
+                                            "bisect-good",
+                                            t!("workspace.bisect.good"),
+                                            Color::Success,
+                                            CommandId::BisectGood,
+                                        ),
+                                        (
+                                            "bisect-bad",
+                                            t!("workspace.bisect.bad"),
+                                            Color::Error,
+                                            CommandId::BisectBad,
+                                        ),
+                                        (
+                                            "bisect-skip",
+                                            t!("workspace.conflict.skip"),
+                                            Color::Default,
+                                            CommandId::BisectSkip,
+                                        ),
+                                    ]
+                                    .map(
+                                        |(id, label, color, command)| {
+                                            Button::new(id, label)
+                                                .size(ButtonSize::Compact)
+                                                .style(ButtonStyle::Filled)
+                                                .color(color)
+                                                .on_click(cx.listener(
+                                                    move |this, _: &gpui::ClickEvent, _, cx| {
+                                                        this.execute_command(command, cx);
+                                                    },
+                                                ))
+                                        },
+                                    )
+                                })
+                                .into_iter()
+                                .flatten(),
+                        )
+                        .children(show_first_bad)
+                        .when_some(first_conflict, |el, path| {
+                            let sidebar = active_tab.sidebar.clone();
+                            el.child(
+                                Button::new("conflict-resolve", t!("workspace.conflict.resolve"))
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Primary)
+                                    .tooltip(t!("workspace.conflict.resolve.tooltip"))
+                                    .on_click(move |_: &gpui::ClickEvent, _, cx| {
+                                        sidebar.update(cx, |sidebar, cx| {
+                                            sidebar.select_file(&path, false, cx)
+                                        });
+                                    }),
+                            )
+                        })
                         .when(repo_state.continue_subcommand().is_some(), |el| {
                             el.child(
                                 Button::new("conflict-continue", t!("workspace.conflict.continue"))
                                     .size(ButtonSize::Compact)
-                                    .style(ButtonStyle::Filled)
-                                    .color(Color::Success)
+                                    // One next step at a time.
+                                    .style(if has_conflicts {
+                                        ButtonStyle::Filled
+                                    } else {
+                                        ButtonStyle::Primary
+                                    })
                                     .disabled(has_conflicts)
                                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                         this.execute_command(CommandId::ContinueMerge, cx);
                                     })),
                             )
                         })
+                        .when(repo_state.skip_subcommand().is_some(), |el| {
+                            el.child(
+                                Button::new("conflict-skip", t!("workspace.conflict.skip"))
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Subtle)
+                                    .tooltip(t!("workspace.conflict.skip.tooltip"))
+                                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                        let worktree_path = this.effective_worktree_path(cx);
+                                        if let Some(project) = this.active_project().cloned() {
+                                            project.update(cx, |proj, cx| {
+                                                proj.skip_operation_at(&worktree_path, cx).detach();
+                                            });
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
-                            Button::new("conflict-abort", t!("common.abort"))
+                            Button::new("conflict-abort", abort_label)
                                 .size(ButtonSize::Compact)
                                 .style(ButtonStyle::Subtle)
                                 .color(Color::Error)
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    this.execute_command(CommandId::AbortOperation, cx);
+                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                    this.execute_command(abort_command, cx);
                                 })),
                         ),
                 )
@@ -1025,13 +1213,15 @@ impl Render for Workspace {
                         .py(px(4.))
                         .gap(px(6.))
                         .items_center()
-                        .bg(cx.status().warning_background)
-                        .border_b_1()
-                        .border_color(cx.status().warning)
+                        // Looking at another worktree is nothing to be warned
+                        // about.
+                        .map(|el| {
+                            banner_ground(el, cx.status().info, cx.status().info_background, cx)
+                        })
                         .child(
                             Icon::new(IconName::GitBranch)
                                 .size(IconSize::Small)
-                                .color(Color::Warning),
+                                .color(Color::Info),
                         )
                         .child(
                             Label::new(label)
@@ -1046,16 +1236,16 @@ impl Render for Workspace {
                             // be on any branch — or be a linked worktree itself.
                             Button::new("exit-worktree-inspection", t!("workspace.worktree.exit"))
                                 .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Subtle)
-                                .color(Color::Warning)
+                                .style(ButtonStyle::Filled)
                                 .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    super::events::set_inspecting_worktree(this, None, cx);
+                                    this.exit_inspected_worktree(cx);
                                 })),
                         ),
                 )
             })
             .when_some(detached_head_banner, |el, banner| el.child(banner))
             .when(show_tab_bar, |el| el.child(tab_bar))
+            .children(self.render_tab_menu(cx))
             // Main content area — drag_move listeners live here so they fire globally
             .child({
                 let entity = cx.entity();
@@ -1530,7 +1720,12 @@ impl Render for Workspace {
                                     .size_full(),
                                 )
                                 // Right panel tab bar (Details / Issues / PRs / ...)
-                                .child(self.render_right_tab_bar(active_tab.right_panel_mode, cx))
+                                .child(self.render_right_tab_bar(
+                                    active_tab.right_panel_mode,
+                                    px(detail_panel_width),
+                                    window,
+                                    cx,
+                                ))
                                 // Panel content area — shows either details or issues
                                 .child(
                                     div()
@@ -1670,38 +1865,24 @@ impl Render for Workspace {
             // Status bar
             .child(status_bar)
             .child(self.toast_layer.clone())
-            // Command palette overlay (rendered last to be on top)
-            .child(self.overlays.command_palette.clone())
-            // Interactive rebase dialog overlay
-            .child(self.overlays.interactive_rebase.clone())
-            // Branch dialog overlay
-            .child(self.dialogs.branch_dialog.clone())
-            // Tag dialog overlay
-            .child(self.dialogs.tag_dialog.clone())
-            // Worktree dialog overlay
-            .child(self.dialogs.worktree_dialog.clone())
-            // Rename dialog overlay
-            .child(self.dialogs.rename_dialog.clone())
-            // Stash dialog overlays
-            .child(self.dialogs.stash_save_dialog.clone())
-            .child(self.dialogs.stash_branch_dialog.clone())
-            // Repo opener overlay
-            .child(self.overlays.repo_opener.clone())
-            .child(self.dialogs.repo_clone_dialog.clone())
-            // Confirm dialog overlay
-            .child(self.dialogs.confirm_dialog.clone())
-            // Create PR dialog overlay
-            .child(self.dialogs.create_pr_dialog.clone())
-            // Theme editor overlay
-            .child(self.overlays.theme_editor.clone())
-            // Shortcuts help overlay
-            .child(self.overlays.shortcuts_help.clone())
-            .child(self.overlays.workspace_switcher.clone())
-            .child(self.overlays.ref_picker.clone())
-            .child(self.dialogs.workspace_dialog.clone());
+            .children(self.overlay_layers());
 
         root.child(title_bar).child(body).into_any_element()
     }
+}
+
+/// Puts a banner on a wash of its status colour. The wash lies on the toolbar's
+/// background: on the window's own, the darkest a theme has, it turns muddy.
+pub(super) fn banner_ground<E: Styled>(
+    banner: E,
+    color: gpui::Hsla,
+    tint: gpui::Hsla,
+    cx: &App,
+) -> E {
+    banner
+        .bg(cx.colors().toolbar_background.blend(tint))
+        .border_b_1()
+        .border_color(color.opacity(0.4))
 }
 
 /// How the in-progress banner presents a repository state.
@@ -1810,9 +1991,7 @@ impl Workspace {
             .py(px(4.))
             .gap(px(6.))
             .items_center()
-            .bg(cx.status().warning_background)
-            .border_b_1()
-            .border_color(cx.status().warning)
+            .map(|el| banner_ground(el, cx.status().warning, cx.status().warning_background, cx))
             .child(
                 Icon::new(IconName::GitCommit)
                     .size(IconSize::Small)
@@ -1853,8 +2032,6 @@ impl Workspace {
     /// an "X" button to dismiss for the remainder of the session.
     pub(super) fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let update = self.update_notification.as_ref()?.clone();
-        let accent = cx.status().info;
-        let bg = cx.status().info_background;
         let release_url = SharedString::from(update.release_url.clone());
         let message = t!(
             "workspace.update.available",
@@ -1873,9 +2050,7 @@ impl Workspace {
                 .py(px(4.))
                 .gap(px(8.))
                 .items_center()
-                .bg(bg)
-                .border_b_1()
-                .border_color(accent)
+                .map(|el| banner_ground(el, cx.status().info, cx.status().info_background, cx))
                 .child(
                     Icon::new(IconName::Info)
                         .size(IconSize::Small)
@@ -1941,7 +2116,8 @@ impl Workspace {
         self.layout_save_task = Some(task);
     }
 
-    /// Persist current layout dimensions to settings.
+    /// Persist current layout dimensions, and which tab is in front, to
+    /// settings.
     pub(super) fn save_layout(&self, cx: &mut App) {
         if let Some(settings) = self.write_layout(cx) {
             if let Err(e) = settings.save() {
@@ -1972,8 +2148,14 @@ impl Workspace {
     fn write_layout<'a>(&self, cx: &'a mut App) -> Option<&'a mut rgitui_settings::SettingsState> {
         cx.try_global::<rgitui_settings::SettingsState>()?;
         let layout = self.current_layout_settings();
+        let in_front = self
+            .active_project()
+            .map(|project| project.read(cx).repo_path().to_path_buf());
         let settings = cx.global_mut::<rgitui_settings::SettingsState>();
         settings.set_layout(self.active_workspace_id.as_deref(), layout);
+        if let Some((id, path)) = self.active_workspace_id.as_deref().zip(in_front) {
+            settings.set_active_repo(id, &path);
+        }
         Some(settings)
     }
 }
@@ -2976,8 +3158,13 @@ mod head_display_name_tests {
     }
 
     #[test]
-    fn nothing_known_still_says_detached() {
-        assert_eq!(head_display_name(None, None), "detached");
+    fn a_branch_without_commits_is_named() {
+        assert_eq!(head_display_name(Some("main"), None), "main");
+    }
+
+    #[test]
+    fn nothing_known_says_nothing() {
+        assert_eq!(head_display_name(None, None), "");
     }
 }
 
@@ -3019,46 +3206,115 @@ impl Workspace {
         self.execute_command(command, cx);
     }
 
+    /// The menu of the repository tab that was right-clicked.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
+        let (project, position) = self.overlays.tab_menu?;
+        self.tabs
+            .iter()
+            .find(|tab| tab.project.entity_id() == project)?;
+        let entry = |label: SharedString, run: fn(&mut Self, usize, &mut Context<Self>)| {
+            let workspace = cx.entity().downgrade();
+            ContextMenuItem::new(label).on_click(move |_, _, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        this.overlays.tab_menu = None;
+                        // Looked up again: a tab may have closed meanwhile.
+                        if let Some(index) = this
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.project.entity_id() == project)
+                        {
+                            run(this, index, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+            })
+        };
+        let menu = ContextMenu::new()
+            .item(entry(t!("common.close"), |this, index, cx| {
+                this.close_tab(index, cx)
+            }))
+            .item(
+                entry(t!("workspace.tab.close_others"), Self::close_other_tabs)
+                    .disabled(self.tabs.len() < 2),
+            )
+            .separator()
+            .item(entry(t!("diff.copy_path.tooltip"), |this, index, cx| {
+                let path = this.tabs[index].effective_repo_path(cx);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+                this.show_toast(t!("diff.copy_path.copied"), crate::ToastKind::Success, cx);
+            }))
+            .item(entry(
+                t!("workspace.home.repo.reveal.tooltip"),
+                |this, index, cx| open_file_explorer(&this.tabs[index].effective_repo_path(cx)),
+            ));
+        let workspace = cx.entity().downgrade();
+        Some(menu.open_at(position, move |_, cx| {
+            workspace
+                .update(cx, |this, cx| {
+                    this.overlays.tab_menu = None;
+                    cx.notify();
+                })
+                .ok();
+        }))
+    }
+
     /// The right panel's tab strip. Every view the panel can show has a tab,
     /// so whichever one is up is always named and one click away from the rest.
-    fn render_right_tab_bar(&self, current: RightPanelMode, cx: &mut Context<Self>) -> gpui::Div {
+    ///
+    /// In a column `width` too narrow for every label only the open view keeps
+    /// its own; the others are icons, named by their tooltips.
+    fn render_right_tab_bar(
+        &self,
+        current: RightPanelMode,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let labelled = width / window.rem_size() >= RIGHT_TABS_LABELLED_REMS;
         let colors = cx.colors().clone();
         let tabs = [
             (
                 "right-tab-details",
                 t!("common.details"),
+                IconName::Info,
                 RightPanelMode::Details,
                 CommandId::FocusDetailPanel,
             ),
             (
                 "right-tab-issues",
                 t!("common.issues"),
+                IconName::CheckCircle,
                 RightPanelMode::Issues,
                 CommandId::ToggleIssues,
             ),
             (
                 "right-tab-prs",
                 t!("workspace.prs_tab"),
+                IconName::GitPullRequest,
                 RightPanelMode::PullRequests,
                 CommandId::TogglePullRequests,
             ),
             (
                 "right-tab-branch-health",
                 t!("workspace.branch_health_tab"),
+                IconName::GitBranch,
                 RightPanelMode::BranchHealth,
                 CommandId::ToggleBranchHealth,
             ),
             (
                 "right-tab-stashes",
                 t!("common.stashes"),
+                IconName::Stash,
                 RightPanelMode::Stashes,
                 CommandId::ToggleStashes,
             ),
         ];
 
-        // Every tab keeps its whole label; a column too narrow for all of
-        // them scrolls the strip sideways rather than dropping or clipping
-        // the last ones.
+        // A column too narrow even for the icons scrolls the strip sideways
+        // rather than dropping or clipping the last ones. No scrollbar: there
+        // is only room for one across the tabs themselves.
         let scroll = self.layout.right_tab_scroll.clone();
         div()
             .relative()
@@ -3079,8 +3335,14 @@ impl Workspace {
                     .gap(px(2.))
                     .overflow_x_scroll()
                     .track_scroll(&scroll)
-                    .children(tabs.into_iter().map(|(id, label, mode, command)| {
-                        panel_tab(id, label.clone(), mode == current, true, &colors)
+                    .children(tabs.into_iter().map(|(id, label, icon, mode, command)| {
+                        let active = mode == current;
+                        let shown = if labelled || active {
+                            TabFace::Label(label.clone())
+                        } else {
+                            TabFace::Icon(icon)
+                        };
+                        panel_tab(id, shown, active, true, &colors)
                             .flex_shrink_0()
                             .tooltip(keymap::command_tooltip(label, command))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3088,7 +3350,6 @@ impl Workspace {
                             }))
                     })),
             )
-            .child(Scrollbar::horizontal("right-tab-strip-scrollbar", scroll).overlay())
     }
 
     /// A tab for a bottom-panel view the strip has no permanent tab for (the
@@ -3163,6 +3424,21 @@ impl Workspace {
     }
 }
 
+/// The narrowest right column, in rems, whose tabs all fit with their labels.
+const RIGHT_TABS_LABELLED_REMS: f32 = 20.;
+
+/// What a panel tab shows of its view.
+enum TabFace {
+    Label(SharedString),
+    Icon(IconName),
+}
+
+impl From<SharedString> for TabFace {
+    fn from(label: SharedString) -> Self {
+        Self::Label(label)
+    }
+}
+
 /// A tab in a panel's header strip: the bottom panel's Diff, History and
 /// Blame, and the right panel's Details, Issues and the rest. The active tab is
 /// underlined in the accent colour, as the repository tabs are; the underline
@@ -3170,11 +3446,18 @@ impl Workspace {
 /// nothing.
 fn panel_tab(
     id: &'static str,
-    label: SharedString,
+    face: impl Into<TabFace>,
     active: bool,
     enabled: bool,
     colors: &rgitui_theme::ThemeColors,
 ) -> gpui::Stateful<gpui::Div> {
+    let color = if !enabled {
+        Color::Disabled
+    } else if active {
+        Color::Default
+    } else {
+        Color::Muted
+    };
     let hover_bg = colors.ghost_element_hover;
     let focus_bg = colors.ghost_element_selected;
     div()
@@ -3198,18 +3481,17 @@ fn panel_tab(
             el.cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.bg(hover_bg))
         })
-        .child(
-            Label::new(label)
+        .child(match face.into() {
+            TabFace::Label(label) => Label::new(label)
                 .size(LabelSize::XSmall)
-                .color(if !enabled {
-                    Color::Disabled
-                } else if active {
-                    Color::Default
-                } else {
-                    Color::Muted
-                })
-                .truncate(),
-        )
+                .color(color)
+                .truncate()
+                .into_any_element(),
+            TabFace::Icon(icon) => Icon::new(icon)
+                .size(IconSize::Small)
+                .color(color)
+                .into_any_element(),
+        })
 }
 
 /// The 2px accent line across the top of the panel holding keyboard focus.

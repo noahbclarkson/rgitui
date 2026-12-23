@@ -20,12 +20,11 @@ use gpui::{
     HighlightStyle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle,
     SharedString, StyledText, TextRun, TextStyle, WeakEntity, Window,
 };
-use rgitui_git::LineEnding;
+use rgitui_git::{DiffSelection, LineEnding};
 use rgitui_i18n::t;
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, Label, LabelSize, SelectableText, SelectionColors, Separator,
-    TextKey, TextSelection,
+    Label, LabelSize, SelectableText, SelectionColors, Separator, TextKey, TextSelection,
 };
 
 use crate::styled::{LineKey, StyledLine};
@@ -55,10 +54,17 @@ const CONFLICT_NUMBER_WIDTH: f32 = 36.;
 /// The height of a row at the default code font size and density.
 pub(crate) const ROW_HEIGHT: f32 = 20.;
 
-/// The height of a row of code: [`ROW_HEIGHT`] grown with the code font
-/// (`code_scale`, its size over the default) and the density setting.
-pub(crate) fn row_height(code_scale: f32, compactness: rgitui_settings::Compactness) -> f32 {
-    compactness.spacing(ROW_HEIGHT) * code_scale
+/// The height of a row of code: [`ROW_HEIGHT`] grown with the density setting
+/// and the code font (`code_scale`, its size over the default), or with the
+/// interface font where that has grown more, since a hunk's header holds
+/// buttons and every row is as tall as the next.
+pub(crate) fn row_height(
+    code_scale: f32,
+    rem_size: Pixels,
+    compactness: rgitui_settings::Compactness,
+) -> f32 {
+    let base = compactness.spacing(ROW_HEIGHT);
+    (base * code_scale).max(f32::from(scaled_px(base, rem_size)))
 }
 
 /// The style code text is shaped with: `base` — the window's text style,
@@ -114,20 +120,22 @@ pub(crate) struct RowColors {
     pub border_variant: Hsla,
     pub vc_added: Hsla,
     pub vc_deleted: Hsla,
-    pub conflict: Hsla,
-    pub element_bg: Hsla,
     pub added_line_bg: Hsla,
     pub deleted_line_bg: Hsla,
     pub added_gutter_bg: Hsla,
     pub deleted_gutter_bg: Hsla,
     pub empty_fill_bg: Hsla,
     pub conflict_line_bg: Hsla,
+    pub conflict_gutter_bg: Hsla,
     pub resolved_line_bg: Hsla,
     pub gutter_bg: Hsla,
     pub line_number: Hsla,
     pub highlight_bg: Hsla,
     pub row_hover_bg: Hsla,
     pub selection_bg: Hsla,
+    /// The bar at the left of a selected row.
+    pub selection_bar: Hsla,
+    pub hunk_header_bg: Hsla,
 }
 
 /// Horizontal scrolling shared by both sides of the side-by-side view when
@@ -160,14 +168,13 @@ impl DiffViewer {
             border_variant: colors.border_variant,
             vc_added: colors.vc_added,
             vc_deleted: colors.vc_deleted,
-            conflict,
-            element_bg: colors.element_background,
             added_line_bg: tint(colors.vc_added, 0.12),
             deleted_line_bg: tint(colors.vc_deleted, 0.12),
             added_gutter_bg: tint(colors.vc_added, 0.20),
             deleted_gutter_bg: tint(colors.vc_deleted, 0.20),
             empty_fill_bg: tint(text, 0.04),
-            conflict_line_bg: tint(conflict, 0.12),
+            conflict_line_bg: tint(conflict, 0.10),
+            conflict_gutter_bg: tint(conflict, 0.18),
             resolved_line_bg: tint(colors.vc_added, 0.12),
             gutter_bg: tint(text, 0.04),
             // Line numbers sit a step below the code so the eye reads the
@@ -182,6 +189,8 @@ impl DiffViewer {
                 a: 0.15,
                 ..colors.text_accent
             },
+            selection_bar: colors.accent,
+            hunk_header_bg: tint(text, 0.05),
         };
         let selection_colors = SelectionColors {
             focused: colors.text_accent.opacity(0.3),
@@ -201,7 +210,7 @@ impl DiffViewer {
         let typography = cx.typography();
         let code_scale = typography.code_scale();
         let code_font_size = typography.code_font_size();
-        let row_height = row_height(code_scale, settings.compactness);
+        let row_height = row_height(code_scale, window.rem_size(), settings.compactness);
         let show_numbers = settings.diff.show_line_numbers;
         let wrap = self.wrap_active(cx);
         // Wide enough for the largest line number either side shows; a fixed
@@ -238,7 +247,10 @@ impl DiffViewer {
             highlighted_row: self.highlighted_row,
             selected_lines: self.selected_lines.clone(),
             selecting_text: self.selecting_text(),
-            hunk_operations: self.source.operations(),
+            hunk_operations: self.operations(),
+            picked_lines: self
+                .picked_lines()
+                .map(|picked| (picked.hunks, DiffSelection::Lines(picked.lines))),
             hunk_operations_blocked: self.content_options.ignores_whitespace(),
             hunk_action_colors,
             colors: row_colors,
@@ -253,7 +265,7 @@ impl DiffViewer {
     /// How wide the longest line of either side of the side-by-side rows is
     /// drawn, with room for the padding and a cut-short line's note.
     fn split_content_width(&self, code_font: &Font, font_size: Pixels, window: &Window) -> Pixels {
-        /// The space a cut-short line's note takes before its text.
+        /// The space a cut-short line leaves for the note over its end.
         const NOTE_WIDTH: f32 = 280.;
         let mut longest: Option<&SharedString> = None;
         let mut clipped = false;
@@ -380,6 +392,9 @@ pub(crate) struct RowPainter {
     /// as well, which laid two or three shades over the rows a drag crossed.
     pub selecting_text: bool,
     pub hunk_operations: &'static [DiffOperation],
+    /// The lines picked in line mode with the hunks they are in, whose buttons
+    /// act on them.
+    pub picked_lines: Option<(Vec<usize>, DiffSelection)>,
     /// Whitespace is ignored, so the hunks on screen are not the ones a patch
     /// would be built from: their buttons are shown disabled.
     pub hunk_operations_blocked: bool,
@@ -412,6 +427,43 @@ impl RowPainter {
             self.colors.selection_bg,
             self.colors.highlight_bg,
         )
+    }
+
+    /// The bar that marks row `row` as selected at its left edge: over the
+    /// colours of added and deleted lines a tint alone is easy to miss.
+    fn selection_bar(&self, row: usize) -> Option<Div> {
+        self.is_selected(row).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(2.))
+                .bg(self.colors.selection_bar)
+        })
+    }
+
+    /// `note` on a cut-short line, kept at the right edge of the pane however
+    /// far the line runs past it, on a chip of its own so it does not read as
+    /// more of the code it lies over.
+    pub(crate) fn pinned_note(&self, note: AnyElement) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            // Clear of the scrollbar over the rows' edge.
+            .right(px(14.))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .px(px(6.))
+                    .rounded_small()
+                    .border_1()
+                    .border_color(self.colors.border_variant)
+                    .bg(self.colors.editor_bg)
+                    .child(note),
+            )
     }
 
     fn number_color(&self, row: usize) -> Hsla {
@@ -579,9 +631,9 @@ impl RowPainter {
         )
     }
 
-    /// The code column of a row: the selectable text, and the notes on a
-    /// cut-short line and on a changed line ending. Unwrapped, the notes lead
-    /// the line, where they can be seen; wrapped, they follow it.
+    /// The code column of a row: the selectable text, and after it the note
+    /// on a changed line ending. The note on a cut-short line follows too when
+    /// lines wrap; unwrapped, the caller pins it to the edge of the pane.
     fn code_column(
         &self,
         key: TextKey,
@@ -600,16 +652,27 @@ impl RowPainter {
             .font(self.code_font.clone())
             .text_color(color);
         if self.wrap {
-            column.child(code).children(note).children(ending)
-        } else {
-            column
-                .h_flex()
-                .h_full()
-                .gap(px(8.))
-                .pr(px(12.))
-                .children(note)
-                .children(ending)
-                .child(code)
+            let text = match ending {
+                Some(ending) => div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .child(div().min_w_0().child(code))
+                    .child(ending),
+                None => div().child(code),
+            };
+            return column
+                .child(text)
+                .children(note.map(|note| div().flex().ml(px(8.)).child(note)));
+        }
+        let column = column.h_flex().h_full().pr(px(12.));
+        match ending {
+            // The text takes only its own width, so the note comes right
+            // after it.
+            Some(ending) => column
+                .child(div().flex_shrink_0().flex().child(code))
+                .child(ending),
+            None => column.child(code),
         }
     }
 
@@ -635,11 +698,11 @@ impl RowPainter {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .px(px(8.))
-            .py(px(4.))
-            .items_center()
-            .gap(px(6.))
-            .bg(self.background(colors.element_bg, row))
+            .pl(px(8.))
+            // Clear of the scrollbar over the rows' edge.
+            .pr(px(14.))
+            .gap(px(8.))
+            .bg(self.background(colors.hunk_header_bg, row))
             .border_t_1()
             .border_b_1()
             .border_color(colors.border_variant)
@@ -648,7 +711,7 @@ impl RowPainter {
                     .flex_shrink_0()
                     .text_size(self.code_font_size)
                     .font(self.code_font.clone())
-                    .text_color(colors.text_muted)
+                    .text_color(colors.placeholder)
                     .child(line_range),
             )
             .child(if context_name.is_empty() {
@@ -657,8 +720,7 @@ impl RowPainter {
                 div().flex_1().min_w_0().overflow_hidden().child(
                     Label::new(SharedString::from(context_name.to_string()))
                         .size(LabelSize::XSmall)
-                        .color(Color::Placeholder)
-                        .italic()
+                        .color(Color::Muted)
                         .truncate(),
                 )
             })
@@ -666,6 +728,10 @@ impl RowPainter {
                 &self.view,
                 self.hunk_operations,
                 hunk_index,
+                self.picked_lines
+                    .as_ref()
+                    .filter(|(hunks, _)| hunks.contains(&hunk_index))
+                    .map(|(_, lines)| lines),
                 id_prefix,
                 self.hunk_action_colors,
                 self.hunk_operations_blocked,
@@ -771,7 +837,13 @@ impl RowPainter {
         };
         let (sign, text_color, line_bg, gutter_bg) = self.unified_kind_colors(kind);
         let sign = if is_piece { "" } else { sign };
+        let (note, pinned) = if self.wrap {
+            (note, None)
+        } else {
+            (None, note)
+        };
         self.line_row("diff-line", row, self.background(line_bg, row))
+            .relative()
             .child(self.unified_gutter(row, old_num, new_num, sign, text_color, gutter_bg))
             .child(self.code_column(
                 TextKey::new(UNIFIED_SCOPE, row as u32),
@@ -780,6 +852,7 @@ impl RowPainter {
                 note,
                 window,
             ))
+            .children(pinned.map(|note| self.pinned_note(note)))
             .into_any_element()
     }
 
@@ -838,7 +911,13 @@ impl RowPainter {
         } else {
             gutter
         };
-        self.gutter(gutter.child(sign_cell), row)
+        self.gutter(
+            gutter
+                .relative()
+                .child(sign_cell)
+                .children(self.selection_bar(row)),
+            row,
+        )
     }
 
     /// A row of the side-by-side layout.
@@ -1005,10 +1084,17 @@ impl RowPainter {
         let (background, gutter_bg, text_color) = self.split_kind_colors(kind);
         let gutter = self.gutter(
             self.number_cell(line_number_label(number), row, gutter_bg)
+                .relative()
                 .border_r_1()
-                .border_color(self.colors.border_variant),
+                .border_color(self.colors.border_variant)
+                .children(self.selection_bar(row)),
             row,
         );
+        let (note, pinned) = if self.wrap {
+            (note, None)
+        } else {
+            (None, note)
+        };
         let code: AnyElement = if kind == SideBySideLineKind::Empty {
             div().flex_1().min_w_0().into_any_element()
         } else {
@@ -1047,9 +1133,11 @@ impl RowPainter {
             .min_w_0()
             .flex()
             .flex_row()
+            .relative()
             .bg(self.background(background, row))
             .child(gutter)
             .child(code)
+            .children(pinned.map(|note| self.pinned_note(note)))
             .into_any_element()
     }
 
@@ -1109,16 +1197,17 @@ impl RowPainter {
                 conflict_index,
                 conflict_count,
                 detail,
-                resolved,
+                choice,
                 allow_both,
+                deletes,
             } => {
                 return self.three_way_header(
                     row,
-                    *conflict_index,
-                    *conflict_count,
+                    (*conflict_index, *conflict_count),
                     detail.label(),
-                    *resolved,
+                    *choice,
                     *allow_both,
+                    *deletes,
                 )
             }
             ThreeWayRow::Triple {
@@ -1164,11 +1253,6 @@ impl RowPainter {
                 .w_full()
                 .flex()
                 .flex_row()
-                .border_b_1()
-                .border_color(Hsla {
-                    a: 0.5,
-                    ..colors.border_variant
-                })
                 .flex_shrink_0()
                 .min_h(px(self.row_height)),
             row,
@@ -1177,14 +1261,15 @@ impl RowPainter {
             columns.into_iter().zip(sides).enumerate()
         {
             let base = match kind {
-                ThreeWayLineKind::Conflict => colors.conflict_line_bg,
+                ThreeWayLineKind::Conflict | ThreeWayLineKind::Placeholder => {
+                    colors.conflict_line_bg
+                }
                 ThreeWayLineKind::Resolved => colors.resolved_line_bg,
                 ThreeWayLineKind::Unchanged => colors.editor_bg,
+                ThreeWayLineKind::Empty => colors.empty_fill_bg,
             };
-            // The result column is text whatever it holds; the two sides
-            // are in the conflict colour while unresolved.
-            let text_color = if column != 1 && kind == ThreeWayLineKind::Conflict {
-                colors.conflict
+            let text_color = if kind == ThreeWayLineKind::Placeholder {
+                colors.text_muted
             } else {
                 colors.text
             };
@@ -1202,6 +1287,14 @@ impl RowPainter {
                             BARE_GUTTER_WIDTH
                         }))
                     .flex_shrink_0()
+                    .relative()
+                    .bg(match kind {
+                        ThreeWayLineKind::Resolved => colors.added_gutter_bg,
+                        ThreeWayLineKind::Conflict | ThreeWayLineKind::Placeholder => {
+                            colors.conflict_gutter_bg
+                        }
+                        ThreeWayLineKind::Unchanged | ThreeWayLineKind::Empty => colors.gutter_bg,
+                    })
                     .text_size(self.code_font_size)
                     .font(self.code_font.clone())
                     .text_color(self.number_color(row))
@@ -1215,7 +1308,8 @@ impl RowPainter {
                             .when(self.show_numbers, |cell| {
                                 cell.child(line_number_label(number))
                             }),
-                    ),
+                    )
+                    .children(self.selection_bar(row)),
                 row,
             );
             let code = self.code(
@@ -1230,8 +1324,7 @@ impl RowPainter {
                 .min_w_0()
                 .flex()
                 .flex_row()
-                .px(px(4.))
-                .gap(px(2.))
+                .gap(px(6.))
                 .bg(self.background(base, row))
                 .child(gutter)
                 .child(
@@ -1242,7 +1335,7 @@ impl RowPainter {
                         .font(self.code_font.clone())
                         .text_color(text_color)
                         .child(code)
-                        .children(note),
+                        .children(note.map(|note| div().flex().ml(px(8.)).child(note))),
                 );
             if column < 2 {
                 cell = cell.border_r_1().border_color(colors.border_variant);
@@ -1252,76 +1345,65 @@ impl RowPainter {
         element.into_any_element()
     }
 
-    /// A conflict's header row: what it is and the buttons that resolve it.
+    /// A conflict's header row: which one it is, of how many, and the buttons
+    /// that resolve it, with the side taken marked. `deletes` says whether the
+    /// current and the incoming side are ones that deleted the file.
     fn three_way_header(
         &self,
         row: usize,
-        conflict_index: usize,
-        conflict_count: usize,
+        (conflict_index, conflict_count): (usize, usize),
         detail: SharedString,
-        resolved: bool,
+        choice: Option<ConflictChoice>,
         allow_both: bool,
+        deletes: (bool, bool),
     ) -> AnyElement {
         let colors = self.colors;
-        let header = t!(
-            "diff.conflict.header",
-            index = conflict_index + 1,
-            total = conflict_count,
-            detail = detail
-        );
+        let resolved = choice.is_some();
         let choice_button = |id: &'static str,
                              label: SharedString,
                              tooltip: SharedString,
                              key: &'static str,
-                             choice: Option<ConflictChoice>| {
+                             picks: Option<ConflictChoice>| {
             let view = self.view.clone();
-            Button::new(
+            crate::segment(
                 ElementId::NamedInteger(id.into(), conflict_index as u64),
                 label,
+                picks.is_some() && choice == picks,
             )
-            .size(ButtonSize::Compact)
-            .style(ButtonStyle::Subtle)
             .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key))
             .on_click(move |_: &ClickEvent, _, cx| {
                 view.update(cx, |this, cx| {
-                    this.set_conflict_choice(conflict_index, choice, cx);
+                    this.set_conflict_choice(conflict_index, picks, cx);
                 })
                 .ok();
             })
         };
-        let header_row = div()
-            .id(ElementId::NamedInteger("tw-hunk-header".into(), row as u64))
-            .flex()
-            .flex_row()
+        let side_button = |id, deletes: bool, label, tooltip, key, picks| {
+            if deletes {
+                choice_button(
+                    id,
+                    t!("diff.conflict.delete_file"),
+                    t!("diff.conflict.delete_file.tooltip"),
+                    key,
+                    picks,
+                )
+            } else {
+                choice_button(id, label, tooltip, key, picks)
+            }
+        };
+        let choices = div()
+            .h_flex()
             .flex_wrap()
-            .flex_shrink_0()
-            .min_h(px(self.row_height))
-            .w_full()
             .min_w_0()
-            .px(px(8.))
-            .items_center()
-            .gap_x(px(6.))
-            .bg(self.background(colors.element_bg, row))
-            .border_t_1()
-            .border_b_1()
+            .p_px()
+            .gap_px()
+            .rounded_medium()
+            .border_1()
             .border_color(colors.border_variant)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(160.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(if resolved {
-                        colors.vc_added
-                    } else {
-                        colors.conflict
-                    })
-                    .child(header),
-            )
-            .child(choice_button(
+            .bg(colors.editor_bg)
+            .child(side_button(
                 "tw-use-current",
+                deletes.0,
                 t!("diff.conflict.use_current"),
                 t!("diff.conflict.use_current.tooltip"),
                 "1",
@@ -1344,22 +1426,91 @@ impl RowPainter {
                         Some(ConflictChoice::BothTheirsFirst),
                     ))
             })
-            .child(choice_button(
+            .child(side_button(
                 "tw-use-incoming",
+                deletes.1,
                 t!("diff.conflict.use_incoming"),
                 t!("diff.conflict.use_incoming.tooltip"),
                 "3",
                 Some(ConflictChoice::Theirs),
-            ))
-            .when(resolved, |element| {
-                element.child(choice_button(
-                    "tw-reset",
-                    t!("diff.conflict.reset"),
-                    t!("diff.conflict.reset.tooltip"),
-                    "0",
-                    None,
-                ))
-            });
+            ));
+        // Before the choices and always there, so it neither moves them nor
+        // turns up under the pointer once one is made.
+        let reset = div()
+            .flex_none()
+            .when(!resolved, |reset| reset.invisible())
+            .child(choice_button(
+                "tw-reset",
+                t!("diff.conflict.reset"),
+                t!("diff.conflict.reset.tooltip"),
+                "0",
+                None,
+            ));
+        let pressed = self.view.clone();
+        let header_row = div()
+            .id(ElementId::NamedInteger("tw-hunk-header".into(), row as u64))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .pl(px(8.))
+            .pr(px(14.))
+            .py(px(3.))
+            .items_center()
+            .gap_x(px(6.))
+            .gap_y(px(2.))
+            .bg(self.background(colors.hunk_header_bg, row))
+            .border_t_1()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .overflow_hidden()
+                    .h_flex()
+                    .gap(px(6.))
+                    .child(
+                        div().flex_none().child(
+                            Label::new(t!(
+                                "diff.conflict.header",
+                                index = conflict_index + 1,
+                                total = conflict_count
+                            ))
+                            .size(LabelSize::XSmall)
+                            .weight(FontWeight::SEMIBOLD),
+                        ),
+                    )
+                    .child(
+                        div().min_w_0().child(
+                            Label::new(detail)
+                                .size(LabelSize::XSmall)
+                                .color(if resolved {
+                                    Color::Added
+                                } else {
+                                    Color::Conflict
+                                })
+                                .truncate(),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .max_w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    // A press on the header moves the cursor to it; one on a
+                    // button is for the button.
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        pressed.update(cx, |this, cx| this.focus(window, cx)).ok();
+                    })
+                    .child(reset)
+                    .child(choices),
+            );
         self.gutter(header_row, row).into_any_element()
     }
 }

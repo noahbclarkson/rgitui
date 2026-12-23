@@ -1,13 +1,14 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    div, relative, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
     ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
     Window,
 };
-use rgitui_git::CommitInfo;
+use rgitui_git::FileHistoryEntry;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, StyledExt};
@@ -19,7 +20,11 @@ use crate::CommandId;
 /// Events emitted by the file history view.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileHistoryViewEvent {
-    CommitSelected(String),
+    /// Show this commit, with the file as it was called then.
+    CommitSelected {
+        oid: git2::Oid,
+        path: PathBuf,
+    },
     Dismissed,
     SwitchToBlame,
     SwitchToDiff,
@@ -27,7 +32,7 @@ pub enum FileHistoryViewEvent {
 
 /// A file history viewer panel that shows commits touching a specific file.
 pub struct FileHistoryView {
-    commits: Arc<Vec<CommitInfo>>,
+    commits: Arc<Vec<FileHistoryEntry>>,
     file_path: Option<String>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -51,7 +56,7 @@ impl FileHistoryView {
 
     pub fn set_history(
         &mut self,
-        commits: Vec<CommitInfo>,
+        commits: Vec<FileHistoryEntry>,
         file_path: String,
         cx: &mut Context<Self>,
     ) {
@@ -143,19 +148,32 @@ impl FileHistoryView {
 
     /// Show the commit on row `row` in the graph.
     fn open_commit(&mut self, row: usize, cx: &mut Context<Self>) {
-        if let Some(commit) = self.commits.get(row) {
-            cx.emit(FileHistoryViewEvent::CommitSelected(commit.oid.to_string()));
+        if let Some(entry) = self.commits.get(row) {
+            cx.emit(FileHistoryViewEvent::CommitSelected {
+                oid: entry.commit.oid,
+                path: entry.path.clone(),
+            });
         }
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
+        let editor_bg = cx.colors().editor_background;
 
         div()
             .id("file-history-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "FileHistoryView List",
+                    &["Menu", "FileHistoryView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.editor_background)
+            .bg(editor_bg)
             .child(
                 EmptyState::new(t!("file_history.empty"))
                     .description(t!("file_history.empty_hint")),
@@ -172,6 +190,7 @@ impl Render for FileHistoryView {
 
         let colors = cx.colors();
         let commits = self.commits.clone();
+        let shown_path = PathBuf::from(self.file_path.clone().unwrap_or_default());
         let count = commits.len();
         let view: WeakEntity<FileHistoryView> = cx.weak_entity();
 
@@ -195,7 +214,11 @@ impl Render for FileHistoryView {
             move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
                 range
                     .map(|i| {
-                        let commit = &commits[i];
+                        let commit = &commits[i].commit;
+                        // The name it had then, on the commits where that is
+                        // not the name it has now.
+                        let earlier_name = (commits[i].path != shown_path)
+                            .then(|| commits[i].path.display().to_string());
 
                         let effective_bg = if selected_row == Some(i) {
                             selected_bg
@@ -264,6 +287,14 @@ impl Render for FileHistoryView {
                                     .text_color(text_color)
                                     .child(SharedString::from(commit.summary.clone())),
                             )
+                            .children(earlier_name.map(|name| {
+                                div()
+                                    .max_w(relative(0.3))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .text_color(text_placeholder)
+                                    .child(t!("file_history.earlier_name", path = name))
+                            }))
                             .child(
                                 div()
                                     .w(author_width)

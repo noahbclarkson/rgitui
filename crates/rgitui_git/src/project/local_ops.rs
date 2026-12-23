@@ -11,83 +11,32 @@ use rgitui_settings::current_git_auth_runtime;
 use crate::types::*;
 
 use super::auth::inject_https_credentials;
-use super::autostash::{
-    keep_pending_autostash, pending_autostash, restore_autostash, AutostashRestore,
+use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
+use super::checkout::{checkout_in, CheckedOut};
+use super::failure::{failure, failure_of, OperationFailure};
+use super::file_ops::{
+    clean_untracked_in, discard_paths, stage_paths, unstage_all_in, unstage_paths,
 };
-use super::hooks::{CommitHookKind, CommitHookPlan, HookCancel, Hooks};
+use super::hooks::{CommitHookKind, CommitHookPlan, Hooks};
 use super::identity::commit_signature;
+use super::process::OperationCancel;
+use super::reversal::{
+    delete_branch_in, delete_tag_in, reset_ends, snapshot_changes, DeletedBranch, DeletedTag,
+    DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
+};
+use super::sequencer::{
+    abort_in_progress_operation, apply_commit_in, cherry_pick_head, clear_concluded_state,
+    continue_in_progress_operation, index_matches_head, merge_heads, merge_in, resume_sequence,
+    Applied, Apply, MergeOutcome,
+};
 use super::signing::{resolve_sign_plan, sign_buffer, GitSigningConfig};
 use super::worktree_patch::{clean_worktree_bytes, smudge_canonical_bytes};
-use super::{ensure_clean_worktree, head_branch_name, GitProject, GitProjectEvent, RefreshData};
+use super::{ensure_clean_worktree, GitProject, GitProjectEvent, RefreshData};
 
 // TODO(audit): deferred audit item for this module (tracked, not yet applied):
 //  - QUAL-05: cache an `Arc<Mutex<git2::Repository>>` instead of `Repository::open`
 //    per call — conflicts with the deliberate per-thread opens in refresh's
 //    status walks, so needs a design pass.
-
-/// Commit the resolved merge in `repo` with its stored `MERGE_MSG`, exactly as
-/// `git merge --continue` does: the index is committed as the user staged it,
-/// with `MERGE_HEAD`'s commits as the extra parents. Untracked and unstaged
-/// working-tree changes are deliberately left out of the merge commit.
-fn finish_merge_commit(repo: &Repository) -> Result<String> {
-    let merge_head_path = repo.path().join("MERGE_HEAD");
-    if !merge_head_path.exists() {
-        return Err(error(msg!("git.error.not_merging")));
-    }
-
-    let runtime = current_git_auth_runtime();
-    let sig = commit_signature(repo)?;
-    let hooks = Hooks::for_repo(repo)?;
-    let plan = CommitHookPlan::new(CommitHookKind::ConcludeMerge, runtime.skip_commit_hooks);
-    hooks.run_pre(&plan)?;
-
-    // The hook may have restaged files.
-    let mut index = repo.index()?;
-    index.read(true)?;
-    let tree_oid = index.write_tree()?;
-    let tree = repo.find_tree(tree_oid)?;
-
-    let head_commit = repo.head()?.peel_to_commit()?;
-
-    let merge_msg_path = repo.path().join("MERGE_MSG");
-    let message = if merge_msg_path.exists() {
-        std::fs::read_to_string(&merge_msg_path).unwrap_or_else(|_| "Merge commit".to_string())
-    } else {
-        "Merge commit".to_string()
-    };
-    let message = hooks.run_message_hooks(&plan, &message)?;
-
-    let replaces = head_commit.id();
-    let mut parents = vec![head_commit];
-    let contents = std::fs::read_to_string(&merge_head_path)?;
-    for line in contents.lines() {
-        let line = line.trim();
-        if !line.is_empty() {
-            let oid = git2::Oid::from_str(line)?;
-            parents.push(repo.find_commit(oid)?);
-        }
-    }
-
-    let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-    let summary = message.lines().next().unwrap_or("Merge commit").to_string();
-    write_commit(
-        repo,
-        &NewCommit {
-            author: &sig,
-            committer: &sig,
-            message: &message,
-            tree: &tree,
-            parents: &parent_refs,
-            replaces: Some(replaces),
-            reflog: format!("commit (merge): {summary}"),
-        },
-        &runtime,
-    )?;
-    repo.cleanup_state()?;
-    hooks.run_post(&plan);
-
-    Ok(summary)
-}
 
 /// How to make the commit [`GitProject::commit_at`] writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -97,6 +46,18 @@ pub struct CommitOptions {
     /// Skip the `pre-commit` and `commit-msg` hooks, as
     /// `git commit --no-verify` does.
     pub skip_hooks: bool,
+    /// The commit an amend is meant to replace. One that finds HEAD somewhere
+    /// else is refused rather than rewriting whatever is there now.
+    pub replaces: Option<git2::Oid>,
+}
+
+/// What a cherry-pick or revert reports while it runs and however it ends.
+struct ApplyMessages {
+    running: Message,
+    done: Message,
+    conflict: Message,
+    resolve_guide: Message,
+    failed: Message,
 }
 
 /// What a worktree operation reports while it runs, when it is done and when
@@ -107,45 +68,69 @@ struct WorktreeMessages {
     failed: Message,
 }
 
-/// `git worktree remove --force -- <path>`: forced so uncommitted changes, which
-/// the user was warned about, do not stop it.
 /// Stashes the changes of the worktree at `worktree_path` under `message`
 /// (`WIP` when there is none), taking untracked files too when
-/// `include_untracked` is set.
-fn stash_save_in(
+/// `include_untracked` is set, and returns the stash commit.
+///
+/// Every stash operation goes through git itself rather than libgit2, which
+/// ignores filters such as Git LFS and the files a sparse checkout leaves out.
+pub(super) fn stash_save_in(
     worktree_path: &Path,
     message: Option<&str>,
     include_untracked: bool,
-) -> Result<()> {
-    let mut repo = Repository::open(worktree_path)?;
-    let message = message.unwrap_or("WIP");
-    // Checked before choosing how to stash, so a missing identity fails the
-    // same typed way on both paths and keeps its "set up identity" action.
-    let sig = commit_signature(&repo)?;
-    if crate::sparse::is_sparse(&repo) {
-        // libgit2 would stash the files a sparse checkout leaves out as
-        // deletions and then write every one of them back to disk.
-        let mut args = vec!["stash", "push"];
-        if include_untracked {
-            args.push("--include-untracked");
-        }
-        args.extend(["-m", message]);
-        let output = run_git(worktree_path, &args)?;
-        // git succeeds without stashing anything; libgit2 fails, and the
-        // caller reports it, so say why in git's words.
-        if String::from_utf8_lossy(&output.stdout).contains("No local changes to save") {
-            anyhow::bail!("No local changes to save");
-        }
-        return Ok(());
+) -> Result<git2::Oid> {
+    let repo = Repository::open(worktree_path)?;
+    refuse_to_end_operation(&repo)?;
+    // git makes an identity up for a stash; checked so that a missing one
+    // fails as it does for a commit and offers to set it up.
+    commit_signature(&repo)?;
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
     }
-    let flags = include_untracked.then_some(git2::StashFlags::INCLUDE_UNTRACKED);
-    repo.stash_save(&sig, message, flags)?;
+    args.extend(["-m", message.unwrap_or("WIP")]);
+    let output = run_git(worktree_path, &args)?;
+    // git succeeds without stashing anything, so say why in its words.
+    if String::from_utf8_lossy(&output.stdout).contains("No local changes to save") {
+        anyhow::bail!("No local changes to save");
+    }
+    Ok(repo.refname_to_id("refs/stash")?)
+}
+
+/// Fail while a merge, cherry-pick or revert is stopped in `repo`. Stashing or
+/// discarding resets the working tree, and git forgets the operation when it
+/// does that: a merge would later be committed without its second parent.
+fn refuse_to_end_operation(repo: &Repository) -> Result<()> {
+    let state = RepoState::from_git2(repo.state());
+    if reset_ends(state) {
+        return Err(error(msg!(
+            "git.error.would_end_operation",
+            operation = state.operation()
+        )));
+    }
     Ok(())
+}
+
+/// Discard every uncommitted change to a tracked file in `worktree_path`,
+/// returning how to get them back.
+pub(super) fn discard_all_in(worktree_path: &Path) -> Result<Reversal> {
+    let repo = Repository::open(worktree_path)?;
+    refuse_to_end_operation(&repo)?;
+    let discarded = snapshot_changes(worktree_path)?
+        .ok_or_else(|| error(msg!("git.error.nothing_to_discard")))?;
+    let head = HeadPosition::read(&repo).context("HEAD has no commit")?;
+    run_git(worktree_path, &["reset", "-q", "--hard"])?;
+    Ok(Reversal::MoveHead(HeadMove {
+        before: head.oid,
+        after: head,
+        restore: HeadRestore::Files,
+        discarded: Some(discarded),
+    }))
 }
 
 /// Run `git` with `args` in `repo_path`, failing with what git said when it
 /// does.
-fn run_git(repo_path: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(super) fn run_git(repo_path: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = super::git_command()
         .current_dir(repo_path)
         .args(args)
@@ -161,25 +146,148 @@ fn run_git(repo_path: &Path, args: &[&str]) -> Result<std::process::Output> {
     Ok(output)
 }
 
-/// `git stash pop` or `git stash apply` (`verb`) of entry `index` in a sparse
-/// checkout, which libgit2 would fill with the files it leaves out.
-fn stash_restore_with_cli(worktree_path: &Path, verb: &str, index: usize) -> Result<()> {
-    run_git(
+/// The position of stash `oid` in the stash list and its message. Looked up
+/// right before acting: every worktree shares the list, and a stash made or
+/// dropped meanwhile shifts the positions.
+fn find_stash(repo: &mut Repository, oid: git2::Oid) -> Result<(usize, String)> {
+    let mut found = None;
+    repo.stash_foreach(|index, message, stash| {
+        if *stash == oid {
+            found = Some((index, message.to_string()));
+        }
+        found.is_none()
+    })?;
+    found.ok_or_else(|| error(msg!("git.error.stash_gone")))
+}
+
+/// Remove stash `oid` from the stash list.
+pub(super) fn stash_drop_in(repo_path: &Path, oid: git2::Oid) -> Result<DroppedStash> {
+    let mut repo = Repository::open(repo_path)?;
+    let (index, message) = find_stash(&mut repo, oid)?;
+    repo.stash_drop(index)?;
+    Ok(DroppedStash { oid, message })
+}
+
+/// How applying a stash went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StashApplied {
+    Cleanly,
+    /// The files hold conflict markers. The entry is still on the list.
+    WithConflicts,
+}
+
+/// Apply stash `oid` in `worktree_path`, and when it applied cleanly and `drop`
+/// is set, remove it from the stash list.
+fn stash_apply_in(worktree_path: &Path, oid: git2::Oid, drop: bool) -> Result<StashApplied> {
+    find_stash(&mut Repository::open(worktree_path)?, oid)?;
+    let conflicted_before = index_has_conflicts(worktree_path);
+    if let Err(cause) = run_git(worktree_path, &["stash", "apply", "-q", &oid.to_string()]) {
+        // git reports a conflict as a failure although it wrote the files.
+        if !conflicted_before && index_has_conflicts(worktree_path) {
+            return Ok(StashApplied::WithConflicts);
+        }
+        return Err(cause);
+    }
+    if drop {
+        stash_drop_in(worktree_path, oid)?;
+    }
+    Ok(StashApplied::Cleanly)
+}
+
+/// `git stash branch`: create `branch` at the commit stash `oid` was made on,
+/// check it out in `worktree_path`, apply the stash there and drop it. When the
+/// stash cannot be applied, HEAD goes back and the branch is removed.
+fn stash_branch_in(worktree_path: &Path, branch: &str, oid: git2::Oid) -> Result<()> {
+    let mut repo = Repository::open(worktree_path)?;
+    find_stash(&mut repo, oid)?;
+    refuse_to_end_operation(&repo)?;
+    ensure_clean_worktree(&repo, msg!("git.operation.stash_branch"))?;
+    let previous = HeadPosition::read(&repo);
+    // Given the commit rather than its position, git leaves the entry alone.
+    let applied = run_git(
         worktree_path,
-        &["stash", verb, &format!("stash@{{{index}}}")],
-    )
-    .map(|_| ())
+        &["stash", "branch", branch, &oid.to_string()],
+    );
+    let Err(cause) = applied else {
+        stash_drop_in(worktree_path, oid)?;
+        return Ok(());
+    };
+    let on_new_branch = HeadPosition::read(&repo)
+        .is_some_and(|head| head.branch == Some(format!("refs/heads/{branch}")));
+    if let Some(previous) = previous.filter(|_| on_new_branch) {
+        let mut back = vec!["checkout", "-q"];
+        let detached = previous.oid.to_string();
+        match previous.branch.as_deref() {
+            Some(name) => back.push(name.strip_prefix("refs/heads/").unwrap_or(name)),
+            None => back.extend(["--detach", detached.as_str()]),
+        }
+        if run_git(worktree_path, &back).is_ok() {
+            run_git(worktree_path, &["branch", "-D", "--", branch])?;
+        }
+    }
+    Err(cause)
+}
+
+/// `git reset` in `worktree_path` to `target`, or to HEAD, returning how to
+/// take it back when that is possible. Unlike libgit2's reset, git's leaves a
+/// rebase or bisect in progress, and puts the changes a stopped merge had
+/// autostashed on the stash list.
+pub(super) fn reset_in(
+    worktree_path: &Path,
+    mode: ResetMode,
+    target: Option<git2::Oid>,
+) -> Result<Option<Reversal>> {
+    let repo = Repository::open(worktree_path)?;
+    let before = HeadPosition::read(&repo);
+    let target = match target {
+        Some(target) => repo.find_commit(target)?.id(),
+        None => repo.head()?.peel_to_commit()?.id(),
+    };
+    // Ending a merge cannot be taken back, nor can discarding changes git
+    // could not record.
+    let mut reversible = mode == ResetMode::Soft || !reset_ends(RepoState::from_git2(repo.state()));
+    let mut discarded = None;
+    if mode == ResetMode::Hard && reversible {
+        match snapshot_changes(worktree_path) {
+            Ok(snapshot) => discarded = snapshot,
+            Err(e) => {
+                log::warn!("reset without a way back: {e:#}");
+                reversible = false;
+            }
+        }
+    }
+    let (flag, restore) = match mode {
+        ResetMode::Soft => ("--soft", HeadRestore::Index),
+        ResetMode::Mixed => ("--mixed", HeadRestore::Unstaged),
+        ResetMode::Hard => ("--hard", HeadRestore::Files),
+    };
+    run_git(worktree_path, &["reset", "-q", flag, &target.to_string()])?;
+    let Some(before) = before.filter(|_| reversible) else {
+        return Ok(None);
+    };
+    let head_move = HeadMove {
+        after: HeadPosition {
+            branch: before.branch.clone(),
+            oid: target,
+        },
+        before: before.oid,
+        restore,
+        discarded,
+    };
+    Ok((before.oid != target || discarded.is_some()).then_some(Reversal::MoveHead(head_move)))
 }
 
 /// Whether the index at `worktree_path`, as it is on disk now, has unmerged
 /// entries. Read afresh: a `Repository` opened before git changed the index
 /// keeps the copy it loaded.
-fn index_has_conflicts(worktree_path: &Path) -> bool {
+pub(super) fn index_has_conflicts(worktree_path: &Path) -> bool {
     Repository::open(worktree_path)
         .and_then(|repo| repo.index())
         .is_ok_and(|index| index.has_conflicts())
 }
 
+/// `git worktree remove --force -- <path>`: forced so uncommitted changes, which
+/// the user was warned about, do not stop it.
 fn worktree_remove_args(path: &Path) -> Vec<String> {
     vec![
         "worktree".into(),
@@ -221,18 +329,18 @@ fn run_git_commands(repo_path: &Path, commands: &[Vec<String>]) -> Result<()> {
 }
 
 /// Everything about a commit object except its signature.
-struct NewCommit<'a> {
-    author: &'a git2::Signature<'a>,
-    committer: &'a git2::Signature<'a>,
-    message: &'a str,
-    tree: &'a git2::Tree<'a>,
-    parents: &'a [&'a git2::Commit<'a>],
+pub(super) struct NewCommit<'a> {
+    pub(super) author: &'a git2::Signature<'a>,
+    pub(super) committer: &'a git2::Signature<'a>,
+    pub(super) message: &'a str,
+    pub(super) tree: &'a git2::Tree<'a>,
+    pub(super) parents: &'a [&'a git2::Commit<'a>],
     /// The commit HEAD was at when `parents` were chosen, which this one
     /// takes the place of as the tip: its first parent, or the commit being
     /// amended. `None` on a branch with no commits yet.
-    replaces: Option<git2::Oid>,
+    pub(super) replaces: Option<git2::Oid>,
     /// The reflog entry for moving HEAD, in git's words.
-    reflog: String,
+    pub(super) reflog: String,
 }
 
 /// Write `commit`, signed when the settings and git config say to sign, and
@@ -246,7 +354,7 @@ struct NewCommit<'a> {
 ///
 /// Every commit rgitui creates goes through here, so ordinary commits,
 /// amends and merge commits are signed alike.
-fn write_commit(
+pub(super) fn write_commit(
     repo: &Repository,
     commit: &NewCommit<'_>,
     runtime: &rgitui_settings::GitAuthRuntime,
@@ -296,57 +404,61 @@ fn write_commit(
 
 /// Commit what is staged in `worktree_path` as `git commit -m` would: hooks
 /// around it, the identity checked first, and signing as configured. A commit
-/// made while a merge is stopped concludes the merge.
+/// made while a merge, cherry-pick or revert is stopped concludes it.
 /// `cancel` stops the commit while a hook runs.
 pub(super) fn commit_in_worktree(
     worktree_path: &Path,
     message: &str,
     options: CommitOptions,
     runtime: &rgitui_settings::GitAuthRuntime,
-    cancel: &HookCancel,
+    cancel: &OperationCancel,
 ) -> Result<(git2::Oid, Option<AutostashRestore>)> {
     let repo = Repository::open(worktree_path)?;
 
-    // Amending must never silently destroy an in-progress rebase (the working
-    // tree would be reset to ORIG_HEAD and all rebase progress/conflict
-    // resolution lost). Refuse instead.
-    if options.amend
-        && matches!(
-            repo.state(),
-            git2::RepositoryState::Rebase
-                | git2::RepositoryState::RebaseInteractive
-                | git2::RepositoryState::RebaseMerge
-        )
-    {
-        return Err(error(msg!("git.error.amend_during_rebase")));
+    let ensure_amends = |head: Option<git2::Oid>| match options.replaces {
+        Some(replaces) if options.amend && head != Some(replaces) => {
+            Err(error(msg!("git.error.amend_head_moved")))
+        }
+        _ => Ok(()),
+    };
+    if options.amend {
+        ensure_amends(repo.head().ok().and_then(|head| head.target()))?;
+        match RepoState::from_git2(repo.state()) {
+            RepoState::Clean | RepoState::Bisect => {}
+            // HEAD is not what is being worked on until a rebase finishes.
+            RepoState::Rebase | RepoState::RebaseInteractive | RepoState::RebaseMerge => {
+                return Err(error(msg!("git.error.amend_during_rebase")));
+            }
+            // It would fold everything the operation brought in into the
+            // commit before it, and leave the operation unfinished.
+            state => {
+                return Err(error(msg!(
+                    "git.error.amend_during_operation",
+                    operation = state.operation()
+                )));
+            }
+        }
     }
-    if repo.index()?.is_empty() {
-        return Err(error(msg!("git.error.no_staged_changes")));
-    }
-    let sig = commit_signature(&repo)?;
-
     // A plain commit made while a merge is in progress must finalize it as a
     // real merge commit (HEAD + MERGE_HEAD parents) and clear the merge state;
     // otherwise the second parent is dropped and the repository stays stuck
     // in the 'Merging' state.
-    let merge_parent_oids: Vec<git2::Oid> = if !options.amend
-        && (repo.state() == git2::RepositoryState::Merge || repo.path().join("MERGE_HEAD").exists())
-    {
-        let merge_head_path = repo.path().join("MERGE_HEAD");
-        let mut oids = Vec::new();
-        if let Ok(contents) = std::fs::read_to_string(&merge_head_path) {
-            for line in contents.lines() {
-                let line = line.trim();
-                if !line.is_empty() {
-                    oids.push(git2::Oid::from_str(line)?);
-                }
-            }
-        }
-        oids
-    } else {
-        Vec::new()
-    };
+    let merge_parent_oids = merge_heads(&repo)?;
     let finalizing_merge = !merge_parent_oids.is_empty();
+    // Only a merge or an amend may leave the files as they are.
+    let ensure_committable = || -> Result<()> {
+        let mut index = repo.index()?;
+        index.read(true)?;
+        if index.has_conflicts() {
+            return Err(error(msg!("git.error.unresolved_conflicts")));
+        }
+        if !options.amend && !finalizing_merge && index_matches_head(&repo)? {
+            return Err(error(msg!("git.error.no_staged_changes")));
+        }
+        Ok(())
+    };
+    ensure_committable()?;
+    let sig = commit_signature(&repo)?;
 
     let hooks = Hooks::for_repo(&repo)?.cancelled_by(cancel);
     let plan = CommitHookPlan::new(CommitHookKind::Commit, options.skip_hooks);
@@ -356,9 +468,7 @@ pub(super) fn commit_in_worktree(
     // the index is read again rather than taken from before it ran.
     let mut index = repo.index()?;
     index.read(true)?;
-    if index.is_empty() {
-        return Err(error(msg!("git.error.no_staged_changes")));
-    }
+    ensure_committable()?;
     let tree = repo.find_tree(index.write_tree()?)?;
     let message = hooks.run_message_hooks(&plan, message)?;
     let summary = message.lines().next().unwrap_or("").to_string();
@@ -369,6 +479,9 @@ pub(super) fn commit_in_worktree(
         .map(|head| head.peel_to_commit())
         .transpose()?;
     let replaces = head.as_ref().map(|head| head.id());
+    // Again: a hook takes its time.
+    ensure_amends(replaces)?;
+    let picked = cherry_pick_head(&repo);
     let (author, parents, reflog) = if options.amend {
         let head = head.ok_or_else(|| error(msg!("git.error.nothing_to_amend")))?;
         let author: git2::Signature<'static> = head.author().to_owned();
@@ -387,10 +500,17 @@ pub(super) fn commit_in_worktree(
             format!("commit (merge): {summary}")
         } else if initial {
             format!("commit (initial): {summary}")
+        } else if picked.is_some() {
+            format!("commit (cherry-pick): {summary}")
         } else {
             format!("commit: {summary}")
         };
-        (sig.clone(), parents, reflog)
+        // The change is still its author's; only the committer is new.
+        let author = match &picked {
+            Some(picked) => picked.author().to_owned(),
+            None => sig.clone(),
+        };
+        (author, parents, reflog)
     };
     let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
     let oid = write_commit(
@@ -407,173 +527,25 @@ pub(super) fn commit_in_worktree(
         runtime,
     )?;
 
-    // Clear MERGE_HEAD/MERGE_MSG so the repository leaves the 'Merging' state
-    // once the merge commit has been created, then give back whatever git
-    // stashed before the merge.
-    let autostash = if finalizing_merge {
-        let pending = pending_autostash(&repo);
-        repo.cleanup_state()?;
-        pending.map(|pending| restore_autostash(worktree_path, &pending))
-    } else {
-        None
-    };
-    hooks.run_post(&plan);
-    Ok((oid, autostash))
-}
-
-/// Run `git <subcommand> --continue` in `worktree_path`.
-///
-/// libgit2 has no sequencer, so cherry-pick, revert, mailbox application and
-/// rebase can only be carried forward by the git CLI. Each of those accepts
-/// `--continue` on its own and rejects any other flag alongside it, so the
-/// editor is suppressed through the environment rather than with `--no-edit`;
-/// the message git already stored for the stopped step is reused as-is.
-fn run_continue_subcommand(worktree_path: &Path, subcommand: &str) -> Result<String> {
-    let output = super::git_command()
-        .current_dir(worktree_path)
-        .args([subcommand, "--continue"])
-        .env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("Failed to execute git {} --continue", subcommand))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        anyhow::bail!("git {} --continue failed: {}", subcommand, detail);
-    }
-
-    let summary = stdout
-        .lines()
-        .chain(stderr.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("Operation continued")
-        .to_string();
-    Ok(summary)
-}
-
-/// Run `git rebase --abort` in `worktree_path`.
-///
-/// libgit2 cannot abort a rebase the git CLI started — it refuses to open one
-/// that has a todo list, which is every rebase git has run since it moved to
-/// the sequencer. Git puts the branch back on the commit it started from and
-/// reapplies its own autostash.
-fn run_rebase_abort(worktree_path: &Path) -> Result<()> {
-    let output = super::git_command()
-        .current_dir(worktree_path)
-        .args(["rebase", "--abort"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("Failed to execute git rebase --abort")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        anyhow::bail!("git rebase --abort failed: {}", detail);
-    }
-    Ok(())
-}
-
-/// Abort the merge, rebase, cherry-pick or revert stopped in `worktree_path`,
-/// putting the index and working tree back as the operation found them.
-///
-/// If git stashed uncommitted changes before the operation started (see
-/// [`super::autostash`]), they are reapplied and the result is returned. The
-/// stash was taken from the commit the abort goes back to, so that leaves the
-/// tree exactly as it was before the operation.
-pub(super) fn abort_in_progress_operation(
-    worktree_path: &Path,
-) -> Result<Option<AutostashRestore>> {
-    let repo = Repository::open(worktree_path)?;
-    // Read before anything is cleaned up: aborting a rebase deletes the
-    // directory git recorded the stash in.
-    let autostash = pending_autostash(&repo);
-
-    if matches!(
-        repo.state(),
-        git2::RepositoryState::Rebase
-            | git2::RepositoryState::RebaseInteractive
-            | git2::RepositoryState::RebaseMerge
-    ) {
-        // Mid-rebase, HEAD is detached on whichever commit the rebase had
-        // reached. Resetting to it, as the other operations below do, would
-        // leave it there with the branch nowhere in sight, so the rebase is
-        // handed back to git, which also reapplies its own autostash.
-        drop(repo);
-        run_rebase_abort(worktree_path)?;
-        let repo = Repository::open(worktree_path)?;
-        let conflicted = repo.index()?.has_conflicts();
-        return Ok(autostash.map(|_| {
-            if conflicted {
-                AutostashRestore::Conflicted
-            } else {
-                AutostashRestore::Applied
-            }
-        }));
-    }
-
-    let head = repo.head()?.peel_to_commit()?;
-    repo.reset(
-        head.as_object(),
-        git2::ResetType::Hard,
-        Some(git2::build::CheckoutBuilder::new().force()),
-    )?;
-    repo.cleanup_state()?;
-
-    Ok(autostash.map(|pending| restore_autostash(worktree_path, &pending)))
-}
-
-/// Carry the operation stopped in `worktree_path` forward, returning a one-line
-/// summary and, when git had stashed uncommitted changes before the operation,
-/// how reapplying them went.
-pub(super) fn continue_in_progress_operation(
-    worktree_path: &Path,
-) -> Result<(String, Option<AutostashRestore>)> {
-    let repo = Repository::open(worktree_path)?;
+    // The commit concludes the merge, cherry-pick or revert it was made in.
+    // Clearing its state is what takes the repository out of it.
     let state = RepoState::from_git2(repo.state());
-
-    if repo.index()?.has_conflicts() {
-        return Err(error(msg!("git.error.unresolved_conflicts")));
+    let autostash = finalizing_merge.then(|| pending_autostash(&repo)).flatten();
+    if !options.amend {
+        clear_concluded_state(&repo);
     }
-
-    match state.continue_subcommand() {
-        Some("merge") => {
-            // libgit2 commits the merge, so giving back what git stashed
-            // before it falls to us as well.
-            let pending = pending_autostash(&repo);
-            let summary = finish_merge_commit(&repo)?;
-            drop(repo);
-            let autostash = pending.map(|pending| restore_autostash(worktree_path, &pending));
-            Ok((summary, autostash))
+    // Whatever git stashed before the merge can go back now.
+    let autostash = autostash.map(|pending| restore_autostash(worktree_path, &pending));
+    hooks.run_post(&plan);
+    if matches!(
+        state,
+        RepoState::CherryPickSequence | RepoState::RevertSequence
+    ) {
+        if let Some(subcommand) = state.continue_subcommand() {
+            resume_sequence(worktree_path, &repo, subcommand);
         }
-        Some(subcommand) => {
-            drop(repo);
-            let summary = run_continue_subcommand(worktree_path, subcommand)?;
-            // Git reapplies its own autostash when it finishes the operation.
-            // It still exits successfully when that conflicts, leaving
-            // unmerged entries behind a finished operation as the only sign.
-            let repo = Repository::open(worktree_path)?;
-            let autostash = (repo.state() == git2::RepositoryState::Clean
-                && repo.index()?.has_conflicts())
-            .then_some(AutostashRestore::Conflicted);
-            Ok((summary, autostash))
-        }
-        None => Err(error(msg!(
-            "git.error.nothing_to_continue",
-            operation = state.operation()
-        ))),
     }
+    Ok((oid, autostash))
 }
 
 /// Renders up to three paths inline, summarising the rest, for error messages.
@@ -595,7 +567,7 @@ pub(super) fn format_path_list(paths: &[String]) -> Message {
 /// `git add -A` for `worktree_path`: stage every change, but neither a
 /// conflicted file, which staging would mark resolved, nor a file a sparse
 /// checkout leaves out.
-fn stage_all_in(worktree_path: &Path) -> Result<()> {
+pub(super) fn stage_all_in(worktree_path: &Path) -> Result<()> {
     let repo = Repository::open(worktree_path)?;
     let mut index = repo.index()?;
     let conflicted = index
@@ -613,119 +585,24 @@ fn stage_all_in(worktree_path: &Path) -> Result<()> {
     // libgit2 sees the files a sparse checkout leaves out as deleted, and
     // would stage their deletion.
     let left_out = crate::sparse::skip_worktree_paths(&index);
+    // Files whose filters libgit2 cannot run are left to git. A deleted one
+    // has nothing to filter.
+    let mut with_git = Vec::new();
     let mut skip = |path: &Path, _matched: &[u8]| {
-        let path = path.as_os_str().as_encoded_bytes();
-        i32::from(conflicted.contains(path) || left_out.contains(path))
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if conflicted.contains(bytes) || left_out.contains(bytes) {
+            return 1;
+        }
+        let filtered = crate::filters::needs_git(&repo, path)
+            && worktree_path.join(path).symlink_metadata().is_ok();
+        if filtered {
+            with_git.push(path.to_path_buf());
+        }
+        i32::from(filtered)
     };
     index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, Some(&mut skip))?;
     index.write()?;
-    Ok(())
-}
-
-/// Checks out `target` without overwriting local work, naming the files that
-/// stand in the way when it cannot.
-///
-/// libgit2 reports a blocked safe checkout as the bare "1 conflict prevents
-/// checkout", which tells the user nothing they can act on. The notify callback
-/// collects the offending paths so the error can name them, matching what the
-/// `git` CLI does on the same refusal.
-fn checkout_tree_safe(
-    repo: &Repository,
-    target: &git2::Object<'_>,
-    operation: GitOperationKind,
-) -> Result<()> {
-    // libgit2 refuses to change a file a sparse checkout leaves out, because
-    // it is not on disk. git's two-tree merge is what `git checkout` runs, and
-    // keeps those files out.
-    if crate::sparse::is_sparse(repo) {
-        let head_tree = repo.head().and_then(|head| head.peel_to_tree());
-        if let (Some(workdir), Ok(head_tree)) = (repo.workdir(), head_tree) {
-            let target_tree = target.peel_to_tree()?;
-            return read_tree_checkout(workdir, head_tree.id(), target_tree.id(), operation);
-        }
-    }
-
-    let conflicts = std::cell::RefCell::new(Vec::new());
-    let result = {
-        let mut opts = git2::build::CheckoutBuilder::new();
-        opts.safe()
-            .notify_on(git2::CheckoutNotificationType::CONFLICT)
-            .notify(|_kind, path, _baseline, _target, _workdir| {
-                if let Some(path) = path {
-                    conflicts.borrow_mut().push(path.display().to_string());
-                }
-                true
-            });
-        repo.checkout_tree(target, Some(&mut opts))
-    };
-
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) if err.code() == git2::ErrorCode::Conflict => {
-            Err(blocked_checkout_error(&conflicts.into_inner(), operation))
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// The error for a checkout that would overwrite local work, naming `paths`
-/// when there are any.
-fn blocked_checkout_error(paths: &[String], operation: GitOperationKind) -> anyhow::Error {
-    if paths.is_empty() {
-        return error(msg!(
-            "git.error.overwrite_local",
-            operation = operation.name()
-        ));
-    }
-    error(msgp!(
-        "git.error.overwrite_paths",
-        paths.len(),
-        operation = operation.name(),
-        paths = format_path_list(paths)
-    ))
-}
-
-/// Move the index and working tree at `workdir` from tree `from` to tree `to`
-/// with `git read-tree -m -u`, refusing, as a safe checkout does, to overwrite
-/// local changes.
-fn read_tree_checkout(
-    workdir: &Path,
-    from: git2::Oid,
-    to: git2::Oid,
-    operation: GitOperationKind,
-) -> Result<()> {
-    let output = super::git_command()
-        .current_dir(workdir)
-        .args(["read-tree", "-m", "-u", &from.to_string(), &to.to_string()])
-        .output()
-        .context("Failed to run git read-tree")?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let blocked = read_tree_blocked_paths(&stderr);
-    if blocked.is_empty() {
-        anyhow::bail!("git read-tree failed: {}", stderr.trim());
-    }
-    Err(blocked_checkout_error(&blocked, operation))
-}
-
-/// The files `git read-tree -m -u` names as standing in its way: changed
-/// tracked files (`Entry '…' not uptodate`, `Entry '…' would be overwritten`)
-/// and untracked ones (`Untracked working tree file '…' would be
-/// overwritten`).
-fn read_tree_blocked_paths(stderr: &str) -> Vec<String> {
-    stderr
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix("error: ")?;
-            let quoted = line
-                .strip_prefix("Entry '")
-                .or_else(|| line.strip_prefix("Untracked working tree file '"))?;
-            let (path, _) = quoted.split_once("' ")?;
-            Some(path.to_string())
-        })
-        .collect()
+    crate::filters::stage(&repo, &with_git)
 }
 
 impl GitProject {
@@ -757,22 +634,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let mut index = repo.index()?;
-                    for path in &task_paths {
-                        if index.conflict_get(path).is_ok() {
-                            return Err(error(msg!(
-                                "git.error.staging_conflict",
-                                path = path.display()
-                            )));
-                        }
-                        if worktree_path.join(path).exists() {
-                            index.add_path(path)?;
-                        } else {
-                            index.remove_path(path)?;
-                        }
-                    }
-                    index.write()?;
+                    stage_paths(&worktree_path, &task_paths)?;
                     refresh.gather()
                 })
                 .await;
@@ -804,6 +666,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -841,22 +704,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    if let Ok(head_tree) = repo.head().and_then(|h| h.peel_to_tree()) {
-                        repo.reset_default(Some(&head_tree.into_object()), &task_paths)?;
-                    } else {
-                        let mut index = repo.index()?;
-                        for path in &task_paths {
-                            if let Err(e) = index.remove_path(path) {
-                                log::warn!(
-                                    "Failed to remove path from index during unstage: {}: {}",
-                                    path.display(),
-                                    e
-                                );
-                            }
-                        }
-                        index.write()?;
-                    }
+                    unstage_paths(&worktree_path, &task_paths)?;
                     refresh.gather()
                 })
                 .await;
@@ -888,6 +736,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -946,6 +795,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -976,12 +826,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    if let Ok(head) = repo.head() {
-                        let obj = head.peel(git2::ObjectType::Any)?;
-                        keep_pending_autostash(&repo, &worktree_path)?;
-                        repo.reset(&obj, git2::ResetType::Mixed, None)?;
-                    }
+                    unstage_all_in(&worktree_path)?;
                     refresh.gather()
                 })
                 .await;
@@ -1009,6 +854,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -1033,7 +879,7 @@ impl GitProject {
         let commit_summary = message.lines().next().unwrap_or("").to_string();
         let worktree_path = worktree_path.to_path_buf();
         let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
+        let branch_name = self.head_branch_at(&worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Commit,
             if amend {
@@ -1045,10 +891,7 @@ impl GitProject {
             branch_name.clone(),
             cx,
         );
-        // Held while the commit runs, so its hooks can be stopped.
-        let cancel = HookCancel::default();
-        self.cancellable_operations
-            .insert(operation_id, cancel.clone());
+        let cancel = self.make_cancellable(operation_id);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let task_cancel = cancel.clone();
             let result: anyhow::Result<(git2::Oid, Option<AutostashRestore>, RefreshData)> = cx
@@ -1132,282 +975,149 @@ impl GitProject {
         })
     }
 
-    /// Checkout a branch by name.
-    /// Handles both local branches and remote tracking branches (e.g. `origin/main`).
-    /// For remote branches, creates a local tracking branch first.
-    pub fn checkout_branch(&mut self, name: &str, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("checkout_branch: name={}", name);
-        let name = name.to_string();
-        let task_name = name.clone();
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
+    /// Check out branch `name` in `worktree_path`. For a remote-tracking branch
+    /// (`origin/main`) that is the local branch tracking it, created if there
+    /// is none.
+    pub fn checkout_branch_at(
+        &mut self,
+        name: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.checkout_at(
+            CheckoutTarget::Branch(name.to_string()),
+            false,
+            worktree_path,
+            cx,
+        )
+    }
+
+    /// Check out a commit in `worktree_path`, detaching its HEAD.
+    pub fn checkout_commit_at(
+        &mut self,
+        oid: git2::Oid,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.checkout_at(CheckoutTarget::Commit(oid), false, worktree_path, cx)
+    }
+
+    /// Check out a tag in `worktree_path`, detaching its HEAD.
+    pub fn checkout_tag_at(
+        &mut self,
+        name: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.checkout_at(
+            CheckoutTarget::Tag(name.to_string()),
+            false,
+            worktree_path,
+            cx,
+        )
+    }
+
+    /// Check out `target` in `worktree_path`. With `stash_changes`, the
+    /// uncommitted changes that are in the way are stashed first and left in
+    /// the stash list; otherwise they stop the checkout.
+    pub fn checkout_at(
+        &mut self,
+        target: CheckoutTarget,
+        stash_changes: bool,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        log::info!(
+            "checkout: target={target:?} stash_changes={stash_changes} worktree={}",
+            worktree_path.display()
+        );
+        let label = target.label();
+        let (running, detail, failed) = match &target {
+            CheckoutTarget::Branch(_) => (
+                msg!("git.checkout_branch.running", branch = &label),
+                msg!("git.checkout_branch.detail"),
+                msg!("git.checkout_branch.failed", branch = &label),
+            ),
+            CheckoutTarget::Commit(_) => (
+                msg!("git.checkout_commit.running", commit = &label),
+                msg!("git.checkout_commit.detail"),
+                msg!("git.checkout_commit.failed", commit = &label),
+            ),
+            CheckoutTarget::Tag(_) => (
+                msg!("git.checkout_tag.running", tag = &label),
+                msg!("git.checkout_tag.detail"),
+                msg!("git.checkout_tag.failed", tag = &label),
+            ),
+        };
+        // A plain retry knows only a branch name; a commit or tag is retried
+        // from the target its failure carries.
+        let is_branch = matches!(target, CheckoutTarget::Branch(_));
+        let worktree_path = worktree_path.to_path_buf();
+        let refresh = self.operation_refresh(&worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Checkout,
-            msg!("git.checkout_branch.running", branch = &name),
+            running,
             None,
-            Some(name.clone()),
+            Some(label.clone()),
             cx,
         );
+        self.note_operation_worktree(operation_id, &worktree_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(Message, RefreshData)> = cx
+            let result: anyhow::Result<(CheckedOut, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    ensure_clean_worktree(&repo, GitOperationKind::Checkout.name())?;
-                    let current_branch = head_branch_name(&repo).ok();
+                    let checked_out = checkout_in(&worktree_path, &target, stash_changes)?;
+                    Ok((checked_out, refresh.gather()?))
+                })
+                .await;
 
-                    // Determine whether this is a local or remote branch, and the
-                    // object + local branch name to use.
-                    let (obj, local_branch_name, is_tracking) =
-                        match repo.revparse_single(&format!("refs/heads/{}", task_name)) {
-                            Ok(o) => (o, task_name.clone(), false),
-                            Err(_) => {
-                                // Not a local branch — check if it's a remote tracking branch
-                                // (e.g. "origin/main" → refs/remotes/origin/main).
-                                let remote_ref = format!("refs/remotes/{}", task_name);
-                                if let Ok(remote_obj) = repo.revparse_single(&remote_ref) {
-                                    let Some((_remote, short)) = task_name.split_once('/') else {
-                                        return Err(error(msg!(
-                                            "git.error.invalid_remote_branch",
-                                            branch = &task_name
-                                        )));
-                                    };
-                                    let local_branch_name = short;
-
-                                    // Refuse to overwrite an existing local branch.
-                                    if repo
-                                        .find_branch(local_branch_name, git2::BranchType::Local)
-                                        .is_ok()
-                                    {
-                                        return Err(error(msg!(
-                                            "git.error.local_branch_exists",
-                                            branch = &local_branch_name
-                                        )));
-                                    }
-
-                                    // Create the local tracking branch at the remote's commit.
-                                    let commit = remote_obj.peel_to_commit()?;
-                                    repo.branch(local_branch_name, &commit, false)?;
-
-                                    // Set upstream to track the remote branch.
-                                    if let Ok(mut branch) =
-                                        repo.find_branch(local_branch_name, git2::BranchType::Local)
-                                    {
-                                        let _ = branch.set_upstream(Some(&task_name));
-                                    }
-
-                                    (remote_obj, local_branch_name.to_string(), true)
-                                } else {
-                                    return Err(error(msg!(
-                                        "git.error.branch_not_found",
-                                        branch = &task_name
-                                    )));
-                                }
-                            }
+            cx.update(|cx| {
+                this.update(cx, |this, cx| match result {
+                    Ok((checked_out, data)) => {
+                        this.apply_operation_refresh(data, cx);
+                        this.complete_op(
+                            operation_id,
+                            GitOperationKind::Checkout,
+                            if checked_out.stashed {
+                                msg!("git.checkout.done_stashed", target = &label)
+                            } else {
+                                checked_out.summary
+                            },
+                            (Some(detail), None, Some(label)),
+                            cx,
+                        );
+                        cx.emit(GitProjectEvent::RepositoryChanged);
+                        cx.notify();
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let retryable = match failure_of(&e) {
+                            Some(OperationFailure::LocalChangesInTheWay { .. }) => true,
+                            Some(OperationFailure::BranchInOtherWorktree { .. }) => false,
+                            _ => is_branch,
                         };
-
-                    // Bail if already on the target branch (use local name for tracking).
-                    if current_branch.as_deref() == Some(local_branch_name.as_str()) {
-                        return Err(error(msg!(
-                            "git.error.already_on_branch",
-                            branch = &local_branch_name
-                        )));
+                        this.fail_op_with_error(
+                            operation_id,
+                            GitOperationKind::Checkout,
+                            failed,
+                            &e,
+                            (None, Some(label), retryable),
+                            cx,
+                        );
+                        Err(e)
                     }
-
-                    let head_ref = if is_tracking {
-                        format!("refs/heads/{}", local_branch_name)
-                    } else {
-                        format!("refs/heads/{}", task_name)
-                    };
-
-                    checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
-                    repo.set_head(&head_ref)?;
-                    let data = refresh.gather()?;
-                    let msg = if is_tracking {
-                        msg!(
-                            "git.checkout_branch.done_tracking",
-                            branch = &local_branch_name,
-                            upstream = &task_name
-                        )
-                    } else {
-                        msg!("git.checkout_branch.done", branch = &task_name)
-                    };
-                    Ok((msg, data))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((msg, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg,
-                                (
-                                    Some(msg!("git.checkout_branch.detail")),
-                                    None,
-                                    Some(name.clone()),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg!("git.checkout_branch.failed", branch = &name),
-                                error_message(&e),
-                                (None, Some(name.clone()), true),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
                 })
             })?
         })
     }
 
-    /// Checkout a specific commit (detached HEAD).
-    pub fn checkout_commit(&mut self, oid: git2::Oid, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("checkout_commit: oid={}", oid);
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Checkout,
-            msg!("git.checkout_commit.running", commit = &short_id),
-            None,
-            Some(short_id.clone()),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    ensure_clean_worktree(&repo, GitOperationKind::Checkout.name())?;
-                    let commit = repo.find_commit(oid)?;
-                    let obj = commit.into_object();
-                    checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
-                    repo.set_head_detached(oid)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg!("git.checkout_commit.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.checkout_commit.detail")),
-                                    None,
-                                    Some(short_id.clone()),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg!("git.checkout_commit.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, Some(short_id.clone()), true),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Checkout a tag, putting HEAD in detached state.
-    pub fn checkout_tag(&mut self, name: &str, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("checkout_tag: name={}", name);
-        let name = name.to_string();
-        let task_name = name.clone();
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let operation_id = self.begin_operation(
-            GitOperationKind::Checkout,
-            msg!("git.checkout_tag.running", tag = &name),
-            None,
-            Some(name.clone()),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    ensure_clean_worktree(&repo, GitOperationKind::Checkout.name())?;
-                    let obj = repo.revparse_single(&format!("refs/tags/{}", task_name))?;
-                    let commit = obj.peel_to_commit()?;
-                    let oid = commit.id();
-                    let obj = commit.into_object();
-                    checkout_tree_safe(&repo, &obj, GitOperationKind::Checkout)?;
-                    repo.set_head_detached(oid)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg!("git.checkout_tag.done", tag = &name),
-                                (
-                                    Some(msg!("git.checkout_tag.detail")),
-                                    None,
-                                    Some(name.clone()),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Checkout,
-                                msg!("git.checkout_tag.failed", tag = &name),
-                                error_message(&e),
-                                (None, Some(name.clone()), true),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Create a new branch from HEAD.
-    /// Create a new branch, optionally at a specific commit (SHA or ref).
-    /// If `base_ref` is None or empty, creates at HEAD.
+    /// Create a branch at `base_ref` (a SHA or ref), or at the HEAD of
+    /// `worktree_path` when there is none. It is not checked out.
     pub fn create_branch_at(
         &mut self,
         name: &str,
         base_ref: Option<&str>,
+        worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!("create_branch_at: name={}", name);
@@ -1415,8 +1125,8 @@ impl GitProject {
         let base_ref = base_ref.map(|s| s.to_string());
         let task_name = name.clone();
         let task_base_ref = base_ref.clone();
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
+        let worktree_path = worktree_path.to_path_buf();
+        let refresh = self.operation_refresh(&worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Branch,
             msg!("git.create_branch.running", branch = &name),
@@ -1428,7 +1138,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
+                    let repo = Repository::open(&worktree_path)?;
                     let target = if let Some(ref r) = task_base_ref {
                         if r.is_empty() {
                             repo.head()?.peel_to_commit()?
@@ -1446,98 +1156,122 @@ impl GitProject {
                 .await;
 
             cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Branch,
-                                msg!("git.create_branch.done", branch = &name),
-                                (
-                                    base_ref.as_ref().map(|value| {
-                                        msg!("git.create_branch.detail", base = &value)
-                                    }),
-                                    None,
-                                    Some(name.clone()),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RefsChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Branch,
-                                msg!("git.create_branch.failed", branch = &name),
-                                error_message(&e),
-                                (None, Some(name.clone()), false),
-                                cx,
-                            );
-                        }
+                this.update(cx, |this, cx| match result {
+                    Ok(data) => {
+                        this.apply_operation_refresh(data, cx);
+                        this.complete_op(
+                            operation_id,
+                            GitOperationKind::Branch,
+                            msg!("git.create_branch.done", branch = &name),
+                            (
+                                base_ref
+                                    .as_ref()
+                                    .map(|value| msg!("git.create_branch.detail", base = &value)),
+                                None,
+                                Some(name.clone()),
+                            ),
+                            cx,
+                        );
+                        cx.emit(GitProjectEvent::RefsChanged);
+                        cx.notify();
+                        Ok(())
                     }
-                    cx.notify();
-                    Ok(())
+                    Err(e) => {
+                        this.fail_op(
+                            operation_id,
+                            GitOperationKind::Branch,
+                            msg!("git.create_branch.failed", branch = &name),
+                            error_message(&e),
+                            (None, Some(name.clone()), false),
+                            cx,
+                        );
+                        cx.notify();
+                        Err(e)
+                    }
                 })
             })?
         })
     }
 
-    /// Delete a local branch.
-    pub fn delete_branch(&mut self, name: &str, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("delete_branch: name={}", name);
-        let name = name.to_string();
-        let task_name = name.clone();
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let operation_id = self.begin_operation(
-            GitOperationKind::Branch,
-            msg!("git.delete_branch.running", branch = &name),
-            None,
-            Some(name.clone()),
-            cx,
-        );
+    /// Run `work` against `path` on a background thread as one operation, then
+    /// refresh. The refresh follows a failure too: an operation that stops on
+    /// a conflict has changed the working tree.
+    fn run_local_op<T: Send + 'static>(
+        &mut self,
+        kind: GitOperationKind,
+        messages: WorktreeMessages,
+        branch_name: Option<String>,
+        path: &Path,
+        work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let WorktreeMessages {
+            running,
+            done,
+            failed,
+        } = messages;
+        let path = path.to_path_buf();
+        let refresh = self.operation_refresh(&path);
+        let operation_id = self.begin_operation(kind, running, None, branch_name.clone(), cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
+            let (result, data): (Result<T>, Result<RefreshData>) = cx
                 .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    let mut branch = repo.find_branch(&task_name, git2::BranchType::Local)?;
-                    branch.delete()?;
-                    refresh.gather()
-                })
+                .spawn(async move { (work(&path), refresh.gather()) })
                 .await;
-
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
+                    match data {
                         Ok(data) => {
                             this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Branch,
-                                msg!("git.delete_branch.done", branch = &name),
-                                (None, None, Some(name.clone())),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RefsChanged);
+                            cx.emit(GitProjectEvent::RepositoryChanged);
                         }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Branch,
-                                msg!("git.delete_branch.failed", branch = &name),
-                                error_message(&e),
-                                (None, Some(name.clone()), false),
-                                cx,
-                            );
-                        }
+                        Err(e) => log::warn!("refresh after {kind:?} failed: {e:#}"),
+                    }
+                    match &result {
+                        Ok(_) => this.complete_op(
+                            operation_id,
+                            kind,
+                            done,
+                            (None, None, branch_name),
+                            cx,
+                        ),
+                        Err(e) => this.fail_op_with_error(
+                            operation_id,
+                            kind,
+                            failed,
+                            e,
+                            (None, branch_name, false),
+                            cx,
+                        ),
                     }
                     cx.notify();
-                    Ok(())
                 })
-            })?
+            })?;
+            result
         })
+    }
+
+    /// Delete a local branch, merged or not, returning what brings it back.
+    pub fn delete_branch(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<DeletedBranch>> {
+        log::info!("delete_branch: name={}", name);
+        let name = name.to_string();
+        let repo_path = self.repo_path.clone();
+        self.run_local_op(
+            GitOperationKind::Branch,
+            WorktreeMessages {
+                running: msg!("git.delete_branch.running", branch = &name),
+                done: msg!("git.delete_branch.done", branch = &name),
+                failed: msg!("git.delete_branch.failed", branch = &name),
+            },
+            Some(name.clone()),
+            &repo_path,
+            move |path| delete_branch_in(&Repository::open(path)?, &name),
+            cx,
+        )
     }
 
     /// Rename a local branch.
@@ -1617,538 +1351,247 @@ impl GitProject {
     ) -> Task<Result<()>> {
         log::info!("create_tag: name={} target={}", name, target_oid);
         let name = name.to_string();
-        let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let operation_id = self.begin_operation(
+        self.run_local_op(
             GitOperationKind::Tag,
-            msg!("git.create_tag.running", tag = &name),
-            None,
+            WorktreeMessages {
+                running: msg!("git.create_tag.running", tag = &name),
+                done: msg!("git.create_tag.done", tag = &name),
+                failed: msg!("git.create_tag.failed", tag = &name),
+            },
             self.head_branch.clone(),
+            &repo_path,
+            move |path| {
+                let repo = Repository::open(path)?;
+                let target = repo.find_object(target_oid, None)?;
+                repo.tag_lightweight(&name, &target, false)?;
+                Ok(())
+            },
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    let obj = repo.find_object(target_oid, None)?;
-                    repo.tag_lightweight(&task_name, &obj, false)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Tag,
-                                msg!("git.create_tag.done", tag = &name),
-                                (None, None, this.head_branch.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RefsChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Tag,
-                                msg!("git.create_tag.failed", tag = &name),
-                                error_message(&e),
-                                (None, this.head_branch.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Delete a tag by name.
-    pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) -> Task<Result<()>> {
+    /// Delete a tag by name, returning what brings it back.
+    pub fn delete_tag(&mut self, name: &str, cx: &mut Context<Self>) -> Task<Result<DeletedTag>> {
         log::info!("delete_tag: name={}", name);
         let name = name.to_string();
-        let task_name = name.clone();
         let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let operation_id = self.begin_operation(
+        self.run_local_op(
             GitOperationKind::Tag,
-            msg!("git.delete_tag.running", tag = &name),
-            None,
+            WorktreeMessages {
+                running: msg!("git.delete_tag.running", tag = &name),
+                done: msg!("git.delete_tag.done", tag = &name),
+                failed: msg!("git.delete_tag.failed", tag = &name),
+            },
             self.head_branch.clone(),
+            &repo_path,
+            move |path| delete_tag_in(&Repository::open(path)?, &name),
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-                    repo.tag_delete(&task_name)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Tag,
-                                msg!("git.delete_tag.done", tag = &name),
-                                (None, None, this.head_branch.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RefsChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Tag,
-                                msg!("git.delete_tag.failed", tag = &name),
-                                error_message(&e),
-                                (None, this.head_branch.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Save the given worktree to a stash. Stashes are stored in the shared
-    /// object store, but the changes taken are those of `worktree_path`.
-    /// With `include_untracked`, untracked files go into the stash too and
-    /// are removed from the worktree, as `git stash push -u` does.
+    /// Save the given worktree to a stash, returning the stash commit. Stashes
+    /// are stored in the shared object store, but the changes taken are those
+    /// of `worktree_path`. With `include_untracked`, untracked files go into
+    /// the stash too and are removed from the worktree, as `git stash push -u`
+    /// does.
     pub fn stash_save_at(
         &mut self,
         message: Option<&str>,
         include_untracked: bool,
         worktree_path: &Path,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<git2::Oid>> {
         log::info!("stash_save: worktree={}", worktree_path.display());
         let message = message.map(String::from);
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
+        self.run_local_op(
             GitOperationKind::Stash,
-            msg!("git.stash_save.running"),
-            None,
-            branch_name.clone(),
+            WorktreeMessages {
+                running: msg!("git.stash_save.running"),
+                done: msg!("git.stash_save.done"),
+                failed: msg!("git.stash_save.failed"),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |path| stash_save_in(path, message.as_deref(), include_untracked),
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    stash_save_in(&worktree_path, message.as_deref(), include_untracked)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_save.done"),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            // With the error itself, so a missing identity
-                            // reaches the workspace typed, as it does for a
-                            // commit, and offers a way to set one.
-                            this.fail_op_with_error(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_save.failed"),
-                                &e,
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Pop a stash entry into the given worktree.
+    /// How messages name stash `oid`: by what it holds, or by the start of its
+    /// id when it is not on the list the user is looking at.
+    fn stash_name(&self, oid: git2::Oid) -> String {
+        const MAX_CHARS: usize = 60;
+        let name = self
+            .stashes
+            .iter()
+            .find(|stash| stash.oid == oid)
+            .map_or_else(|| oid.to_string()[..7].to_string(), StashEntry::name);
+        if name.chars().count() <= MAX_CHARS {
+            return name;
+        }
+        let start: String = name.chars().take(MAX_CHARS).collect();
+        format!("{}…", start.trim_end())
+    }
+
+    /// Apply stash `oid` to the given worktree and drop it. A stash that
+    /// conflicts is kept, and the operation fails saying so.
     pub fn stash_pop_at(
         &mut self,
-        index: usize,
+        oid: git2::Oid,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!(
-            "stash_pop: index={} worktree={}",
-            index,
-            worktree_path.display()
-        );
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
+        log::info!("stash_pop: {} worktree={}", oid, worktree_path.display());
+        let stash = self.stash_name(oid);
+        self.run_local_op(
             GitOperationKind::Stash,
-            msg!("git.stash_pop.running", index = &index),
-            None,
-            branch_name.clone(),
+            WorktreeMessages {
+                running: msg!("git.stash_pop.running", stash = &stash),
+                done: msg!("git.stash_pop.done", stash = &stash),
+                failed: msg!("git.stash_pop.failed", stash = &stash),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |path| match stash_apply_in(path, oid, true)? {
+                StashApplied::Cleanly => Ok(()),
+                StashApplied::WithConflicts => Err(error(msg!("git.stash_pop.conflict"))),
+            },
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(RefreshData, Message)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut repo = Repository::open(&worktree_path)?;
-                    let popped = if crate::sparse::is_sparse(&repo) {
-                        stash_restore_with_cli(&worktree_path, "pop", index)
-                    } else {
-                        repo.stash_pop(index, None).map_err(Into::into)
-                    };
-                    // A conflicting pop leaves conflict markers and unmerged index
-                    // entries rather than truly failing; surface that (and still
-                    // refresh) instead of a hard failure that hides the new state.
-                    let message = match popped {
-                        Ok(()) => msg!("git.stash_pop.done", index = index),
-                        Err(e) => {
-                            if index_has_conflicts(&worktree_path) {
-                                msg!("git.stash_pop.conflict", index = index)
-                            } else {
-                                return Err(e);
-                            }
-                        }
-                    };
-                    let data = refresh.gather()?;
-                    Ok((data, message))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((data, message)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                message,
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_pop.failed", index = &index),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Apply a stash entry into the given worktree without removing it.
+    /// Apply stash `oid` to the given worktree without removing it.
     pub fn stash_apply_at(
         &mut self,
-        index: usize,
+        oid: git2::Oid,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!(
-            "stash_apply: index={} worktree={}",
-            index,
-            worktree_path.display()
-        );
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
+        log::info!("stash_apply: {} worktree={}", oid, worktree_path.display());
+        let stash = self.stash_name(oid);
+        self.run_local_op(
             GitOperationKind::Stash,
-            msg!("git.stash_apply.running", index = &index),
-            None,
-            branch_name.clone(),
+            WorktreeMessages {
+                running: msg!("git.stash_apply.running", stash = &stash),
+                done: msg!("git.stash_apply.done", stash = &stash),
+                failed: msg!("git.stash_apply.failed", stash = &stash),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |path| match stash_apply_in(path, oid, false)? {
+                StashApplied::Cleanly => Ok(()),
+                StashApplied::WithConflicts => Err(error(msg!("git.stash_apply.conflict"))),
+            },
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(RefreshData, Message)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut repo = Repository::open(&worktree_path)?;
-                    let applied = if crate::sparse::is_sparse(&repo) {
-                        stash_restore_with_cli(&worktree_path, "apply", index)
-                    } else {
-                        repo.stash_apply(index, None).map_err(Into::into)
-                    };
-                    // A conflicting apply leaves conflict markers and unmerged index
-                    // entries rather than truly failing; surface that (and still
-                    // refresh) instead of a hard failure that hides the new state.
-                    let message = match applied {
-                        Ok(()) => msg!("git.stash_apply.done", index = index),
-                        Err(e) => {
-                            if index_has_conflicts(&worktree_path) {
-                                msg!("git.stash_apply.conflict", index = index)
-                            } else {
-                                return Err(e);
-                            }
-                        }
-                    };
-                    let data = refresh.gather()?;
-                    Ok((data, message))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((data, message)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                message,
-                                (
-                                    Some(msg!("git.stash_apply.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_apply.failed", index = &index),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Drop a stash entry without applying it.
-    pub fn stash_drop(&mut self, index: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("stash_drop: index={}", index);
+    /// Drop stash `oid` without applying it, returning what brings it back.
+    pub fn stash_drop(
+        &mut self,
+        oid: git2::Oid,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<DroppedStash>> {
+        log::info!("stash_drop: {}", oid);
+        let stash = self.stash_name(oid);
         let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
+        self.run_local_op(
             GitOperationKind::Stash,
-            msg!("git.stash_drop.running", index = &index),
-            None,
-            branch_name.clone(),
+            WorktreeMessages {
+                running: msg!("git.stash_drop.running", stash = &stash),
+                done: msg!("git.stash_drop.done", stash = &stash),
+                failed: msg!("git.stash_drop.failed", stash = &stash),
+            },
+            self.head_branch.clone(),
+            &repo_path,
+            move |path| stash_drop_in(path, oid),
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut repo = Repository::open(&repo_path)?;
-                    repo.stash_drop(index)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_drop.done", index = &index),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_drop.failed", index = &index),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Create a branch from a stash entry and apply the stash to it.
-    /// Equivalent to `git stash branch <branchname>`.
+    /// Create a branch at the commit stash `oid` was made on, check it out in
+    /// the given worktree and move the stash onto it, as `git stash branch`
+    /// does. The checkout and the files belong to the worktree on screen, not
+    /// to the main one.
     pub fn stash_branch_at(
         &mut self,
         branch_name: &str,
-        stash_index: usize,
+        oid: git2::Oid,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!(
-            "stash_branch: branch={} index={} worktree={}",
+            "stash_branch: branch={} stash={} worktree={}",
             branch_name,
-            stash_index,
+            oid,
             worktree_path.display()
         );
-        // This checks a new branch out and applies the stash into a working
-        // tree — both of which belong to the checkout on screen. Doing it in
-        // the main one would switch a checkout the user is not looking at and
-        // drop the shared stash from under the one they are.
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name_owned = branch_name.to_string();
-        let current_branch = self.head_branch_at(&worktree_path);
-        let operation_id = self.begin_operation(
+        let stash = self.stash_name(oid);
+        let branch = branch_name.to_string();
+        self.run_local_op(
             GitOperationKind::Stash,
-            msg!(
-                "git.stash_branch.running",
-                branch = &branch_name_owned,
-                index = &stash_index
-            ),
-            None,
-            current_branch.clone(),
+            WorktreeMessages {
+                running: msg!("git.stash_branch.running", branch = &branch, stash = &stash),
+                done: msg!("git.stash_branch.done", branch = &branch, stash = &stash),
+                failed: msg!("git.stash_branch.failed", stash = &stash),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |path| stash_branch_in(path, &branch, oid),
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            // Clone for cx.update closures (see below)
-            let branch_name_for_update = branch_name_owned.clone();
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut repo = Repository::open(&worktree_path)?;
-
-                    // Collect stash OIDs to find the one at stash_index.
-                    let mut stash_oids: Vec<git2::Oid> = Vec::new();
-                    repo.stash_foreach(|_idx, _msg, oid| {
-                        stash_oids.push(*oid);
-                        true
-                    })?;
-
-                    let stash_oid = *stash_oids.get(stash_index).ok_or_else(|| {
-                        error(msg!(
-                            "git.error.stash_index_out_of_range",
-                            index = &stash_index
-                        ))
-                    })?;
-
-                    if crate::sparse::is_sparse(&repo) {
-                        // libgit2's checkout and apply would fill in the files
-                        // a sparse checkout leaves out; git's does not.
-                        run_git(
-                            &worktree_path,
-                            &[
-                                "stash",
-                                "branch",
-                                &branch_name_owned,
-                                &format!("stash@{{{stash_index}}}"),
-                            ],
-                        )?;
-                    } else {
-                        // `git stash branch`: create the branch at the commit HEAD was
-                        // on when the stash was made (the stash WIP commit's first
-                        // parent), check it out, apply the stash onto it, then drop the
-                        // stash. The immutable borrows from find_commit/parent end with
-                        // the block, so the mutable set_head/checkout/apply/drop follow.
-                        let refname = {
-                            let stash_wip = repo.find_commit(stash_oid)?;
-                            let base = stash_wip
-                                .parent(0)
-                                .context("stash entry has no base commit")?;
-                            repo.branch(&branch_name_owned, &base, false)?;
-                            format!("refs/heads/{}", branch_name_owned)
-                        };
-                        repo.set_head(&refname)?;
-                        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().safe()))?;
-
-                        // Apply onto the new branch, then drop the stash on success. A
-                        // conflicting apply errors here and intentionally keeps the
-                        // stash entry so the user can retry.
-                        repo.stash_apply(stash_index, None)?;
-                        repo.stash_drop(stash_index)?;
-                    }
-
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!(
-                                    "git.stash_branch.done",
-                                    branch = &branch_name_for_update,
-                                    index = &stash_index
-                                ),
-                                (None, None, Some(branch_name_for_update.clone())),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stash,
-                                msg!("git.stash_branch.failed", index = &stash_index),
-                                error_message(&e),
-                                (None, current_branch, false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Discard changes in specific files for the given worktree (restore to HEAD).
+    /// Add `path`, an untracked file or folder, to the `.gitignore` at the top
+    /// of the given worktree. A folder is named with a trailing slash.
+    pub fn ignore_path_at(
+        &mut self,
+        path: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let path = path.to_string();
+        self.run_local_op(
+            GitOperationKind::Ignore,
+            WorktreeMessages {
+                running: msg!("git.ignore.running", path = &path),
+                done: msg!("git.ignore.done", path = &path),
+                failed: msg!("git.ignore.failed", path = &path),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |worktree| super::ignore::ignore_path_in(worktree, &path),
+            cx,
+        )
+    }
+
+    /// Discard every uncommitted change to a tracked file in the given
+    /// worktree, returning what brings them back. Untracked files stay.
+    pub fn discard_all_at(
+        &mut self,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Reversal>> {
+        log::info!("discard_all: worktree={}", worktree_path.display());
+        self.run_local_op(
+            GitOperationKind::Discard,
+            WorktreeMessages {
+                running: msg!("git.discard.running_all"),
+                done: msg!("git.discard.done"),
+                failed: msg!("git.discard.failed"),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            discard_all_in,
+            cx,
+        )
+    }
+
+    /// Throw away the unstaged changes to `paths` in the given worktree: a
+    /// tracked file goes back to its staged version and an untracked one is
+    /// deleted. Emits [`GitProjectEvent::WorktreePatchApplied`] with what the
+    /// files held when that can be undone.
     pub fn discard_changes_at(
         &mut self,
         paths: &[PathBuf],
@@ -2168,61 +1611,48 @@ impl GitProject {
             self.head_branch.clone(),
             cx,
         );
+        let undo_label = if paths.len() == 1 {
+            msg!("git.discard.undo_label_file", path = paths[0].display())
+        } else {
+            msgp!("git.discard.undo_label_files", paths.len())
+        };
+        let repo_path = self.repo_path.clone();
         let worktree_path = worktree_path.to_path_buf();
+        let task_worktree_path = worktree_path.clone();
         let refresh = self.operation_refresh(&worktree_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let workdir = repo
-                        .workdir()
-                        .ok_or_else(|| anyhow::anyhow!("Bare repository has no working directory"))?
-                        .to_path_buf();
-                    let mut checkout_opts = git2::build::CheckoutBuilder::new();
-                    checkout_opts.force();
-                    let mut has_tracked = false;
-                    for path in &paths {
-                        let is_untracked = repo
-                            .status_file(path)
-                            .map(|s| s.contains(git2::Status::WT_NEW))
-                            .unwrap_or(false);
-                        if is_untracked {
-                            let full = workdir.join(path);
-                            if full.is_file() {
-                                std::fs::remove_file(&full).with_context(|| {
-                                    format!("Failed to delete {}", full.display())
-                                })?;
-                            } else if full.is_dir() {
-                                std::fs::remove_dir_all(&full).with_context(|| {
-                                    format!("Failed to delete directory {}", full.display())
-                                })?;
-                            }
-                        } else {
-                            checkout_opts.path(path);
-                            has_tracked = true;
-                        }
-                    }
-                    if has_tracked {
-                        repo.checkout_head(Some(&mut checkout_opts))?;
-                    }
-                    let data = refresh.gather()?;
-                    Ok::<_, anyhow::Error>(data)
+                    let snapshots = discard_paths(&task_worktree_path, &paths)?;
+                    Ok::<_, anyhow::Error>((snapshots, refresh.gather()?))
                 })
                 .await;
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(data) => {
+                        Ok((snapshots, data)) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Discard,
-                                msg!("git.discard.done"),
+                                if snapshots.is_empty() {
+                                    msg!("git.discard.done")
+                                } else {
+                                    msg!("git.discard.done_undoable")
+                                },
                                 (None, None, this.head_branch.clone()),
                                 cx,
                             );
                             cx.emit(GitProjectEvent::StatusChanged);
+                            if !snapshots.is_empty() {
+                                cx.emit(GitProjectEvent::WorktreePatchApplied {
+                                    label: undo_label,
+                                    snapshots,
+                                    repo_path,
+                                    worktree_path,
+                                });
+                            }
                             cx.notify();
                         }
                         Err(e) => {
@@ -2234,6 +1664,7 @@ impl GitProject {
                                 (None, this.head_branch.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     Ok(())
@@ -2263,42 +1694,8 @@ impl GitProject {
             let result: anyhow::Result<(usize, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    // Dry run first to count files
-                    let dry_output = super::git_command()
-                        .current_dir(&worktree_path)
-                        .args(["clean", "-n", "-fd"])
-                        .output()
-                        .context("Failed to execute git clean -n")?;
-
-                    if !dry_output.status.success() {
-                        anyhow::bail!(
-                            "git clean -n failed: {}",
-                            String::from_utf8_lossy(&dry_output.stderr).trim()
-                        );
-                    }
-
-                    // `git clean -n` reports what it would remove on stdout.
-                    let file_count =
-                        count_would_remove(&String::from_utf8_lossy(&dry_output.stdout));
-
-                    if file_count == 0 {
-                        // Nothing to clean
-                        return Ok((0, refresh.gather()?));
-                    }
-
-                    // Actually remove untracked files and directories
-                    let output = super::git_command()
-                        .current_dir(&worktree_path)
-                        .args(["clean", "-f", "-fd"])
-                        .output()
-                        .context("Failed to execute git clean -f")?;
-
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !output.status.success() {
-                        anyhow::bail!("git clean -f failed: {}", stderr.trim());
-                    }
-
-                    Ok((file_count, refresh.gather()?))
+                    let removed = clean_untracked_in(&worktree_path)?;
+                    Ok((removed, refresh.gather()?))
                 })
                 .await;
 
@@ -2334,6 +1731,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     Ok(())
@@ -2342,465 +1740,191 @@ impl GitProject {
         })
     }
 
-    /// Hard reset to HEAD, discarding all working tree and index changes.
-    pub fn reset_hard_at(
+    /// Reset the branch checked out in the given worktree to `target`, or to
+    /// where it is now, returning how to take that back. `None` when it cannot
+    /// be, or changed nothing.
+    pub fn reset_at(
         &mut self,
+        mode: ResetMode,
+        target: Option<git2::Oid>,
         worktree_path: &Path,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("reset_hard: worktree={}", worktree_path.display());
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Reset,
-            msg!("git.reset_head.running"),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let head_commit = repo.head()?.peel_to_commit()?;
-                    keep_pending_autostash(&repo, &worktree_path)?;
-                    repo.reset(head_commit.as_object(), git2::ResetType::Hard, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_head.done"),
-                                (
-                                    Some(msg!("git.reset_head.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_head.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Hard-reset the given worktree's branch to a specific commit.
-    pub fn reset_to_commit_at(
-        &mut self,
-        oid: git2::Oid,
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<Option<Reversal>>> {
         log::info!(
-            "reset_to_commit: oid={} worktree={}",
-            oid,
+            "reset: mode={:?} target={:?} worktree={}",
+            mode,
+            target,
             worktree_path.display()
         );
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Reset,
-            msg!("git.reset_hard.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
+        let commit = target.map_or_else(
+            || "HEAD".to_string(),
+            |target| target.to_string()[..7].to_string(),
         );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let commit = repo.find_commit(oid)?;
-                    keep_pending_autostash(&repo, &worktree_path)?;
-                    repo.reset(commit.as_object(), git2::ResetType::Hard, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_hard.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.reset_hard.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_hard.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
+        let messages = match mode {
+            ResetMode::Hard if target.is_none() => WorktreeMessages {
+                running: msg!("git.reset_head.running"),
+                done: msg!("git.reset_head.done"),
+                failed: msg!("git.reset_head.failed"),
+            },
+            ResetMode::Hard => WorktreeMessages {
+                running: msg!("git.reset_hard.running", commit = &commit),
+                done: msg!("git.reset_hard.done", commit = &commit),
+                failed: msg!("git.reset_hard.failed", commit = &commit),
+            },
+            ResetMode::Soft => WorktreeMessages {
+                running: msg!("git.reset_soft.running", commit = &commit),
+                done: msg!("git.reset_soft.done", commit = &commit),
+                failed: msg!("git.reset_soft.failed", commit = &commit),
+            },
+            ResetMode::Mixed => WorktreeMessages {
+                running: msg!("git.reset_mixed.running", commit = &commit),
+                done: msg!("git.reset_mixed.done", commit = &commit),
+                failed: msg!("git.reset_mixed.failed", commit = &commit),
+            },
+        };
+        self.run_local_op(
+            GitOperationKind::Reset,
+            messages,
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |path| reset_in(path, mode, target),
+            cx,
+        )
     }
 
-    /// Soft-reset the given worktree's branch to `oid`, preserving changes in the
-    /// index. Used to undo a commit made while inspecting a linked worktree so the
-    /// reset targets that worktree's branch rather than the main repo's HEAD.
-    pub fn reset_soft_at(
-        &mut self,
-        oid: git2::Oid,
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("reset_soft: oid={}", oid);
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Reset,
-            msg!("git.reset_soft.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let commit = repo.find_commit(oid)?;
-                    repo.reset(commit.as_object(), git2::ResetType::Soft, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_soft.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.reset_soft.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_soft.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Mixed-reset the given worktree's branch to a specific commit, unstaging all changes.
-    pub fn reset_mixed_at(
-        &mut self,
-        oid: git2::Oid,
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!(
-            "reset_mixed: oid={} worktree={}",
-            oid,
-            worktree_path.display()
-        );
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Reset,
-            msg!("git.reset_mixed.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let commit = repo.find_commit(oid)?;
-                    keep_pending_autostash(&repo, &worktree_path)?;
-                    repo.reset(commit.as_object(), git2::ResetType::Mixed, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_mixed.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.reset_mixed.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Reset,
-                                msg!("git.reset_mixed.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Revert a commit (creates a new commit that undoes the given commit).
+    /// Revert a commit in `worktree_path` with a new commit that undoes it, or
+    /// stop there on a conflict.
     pub fn revert_commit_at(
         &mut self,
         oid: git2::Oid,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!(
-            "revert_commit: oid={} worktree={}",
+        let commit = format!("{oid:.7}");
+        self.apply_commit_at(
             oid,
-            worktree_path.display()
-        );
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch_at(&worktree_path);
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Revert,
-            msg!("git.revert.running", commit = &short_id),
-            None,
-            branch_name.clone(),
+            Apply::Revert,
+            ApplyMessages {
+                running: msg!("git.revert.running", commit = &commit),
+                done: msg!("git.revert.done", commit = &commit),
+                conflict: msg!("git.revert.conflict", commit = &commit),
+                resolve_guide: msg!("git.revert.resolve_guide"),
+                failed: msg!("git.revert.failed", commit = &commit),
+            },
+            worktree_path,
             cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(String, RefreshData, bool)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    ensure_clean_worktree(&repo, GitOperationKind::Revert.name())?;
-                    let commit = repo.find_commit(oid)?;
-                    let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
-                    let mut opts = git2::RevertOptions::new();
-                    repo.revert(&commit, Some(&mut opts))?;
-                    let has_conflicts = repo.index()?.has_conflicts();
-                    if !has_conflicts {
-                        repo.cleanup_state()?;
-                    }
-                    let data = refresh.gather()?;
-                    Ok((summary, data, has_conflicts))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((summary, data, has_conflicts)) => {
-                            this.apply_operation_refresh(data, cx);
-                            cx.emit(GitProjectEvent::StatusChanged);
-                            if has_conflicts {
-                                this.fail_op(
-                                    operation_id,
-                                    GitOperationKind::Revert,
-                                    msg!("git.revert.conflict", commit = &short_id),
-                                    msg!("git.revert.resolve_guide"),
-                                    (None, branch_name.clone(), false),
-                                    cx,
-                                );
-                            } else {
-                                this.complete_op(
-                                    operation_id,
-                                    GitOperationKind::Revert,
-                                    msg!("git.revert.done", commit = &short_id),
-                                    (
-                                        Some(msg!("git.revert.applied_detail", summary = &summary)),
-                                        None,
-                                        branch_name.clone(),
-                                    ),
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Revert,
-                                msg!("git.revert.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(())
-                })
-            })?
-        })
+        )
     }
 
-    /// Cherry-pick a commit onto the current HEAD.
+    /// Cherry-pick a commit onto what is checked out in `worktree_path`,
+    /// keeping its author and message, or stop there on a conflict.
     pub fn cherry_pick_at(
         &mut self,
         oid: git2::Oid,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!(
-            "cherry_pick: oid={} worktree={}",
+        let commit = format!("{oid:.7}");
+        self.apply_commit_at(
             oid,
-            worktree_path.display()
-        );
+            Apply::CherryPick,
+            ApplyMessages {
+                running: msg!("git.cherry_pick.running", commit = &commit),
+                done: msg!("git.cherry_pick.done", commit = &commit),
+                conflict: msg!("git.cherry_pick.conflict", commit = &commit),
+                resolve_guide: msg!("git.cherry_pick.resolve_guide"),
+                failed: msg!("git.cherry_pick.failed", commit = &commit),
+            },
+            worktree_path,
+            cx,
+        )
+    }
+
+    fn apply_commit_at(
+        &mut self,
+        oid: git2::Oid,
+        apply: Apply,
+        messages: ApplyMessages,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        log::info!("{apply:?}: oid={oid} worktree={}", worktree_path.display());
+        let kind = apply.operation();
         let worktree_path = worktree_path.to_path_buf();
         let refresh = self.operation_refresh(&worktree_path);
         let branch_name = self.head_branch_at(&worktree_path);
-        let short_id = oid.to_string()[..7].to_string();
-        let operation_id = self.begin_operation(
-            GitOperationKind::CherryPick,
-            msg!("git.cherry_pick.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
+        let operation_id =
+            self.begin_operation(kind, messages.running, None, branch_name.clone(), cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(String, RefreshData, bool)> = cx
+            let result: anyhow::Result<(Applied, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    ensure_clean_worktree(&repo, GitOperationKind::CherryPick.name())?;
-                    let commit = repo.find_commit(oid)?;
-                    let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
-                    let mut opts = git2::CherrypickOptions::new();
-                    repo.cherrypick(&commit, Some(&mut opts))?;
-                    let has_conflicts = repo.index()?.has_conflicts();
-                    if !has_conflicts {
-                        repo.cleanup_state()?;
-                    }
-                    let data = refresh.gather()?;
-                    Ok((summary, data, has_conflicts))
+                    let runtime = current_git_auth_runtime();
+                    let applied = apply_commit_in(&worktree_path, oid, apply, &runtime)?;
+                    Ok((applied, refresh.gather()?))
                 })
                 .await;
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
-                        Ok((summary, data, has_conflicts)) => {
+                    let outcome = match result {
+                        Ok((applied, data)) => {
                             this.apply_operation_refresh(data, cx);
-                            cx.emit(GitProjectEvent::StatusChanged);
-                            if has_conflicts {
-                                this.fail_op(
-                                    operation_id,
-                                    GitOperationKind::CherryPick,
-                                    msg!("git.cherry_pick.conflict", commit = &short_id),
-                                    msg!("git.cherry_pick.resolve_guide"),
-                                    (None, branch_name.clone(), false),
-                                    cx,
-                                );
-                            } else {
-                                this.complete_op(
-                                    operation_id,
-                                    GitOperationKind::CherryPick,
-                                    msg!("git.cherry_pick.done", commit = &short_id),
-                                    (
-                                        Some(msg!(
-                                            "git.cherry_pick.applied_detail",
-                                            summary = &summary
-                                        )),
-                                        None,
-                                        branch_name.clone(),
-                                    ),
-                                    cx,
-                                );
+                            cx.emit(GitProjectEvent::RepositoryChanged);
+                            match applied {
+                                Applied::Committed { summary, of_merge } => {
+                                    let detail = if of_merge {
+                                        msg!("git.apply.of_merge_detail", summary = &summary)
+                                    } else {
+                                        Message::verbatim(summary)
+                                    };
+                                    this.complete_op(
+                                        operation_id,
+                                        kind,
+                                        messages.done,
+                                        (Some(detail), None, branch_name),
+                                        cx,
+                                    );
+                                    Ok(())
+                                }
+                                Applied::Conflicts => {
+                                    this.fail_op_with_error(
+                                        operation_id,
+                                        kind,
+                                        messages.conflict.clone(),
+                                        &failure(
+                                            OperationFailure::StoppedOnConflict,
+                                            messages.resolve_guide,
+                                        ),
+                                        (None, branch_name, false),
+                                        cx,
+                                    );
+                                    Err(error(messages.conflict))
+                                }
                             }
-                            cx.notify();
                         }
                         Err(e) => {
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
-                                GitOperationKind::CherryPick,
-                                msg!("git.cherry_pick.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
+                                kind,
+                                messages.failed,
+                                &e,
+                                (None, branch_name, false),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
-                    Ok(())
+                    };
+                    cx.notify();
+                    outcome
                 })
             })?
         })
     }
 
     /// Abort the operation in progress in `worktree_path` (merge, rebase,
-    /// cherry-pick, revert). Resets that working tree and index to its HEAD and
-    /// cleans up its state.
+    /// cherry-pick, revert, bisect), undoing what it did there and leaving
+    /// other uncommitted changes alone.
     pub fn abort_operation_at(
         &mut self,
         worktree_path: &Path,
@@ -2829,35 +1953,35 @@ impl GitProject {
                 .await;
 
             cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((autostash, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Merge,
-                                msg!("git.abort.done", operation = &operation),
-                                (Some(msg!("git.abort.detail")), None, branch_name.clone()),
-                                cx,
-                            );
-                            if let Some(restore) = autostash {
-                                this.report_autostash_restore(restore, branch_name.clone(), cx);
-                            }
-                            cx.emit(GitProjectEvent::RepositoryChanged);
+                this.update(cx, |this, cx| match result {
+                    Ok((autostash, data)) => {
+                        this.apply_operation_refresh(data, cx);
+                        this.complete_op(
+                            operation_id,
+                            GitOperationKind::Merge,
+                            msg!("git.abort.done", operation = &operation),
+                            (Some(msg!("git.abort.detail")), None, branch_name.clone()),
+                            cx,
+                        );
+                        if let Some(restore) = autostash {
+                            this.report_autostash_restore(restore, branch_name.clone(), cx);
                         }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Merge,
-                                msg!("git.abort.failed", operation = &operation),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
+                        cx.emit(GitProjectEvent::RepositoryChanged);
+                        cx.notify();
+                        Ok(())
                     }
-                    cx.notify();
-                    Ok(())
+                    Err(e) => {
+                        this.fail_op(
+                            operation_id,
+                            GitOperationKind::Merge,
+                            msg!("git.abort.failed", operation = &operation),
+                            error_message(&e),
+                            (None, branch_name.clone(), false),
+                            cx,
+                        );
+                        cx.notify();
+                        Err(e)
+                    }
                 })
             })?
         })
@@ -2894,7 +2018,7 @@ impl GitProject {
             cx,
         );
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(String, Option<AutostashRestore>, RefreshData)> = cx
+            let result: anyhow::Result<(Message, Option<AutostashRestore>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
                     let (summary, autostash) = continue_in_progress_operation(&worktree_path)?;
@@ -2904,48 +2028,57 @@ impl GitProject {
                 .await;
 
             cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((summary, autostash, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                kind,
-                                msg!("git.continue.done", operation = &operation),
-                                (Some(Message::verbatim(summary)), None, branch_name.clone()),
-                                cx,
-                            );
-                            if let Some(restore) = autostash {
-                                this.report_autostash_restore(restore, branch_name.clone(), cx);
-                            }
-                            cx.emit(GitProjectEvent::RepositoryChanged);
+                this.update(cx, |this, cx| match result {
+                    Ok((summary, autostash, data)) => {
+                        this.apply_operation_refresh(data, cx);
+                        this.complete_op(
+                            operation_id,
+                            kind,
+                            msg!("git.continue.done", operation = &operation),
+                            (Some(summary), None, branch_name.clone()),
+                            cx,
+                        );
+                        if let Some(restore) = autostash {
+                            this.report_autostash_restore(restore, branch_name.clone(), cx);
                         }
-                        Err(e) => {
-                            this.fail_op_with_error(
-                                operation_id,
-                                kind,
-                                msg!("git.continue.failed", operation = &operation),
-                                &e,
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
+                        cx.emit(GitProjectEvent::RepositoryChanged);
+                        cx.notify();
+                        Ok(())
                     }
-                    cx.notify();
-                    Ok(())
+                    Err(e) => {
+                        this.fail_op_with_error(
+                            operation_id,
+                            kind,
+                            msg!("git.continue.failed", operation = &operation),
+                            &e,
+                            (None, branch_name.clone(), false),
+                            cx,
+                        );
+                        cx.notify();
+                        Err(e)
+                    }
                 })
             })?
         })
     }
 
-    /// Merge a branch into the current HEAD.
-    pub fn merge_branch(&mut self, branch_name: &str, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("merge_branch: name={}", branch_name);
+    /// Merge branch `branch_name` into what is checked out in
+    /// `worktree_path`, or stop there on a conflict.
+    pub fn merge_branch_at(
+        &mut self,
+        branch_name: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        log::info!(
+            "merge_branch: name={branch_name} worktree={}",
+            worktree_path.display()
+        );
         let branch_name = branch_name.to_string();
         let task_branch_name = branch_name.clone();
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let current_branch = self.head_branch.clone();
+        let worktree_path = worktree_path.to_path_buf();
+        let refresh = self.operation_refresh(&worktree_path);
+        let current_branch = self.head_branch_at(&worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Merge,
             msg!("git.merge.running", branch = &branch_name),
@@ -2954,139 +2087,65 @@ impl GitProject {
             cx,
         );
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(Message, bool, RefreshData)> = cx
+            let result: anyhow::Result<(MergeOutcome, Option<AutostashRestore>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let (msg, is_conflict) = {
-                        let repo = Repository::open(&repo_path)?;
-                        ensure_clean_worktree(&repo, GitOperationKind::Merge.name())?;
-
-                        let reference = repo
-                            .find_branch(&task_branch_name, git2::BranchType::Local)
-                            .or_else(|_| {
-                                repo.find_branch(&task_branch_name, git2::BranchType::Remote)
-                            })?;
-                        let annotated_commit =
-                            repo.reference_to_annotated_commit(reference.get())?;
-
-                        let (analysis, _pref) = repo.merge_analysis(&[&annotated_commit])?;
-
-                        if analysis.is_up_to_date() {
-                            (msg!("git.merge.up_to_date"), false)
-                        } else if analysis.is_fast_forward() {
-                            let head = repo.head()?;
-                            let head_branch_name = head.shorthand().unwrap_or("HEAD").to_string();
-                            let refname = format!("refs/heads/{}", head_branch_name);
-                            let target = repo.find_object(annotated_commit.id(), None)?;
-                            // Check out before moving the ref. A safe checkout
-                            // refuses rather than clobbering an untracked file,
-                            // and leaving the ref alone until it succeeds keeps
-                            // HEAD and the working tree in step when it refuses.
-                            checkout_tree_safe(&repo, &target, GitOperationKind::Merge)?;
-                            let mut reference = repo.find_reference(&refname)?;
-                            reference.set_target(
-                                annotated_commit.id(),
-                                &format!("Fast-forward merge of '{}'", task_branch_name),
-                            )?;
-                            repo.set_head(&refname)?;
-                            Hooks::for_repo(&repo)?.run_after("post-merge", &["0"]);
-                            (
-                                msg!("git.merge.done_fast_forward", branch = &task_branch_name),
-                                false,
-                            )
-                        } else if analysis.is_normal() {
-                            // Checked before merging, so a missing identity
-                            // does not leave a merge half-done behind it.
-                            let sig = commit_signature(&repo)?;
-                            repo.merge(&[&annotated_commit], None, None)?;
-
-                            let has_conflicts = repo.index()?.has_conflicts();
-                            if has_conflicts {
-                                let conflict_count = repo.index()?.conflicts()?.count();
-                                (
-                                    msgp!(
-                                        "git.merge.conflicts_detail",
-                                        conflict_count,
-                                        branch = &task_branch_name
-                                    ),
-                                    true,
-                                )
-                            } else {
-                                // As `git merge` does: a failing
-                                // pre-merge-commit hook leaves the merge
-                                // staged and in progress, to be committed.
-                                let runtime = current_git_auth_runtime();
-                                let hooks = Hooks::for_repo(&repo)?;
-                                let plan = CommitHookPlan::new(
-                                    CommitHookKind::AutoMerge,
-                                    runtime.skip_commit_hooks,
-                                );
-                                hooks.run_pre(&plan)?;
-                                let mut index = repo.index()?;
-                                index.read(true)?;
-                                let tree_oid = index.write_tree()?;
-                                let tree = repo.find_tree(tree_oid)?;
-                                let head_commit = repo.head()?.peel_to_commit()?;
-                                let merge_commit = repo.find_commit(annotated_commit.id())?;
-                                let message = hooks.run_message_hooks(
-                                    &plan,
-                                    &format!(
-                                        "Merge branch '{}' into {}",
-                                        task_branch_name,
-                                        repo.head()?.shorthand().unwrap_or("HEAD")
-                                    ),
-                                )?;
-                                write_commit(
-                                    &repo,
-                                    &NewCommit {
-                                        author: &sig,
-                                        committer: &sig,
-                                        message: &message,
-                                        tree: &tree,
-                                        parents: &[&head_commit, &merge_commit],
-                                        replaces: Some(head_commit.id()),
-                                        reflog: format!("merge {task_branch_name}: Merge made"),
-                                    },
-                                    &runtime,
-                                )?;
-                                repo.cleanup_state()?;
-                                hooks.run_post(&plan);
-                                (msg!("git.merge.done", branch = &task_branch_name), false)
-                            }
-                        } else {
-                            (msg!("git.merge.complete"), false)
-                        }
-                    };
-
-                    let data = refresh.gather()?;
-                    Ok((msg, is_conflict, data))
+                    let runtime = current_git_auth_runtime();
+                    let (outcome, autostash) =
+                        merge_in(&worktree_path, &task_branch_name, &runtime)?;
+                    Ok((outcome, autostash, refresh.gather()?))
                 })
                 .await;
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
-                        Ok((msg, is_conflict, data)) => {
+                    let outcome = match result {
+                        Ok((outcome, autostash, data)) => {
                             this.apply_operation_refresh(data, cx);
-                            if is_conflict {
-                                this.fail_op(
+                            cx.emit(GitProjectEvent::RepositoryChanged);
+                            let summary = match outcome {
+                                MergeOutcome::UpToDate => msg!("git.merge.up_to_date"),
+                                MergeOutcome::FastForward => {
+                                    msg!("git.merge.done_fast_forward", branch = &branch_name)
+                                }
+                                MergeOutcome::Merged => {
+                                    msg!("git.merge.done", branch = &branch_name)
+                                }
+                                MergeOutcome::Conflicts(_) => {
+                                    msg!("git.merge.conflict", branch = &branch_name)
+                                }
+                            };
+                            let outcome = if let MergeOutcome::Conflicts(count) = outcome {
+                                this.fail_op_with_error(
                                     operation_id,
                                     GitOperationKind::Merge,
-                                    msg!("git.merge.conflict", branch = &branch_name),
-                                    msg,
+                                    summary.clone(),
+                                    &failure(
+                                        OperationFailure::StoppedOnConflict,
+                                        msgp!(
+                                            "git.merge.conflicts_detail",
+                                            count,
+                                            branch = &branch_name
+                                        ),
+                                    ),
                                     (None, current_branch.clone(), false),
                                     cx,
                                 );
+                                Err(error(summary))
                             } else {
                                 this.complete_op(
                                     operation_id,
                                     GitOperationKind::Merge,
-                                    msg,
-                                    (Some(msg!("git.merge.detail")), None, current_branch.clone()),
+                                    summary,
+                                    (None, None, current_branch.clone()),
                                     cx,
                                 );
+                                Ok(())
+                            };
+                            if let Some(restore) = autostash {
+                                this.report_autostash_restore(restore, current_branch, cx);
                             }
-                            cx.emit(GitProjectEvent::RepositoryChanged);
+                            outcome
                         }
                         Err(e) => {
                             this.fail_op_with_error(
@@ -3094,13 +2153,14 @@ impl GitProject {
                                 GitOperationKind::Merge,
                                 msg!("git.merge.failed", branch = &branch_name),
                                 &e,
-                                (None, current_branch.clone(), false),
+                                (None, current_branch, false),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -3259,485 +2319,23 @@ impl GitProject {
         })
     }
 
-    // ============================================================================
-    // Bisect Operations
-    // ============================================================================
-
-    /// Start a bisect session to find a commit that introduced a bug.
-    /// After starting, mark commits as good/bad with bisect_good/bisect_bad.
-    pub fn bisect_start(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("bisect_start");
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Bisect,
-            msg!("git.bisect_start.running"),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let output = super::git_command()
-                        .current_dir(&repo_path)
-                        .args(["bisect", "start"])
-                        .output()
-                        .context("Failed to execute git bisect start")?;
-
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !output.status.success() {
-                        anyhow::bail!("git bisect start failed: {}", stderr.trim());
-                    }
-
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_start.done"),
-                                (
-                                    Some(msg!("git.bisect_start.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_start.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Mark the specified commit (or current HEAD if None) as "good" during bisect.
-    pub fn bisect_good(
-        &mut self,
-        oid: Option<git2::Oid>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("bisect_good: oid={:?}", oid);
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid
-            .map(|o| o.to_string()[..7].to_string())
-            .unwrap_or_else(|| "HEAD".to_string());
-        let operation_id = self.begin_operation(
-            GitOperationKind::Bisect,
-            msg!("git.bisect_good.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        let oid_str = oid.map(|o| o.to_string());
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(Option<String>, RefreshData)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut cmd = super::git_command();
-                    cmd.current_dir(&repo_path).args(["bisect", "good"]);
-                    if let Some(ref oid) = oid_str {
-                        cmd.arg(oid);
-                    }
-                    let output = cmd.output().context("Failed to execute git bisect good")?;
-
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-
-                    if !output.status.success() {
-                        anyhow::bail!("git bisect good failed: {}", stderr.trim());
-                    }
-
-                    // Check if bisect found the culprit
-                    let found_match = stdout.contains("is the first bad commit");
-                    let message = if found_match {
-                        Some(stdout.lines().take(10).collect::<Vec<_>>().join("\n"))
-                    } else {
-                        None
-                    };
-
-                    let data = refresh.gather()?;
-                    Ok((message, data))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((Some(found_msg), data)) => {
-                            // Bisect found the bad commit
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect.complete"),
-                                (
-                                    Some(msg!("git.bisect.found_detail", commit = &found_msg)),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Ok((None, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_good.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.bisect.continues_detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_good.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Mark the specified commit (or current HEAD if None) as "bad" during bisect.
-    pub fn bisect_bad(
-        &mut self,
-        oid: Option<git2::Oid>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("bisect_bad: oid={:?}", oid);
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid
-            .map(|o| o.to_string()[..7].to_string())
-            .unwrap_or_else(|| "HEAD".to_string());
-        let operation_id = self.begin_operation(
-            GitOperationKind::Bisect,
-            msg!("git.bisect_bad.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        let oid_str = oid.map(|o| o.to_string());
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(Option<String>, RefreshData)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut cmd = super::git_command();
-                    cmd.current_dir(&repo_path).args(["bisect", "bad"]);
-                    if let Some(ref oid) = oid_str {
-                        cmd.arg(oid);
-                    }
-                    let output = cmd.output().context("Failed to execute git bisect bad")?;
-
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-
-                    if !output.status.success() {
-                        anyhow::bail!("git bisect bad failed: {}", stderr.trim());
-                    }
-
-                    // Check if bisect found the culprit
-                    let found_match = stdout.contains("is the first bad commit");
-                    let message = if found_match {
-                        Some(stdout.lines().take(10).collect::<Vec<_>>().join("\n"))
-                    } else {
-                        None
-                    };
-
-                    let data = refresh.gather()?;
-                    Ok((message, data))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((Some(found_msg), data)) => {
-                            // Bisect found the bad commit
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect.complete"),
-                                (
-                                    Some(msg!("git.bisect.found_detail", commit = &found_msg)),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Ok((None, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_bad.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.bisect.continues_detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_bad.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Mark the current commit (or specified commit) as skipped during bisect.
-    /// Skipped commits are excluded from the bisect search.
-    pub fn bisect_skip(
-        &mut self,
-        oid: Option<git2::Oid>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        log::info!("bisect_skip: oid={:?}", oid);
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let short_id = oid
-            .map(|o| o.to_string()[..7].to_string())
-            .unwrap_or_else(|| "HEAD".to_string());
-        let operation_id = self.begin_operation(
-            GitOperationKind::Bisect,
-            msg!("git.bisect_skip.running", commit = &short_id),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        let oid_str = oid.map(|o| o.to_string());
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<(bool, Option<String>, RefreshData)> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut cmd = super::git_command();
-                    cmd.current_dir(&repo_path).args(["bisect", "skip"]);
-                    if let Some(ref oid) = oid_str {
-                        cmd.arg(oid);
-                    }
-                    let output = cmd.output().context("Failed to execute git bisect skip")?;
-
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-
-                    if !output.status.success() {
-                        anyhow::bail!("git bisect skip failed: {}", stderr.trim());
-                    }
-
-                    // Check if bisect can no longer continue (only skipped commits remain)
-                    let exhausted = stdout.contains("only skipped commits left to test")
-                        || stderr.contains("only skipped commits left to test");
-                    let message = if exhausted {
-                        None
-                    } else {
-                        // git bisect skip outputs lines like:
-                        // "Skipping commit <sha>"
-                        // "Bisecting: N commits left to test"
-                        let lines: Vec<_> = stdout.lines().filter(|l| !l.is_empty()).collect();
-                        if lines.is_empty() {
-                            None
-                        } else {
-                            Some(lines.join("\n"))
-                        }
-                    };
-
-                    let data = refresh.gather()?;
-                    Ok((exhausted, message, data))
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok((true, _, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect.exhausted"),
-                                msg!("git.bisect.exhausted_detail"),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Ok((false, Some(output), data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_skip.done", commit = &short_id),
-                                (Some(Message::verbatim(output)), None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Ok((false, None, data)) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_skip.done", commit = &short_id),
-                                (
-                                    Some(msg!("git.bisect_skip.continues_detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_skip.failed", commit = &short_id),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Reset the bisect session and return to the original branch/commit.
-    pub fn bisect_reset(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        log::info!("bisect_reset");
-        let repo_path = self.repo_path.clone();
-        let refresh = self.operation_refresh(&self.repo_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Bisect,
-            msg!("git.bisect_reset.running"),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let output = super::git_command()
-                        .current_dir(&repo_path)
-                        .args(["bisect", "reset"])
-                        .output()
-                        .context("Failed to execute git bisect reset")?;
-
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !output.status.success() {
-                        anyhow::bail!("git bisect reset failed: {}", stderr.trim());
-                    }
-
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_reset.done"),
-                                (
-                                    Some(msg!("git.bisect_reset.detail")),
-                                    None,
-                                    branch_name.clone(),
-                                ),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::RepositoryChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Bisect,
-                                msg!("git.bisect_reset.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Create a new Git worktree.
+    /// Create the worktree `name` at `path` with `branch` checked out. A
+    /// branch that does not exist yet is created at the commit the checkout at
+    /// `from` is on. A relative `path` is taken from there too.
     pub fn create_worktree(
         &mut self,
         name: String,
         path: PathBuf,
-        branch: Option<String>,
+        branch: String,
+        from: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!("create_worktree: name={} path={}", name, path.display());
+        log::info!(
+            "create_worktree: name={} path={} branch={}",
+            name,
+            path.display(),
+            branch
+        );
         let name_clone = name.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Worktree,
@@ -3746,36 +2344,20 @@ impl GitProject {
             self.head_branch.clone(),
             cx,
         );
-        let repo_path = self.repo_path.clone();
+        let from = from.to_path_buf();
         let refresh = self.operation_refresh(&self.repo_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-
-                    // Resolve branch reference before building options (lifetime constraint).
-                    let reference = if let Some(ref branch_name) = branch {
-                        repo.find_branch(branch_name, git2::BranchType::Local)
-                            .ok()
-                            .map(|b| b.into_reference())
-                    } else {
-                        None
-                    };
-
-                    let mut opts = git2::WorktreeAddOptions::new();
-                    if let Some(ref r) = reference {
-                        opts.reference(Some(r));
-                    }
-
-                    repo.worktree(&name, &path, Some(&opts))?;
+                    add_worktree(&Repository::open(&from)?, &name, &from.join(path), &branch)?;
                     refresh.gather()
                 })
                 .await;
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
+                    let outcome = match result {
                         Ok(data) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
@@ -3786,6 +2368,7 @@ impl GitProject {
                                 cx,
                             );
                             cx.emit(GitProjectEvent::RepositoryChanged);
+                            Ok(())
                         }
                         Err(e) => {
                             this.fail_op(
@@ -3796,10 +2379,11 @@ impl GitProject {
                                 (None, this.head_branch.clone(), false),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -4205,11 +2789,12 @@ impl GitIndexLock {
             .write(true)
             .create_new(true)
             .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Could not lock Git index '{}'; another Git operation may still be running",
+            .map_err(|cause| match cause.kind() {
+                std::io::ErrorKind::AlreadyExists => error(msg!("git.index_locked")),
+                _ => anyhow::Error::new(cause).context(format!(
+                    "Could not lock Git index '{}'",
                     index_path.display()
-                )
+                )),
             })?;
         let lock = Self {
             index_path,
@@ -4367,10 +2952,10 @@ fn apply_conflict_side(
     )?;
     let original_worktree = capture_worktree_entry(&worktree_file)?;
     if !original_worktree.matches_conflict_snapshot(&snapshot.worktree) {
-        anyhow::bail!(
-            "'{}' changed outside the conflict resolver. Reload it before choosing a side so no edits are overwritten.",
-            file_path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed",
+            file = file_path.display()
+        )));
     }
 
     // Filters may execute arbitrary processes and take long enough for another
@@ -4581,10 +3166,10 @@ fn apply_conflict_resolution(
             snapshot: loaded_snapshot,
         } => {
             if !original_worktree.matches_conflict_snapshot(&loaded_snapshot.worktree) {
-                anyhow::bail!(
-                    "'{}' changed outside the conflict resolver. Reload it before saving so no edits are overwritten.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.changed",
+                    file = file_path.display()
+                )));
             }
             let worktree_result = result
                 .as_ref()
@@ -4594,17 +3179,17 @@ fn apply_conflict_resolution(
         }
         ConflictResolutionInput::WorkingTree { .. } => {
             let content = current_worktree.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "'{}' does not exist in the working tree. Choose the deleted side explicitly instead.",
-                    file_path.display()
-                )
+                error(msg!(
+                    "git.resolve_conflict.missing",
+                    file = file_path.display()
+                ))
             })?;
             let marker_size = conflict_marker_size(&repo, file_path, &snapshot);
             if contains_conflict_markers(&content, marker_size) {
-                anyhow::bail!(
-                    "'{}' still contains conflict markers. Remove them in your editor before staging the working copy.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.markers",
+                    file = file_path.display()
+                )));
             }
             let fallback_mode = conflict
                 .our
@@ -4616,10 +3201,10 @@ fn apply_conflict_resolution(
             let mode = regular_worktree_mode(&repo, &worktree_file, fallback_mode)?;
             let canonical_content = clean_worktree_bytes(worktree_path, file_path, &content)?;
             if contains_conflict_markers(&canonical_content, marker_size) {
-                anyhow::bail!(
-                    "'{}' still contains conflict markers after applying Git's clean filters. Remove them in your editor before staging the working copy.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.markers_filtered",
+                    file = file_path.display()
+                )));
             }
             (Some(canonical_content), mode, None)
         }
@@ -4636,10 +3221,10 @@ fn apply_conflict_resolution(
     match result_oid {
         Some(result_oid) => {
             if result_mode & 0o170000 != 0o100000 {
-                anyhow::bail!(
-                    "'{}' is not a regular file. Choose Current or Incoming as a whole-file resolution.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.not_regular",
+                    file = file_path.display()
+                )));
             }
             conflict
                 .our
@@ -4732,10 +3317,10 @@ fn verify_conflict_snapshot(
         snapshot.theirs_oid.zip(snapshot.theirs_mode),
     );
     if actual != expected {
-        anyhow::bail!(
-            "The conflict for '{}' changed while the resolver was open. Reload it before saving.",
-            file_path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = file_path.display()
+        )));
     }
     Ok(())
 }
@@ -4747,10 +3332,10 @@ fn reload_conflict_index(
 ) -> Result<git2::IndexConflict> {
     index.read(true)?;
     let conflict = index.conflict_get(file_path).map_err(|_| {
-        anyhow::anyhow!(
-            "The conflict for '{}' changed while the resolution was being prepared. Reload it before saving.",
-            file_path.display()
-        )
+        error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = file_path.display()
+        ))
     })?;
     verify_conflict_snapshot(&conflict, snapshot, file_path)?;
     Ok(conflict)
@@ -4773,14 +3358,14 @@ fn regular_worktree_mode(
     path: &AnchoredWorktreePath,
     fallback_mode: u32,
 ) -> Result<u32> {
-    let metadata = path.symlink_metadata()?.ok_or_else(|| {
-        anyhow::anyhow!("'{}' no longer exists in the working tree", path.display())
-    })?;
+    let metadata = path
+        .symlink_metadata()?
+        .ok_or_else(|| error(msg!("git.resolve_conflict.missing", file = path.display())))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!(
-            "'{}' is not a regular file. Choose Current or Incoming as a whole-file resolution.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.not_regular",
+            file = path.display()
+        )));
     }
 
     #[cfg(unix)]
@@ -5282,10 +3867,10 @@ fn write_regular_worktree_file_inner(
                 );
             }
         }
-        anyhow::bail!(
-            "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = path.display()
+        )));
     }
 
     if let Err(publish_error) =
@@ -5541,10 +4126,7 @@ fn displace_worktree_entry_if_matches(
     let displaced = capture_worktree_entry_named(path, &backup_path)?;
     if !displaced.exactly_matches(expected) {
         match restore_displaced_entry(path, &backup_path, &displaced) {
-            Ok(()) => anyhow::bail!(
-                "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-                path.display()
-            ),
+            Ok(()) => return Err(error(msg!("git.resolve_conflict.changed_since", file = path.display()))),
             Err(error) => anyhow::bail!(
                 "'{}' changed while the conflict resolution was being prepared. Its displaced entry was retained at '{}' because it could not be restored: {error}",
                 path.display(),
@@ -5686,10 +4268,10 @@ fn ensure_worktree_entry_matches(
     path.verify_parent_binding()?;
     let current = capture_worktree_entry(path)?;
     if !current.exactly_matches(expected) {
-        anyhow::bail!(
-            "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = path.display()
+        )));
     }
     Ok(())
 }
@@ -5878,6 +4460,38 @@ fn rollback_worktree_after_error(
     }
 }
 
+/// Add the worktree `name` at `path` to `repo` with `branch` checked out,
+/// creating the branch at `repo`'s HEAD when there is none of that name.
+fn add_worktree(repo: &Repository, name: &str, path: &Path, branch: &str) -> Result<()> {
+    let existing = match repo.find_branch(branch, git2::BranchType::Local) {
+        Ok(branch) => Some(branch),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let created = existing.is_none();
+    let branch = match existing {
+        Some(branch) => branch,
+        None => repo.branch(branch, &repo.head()?.peel_to_commit()?, false)?,
+    };
+    let reference = branch.into_reference();
+    let mut opts = git2::WorktreeAddOptions::new();
+    opts.reference(Some(&reference));
+    // Git keeps a worktree under a directory of its own name, one level deep.
+    let added = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+        .and_then(|()| Ok(repo.worktree(&name.replace('/', "-"), path, Some(&opts))?));
+    if let (Err(_), true) = (&added, created) {
+        // The branch was only for the worktree.
+        if let Err(e) = git2::Branch::wrap(reference).delete() {
+            log::warn!("could not delete the branch of a worktree that failed: {e}");
+        }
+    }
+    added?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn create_worktree_symlink(
     path: &AnchoredWorktreePath,
@@ -5937,7 +4551,7 @@ enum ConflictSide {
 /// The dry run writes `Would remove <path>` lines to **stdout**; stderr stays
 /// empty on success. Directories are reported the same way as files, so this
 /// counts entries rather than individual files.
-fn count_would_remove(stdout: &str) -> usize {
+pub(super) fn count_would_remove(stdout: &str) -> usize {
     stdout
         .lines()
         .filter(|line| line.trim_start().starts_with("Would remove "))
@@ -5955,8 +4569,6 @@ mod tests {
     use std::process::Stdio;
 
     use rgitui_test_support::TempRepo;
-
-    use super::run_continue_subcommand;
 
     fn anchored(path: &std::path::Path) -> super::AnchoredWorktreePath {
         super::AnchoredWorktreePath::bind_absolute(path, true).unwrap()
@@ -6029,27 +4641,6 @@ mod tests {
             .write_all(entries.as_bytes())
             .expect("write conflict entries");
         assert!(child.wait().expect("wait for update-index").success());
-    }
-
-    /// A repo whose `feature` branch and `main` both change `file.txt`'s only
-    /// line, so cherry-picking `feature` onto `main` stops on a conflict.
-    fn make_repo_with_conflicting_pick() -> TempRepo {
-        let fixture = TempRepo::init();
-        fixture.write_file("file.txt", "base\n");
-        fixture.stage("file.txt");
-        fixture.commit("base");
-
-        run_git(fixture.path(), &["checkout", "-b", "feature"]);
-        fixture.write_file("file.txt", "feature\n");
-        fixture.stage("file.txt");
-        fixture.commit("feature change");
-
-        run_git(fixture.path(), &["checkout", "main"]);
-        fixture.write_file("file.txt", "main\n");
-        fixture.stage("file.txt");
-        fixture.commit("main change");
-
-        fixture
     }
 
     fn make_repo_with_conflicting_merge() -> TempRepo {
@@ -7508,121 +6099,12 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
-    fn run_continue_subcommand_finishes_a_resolved_cherry_pick() {
-        let fixture = make_repo_with_conflicting_pick();
-        let path = fixture.path();
-
-        let picked = run_git(path, &["rev-parse", "feature"]);
-        let picked = String::from_utf8_lossy(&picked.stdout).trim().to_string();
-        run_git(path, &["cherry-pick", &picked]);
-
-        let repo = git2::Repository::open(path).unwrap();
-        assert_eq!(repo.state(), git2::RepositoryState::CherryPick);
-        drop(repo);
-
-        // Resolve the conflict the way the user would, then continue.
-        fs::write(path.join("file.txt"), "resolved\n").unwrap();
-        run_git(path, &["add", "file.txt"]);
-
-        let summary = run_continue_subcommand(path, "cherry-pick").unwrap();
-        assert!(!summary.is_empty());
-
-        let repo = git2::Repository::open(path).unwrap();
-        assert_eq!(repo.state(), git2::RepositoryState::Clean);
-        let head = repo.head().unwrap().peel_to_commit().unwrap();
-        assert_eq!(head.summary().unwrap(), Some("feature change"));
-    }
-
-    #[test]
-    fn run_continue_subcommand_reports_why_git_refused() {
-        // Nothing is in progress, so `git cherry-pick --continue` fails; the
-        // error has to carry git's reason rather than a bare exit status.
-        let fixture = make_test_repo();
-        let error = run_continue_subcommand(fixture.path(), "cherry-pick").unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("cherry-pick --continue failed"),
-            "unexpected error: {message}"
-        );
-        assert!(message.len() > "git cherry-pick --continue failed: ".len());
-    }
-
     /// A repo whose single commit has an empty tree, so a test is free to create
     /// and stage `file.txt` itself without colliding with an existing entry.
     fn make_test_repo() -> TempRepo {
         let repo = TempRepo::init();
         repo.commit("initial commit");
         repo
-    }
-
-    /// Make a repo whose `feature` branch adds `path_in_repo`, with HEAD left on
-    /// `main` one commit behind and the file absent from the work tree — the
-    /// shape a fast-forward merge sees.
-    fn make_repo_with_ff_branch(path_in_repo: &str, contents: &str) -> TempRepo {
-        let fixture = TempRepo::init();
-        let base = fixture.commit("initial");
-
-        // Scoped so every borrow of `fixture` — and every libgit2 handle with a
-        // `Drop` that keeps one alive — is released before the fixture moves out.
-        {
-            let repo = fixture.repo();
-            // Build the branch commit straight from a tree so the work tree
-            // keeps looking like `main`.
-            let blob = repo.blob(contents.as_bytes()).unwrap();
-            let mut builder = repo.treebuilder(None).unwrap();
-            builder.insert(path_in_repo, blob, 0o100644).unwrap();
-            let branch_tree_oid = builder.write().unwrap();
-            fixture.commit_tree(
-                Some("refs/heads/feature"),
-                "add file",
-                branch_tree_oid,
-                &[base],
-            );
-        }
-
-        fixture
-    }
-
-    #[test]
-    fn checkout_tree_safe_refuses_to_clobber_an_untracked_file() {
-        let fixture = make_repo_with_ff_branch("notes.txt", "FROM BRANCH\n");
-        let untracked = fixture.path().join("notes.txt");
-        fs::write(&untracked, "PRECIOUS UNTRACKED\n").unwrap();
-
-        let repo = git2::Repository::open(fixture.path()).unwrap();
-        let target = repo.revparse_single("refs/heads/feature").unwrap();
-        let err = super::checkout_tree_safe(&repo, &target, crate::types::GitOperationKind::Merge)
-            .unwrap_err();
-
-        let msg = err.to_string();
-        assert!(
-            msg.contains("notes.txt"),
-            "error should name the file: {msg}"
-        );
-        assert!(
-            msg.starts_with("Merge would overwrite"),
-            "error should be actionable: {msg}"
-        );
-        assert_eq!(
-            fs::read_to_string(&untracked).unwrap(),
-            "PRECIOUS UNTRACKED\n",
-            "a refused checkout must leave the untracked file alone"
-        );
-    }
-
-    #[test]
-    fn checkout_tree_safe_applies_when_nothing_collides() {
-        let fixture = make_repo_with_ff_branch("notes.txt", "FROM BRANCH\n");
-
-        let repo = git2::Repository::open(fixture.path()).unwrap();
-        let target = repo.revparse_single("refs/heads/feature").unwrap();
-        super::checkout_tree_safe(&repo, &target, crate::types::GitOperationKind::Merge).unwrap();
-
-        assert_eq!(
-            fs::read_to_string(fixture.path().join("notes.txt")).unwrap(),
-            "FROM BRANCH\n"
-        );
     }
 
     #[test]
@@ -7694,6 +6176,113 @@ mod tests {
             fs::read_to_string(fixture.path().join("new.txt")).unwrap(),
             "untracked\n"
         );
+    }
+
+    /// A repository whose newest stash changes `a.txt`, which a later commit
+    /// changed too, and whose older one changes `b.txt`. Returns both, newest
+    /// first.
+    fn repo_with_conflicting_stash() -> (TempRepo, git2::Oid, git2::Oid) {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "one\n", "first");
+        repo.commit_file("b.txt", "one\n", "second");
+        repo.write_file("b.txt", "stashed\n");
+        let older = super::stash_save_in(repo.path(), Some("older"), false).unwrap();
+        repo.write_file("a.txt", "stashed\n");
+        let newer = super::stash_save_in(repo.path(), Some("newer"), false).unwrap();
+        repo.commit_file("a.txt", "committed\n", "third");
+        (repo, newer, older)
+    }
+
+    fn stash_count(repo: &TempRepo) -> usize {
+        let mut count = 0;
+        git2::Repository::open(repo.path())
+            .unwrap()
+            .stash_foreach(|_, _, _| {
+                count += 1;
+                true
+            })
+            .unwrap();
+        count
+    }
+
+    #[test]
+    fn popping_a_stash_that_conflicts_keeps_it() {
+        let (repo, newer, _) = repo_with_conflicting_stash();
+
+        let applied = super::stash_apply_in(repo.path(), newer, true).unwrap();
+
+        assert_eq!(applied, super::StashApplied::WithConflicts);
+        assert!(super::index_has_conflicts(repo.path()));
+        assert_eq!(stash_count(&repo), 2);
+    }
+
+    #[test]
+    fn popping_takes_the_stash_asked_for_and_not_the_one_at_its_place() {
+        let (repo, newer, older) = repo_with_conflicting_stash();
+
+        let applied = super::stash_apply_in(repo.path(), older, true).unwrap();
+        assert_eq!(applied, super::StashApplied::Cleanly);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("b.txt")).unwrap(),
+            "stashed\n"
+        );
+
+        let gone = super::stash_drop_in(repo.path(), older).unwrap_err();
+        assert!(gone.to_string().contains("no longer in the stash list"));
+        assert_eq!(super::stash_drop_in(repo.path(), newer).unwrap().oid, newer);
+    }
+
+    #[test]
+    fn a_stash_becomes_a_branch_at_the_commit_it_was_made_on() {
+        let (repo, newer, _) = repo_with_conflicting_stash();
+
+        super::stash_branch_in(repo.path(), "rescue", newer).unwrap();
+
+        let head = git2::Repository::open(repo.path()).unwrap();
+        assert_eq!(head.head().unwrap().shorthand().unwrap(), "rescue");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+            "stashed\n"
+        );
+        assert_eq!(stash_count(&repo), 1);
+    }
+
+    #[test]
+    fn a_stash_that_cannot_be_applied_leaves_no_branch_behind() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "one\n", "first");
+        let before = repo.repo().head().unwrap().name().unwrap().to_string();
+        repo.write_file("new.txt", "stashed\n");
+        let stash = super::stash_save_in(repo.path(), None, true).unwrap();
+        // git refuses to restore an untracked file over one that is there.
+        repo.write_file("new.txt", "since\n");
+
+        super::stash_branch_in(repo.path(), "rescue", stash).unwrap_err();
+
+        let reopened = git2::Repository::open(repo.path()).unwrap();
+        assert_eq!(reopened.head().unwrap().name().unwrap(), before);
+        assert!(reopened
+            .find_branch("rescue", git2::BranchType::Local)
+            .is_err());
+        assert_eq!(stash_count(&repo), 1);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("new.txt")).unwrap(),
+            "since\n"
+        );
+    }
+
+    #[test]
+    fn stashing_during_a_merge_is_refused_so_the_merge_is_not_forgotten() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "one\n", "first");
+        let merge_head = repo.repo().path().join("MERGE_HEAD");
+        fs::write(&merge_head, format!("{}\n", repo.head_oid())).unwrap();
+        repo.write_file("a.txt", "two\n");
+
+        let error = super::stash_save_in(repo.path(), None, false).unwrap_err();
+
+        assert!(error.to_string().contains("merge"), "{error}");
+        assert!(merge_head.exists());
     }
 
     #[test]
@@ -7968,212 +6557,9 @@ mod tests {
     // Merge tests
     // -------------------------------------------------------------------------
 
-    #[test]
-    fn merge_branch_fast_forward() {
-        let fixture = make_test_repo();
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        let head_oid = repo.head().unwrap().target().unwrap();
-
-        fs::write(path.join("file.txt"), "branch changes").unwrap();
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/feature"),
-            "feature commit",
-            tree_oid,
-            &[head_oid],
-        );
-
-        let feature_branch = repo
-            .find_branch("feature", git2::BranchType::Local)
-            .unwrap();
-        let annotated = repo
-            .reference_to_annotated_commit(feature_branch.get())
-            .unwrap();
-        let (analysis, _) = repo.merge_analysis(&[&annotated]).unwrap();
-        assert!(analysis.is_fast_forward());
-
-        let mut reference = repo.find_reference("refs/heads/main").unwrap();
-        reference
-            .set_target(annotated.id(), "fast-forward")
-            .unwrap();
-        repo.set_head("refs/heads/main").unwrap();
-    }
-
-    #[test]
-    #[ignore = "git2's merge does not create conflict markers for trivial content changes; libgit2 auto-merges non-overlapping modifications without conflict markers. Use GitProject::merge_branch integration tests instead."]
-    fn merge_branch_with_conflict() {
-        let fixture = make_test_repo();
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        // Commit on main with a single-line file
-        fs::write(path.join("file.txt"), "line one\n").unwrap();
-        {
-            let mut idx = repo.index().unwrap();
-            idx.add_path(std::path::Path::new("file.txt")).unwrap();
-            idx.write().unwrap();
-        }
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let head_oid = repo.head().unwrap().target().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/main"),
-            "main change",
-            tree_oid,
-            &[head_oid],
-        );
-
-        // Feature branch: modify the SAME LINE differently (creates real conflict)
-        fs::write(path.join("file.txt"), "main one\n").unwrap();
-        {
-            let mut idx = repo.index().unwrap();
-            idx.add_path(std::path::Path::new("file.txt")).unwrap();
-            idx.write().unwrap();
-        }
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let head_oid = repo.head().unwrap().target().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/feature"),
-            "feature change",
-            tree_oid,
-            &[head_oid],
-        );
-
-        // Switch back to main (force checkout)
-        {
-            let mut opts = git2::build::CheckoutBuilder::new();
-            opts.force();
-            repo.checkout_head(Some(&mut opts)).unwrap();
-        }
-
-        let feature_branch = repo
-            .find_branch("feature", git2::BranchType::Local)
-            .unwrap();
-        let annotated = repo
-            .reference_to_annotated_commit(feature_branch.get())
-            .unwrap();
-        repo.merge(&[&annotated], None, None).unwrap();
-
-        assert!(repo.index().unwrap().has_conflicts());
-
-        // Abort
-        let head_oid = repo.head().unwrap().target().unwrap();
-        let head_commit = repo.find_commit(head_oid).unwrap();
-        repo.reset(
-            head_commit.as_object(),
-            git2::ResetType::Hard,
-            Some(git2::build::CheckoutBuilder::new().force()),
-        )
-        .unwrap();
-        repo.cleanup_state().unwrap();
-    }
-
-    #[test]
-    #[ignore = "git2's merge does not produce conflict markers for non-overlapping content changes (unlike CLI git). Tests git2 merge semantics, not application behavior."]
-    fn abort_operation_cleans_merge_state() {
-        let fixture = make_test_repo();
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        // Commit on main with single-line file
-        fs::write(path.join("file.txt"), "line one\n").unwrap();
-        {
-            let mut idx = repo.index().unwrap();
-            idx.add_path(std::path::Path::new("file.txt")).unwrap();
-            idx.write().unwrap();
-        }
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let head_oid = repo.head().unwrap().target().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/main"),
-            "main change",
-            tree_oid,
-            &[head_oid],
-        );
-
-        // Feature branch: modify the SAME LINE differently (creates real conflict)
-        fs::write(path.join("file.txt"), "other one\n").unwrap();
-        {
-            let mut idx = repo.index().unwrap();
-            idx.add_path(std::path::Path::new("file.txt")).unwrap();
-            idx.write().unwrap();
-        }
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let head_oid = repo.head().unwrap().target().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/feature"),
-            "feature change",
-            tree_oid,
-            &[head_oid],
-        );
-
-        // Switch back to main (force checkout)
-        {
-            let mut opts = git2::build::CheckoutBuilder::new();
-            opts.force();
-            repo.checkout_head(Some(&mut opts)).unwrap();
-        }
-
-        let feature_branch = repo
-            .find_branch("feature", git2::BranchType::Local)
-            .unwrap();
-        let annotated = repo
-            .reference_to_annotated_commit(feature_branch.get())
-            .unwrap();
-        repo.merge(&[&annotated], None, None).unwrap();
-
-        assert!(repo.index().unwrap().has_conflicts());
-
-        let head_oid = repo.head().unwrap().target().unwrap();
-        let head_commit = repo.find_commit(head_oid).unwrap();
-        repo.reset(
-            head_commit.as_object(),
-            git2::ResetType::Hard,
-            Some(git2::build::CheckoutBuilder::new().force()),
-        )
-        .unwrap();
-        repo.cleanup_state().unwrap();
-
-        assert_eq!(repo.state(), git2::RepositoryState::Clean);
-    }
-
     // -------------------------------------------------------------------------
     // Cherry-pick / revert tests
     // -------------------------------------------------------------------------
-
-    #[test]
-    fn cherry_pick_creates_new_commit() {
-        let fixture = TempRepo::with_commits(2);
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        let commits = collect_commits(&repo);
-        let oldest_oid = *commits.last().unwrap();
-        let commit = repo.find_commit(oldest_oid).unwrap();
-
-        repo.cherrypick(&commit, None).unwrap();
-        let new_head_oid = repo.head().unwrap().target().unwrap();
-        assert_ne!(new_head_oid, oldest_oid);
-        repo.cleanup_state().unwrap();
-    }
-
-    #[test]
-    fn revert_creates_undo_commit() {
-        let fixture = TempRepo::with_commits(2);
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        let commits = collect_commits(&repo);
-        let oldest_oid = *commits.last().unwrap();
-        let commit = repo.find_commit(oldest_oid).unwrap();
-
-        let mut opts = git2::RevertOptions::new();
-        repo.revert(&commit, Some(&mut opts)).unwrap();
-        let new_head_oid = repo.head().unwrap().target().unwrap();
-        assert_ne!(new_head_oid, oldest_oid);
-        repo.cleanup_state().unwrap();
-    }
 
     // -------------------------------------------------------------------------
     // Tag tests
@@ -8321,6 +6707,54 @@ mod tests {
         assert!(!worktree_path.exists());
     }
 
+    fn head_branch_of(path: &std::path::Path) -> String {
+        let repo = git2::Repository::open(path).unwrap();
+        let head = repo.head().unwrap();
+        head.shorthand().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_worktree_gets_the_branch_that_was_asked_for() {
+        let fixture = make_test_repo();
+        let repo = fixture.repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("free", &head, false).unwrap();
+
+        let existing = elsewhere.path().join("existing");
+        super::add_worktree(repo, "existing", &existing, "free").unwrap();
+        assert_eq!(head_branch_of(&existing), "free");
+
+        // Not one named after the worktree.
+        let new = elsewhere.path().join("new");
+        super::add_worktree(repo, "new", &new, "team/topic").unwrap();
+        assert_eq!(head_branch_of(&new), "team/topic");
+        assert!(repo.find_branch("new", git2::BranchType::Local).is_err());
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_created_leaves_no_branch() {
+        let fixture = make_test_repo();
+        let repo = fixture.repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let taken = elsewhere.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("file"), "here first").unwrap();
+
+        super::add_worktree(repo, "taken", &taken, "topic").unwrap_err();
+        assert!(repo.find_branch("topic", git2::BranchType::Local).is_err());
+        assert!(taken.join("file").exists());
+    }
+
+    #[test]
+    fn a_worktree_name_may_have_a_slash() {
+        let fixture = make_test_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("deep/er");
+        super::add_worktree(fixture.repo(), "team/topic", &path, "team/topic").unwrap();
+        assert_eq!(head_branch_of(&path), "team/topic");
+    }
+
     // -------------------------------------------------------------------------
     // Discard changes tests
     // -------------------------------------------------------------------------
@@ -8396,62 +6830,6 @@ mod tests {
     // -------------------------------------------------------------------------
     // Checkout tests
     // -------------------------------------------------------------------------
-
-    #[test]
-    fn checkout_branch_switches_head() {
-        let fixture = make_test_repo();
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        let head_oid = repo.head().unwrap().target().unwrap();
-
-        fs::write(path.join("file.txt"), "feature").unwrap();
-        {
-            let mut idx = repo.index().unwrap();
-            idx.add_path(std::path::Path::new("file.txt")).unwrap();
-            idx.write().unwrap();
-        }
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        fixture.commit_tree(
-            Some("refs/heads/feature"),
-            "feature commit",
-            tree_oid,
-            &[head_oid],
-        );
-
-        // Note: repo.commit does NOT update the working tree, so working tree still
-        // has "feature" while HEAD (main) has no file.txt. safe() would refuse this
-        // checkout because working tree differs from HEAD. Use force() instead.
-        let obj = repo.revparse_single("refs/heads/feature").unwrap();
-        let mut checkout_opts = git2::build::CheckoutBuilder::new();
-        checkout_opts.force();
-        repo.checkout_tree(&obj, Some(&mut checkout_opts)).unwrap();
-        repo.set_head("refs/heads/feature").unwrap();
-
-        let current = repo.head().unwrap().shorthand().unwrap().to_string();
-        assert_eq!(current, "feature");
-    }
-
-    #[test]
-    fn checkout_commit_detaches_head() {
-        let fixture = TempRepo::with_commits(3);
-        let path = fixture.path();
-        let repo = git2::Repository::open(path).unwrap();
-
-        let commits = collect_commits(&repo);
-        let second_oid = commits[1];
-
-        let commit = repo.find_commit(second_oid).unwrap();
-        let mut checkout_opts = git2::build::CheckoutBuilder::new();
-        checkout_opts.safe();
-        repo.checkout_tree(commit.as_object(), Some(&mut checkout_opts))
-            .unwrap();
-        repo.set_head_detached(second_oid).unwrap();
-
-        assert!(repo.head_detached().unwrap());
-        let head_oid = repo.head().unwrap().target().unwrap();
-        assert_eq!(head_oid, second_oid);
-    }
 
     // -------------------------------------------------------------------------
     // Commit tests
@@ -8607,7 +6985,7 @@ mod commit_tests {
             message,
             options,
             &unsigned(),
-            &HookCancel::default(),
+            &OperationCancel::default(),
         )
         .map(|(oid, _)| oid)
     }
@@ -8616,6 +6994,146 @@ mod commit_tests {
         let repo = Repository::open(repo.path()).unwrap();
         let head = repo.head().unwrap().peel_to_commit().unwrap();
         head.message().unwrap().to_string()
+    }
+
+    fn git(repo: &TempRepo, args: &[&str]) -> std::process::Output {
+        super::super::checkout::git_output(repo.path(), args).unwrap()
+    }
+
+    fn state(repo: &TempRepo) -> git2::RepositoryState {
+        Repository::open(repo.path()).unwrap().state()
+    }
+
+    /// Commits through git, which reads the index afresh: `TempRepo`'s own
+    /// handle keeps the one from before a checkout.
+    fn commit_with_git(repo: &TempRepo, author: &str, file: &str, contents: &str, message: &str) {
+        repo.write_file(file, contents);
+        git(repo, &["add", file]);
+        let author = format!("{author} <{author}@example.com>");
+        git(repo, &["commit", "-m", message, "--author", &author]);
+    }
+
+    /// `main` and Alice's `other` conflict in `a.txt`; `other` then adds
+    /// `b.txt`. `start` begins the operation that stops on the conflict, which
+    /// is then resolved and staged.
+    fn stopped_and_resolved(start: &[&str]) -> TempRepo {
+        let repo = TempRepo::init();
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        repo.commit_file("a.txt", "base\n", "base");
+        git(&repo, &["checkout", "-b", "other"]);
+        commit_with_git(&repo, "Alice", "a.txt", "other\n", "theirs");
+        commit_with_git(&repo, "Alice", "b.txt", "b\n", "then b");
+        git(&repo, &["checkout", "main"]);
+        commit_with_git(&repo, "Me", "a.txt", "main\n", "ours");
+        assert!(!git(&repo, start).status.success());
+        repo.write_file("a.txt", "resolved\n");
+        git(&repo, &["add", "a.txt"]);
+        repo
+    }
+
+    #[test]
+    fn amending_is_refused_while_an_operation_is_stopped() {
+        for start in [
+            &["merge", "other"][..],
+            &["cherry-pick", "other~1"],
+            &["revert", "--no-edit", "other~1"],
+            &["rebase", "other"],
+        ] {
+            let repo = stopped_and_resolved(start);
+            let head = git(&repo, &["rev-parse", "HEAD"]).stdout;
+            let before = state(&repo);
+            let amend = CommitOptions {
+                amend: true,
+                ..Default::default()
+            };
+            let error = commit(&repo, "amended", amend).unwrap_err();
+            assert!(error.to_string().contains("Cannot amend"), "{error}");
+            assert_eq!(git(&repo, &["rev-parse", "HEAD"]).stdout, head);
+            assert_eq!(state(&repo), before);
+        }
+    }
+
+    #[test]
+    fn committing_a_stopped_cherry_pick_concludes_it_and_keeps_its_author() {
+        let repo = stopped_and_resolved(&["cherry-pick", "other~1"]);
+        let oid = commit(&repo, "theirs, adapted", CommitOptions::default()).unwrap();
+        assert_eq!(state(&repo), git2::RepositoryState::Clean);
+        let repository = Repository::open(repo.path()).unwrap();
+        let commit = repository.find_commit(oid).unwrap();
+        assert_eq!(commit.author().name().unwrap(), "Alice");
+        assert_eq!(commit.committer().name().unwrap(), TempRepo::AUTHOR_NAME);
+        assert_eq!(head_message(&repo).trim_end(), "theirs, adapted");
+        assert!(!repo.path().join(".git/MERGE_MSG").exists());
+    }
+
+    #[test]
+    fn committing_a_stopped_revert_or_merge_concludes_it() {
+        for start in [&["revert", "--no-edit", "other~1"][..], &["merge", "other"]] {
+            let repo = stopped_and_resolved(start);
+            commit(&repo, "done", CommitOptions::default()).unwrap();
+            assert_eq!(state(&repo), git2::RepositoryState::Clean);
+        }
+    }
+
+    #[test]
+    fn committing_one_step_of_a_longer_cherry_pick_carries_on_with_the_rest() {
+        let repo = stopped_and_resolved(&["cherry-pick", "other~1", "other"]);
+        commit(&repo, "theirs, adapted", CommitOptions::default()).unwrap();
+        assert_eq!(state(&repo), git2::RepositoryState::Clean);
+        assert!(!repo.path().join(".git/sequencer").exists());
+        assert_eq!(head_message(&repo).trim_end(), "then b");
+        assert!(repo.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_rebase_goes_on_after_its_stopped_step_is_committed() {
+        let repo = stopped_and_resolved(&["rebase", "other"]);
+        commit(&repo, "ours, adapted", CommitOptions::default()).unwrap();
+        crate::project::sequencer::continue_in_progress_operation(repo.path()).unwrap();
+        assert_eq!(state(&repo), git2::RepositoryState::Clean);
+        assert_eq!(head_message(&repo).trim_end(), "ours, adapted");
+    }
+
+    #[test]
+    fn the_last_tracked_file_can_be_deleted() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        git(&repo, &["rm", "a.txt"]);
+        commit(&repo, "empty it", CommitOptions::default()).unwrap();
+        assert_eq!(head_message(&repo).trim_end(), "empty it");
+    }
+
+    #[test]
+    fn a_commit_that_changes_nothing_is_refused() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let head = repo.head_oid();
+        let error = commit(&repo, "nothing", CommitOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("no staged changes"), "{error}");
+
+        // Also when it is the hook that unstages everything.
+        install(repo.path(), "pre-commit", "git reset -q");
+        staged(&repo, "a.txt", "changed\n");
+        let error = commit(&repo, "nothing", CommitOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("no staged changes"), "{error}");
+        assert_eq!(repo.head_oid(), head);
+    }
+
+    #[test]
+    fn a_blank_message_is_refused_and_any_other_is_tidied() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        staged(&repo, "a.txt", "changed\n");
+        let error = commit(&repo, "  \n\n", CommitOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("message is empty"), "{error}");
+
+        let message = "  subject  \n\n\n\n# kept\nbody \n\n";
+        let oid = commit(&repo, message, CommitOptions::default()).unwrap();
+        let repository = Repository::open(repo.path()).unwrap();
+        assert_eq!(
+            repository.find_commit(oid).unwrap().message().unwrap(),
+            "  subject\n\n# kept\nbody\n"
+        );
     }
 
     #[test]
@@ -8649,7 +7167,7 @@ mod commit_tests {
         let head = repo.head_oid();
         install(repo.path(), "pre-commit", "sleep 30");
         staged(&repo, "a.txt", "changed\n");
-        let cancel = HookCancel::default();
+        let cancel = OperationCancel::default();
         cancel.cancel();
 
         let result = commit_in_worktree(
@@ -8678,7 +7196,7 @@ mod commit_tests {
         };
         let oid = commit(&repo, "second", options).unwrap();
         assert_eq!(repo.head_oid(), oid);
-        assert_eq!(head_message(&repo), "second");
+        assert_eq!(head_message(&repo).trim_end(), "second");
     }
 
     #[test]
@@ -8737,7 +7255,7 @@ mod commit_tests {
 
         let options = CommitOptions {
             amend: true,
-            skip_hooks: false,
+            ..Default::default()
         };
         assert!(commit(&repo, "reworded", options).is_err());
 
@@ -8745,9 +7263,29 @@ mod commit_tests {
         let oid = commit(&repo, "reworded", options).unwrap();
         let git = Repository::open(repo.path()).unwrap();
         let amended = git.find_commit(oid).unwrap();
-        assert_eq!(amended.message().unwrap(), "reworded");
+        assert_eq!(amended.message().unwrap(), "reworded\n");
         assert_eq!(amended.author().when().seconds(), author_time);
         assert_eq!(amended.parent_ids().collect::<Vec<_>>(), parents);
+    }
+
+    #[test]
+    fn an_amend_leaves_a_commit_it_was_not_meant_for_alone() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "a\n", "first");
+        let first = repo.head_oid();
+        repo.commit_file("a.txt", "b\n", "second");
+        let second = repo.head_oid();
+        let amend = |replaces| CommitOptions {
+            amend: true,
+            replaces: Some(replaces),
+            ..Default::default()
+        };
+
+        assert!(commit(&repo, "first, reworded", amend(first)).is_err());
+        assert_eq!(repo.head_oid(), second);
+
+        commit(&repo, "second, reworded", amend(second)).unwrap();
+        assert_eq!(head_message(&repo).trim_end(), "second, reworded");
     }
 
     /// Writes a commit on top of `parent` the way every commit is written,
@@ -8877,7 +7415,7 @@ mod commit_tests {
             "second",
             CommitOptions::default(),
             &runtime,
-            &HookCancel::default(),
+            &OperationCancel::default(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("rgitui-no-such-gpg"), "{error}");
@@ -9034,8 +7572,9 @@ mod worktree_lifecycle_tests {
 
 #[cfg(test)]
 mod sparse_checkout_tests {
+    use crate::project::checkout::checkout_in;
     use crate::sparse::test_support::{git, porcelain, sparse_repo};
-    use crate::types::GitOperationKind;
+    use crate::types::CheckoutTarget;
     use std::fs;
 
     #[test]
@@ -9057,11 +7596,11 @@ mod sparse_checkout_tests {
         let repo = sparse_repo();
         repo.write_file("keep/a.txt", "changed\n");
 
-        super::stash_save_in(repo.path(), Some("sparse"), false).unwrap();
+        let stash = super::stash_save_in(repo.path(), Some("sparse"), false).unwrap();
         assert!(!repo.path().join("drop/b.txt").exists());
         assert_eq!(porcelain(repo.path()), "");
 
-        super::stash_restore_with_cli(repo.path(), "pop", 0).unwrap();
+        super::stash_apply_in(repo.path(), stash, true).unwrap();
         assert!(!repo.path().join("drop/b.txt").exists());
         assert_eq!(porcelain(repo.path()), " M keep/a.txt\n");
         assert_eq!(
@@ -9111,11 +7650,8 @@ mod sparse_checkout_tests {
     #[test]
     fn a_checkout_in_a_sparse_checkout_changes_the_index_but_not_the_left_out_files() {
         let repo = sparse_repo_with_other_ahead();
-        let git2_repo = git2::Repository::open(repo.path()).unwrap();
-        let target = git2_repo.revparse_single("refs/heads/other").unwrap();
 
-        super::checkout_tree_safe(&git2_repo, &target, GitOperationKind::Checkout).unwrap();
-        git2_repo.set_head("refs/heads/other").unwrap();
+        checkout_in(repo.path(), &CheckoutTarget::Branch("other".into()), false).unwrap();
 
         assert_eq!(porcelain(repo.path()), "");
         assert!(!repo.path().join("drop/b.txt").exists());
@@ -9135,29 +7671,14 @@ mod sparse_checkout_tests {
     fn a_checkout_in_a_sparse_checkout_names_the_change_it_would_overwrite() {
         let repo = sparse_repo_with_other_ahead();
         repo.write_file("keep/a.txt", "local work\n");
-        let git2_repo = git2::Repository::open(repo.path()).unwrap();
-        let target = git2_repo.revparse_single("refs/heads/other").unwrap();
 
         let error =
-            super::checkout_tree_safe(&git2_repo, &target, GitOperationKind::Checkout).unwrap_err();
+            checkout_in(repo.path(), &CheckoutTarget::Branch("other".into()), false).unwrap_err();
 
         assert!(error.to_string().contains("keep/a.txt"), "{error}");
         assert_eq!(
             fs::read_to_string(repo.path().join("keep/a.txt")).unwrap(),
             "local work\n"
         );
-    }
-
-    #[test]
-    fn read_tree_names_tracked_and_untracked_files_in_its_way() {
-        let stderr = "error: Entry 'src/a.rs' not uptodate. Cannot merge.\n\
-                      error: Entry 'b c.txt' would be overwritten by merge. Cannot merge.\n\
-                      error: Untracked working tree file 'new.txt' would be overwritten by merge.\n\
-                      fatal: something else\n";
-        assert_eq!(
-            super::read_tree_blocked_paths(stderr),
-            vec!["src/a.rs", "b c.txt", "new.txt"]
-        );
-        assert!(super::read_tree_blocked_paths("fatal: not a tree\n").is_empty());
     }
 }

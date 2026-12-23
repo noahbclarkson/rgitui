@@ -174,13 +174,32 @@ impl Inline {
     }
 }
 
-pub(crate) fn parse(source: &str) -> Document {
-    let options = Options::ENABLE_TABLES
+pub(super) fn parser_options() -> Options {
+    Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    let mut builder = Builder::default();
-    for event in Parser::new_ext(source, options) {
+        | Options::ENABLE_GFM
+}
+
+/// Parses a Markdown document, where a single line break is a space.
+pub(crate) fn parse(source: &str) -> Document {
+    parse_with(source, Builder::default())
+}
+
+/// Parses an issue, pull request or comment. GitHub shows every line break
+/// typed into one, unlike those of a Markdown file.
+pub(super) fn parse_comment(source: &str) -> Document {
+    parse_with(
+        source,
+        Builder {
+            hard_breaks: true,
+            ..Builder::default()
+        },
+    )
+}
+
+fn parse_with(source: &str, mut builder: Builder) -> Document {
+    for event in Parser::new_ext(source, parser_options()) {
         builder.event(event);
     }
     builder.finish()
@@ -333,7 +352,9 @@ impl StyleState {
 /// deeper than anything written by hand joins the deepest level kept.
 const MAX_NESTING: usize = 32;
 
-struct Builder {
+pub(super) struct Builder {
+    /// Show every line break in the source.
+    hard_breaks: bool,
     frames: Vec<Frame>,
     /// Containers opened past [`MAX_NESTING`], which have no frame of their
     /// own to close.
@@ -350,6 +371,7 @@ struct Builder {
 impl Default for Builder {
     fn default() -> Self {
         Self {
+            hard_breaks: false,
             frames: vec![Frame::Root(Vec::new())],
             flattened: 0,
             inline: None,
@@ -363,7 +385,7 @@ impl Default for Builder {
 }
 
 impl Builder {
-    fn finish(mut self) -> Document {
+    pub(super) fn finish(mut self) -> Document {
         self.close_inline();
         while self.frames.len() > 1 {
             self.close_frame();
@@ -374,7 +396,7 @@ impl Builder {
         }
     }
 
-    fn event(&mut self, event: Event) {
+    pub(super) fn event(&mut self, event: Event) {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
@@ -390,7 +412,7 @@ impl Builder {
             // line already ended with an explicit break (`<br>` at a line end).
             Event::SoftBreak => {
                 if !self.at_line_start() {
-                    self.text(" ");
+                    self.text(if self.hard_breaks { "\n" } else { " " });
                 }
             }
             Event::HardBreak => self.text("\n"),
@@ -563,7 +585,14 @@ impl Builder {
         }
     }
 
-    fn text(&mut self, text: &str) {
+    /// Whether a run of text is open and has something in it.
+    pub(super) fn has_open_text(&self) -> bool {
+        self.inline
+            .as_ref()
+            .is_some_and(|builder| !builder.inline.text.is_empty())
+    }
+
+    pub(super) fn text(&mut self, text: &str) {
         if let Some((_, code)) = self.code.as_mut() {
             code.push_str(text);
             return;
@@ -1194,6 +1223,12 @@ mod tests {
     fn breaks_soft_and_hard() {
         let doc = parse("one  \ntwo\nthree");
         assert_eq!(paragraph(&doc.blocks[0]).text, "one\ntwo three");
+    }
+
+    #[test]
+    fn a_comment_shows_the_line_breaks_typed_into_it() {
+        let doc = parse_comment("one\ntwo<br>\nthree\n\n- a\n  b");
+        assert_eq!(plain_text(&doc), "one\ntwo\nthree\na\nb");
     }
 
     #[test]

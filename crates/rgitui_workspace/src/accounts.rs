@@ -1,10 +1,13 @@
 //! Account and credential decisions shared by the Accounts page and the
 //! operation-failure banner, kept free of GPUI so they can be tested.
 
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
 use gpui::SharedString;
 use rgitui_git::{
-    AuthFailure, AuthFailureReason, AuthTransport, GitOperationUpdate, OperationFailure,
+    AuthFailure, AuthFailureReason, AuthTransport, CheckoutTarget, GitOperationUpdate,
+    OperationFailure,
 };
 use rgitui_i18n::t;
 use rgitui_settings::{TokenKind, VerifiedAccount};
@@ -28,6 +31,25 @@ pub(crate) enum BannerAction {
     SshKeys,
     /// Set `user.name` and `user.email`.
     SetUpIdentity,
+    /// Stash the changes that stopped the checkout of this, then check it out.
+    StashAndSwitch(CheckoutTarget),
+    /// Look at the worktree that has the branch open.
+    OpenWorktree(PathBuf),
+}
+
+impl BannerAction {
+    pub(crate) fn label(&self) -> SharedString {
+        match self {
+            BannerAction::SignIn { host: Some(host) } => {
+                t!("workspace.auth.sign_in_to", host = host)
+            }
+            BannerAction::SignIn { host: None } => t!("workspace.auth.sign_in"),
+            BannerAction::SshKeys => t!("workspace.auth.ssh_keys"),
+            BannerAction::SetUpIdentity => t!("workspace.auth.set_up_identity"),
+            BannerAction::StashAndSwitch(_) => t!("workspace.checkout.stash_and_switch"),
+            BannerAction::OpenWorktree(_) => t!("workspace.checkout.open_worktree"),
+        }
+    }
 }
 
 pub(crate) fn banner_action(failure: &OperationFailure) -> Option<BannerAction> {
@@ -42,7 +64,15 @@ pub(crate) fn banner_action(failure: &OperationFailure) -> Option<BannerAction> 
             },
         }),
         OperationFailure::IdentityMissing => Some(BannerAction::SetUpIdentity),
-        OperationFailure::HookRejected { .. } => None,
+        // Offered as pulls by `workspace::operations::recoveries`.
+        OperationFailure::PushRejected | OperationFailure::PullDiverged => None,
+        OperationFailure::HookRejected { .. } | OperationFailure::StoppedOnConflict => None,
+        OperationFailure::LocalChangesInTheWay { checkout, .. } => {
+            checkout.clone().map(BannerAction::StashAndSwitch)
+        }
+        OperationFailure::BranchInOtherWorktree { path, .. } => {
+            Some(BannerAction::OpenWorktree(path.clone()))
+        }
     }
 }
 
@@ -295,6 +325,28 @@ mod tests {
                 hook: "pre-commit".into()
             }),
             None
+        );
+    }
+
+    #[test]
+    fn a_blocked_checkout_offers_the_way_past_it() {
+        let target = CheckoutTarget::Branch("topic".into());
+        let in_the_way = |checkout| OperationFailure::LocalChangesInTheWay {
+            files: vec!["a.txt".into()],
+            untracked: false,
+            checkout,
+        };
+        assert_eq!(
+            banner_action(&in_the_way(Some(target.clone()))),
+            Some(BannerAction::StashAndSwitch(target))
+        );
+        assert_eq!(banner_action(&in_the_way(None)), None);
+        assert_eq!(
+            banner_action(&OperationFailure::BranchInOtherWorktree {
+                branch: "topic".into(),
+                path: "/work/topic".into(),
+            }),
+            Some(BannerAction::OpenWorktree("/work/topic".into()))
         );
     }
 

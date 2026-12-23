@@ -23,6 +23,11 @@ smol.workspace = true
 rgitui_perf = { workspace = true, optional = true }
 rgitui_i18n.workspace = true
 
+[dev-dependencies]
+# gpui's headless test harness; see `rgitui_diff`.
+gpui = { workspace = true, features = ["test-support"] }
+rgitui_test_support.workspace = true
+
 [features]
 default = []
 # See `rgitui_git`'s `perf` feature.

@@ -1,9 +1,14 @@
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, App, ClickEvent, CursorStyle, ElementId, SharedString, Window};
+use gpui::{
+    div, px, AnyElement, App, ClickEvent, CursorStyle, ElementId, MouseButton, MouseDownEvent,
+    ScrollHandle, SharedString, Window,
+};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use smallvec::SmallVec;
 
-use crate::{IconButton, IconName, Label, LabelSize};
+use crate::{IconButton, IconName, Label, LabelSize, Scrollbar};
+
+type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 /// A single tab in a tab bar.
 #[derive(IntoElement)]
@@ -16,6 +21,7 @@ pub struct Tab {
     closeable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<crate::ClickHandler>,
+    on_secondary_click: Option<MouseDownHandler>,
     on_close: Option<crate::ClickHandler>,
 }
 
@@ -30,6 +36,7 @@ impl Tab {
             closeable: true,
             tooltip: None,
             on_click: None,
+            on_secondary_click: None,
             on_close: None,
         }
     }
@@ -71,6 +78,15 @@ impl Tab {
         self
     }
 
+    /// What a right click on the tab does.
+    pub fn on_secondary_click(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_secondary_click = Some(Box::new(handler));
+        self
+    }
+
     pub fn on_close(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -104,6 +120,10 @@ impl RenderOnce for Tab {
             // Fill the bar so the active underline sits on the bar's bottom
             // edge instead of floating a pixel above it.
             .h_full()
+            // A tab keeps its width when there are more than fit; the bar
+            // scrolls instead.
+            .flex_shrink_0()
+            .max_w(rgitui_theme::rems_from_px(220.))
             .px_2()
             .gap_1()
             .bg(bg)
@@ -128,6 +148,19 @@ impl RenderOnce for Tab {
             tab = tab.on_click(on_click);
         }
 
+        if let Some(on_secondary_click) = self.on_secondary_click {
+            tab = tab.on_mouse_down(MouseButton::Right, on_secondary_click);
+        }
+
+        let on_close = self.on_close.map(std::rc::Rc::new);
+        if let Some(on_close) = on_close.clone().filter(|_| self.closeable) {
+            tab = tab.on_aux_click(move |event, window, cx| {
+                if event.is_middle_click() {
+                    on_close(event, window, cx);
+                }
+            });
+        }
+
         if let Some(tooltip) = self.tooltip {
             tab = tab.tooltip(crate::Tooltip::text(tooltip));
         }
@@ -136,6 +169,7 @@ impl RenderOnce for Tab {
         if self.dirty {
             tab = tab.child(
                 div()
+                    .flex_shrink_0()
                     .w(px(6.))
                     .h(px(6.))
                     .rounded_full()
@@ -144,10 +178,12 @@ impl RenderOnce for Tab {
         }
 
         tab = tab.child(
-            Label::new(self.label)
-                .size(LabelSize::Small)
-                .color(label_color)
-                .truncate(),
+            div().min_w_0().child(
+                Label::new(self.label)
+                    .size(LabelSize::Small)
+                    .color(label_color)
+                    .truncate(),
+            ),
         );
 
         if self.unseen {
@@ -172,7 +208,7 @@ impl RenderOnce for Tab {
             .color(Color::Muted)
             .tooltip(rgitui_i18n::t!("common.close"));
 
-            if let Some(on_close) = self.on_close {
+            if let Some(on_close) = on_close {
                 close_btn = close_btn.on_click(move |event, window, cx| {
                     // Prevent the click from bubbling to the tab row, which would
                     // otherwise activate the tab on the same gesture that closes it.
@@ -184,6 +220,7 @@ impl RenderOnce for Tab {
             // Only show close button on hover or when tab is active
             tab = tab.child(
                 div()
+                    .flex_shrink_0()
                     .when(!is_active, |el| {
                         el.invisible().group_hover("tab", |s| s.visible())
                     })
@@ -200,6 +237,7 @@ impl RenderOnce for Tab {
 pub struct TabBar {
     tabs: SmallVec<[AnyElement; 4]>,
     end_slot: Option<AnyElement>,
+    scroll: Option<ScrollHandle>,
 }
 
 impl Default for TabBar {
@@ -213,11 +251,18 @@ impl TabBar {
         Self {
             tabs: SmallVec::new(),
             end_slot: None,
+            scroll: None,
         }
     }
 
     pub fn tab(mut self, tab: impl IntoElement) -> Self {
         self.tabs.push(tab.into_any_element());
+        self
+    }
+
+    /// Lets the owner scroll a tab into view when there are more than fit.
+    pub fn track_scroll(mut self, handle: &ScrollHandle) -> Self {
+        self.scroll = Some(handle.clone());
         self
     }
 
@@ -232,6 +277,7 @@ impl RenderOnce for TabBar {
         let colors = cx.colors();
 
         let mut bar = div()
+            .relative()
             .h_flex()
             .w_full()
             .h(rgitui_theme::rems_from_px(30.))
@@ -241,7 +287,16 @@ impl RenderOnce for TabBar {
             .overflow_x_hidden();
 
         // Scrollable tab area
-        let mut tab_area = div().h_flex().h_full().flex_1().min_w_0();
+        let mut tab_area = div()
+            .id("tab-area")
+            .h_flex()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .when_some(self.scroll.as_ref(), |area, handle| {
+                area.track_scroll(handle)
+            });
         for tab in self.tabs {
             tab_area = tab_area.child(tab);
         }
@@ -250,6 +305,10 @@ impl RenderOnce for TabBar {
         // End slot (e.g., + button)
         if let Some(end) = self.end_slot {
             bar = bar.child(div().h_flex().px_1().child(end));
+        }
+
+        if let Some(handle) = self.scroll {
+            bar = bar.child(Scrollbar::horizontal("tab-area-scrollbar", handle).overlay());
         }
 
         bar

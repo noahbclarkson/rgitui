@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    div, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
     ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
     Window,
 };
@@ -16,6 +16,8 @@ use rgitui_ui::{
 };
 
 use crate::keymap;
+use crate::row_actions::{before_destructive, row_actions};
+use crate::workspace::ReflogSource;
 use crate::CommandId;
 
 /// Splits a reflog message into the operation git recorded and what it says
@@ -116,13 +118,26 @@ impl ReflogAction {
 /// Group name the row's hover actions key their visibility on.
 const REFLOG_ROW_GROUP: &str = "reflog-row";
 
+/// Where the entry at `row` of `before` is in `after`, a later reading of the
+/// same reflog: newer entries are added above it, and the oldest drop out.
+fn row_in_later_reading(
+    before: &[ReflogEntryInfo],
+    after: &[ReflogEntryInfo],
+    row: usize,
+) -> Option<usize> {
+    let entry = before.get(row)?;
+    let key = |entry: &ReflogEntryInfo| (entry.new_oid, entry.old_oid, entry.time);
+    after.iter().position(|other| key(other) == key(entry))
+}
+
 /// A reflog viewer panel that shows HEAD reflog entries.
 pub struct ReflogView {
     entries: Arc<Vec<ReflogEntryInfo>>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
-    selected_row: Option<usize>,
     highlighted_row: Option<usize>,
+    /// What `entries` were read for.
+    source: Option<ReflogSource>,
 }
 
 impl EventEmitter<ReflogViewEvent> for ReflogView {}
@@ -133,23 +148,44 @@ impl ReflogView {
             entries: Arc::new(Vec::new()),
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            selected_row: None,
             highlighted_row: None,
+            source: None,
         }
     }
 
-    pub fn set_entries(&mut self, entries: Vec<ReflogEntryInfo>, cx: &mut Context<Self>) {
+    /// What the entries on screen were read for.
+    pub(crate) fn source(&self) -> Option<&ReflogSource> {
+        self.source.as_ref()
+    }
+
+    /// Show `entries`, read for `source`. The reflog only grows at the top, so
+    /// the rows picked out before stay picked out where they have moved to.
+    pub(crate) fn set_entries(
+        &mut self,
+        entries: Vec<ReflogEntryInfo>,
+        source: ReflogSource,
+        cx: &mut Context<Self>,
+    ) {
+        let same_checkout = self
+            .source
+            .as_ref()
+            .is_some_and(|previous| previous.same_checkout(&source));
+        self.highlighted_row = self
+            .highlighted_row
+            .filter(|_| same_checkout)
+            .and_then(|row| row_in_later_reading(&self.entries, &entries, row));
         self.entries = Arc::new(entries);
-        self.highlighted_row = None;
-        self.selected_row = None;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.source = Some(source);
+        if self.highlighted_row.is_none() {
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.entries = Arc::new(Vec::new());
+        self.source = None;
         self.highlighted_row = None;
-        self.selected_row = None;
         cx.notify();
     }
 
@@ -213,13 +249,23 @@ impl ReflogView {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
+        let editor_bg = cx.colors().editor_background;
 
         div()
             .id("reflog-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "ReflogView List",
+                    &["Menu", "ReflogView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.editor_background)
+            .bg(editor_bg)
             .child(self.render_header(None, cx))
             .child(EmptyState::new(t!("reflog.empty")).description(t!("reflog.hint")))
             .into_any_element()
@@ -276,10 +322,8 @@ impl Render for ReflogView {
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let row_height = scaled_px(compactness.spacing(24.0), window.rem_size());
         let highlighted_row = self.highlighted_row;
-        let selected_row = self.selected_row;
 
         let selected_bg = colors.ghost_element_selected;
-        let highlight_bg = colors.ghost_element_active;
 
         let list = uniform_list(
             "reflog-entries",
@@ -290,11 +334,8 @@ impl Render for ReflogView {
                         let entry = &entries[i];
 
                         let is_highlighted = highlighted_row == Some(i);
-                        let is_selected = selected_row == Some(i);
-                        let effective_bg = if is_selected {
+                        let effective_bg = if is_highlighted {
                             selected_bg
-                        } else if is_highlighted {
-                            highlight_bg
                         } else {
                             editor_bg
                         };
@@ -328,29 +369,19 @@ impl Render for ReflogView {
                         // clicked, as Enter does.
                         let view_actions = view.clone();
                         let action_oid = entry.new_oid.to_string();
-                        let action_tint = if is_selected {
+                        let action_tint = if is_highlighted {
                             selected_bg
-                        } else if is_highlighted {
-                            highlight_bg
                         } else {
                             hover_bg
                         };
-                        let mut actions = div()
-                            .h_full()
-                            .h_flex()
-                            .pl(px(6.))
-                            .pr(px(4.))
-                            .gap(px(2.))
-                            .bg(action_tint);
+                        let mut actions = Vec::new();
                         for action in ReflogAction::ALL {
                             if action.is_destructive() {
-                                // Space before the destructive action, so a
-                                // near-miss on the others does not land on it.
-                                actions = actions.child(div().w(px(6.)).flex_shrink_0());
+                                actions.push(before_destructive());
                             }
                             let view_action = view_actions.clone();
                             let oid = action_oid.clone();
-                            actions = actions.child(
+                            actions.push(
                                 IconButton::new(
                                     ElementId::NamedInteger(
                                         format!("reflog-action-{action:?}").into(),
@@ -368,35 +399,20 @@ impl Render for ReflogView {
                                     action.tooltip(),
                                     action.command(),
                                 ))
-                                .on_click(
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        cx.stop_propagation();
-                                        let event = action.event(oid.clone());
-                                        view_action
-                                            .update(cx, |this, cx| {
-                                                this.highlighted_row = Some(i);
-                                                this.selected_row = Some(i);
-                                                cx.emit(event);
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                    },
-                                ),
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    cx.stop_propagation();
+                                    let event = action.event(oid.clone());
+                                    view_action
+                                        .update(cx, |this, cx| {
+                                            this.highlighted_row = Some(i);
+                                            cx.emit(event);
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                })
+                                .into_any_element(),
                             );
                         }
-                        // Over the end of the row, not in a column of their
-                        // own: the message keeps the full width until the
-                        // pointer reaches for an action.
-                        let hover_actions = div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .h_full()
-                            .invisible()
-                            .group_hover(REFLOG_ROW_GROUP, |s| s.visible())
-                            .bg(editor_bg)
-                            .child(actions);
-
                         div()
                             .id(ElementId::NamedInteger("reflog-entry".into(), i as u64))
                             .group(REFLOG_ROW_GROUP)
@@ -407,9 +423,7 @@ impl Render for ReflogView {
                             .px_3()
                             .gap_3()
                             .bg(effective_bg)
-                            .when(!is_selected && !is_highlighted, |el| {
-                                el.hover(move |s| s.bg(hover_bg))
-                            })
+                            .when(!is_highlighted, |el| el.hover(move |s| s.bg(hover_bg)))
                             .active(move |s| s.bg(active_bg))
                             .cursor_pointer()
                             .tooltip(Tooltip::text(tooltip_text))
@@ -418,7 +432,6 @@ impl Render for ReflogView {
                                 view_click
                                     .update(cx, |this, cx| {
                                         this.highlighted_row = Some(i);
-                                        this.selected_row = Some(i);
                                         // Focus follows the click, so the row's
                                         // keys work on it straight away.
                                         this.focus_handle.focus(window, cx);
@@ -472,7 +485,12 @@ impl Render for ReflogView {
                                             .color(Color::Muted),
                                     ),
                             )
-                            .child(hover_actions)
+                            .child(row_actions(
+                                REFLOG_ROW_GROUP,
+                                editor_bg,
+                                action_tint,
+                                actions,
+                            ))
                             .into_any_element()
                     })
                     .collect()
@@ -516,6 +534,29 @@ impl ReflogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_row_is_followed_as_the_reflog_grows() {
+        let entry = |byte: u8| ReflogEntryInfo {
+            new_oid: git2::Oid::from_bytes(&[byte; 20]).unwrap(),
+            old_oid: git2::Oid::ZERO_SHA1,
+            new_short_id: String::new(),
+            old_short_id: String::new(),
+            message: None,
+            committer: String::new(),
+            time: chrono::DateTime::UNIX_EPOCH,
+        };
+        let before = [entry(2), entry(1)];
+        let after = [entry(4), entry(3), entry(2), entry(1)];
+        assert_eq!(row_in_later_reading(&before, &after, 0), Some(2));
+        assert_eq!(row_in_later_reading(&before, &after[..3], 0), Some(2));
+        // No longer listed, or another reflog altogether.
+        assert_eq!(row_in_later_reading(&after, &before, 0), None);
+        assert_eq!(
+            row_in_later_reading(&before, &[entry(7), entry(8)], 1),
+            None
+        );
+    }
 
     #[test]
     fn a_reflog_message_splits_into_its_operation_and_detail() {

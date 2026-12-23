@@ -488,10 +488,25 @@ impl DiffViewer {
         self.ensure_content(cx);
     }
 
+    /// The content the diff on screen was read from is the one `stamp` stands
+    /// for. A file shown by its bytes is read again when that is not the one
+    /// it was last known by, since its diff can be the same without them being
+    /// so.
+    pub fn content_stamped(&mut self, stamp: u64, cx: &mut Context<Self>) {
+        let known = self.content_stamp.replace(stamp);
+        if known.is_some_and(|known| known != stamp)
+            && self.content_wanted()
+            && !self.content_in_flight
+        {
+            self.request_content(cx);
+        }
+    }
+
     /// Start a newly selected file from the user's own choice of view, with
     /// nothing left over from the previous file.
     pub(crate) fn reset_presentation(&mut self, cx: &mut Context<Self>) {
         self.release_content(cx);
+        self.content_stamp = None;
         self.view = self.preferred_view;
         self.reveal_as_source = false;
     }
@@ -749,7 +764,9 @@ impl DiffViewer {
     /// once its content has said, in place of a guess at why.
     pub(crate) fn render_no_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let (title, description) = match &self.content {
-            ContentState::Loaded(versions) => no_lines_message(no_lines_reason(versions)),
+            ContentState::Loaded(versions) => {
+                no_lines_message(no_lines_reason(versions), versions.mode_change)
+            }
             // Still being read: say nothing yet rather than something the
             // answer is about to replace.
             ContentState::Unloaded if self.content_in_flight => {
@@ -781,6 +798,14 @@ impl DiffViewer {
                 )
                 .into_any_element()
         }
+    }
+
+    /// Whether the content read so far says that nothing about the file
+    /// changed.
+    pub(crate) fn content_is_unchanged(&self) -> bool {
+        matches!(&self.content, ContentState::Loaded(versions)
+            if versions.mode_change.is_none()
+                && no_lines_reason(versions) == NoLinesReason::SameContent)
     }
 
     /// Whether the Unified / Split / File choice means anything for the file
@@ -852,7 +877,10 @@ pub(crate) fn no_lines_reason(versions: &FileVersions) -> NoLinesReason {
     }
 }
 
-fn no_lines_message(reason: NoLinesReason) -> (SharedString, SharedString) {
+fn no_lines_message(
+    reason: NoLinesReason,
+    mode_change: Option<(u32, u32)>,
+) -> (SharedString, SharedString) {
     match reason {
         NoLinesReason::Binary {
             old: Some(old),
@@ -891,10 +919,20 @@ fn no_lines_message(reason: NoLinesReason) -> (SharedString, SharedString) {
             t!("diff.no_changes.empty.title"),
             t!("diff.no_changes.empty.description"),
         ),
-        NoLinesReason::SameContent => (
-            t!("diff.no_changes.same.title"),
-            t!("diff.no_changes.same.description"),
-        ),
+        NoLinesReason::SameContent => match mode_change {
+            Some((old, new)) => (
+                t!("diff.no_changes.mode.title"),
+                t!(
+                    "diff.no_changes.mode.description",
+                    old = format!("{old:o}"),
+                    new = format!("{new:o}")
+                ),
+            ),
+            None => (
+                t!("diff.no_changes.same.title"),
+                t!("diff.no_changes.same.description"),
+            ),
+        },
     }
 }
 
@@ -1029,7 +1067,11 @@ mod tests {
             bytes: bytes.to_vec(),
             binary: rgitui_git::is_binary(bytes),
         };
-        let versions = |old, new| FileVersions { old, new };
+        let versions = |old, new| FileVersions {
+            old,
+            new,
+            mode_change: None,
+        };
         assert_eq!(
             no_lines_reason(&versions(loaded(&[0, 1]), loaded(&[0, 1, 2]))),
             NoLinesReason::Binary {

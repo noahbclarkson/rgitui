@@ -33,6 +33,21 @@ pub enum MarkdownScale {
     Document,
 }
 
+/// What kind of text a body is, which decides how its line breaks and stray
+/// markup read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MarkdownFlavor {
+    /// A Markdown file: a single line break is a space.
+    #[default]
+    Document,
+    /// An issue, pull request or comment: every line break shows, as on
+    /// github.com.
+    Comment,
+    /// A commit message: shown as typed wherever Markdown would drop or
+    /// rearrange what the author wrote.
+    CommitMessage,
+}
+
 /// Resolves an image destination to something gpui can draw, or `None` to
 /// show the image's alt text as a link instead.
 pub type ImageResolver = Rc<dyn Fn(&str) -> Option<ImageSource>>;
@@ -49,6 +64,7 @@ pub struct GithubRepoRef {
 #[derive(Clone, Default)]
 pub struct MarkdownOptions {
     pub scale: MarkdownScale,
+    pub flavor: MarkdownFlavor,
     /// Colour of body text; the theme's text colour when `None`.
     pub text_color: Option<Hsla>,
     /// Links `#123`, `owner/repo#123` and commit SHAs to this repository.

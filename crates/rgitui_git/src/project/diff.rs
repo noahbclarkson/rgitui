@@ -1,13 +1,9 @@
-use super::messages::error_message;
 use anyhow::Result;
 use git2::{DiffOptions, IndexEntry, MergeFileOptions, Repository};
-use rgitui_i18n::{msg, msgp};
 use rgitui_settings::{DiffAlgorithm, DiffContentOptions, IgnoreWhitespace};
 use std::path::{Path, PathBuf};
 
 use crate::types::*;
-
-use super::RefreshData;
 
 /// The context length that stands for the whole file. libgit2's xdiff adds
 /// twice the context length to line numbers held in a C `long`, which is 32
@@ -78,362 +74,6 @@ pub(crate) fn batch_diff_stats(
         staged
     );
     stats_map
-}
-
-pub(crate) fn generate_hunk_patch_for_repo(
-    repo: &Repository,
-    file_path: &Path,
-    hunk_index: usize,
-    staged: bool,
-) -> Result<String> {
-    let mut diff_opts = DiffOptions::new();
-    diff_opts.pathspec(file_path);
-    // Without this libgit2 fnmatches the pathspec, so a file literally named
-    // `data[1].json` would not match itself and could match a different file.
-    diff_opts.disable_pathspec_match(true);
-    diff_opts.include_untracked(true);
-    diff_opts.show_untracked_content(true);
-    diff_opts.recurse_untracked_dirs(true);
-
-    let diff = if staged {
-        let head_tree = repo.head()?.peel_to_tree().ok();
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))?
-    } else {
-        repo.diff_index_to_workdir(None, Some(&mut diff_opts))?
-    };
-
-    let mut patch_text = String::new();
-    let mut current_hunk_idx: i32 = -1;
-    let mut file_header_written = false;
-
-    diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
-        let Some(hunk) = hunk else {
-            if !file_header_written {
-                let content = String::from_utf8_lossy(line.content());
-                match line.origin() {
-                    'F' => patch_text.push_str(&content),
-                    _ => {
-                        let prefix = match line.origin() {
-                            '+' | '-' | ' ' | '>' | '<' => String::from(line.origin()),
-                            _ => String::new(),
-                        };
-                        patch_text.push_str(&prefix);
-                        patch_text.push_str(&content);
-                    }
-                }
-            }
-            return true;
-        };
-
-        // Each hunk emits exactly one hunk-header line (origin 'H') before its
-        // content lines, so advancing the counter on 'H' tracks hunk boundaries
-        // structurally — no substring scan of the accumulating patch text.
-        if line.origin() == 'H' {
-            current_hunk_idx += 1;
-        }
-
-        if current_hunk_idx as usize == hunk_index {
-            if !file_header_written {
-                let old_path = delta.old_file().path().unwrap_or(Path::new(""));
-                let new_path = delta.new_file().path().unwrap_or(Path::new(""));
-                patch_text.clear();
-                patch_text.push_str(&format!(
-                    "diff --git a/{} b/{}\n",
-                    old_path.display(),
-                    new_path.display()
-                ));
-                patch_text.push_str(&format!("--- a/{}\n", old_path.display()));
-                patch_text.push_str(&format!("+++ b/{}\n", new_path.display()));
-                file_header_written = true;
-            }
-
-            let content = String::from_utf8_lossy(line.content());
-            match line.origin() {
-                'H' => {
-                    let (old_start, old_lines, new_start, new_lines) = if staged {
-                        (
-                            hunk.new_start(),
-                            hunk.new_lines(),
-                            hunk.old_start(),
-                            hunk.old_lines(),
-                        )
-                    } else {
-                        (
-                            hunk.old_start(),
-                            hunk.old_lines(),
-                            hunk.new_start(),
-                            hunk.new_lines(),
-                        )
-                    };
-                    patch_text.push_str(&format!(
-                        "@@ -{},{} +{},{} @@\n",
-                        old_start, old_lines, new_start, new_lines
-                    ));
-                }
-                '+' | '-' | ' ' => {
-                    if let Some(sign) = emitted_sign(line.origin(), staged) {
-                        patch_text.push(sign);
-                    }
-                    patch_text.push_str(&content);
-                }
-                // EOFNL markers ('=' context, '>' added, '<' deleted) carry the
-                // "\ No newline at end of file" text in their content; emit it
-                // verbatim with no sign prefix, matching git's own patch output.
-                '=' | '>' | '<' => patch_text.push_str(&content),
-                _ => {}
-            }
-        }
-
-        true
-    })?;
-
-    if patch_text.is_empty() {
-        anyhow::bail!("Could not generate patch for hunk {}", hunk_index);
-    }
-
-    if !patch_text.ends_with('\n') {
-        patch_text.push('\n');
-    }
-
-    Ok(patch_text)
-}
-
-/// Map a diff line's origin to the sign it should carry in the generated patch.
-///
-/// Staging (`staged == false`, an index→workdir diff applied to the index) preserves
-/// signs: a `+` workdir addition must stay `+` to add the line to the index.
-/// Unstaging (`staged == true`, a HEAD→index diff applied to the index) negates them:
-/// a `+` index addition becomes `-` so applying the patch removes it from the index.
-/// Context lines keep their space; non-content origins return `None`.
-fn emitted_sign(origin: char, staged: bool) -> Option<char> {
-    match origin {
-        ' ' => Some(' '),
-        '+' => Some(if staged { '-' } else { '+' }),
-        '-' => Some(if staged { '+' } else { '-' }),
-        _ => None,
-    }
-}
-
-/// Generate a patch containing only the specified line ranges from a file's diff.
-///
-/// `line_pairs` is `&[(Option<usize>, Option<usize>)]` — `(old_lineno, new_lineno)`
-/// from the diff viewer, matching the line numbering of the underlying git2 diff.
-/// The viewer emits an addition as `(None, Some(n))` and a deletion as `(Some(n), None)`.
-///
-/// `staged`:
-/// - `false` → diff is index→workdir; the patch stages the selected lines into the
-///   index, so signs are preserved (a `+` workdir addition stays `+`).
-/// - `true` → diff is HEAD→index; the patch unstages the selected lines from the
-///   index, so signs are negated (a `+` index addition becomes `-` to remove it).
-///
-/// Additions are matched by their `new_lineno` against the new-side targets, and
-/// deletions by their `old_lineno` against the old-side targets. The two sides are
-/// kept separate so an addition and a deletion that happen to share a line number
-/// are not confused for one another.
-pub(crate) fn generate_line_patch_for_repo(
-    repo: &Repository,
-    file_path: &Path,
-    line_pairs: &[(Option<usize>, Option<usize>)],
-    staged: bool,
-) -> Result<String> {
-    let mut diff_opts = DiffOptions::new();
-    diff_opts.pathspec(file_path);
-    // Without this libgit2 fnmatches the pathspec, so a file literally named
-    // `data[1].json` would not match itself and could match a different file.
-    diff_opts.disable_pathspec_match(true);
-    diff_opts.include_untracked(true);
-    diff_opts.show_untracked_content(true);
-    diff_opts.recurse_untracked_dirs(true);
-
-    let diff = if staged {
-        let head_tree = repo.head()?.peel_to_tree().ok();
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))?
-    } else {
-        repo.diff_index_to_workdir(None, Some(&mut diff_opts))?
-    };
-
-    // Separate target sets per side. Additions carry their position in `new_lineno`,
-    // deletions in `old_lineno`, in both the HEAD→index and index→workdir diffs.
-    let new_targets: std::collections::HashSet<usize> =
-        line_pairs.iter().filter_map(|(_, new)| *new).collect();
-    let old_targets: std::collections::HashSet<usize> =
-        line_pairs.iter().filter_map(|(old, _)| *old).collect();
-
-    let mut patch_text = String::new();
-    let num_deltas = diff.deltas().len();
-
-    for i in 0..num_deltas {
-        let patch = match git2::Patch::from_diff(&diff, i) {
-            Ok(Some(p)) => p,
-            Ok(None) => continue,
-            Err(_) => continue,
-        };
-
-        let old_path = patch
-            .delta()
-            .old_file()
-            .path()
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let new_path = patch
-            .delta()
-            .new_file()
-            .path()
-            .map(PathBuf::from)
-            .unwrap_or_default();
-
-        // Skip patches for other files (pathspec should filter, but be safe).
-        if old_path != file_path && new_path != file_path {
-            continue;
-        }
-
-        let num_hunks = patch.num_hunks();
-        for hunk_idx in 0..num_hunks {
-            let (hunk, _hunk_start) = patch.hunk(hunk_idx)?;
-            let num_lines = patch.num_lines_in_hunk(hunk_idx)?;
-
-            // Collect indices of lines within this hunk that match our targets.
-            // Additions match on new_lineno, deletions on old_lineno; context and
-            // EOFNL markers are always carried so the partial hunk stays coherent.
-            let mut matching_line_indices: Vec<usize> = Vec::new();
-            let mut has_change = false;
-            for line_idx in 0..num_lines {
-                let line = patch.line_in_hunk(hunk_idx, line_idx)?;
-                let origin = line.origin();
-
-                let is_target = match origin {
-                    '+' => line
-                        .new_lineno()
-                        .is_some_and(|n| new_targets.contains(&(n as usize))),
-                    '-' => line
-                        .old_lineno()
-                        .is_some_and(|n| old_targets.contains(&(n as usize))),
-                    _ => false,
-                };
-
-                // Context lines and the "no newline at end of file" markers
-                // ('=' context, '>' added, '<' deleted) are carried unconditionally.
-                let is_context = matches!(origin, ' ' | '=' | '<' | '>');
-
-                if is_target || is_context {
-                    matching_line_indices.push(line_idx);
-                    has_change |= matches!(origin, '+' | '-');
-                }
-            }
-
-            // A hunk made up of only context/marker lines contributes nothing — skip
-            // it so we never emit an empty change.
-            if !has_change {
-                continue;
-            }
-
-            // Count emitted pre-/post-image lines and derive the start positions.
-            //
-            // Counts reflect the *emitted* signs: when unstaging we negate, so an
-            // addition becomes a deletion (pre-image side) and vice versa. EOFNL
-            // markers annotate the preceding line and do not count toward either side.
-            //
-            // The output patch is applied to the index in both directions, but the
-            // diff's own old/new line numbers describe different sides per direction:
-            //   - staging   (index→workdir): pre-image = index   → old_lineno
-            //                                 post-image = workdir → new_lineno
-            //   - unstaging (HEAD→index):     pre-image = index   → new_lineno
-            //                                 post-image = HEAD    → old_lineno
-            // so the line number that anchors each side is selected accordingly.
-            let mut old_count: u32 = 0;
-            let mut new_count: u32 = 0;
-            let mut old_start: Option<u32> = None;
-            let mut new_start: Option<u32> = None;
-
-            for &line_idx in &matching_line_indices {
-                let line = patch.line_in_hunk(hunk_idx, line_idx)?;
-                let (preimage, postimage) = if staged {
-                    (line.new_lineno(), line.old_lineno())
-                } else {
-                    (line.old_lineno(), line.new_lineno())
-                };
-                match emitted_sign(line.origin(), staged) {
-                    Some(' ') => {
-                        old_count += 1;
-                        new_count += 1;
-                        old_start = old_start.or(preimage);
-                        new_start = new_start.or(postimage);
-                    }
-                    Some('-') => {
-                        old_count += 1;
-                        old_start = old_start.or(preimage);
-                    }
-                    Some('+') => {
-                        new_count += 1;
-                        new_start = new_start.or(postimage);
-                    }
-                    _ => {}
-                }
-            }
-
-            // Fall back to the hunk's own boundaries when one side is empty (e.g. a
-            // pure-addition selection has no pre-image line to anchor old_start).
-            let (hunk_old_start, hunk_new_start) = if staged {
-                (
-                    old_start.unwrap_or_else(|| hunk.new_start()),
-                    new_start.unwrap_or_else(|| hunk.old_start()),
-                )
-            } else {
-                (
-                    old_start.unwrap_or_else(|| hunk.old_start()),
-                    new_start.unwrap_or_else(|| hunk.new_start()),
-                )
-            };
-
-            // Write file header (if first hunk for this file). The `diff --git`
-            // line is required for libgit2's `Diff::from_buffer` to recognize the
-            // file header; without it the first `@@` is rejected as a hunk header
-            // "outside patch".
-            if patch_text.is_empty() {
-                patch_text.push_str(&format!(
-                    "diff --git a/{} b/{}\n",
-                    old_path.display(),
-                    new_path.display()
-                ));
-                patch_text.push_str(&format!("--- a/{}\n", old_path.display()));
-                patch_text.push_str(&format!("+++ b/{}\n", new_path.display()));
-            }
-
-            // Write hunk header with counts derived from the emitted lines.
-            patch_text.push_str(&format!(
-                "@@ -{},{} +{},{} @@\n",
-                hunk_old_start, old_count, hunk_new_start, new_count
-            ));
-
-            // Write the matching lines, applying the sign transform per direction.
-            for &line_idx in &matching_line_indices {
-                let line = patch.line_in_hunk(hunk_idx, line_idx)?;
-                let content = String::from_utf8_lossy(line.content());
-                match line.origin() {
-                    '+' | '-' | ' ' => {
-                        if let Some(sign) = emitted_sign(line.origin(), staged) {
-                            patch_text.push(sign);
-                        }
-                        patch_text.push_str(&content);
-                    }
-                    // EOFNL markers carry the "\ No newline at end of file" text in
-                    // their content; emit it verbatim with no sign prefix.
-                    '=' | '>' | '<' => patch_text.push_str(&content),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if patch_text.is_empty() {
-        anyhow::bail!("Could not generate patch for selected lines");
-    }
-
-    if !patch_text.ends_with('\n') {
-        patch_text.push('\n');
-    }
-
-    Ok(patch_text)
 }
 
 /// Pair the deletions and additions of `diff` that are one file moved or
@@ -579,7 +219,7 @@ fn parse_single_patch(patch: &mut git2::Patch) -> Result<FileDiff> {
 /// A line of a patch as the viewer keeps it: its text whole, terminator
 /// included, or git's note that the line before has no newline. Hunk headers
 /// and file headers are not lines.
-fn diff_line(line: &git2::DiffLine) -> Option<DiffLine> {
+pub(super) fn diff_line(line: &git2::DiffLine) -> Option<DiffLine> {
     let content = || String::from_utf8_lossy(line.content()).into_owned();
     match line.origin() {
         '+' => Some(DiffLine::Addition(content())),
@@ -613,6 +253,21 @@ pub(crate) fn delta_to_file_change_kind(delta: git2::Delta) -> FileChangeKind {
     }
 }
 
+/// Which entries of a diff limited to `path` are about that file.
+///
+/// libgit2 takes `path` for a folder too, so where a file took a folder's place,
+/// or a folder a file's, the diff also has what is or was inside the folder.
+pub(super) fn entries_of_file<'a>(
+    diff: &git2::Diff,
+    path: &'a Path,
+) -> impl Fn(&git2::DiffDelta) -> bool + 'a {
+    let names_it = move |delta: &git2::DiffDelta| {
+        delta.new_file().path() == Some(path) || delta.old_file().path() == Some(path)
+    };
+    let listed = diff.deltas().any(|delta| names_it(&delta));
+    move |delta| !listed || names_it(delta)
+}
+
 /// Parse a git2::Diff into a FileDiff using the print API to avoid borrow issues.
 pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff> {
     let mut file_diff = FileDiff {
@@ -625,7 +280,11 @@ pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff
         against_first_parent: false,
     };
 
+    let of_file = entries_of_file(diff, path);
     diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
+        if !of_file(&delta) {
+            return true;
+        }
         file_diff.kind = delta_to_file_change_kind(delta.status());
         file_diff.old_path = moved_from(&delta);
         // Lines before the first hunk are the file's header.
@@ -676,6 +335,34 @@ pub fn compute_file_diff(
     options: DiffContentOptions,
 ) -> Result<FileDiff> {
     let repo = Repository::open(repo_path)?;
+    let diff = diff_of_file(&repo, file_path, staged, options)?;
+    parse_file_diff(file_path, &diff)
+}
+
+/// The tree of `HEAD`'s commit, or `None` on a branch that has no commits yet.
+pub(super) fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>> {
+    match repo.head() {
+        Ok(head) => Ok(Some(head.peel_to_tree()?)),
+        Err(error)
+            if matches!(
+                error.code(),
+                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// libgit2's diff of one file: the index against the working tree, or `HEAD`
+/// against the index when `staged`.
+pub(super) fn diff_of_file<'repo>(
+    repo: &'repo Repository,
+    file_path: &Path,
+    staged: bool,
+    options: DiffContentOptions,
+) -> Result<git2::Diff<'repo>> {
     let mut diff_opts = DiffOptions::new();
     apply_content_options(&mut diff_opts, options);
     diff_opts.pathspec(file_path);
@@ -685,13 +372,11 @@ pub fn compute_file_diff(
     diff_opts.include_untracked(true);
     diff_opts.show_untracked_content(true);
     diff_opts.recurse_untracked_dirs(true);
-    let diff = if staged {
-        let head_tree = repo.head()?.peel_to_tree().ok();
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))?
+    Ok(if staged {
+        repo.diff_tree_to_index(head_tree(repo)?.as_ref(), None, Some(&mut diff_opts))?
     } else {
         repo.diff_index_to_workdir(None, Some(&mut diff_opts))?
-    };
-    parse_file_diff(file_path, &diff)
+    })
 }
 
 /// The diff of commit `oid` against its first parent, computed under
@@ -720,349 +405,26 @@ pub fn compute_commit_diff(
     result
 }
 
-/// The diff of stash entry `index`, computed under `options`. A stash commit
-/// is a merge of `HEAD` and the index, so its first parent is exactly what the
-/// stash holds and its files carry no first-parent note.
+/// The diff of stash `oid`, computed under `options`. A stash commit is a merge
+/// of `HEAD` and the index, so its first parent is exactly what the stash holds
+/// and its files carry no first-parent note.
 pub fn compute_stash_diff(
     repo_path: &Path,
-    index: usize,
+    oid: git2::Oid,
     options: DiffContentOptions,
 ) -> Result<CommitDiff> {
-    let mut repo = Repository::open(repo_path)?;
-    let mut stash_oid: Option<git2::Oid> = None;
-    repo.stash_foreach(|idx, _msg, oid| {
-        if idx == index {
-            stash_oid = Some(*oid);
-            false // stop early — found the target stash
-        } else {
-            true
-        }
-    })?;
-    let stash_oid =
-        stash_oid.ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
-    let commit = repo.find_commit(stash_oid)?;
+    let repo = Repository::open(repo_path)?;
+    let commit = repo.find_commit(oid)?;
     Ok(against_first_parent(&repo, &commit, options)?.0)
 }
 
-use gpui::{AsyncApp, Context, Task, WeakEntity};
-
 use super::GitProject;
-use super::GitProjectEvent;
 
 impl GitProject {
-    /// Stage a specific hunk in the given worktree.
-    pub fn stage_hunk_at(
-        &mut self,
-        file_path: &Path,
-        hunk_index: usize,
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let file_path = file_path.to_path_buf();
-        let task_file_path = file_path.clone();
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Stage,
-            msg!(
-                "git.stage_hunk.running",
-                hunk = hunk_index + 1,
-                path = file_path.display()
-            ),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let patch_text =
-                        generate_hunk_patch_for_repo(&repo, &task_file_path, hunk_index, false)?;
-                    let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
-                    repo.apply(&diff, git2::ApplyLocation::Index, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stage,
-                                msg!(
-                                    "git.stage_hunk.done",
-                                    hunk = hunk_index + 1,
-                                    path = file_path.display()
-                                ),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stage,
-                                msg!("git.stage_hunk.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Unstage a specific hunk from a staged file diff in the given worktree.
-    pub fn unstage_hunk_at(
-        &mut self,
-        file_path: &Path,
-        hunk_index: usize,
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let file_path = file_path.to_path_buf();
-        let task_file_path = file_path.clone();
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Unstage,
-            msg!(
-                "git.unstage_hunk.running",
-                hunk = hunk_index + 1,
-                path = file_path.display()
-            ),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let patch_text =
-                        generate_hunk_patch_for_repo(&repo, &task_file_path, hunk_index, true)?;
-                    let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
-                    let mut opts = git2::ApplyOptions::new();
-                    repo.apply(&diff, git2::ApplyLocation::Index, Some(&mut opts))?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Unstage,
-                                msg!(
-                                    "git.unstage_hunk.done",
-                                    hunk = hunk_index + 1,
-                                    path = file_path.display()
-                                ),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Unstage,
-                                msg!("git.unstage_hunk.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Stage specific lines within a file's diff in the given worktree.
-    pub fn stage_lines_at(
-        &mut self,
-        file_path: &Path,
-        line_pairs: &[(Option<usize>, Option<usize>)],
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let file_path = file_path.to_path_buf();
-        let task_file_path = file_path.clone();
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let line_count = line_pairs.len();
-        let line_pairs_owned = line_pairs.to_vec();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Stage,
-            msgp!(
-                "git.stage_lines.running",
-                line_count,
-                path = file_path.display()
-            ),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let patch_text = generate_line_patch_for_repo(
-                        &repo,
-                        &task_file_path,
-                        &line_pairs_owned,
-                        false, // staging from workdir to index
-                    )?;
-                    let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
-                    repo.apply(&diff, git2::ApplyLocation::Index, None)?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Stage,
-                                msgp!(
-                                    "git.stage_lines.done",
-                                    line_count,
-                                    path = file_path.display()
-                                ),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Stage,
-                                msg!("git.stage_lines.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Unstage specific lines from a staged file diff in the given worktree.
-    pub fn unstage_lines_at(
-        &mut self,
-        file_path: &Path,
-        line_pairs: &[(Option<usize>, Option<usize>)],
-        worktree_path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let file_path = file_path.to_path_buf();
-        let task_file_path = file_path.clone();
-        let worktree_path = worktree_path.to_path_buf();
-        let refresh = self.operation_refresh(&worktree_path);
-        let branch_name = self.head_branch.clone();
-        let line_count = line_pairs.len();
-        let line_pairs_owned = line_pairs.to_vec();
-        let operation_id = self.begin_operation(
-            GitOperationKind::Unstage,
-            msgp!(
-                "git.unstage_lines.running",
-                line_count,
-                path = file_path.display()
-            ),
-            None,
-            branch_name.clone(),
-            cx,
-        );
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result: anyhow::Result<RefreshData> = cx
-                .background_executor()
-                .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    // staged=true: diff is HEAD→index; we negate signs to remove from index.
-                    let patch_text = generate_line_patch_for_repo(
-                        &repo,
-                        &task_file_path,
-                        &line_pairs_owned,
-                        true, // unstaging from staged (HEAD→index)
-                    )?;
-                    let diff = git2::Diff::from_buffer(patch_text.as_bytes())?;
-                    let mut opts = git2::ApplyOptions::new();
-                    repo.apply(&diff, git2::ApplyLocation::Index, Some(&mut opts))?;
-                    refresh.gather()
-                })
-                .await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(data) => {
-                            this.apply_operation_refresh(data, cx);
-                            this.complete_op(
-                                operation_id,
-                                GitOperationKind::Unstage,
-                                msgp!(
-                                    "git.unstage_lines.done",
-                                    line_count,
-                                    path = file_path.display()
-                                ),
-                                (None, None, branch_name.clone()),
-                                cx,
-                            );
-                            cx.emit(GitProjectEvent::StatusChanged);
-                        }
-                        Err(e) => {
-                            this.fail_op(
-                                operation_id,
-                                GitOperationKind::Unstage,
-                                msg!("git.unstage_lines.failed"),
-                                error_message(&e),
-                                (None, branch_name.clone(), false),
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                    Ok(())
-                })
-            })?
-        })
-    }
-
-    /// Generate a patch for a single hunk from a file's diff.
     /// Get the staged diff as a string (for AI commit message generation).
     pub fn staged_diff_text(&self) -> Result<String> {
         let repo = self.open_repo()?;
-        let head_tree = repo.head()?.peel_to_tree().ok();
-        let diff = repo.diff_tree_to_index(head_tree.as_ref(), None, None)?;
+        let diff = repo.diff_tree_to_index(head_tree(&repo)?.as_ref(), None, None)?;
 
         let mut output = String::new();
         diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
@@ -1298,6 +660,7 @@ pub fn compute_three_way_conflict_diff(
         is_binary,
         is_special_file,
         result_mode,
+        sides: super::conflict_sides::conflict_sides(&repo),
     })
 }
 
@@ -2165,222 +1528,6 @@ mod diff_integration_tests {
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.total_additions, 1);
         assert_eq!(result.total_deletions, 1);
-    }
-
-    // ── emitted_sign ──────────────────────────────────────────────
-
-    #[test]
-    fn emitted_sign_staging_preserves_signs() {
-        // Staging (staged=false) applies an index→workdir patch to the index, so
-        // signs are preserved: a workdir addition stays '+', a deletion stays '-'.
-        assert_eq!(emitted_sign('+', false), Some('+'));
-        assert_eq!(emitted_sign('-', false), Some('-'));
-        assert_eq!(emitted_sign(' ', false), Some(' '));
-        assert_eq!(emitted_sign('=', false), None);
-    }
-
-    #[test]
-    fn emitted_sign_unstaging_negates_signs() {
-        // Unstaging (staged=true) applies a HEAD→index patch to the index, so signs
-        // are negated: an index addition becomes '-' (removed), a deletion '+'.
-        assert_eq!(emitted_sign('+', true), Some('-'));
-        assert_eq!(emitted_sign('-', true), Some('+'));
-        assert_eq!(emitted_sign(' ', true), Some(' '));
-        assert_eq!(emitted_sign('>', true), None);
-    }
-
-    // ── generate_line_patch_for_repo tests ───────────────────────────────────
-
-    /// End-to-end check of the viewer→git contract for unstaging.
-    ///
-    /// The diff viewer emits an addition as `(None, Some(new_lineno))`. For the
-    /// staged diff that turns "beta" into "beta_modified", the addition
-    /// "+beta_modified" has new_lineno=2, so the viewer sends `(None, Some(2))`.
-    /// Unstaging must negate that addition into a "-beta_modified" deletion so the
-    /// applied patch removes the line from the index.
-    ///
-    /// This is the contract BUG-14 corrected: the previous code matched additions
-    /// against the `old` slot, which is always `None` for viewer-emitted additions,
-    /// silently producing a context-only no-op patch.
-    #[test]
-    fn hunk_patch_stages_and_parses_as_a_complete_patch() {
-        let fixture = make_staged_change_repo();
-        let repo = fixture.repo();
-
-        let head_tree = repo.head().unwrap().peel_to_tree().unwrap();
-        let mut index = repo.index().unwrap();
-        index.read_tree(&head_tree).unwrap();
-        index.write().unwrap();
-
-        let patch_text =
-            generate_hunk_patch_for_repo(repo, Path::new("data.txt"), 0, false).unwrap();
-        assert!(patch_text.starts_with("diff --git "));
-        let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-        repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-    }
-
-    #[test]
-    fn hunk_patch_unstaging_reverses_the_change() {
-        let fixture = make_staged_change_repo();
-        let repo = fixture.repo();
-
-        let patch_text =
-            generate_hunk_patch_for_repo(repo, Path::new("data.txt"), 0, true).unwrap();
-        assert!(patch_text.contains("-beta_modified\n"));
-        assert!(patch_text.contains("+beta\n"));
-        let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-        repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-
-        let head_tree = repo.head().unwrap().peel_to_tree().unwrap();
-        let staged = repo
-            .diff_tree_to_index(Some(&head_tree), None, None)
-            .unwrap();
-        assert_eq!(staged.deltas().len(), 0);
-    }
-
-    #[test]
-    fn line_patch_unstage_addition_negates_to_deletion() {
-        let fixture = make_staged_change_repo();
-        let repo = fixture.repo();
-
-        // Viewer-produced pair for the "+beta_modified" addition (new_lineno=2).
-        let line_pairs = vec![(None, Some(2usize))];
-        let patch_text =
-            generate_line_patch_for_repo(repo, Path::new("data.txt"), &line_pairs, true).unwrap();
-
-        assert!(
-            patch_text.contains("-beta_modified\n"),
-            "unstaging should negate the addition into '-beta_modified', got:\n{patch_text}"
-        );
-        assert!(
-            !patch_text.contains("+beta_modified\n"),
-            "the addition must not be emitted with its original '+' sign, got:\n{patch_text}"
-        );
-
-        // The patch is applied to the index, whose content is the pre-image. Only a
-        // correct old_start/new_start swap (BUG-13) yields a patch git will accept;
-        // a text-only check cannot catch an off-by-one in those positions.
-        let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-        repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-    }
-
-    /// A deletion selected for unstaging (viewer pair `(Some(old_lineno), None)`)
-    /// must be negated into a restoring "+" line.
-    #[test]
-    fn line_patch_unstage_deletion_negates_to_addition() {
-        let fixture = make_staged_change_repo();
-        let repo = fixture.repo();
-
-        // "-beta" deletion in the staged diff has old_lineno=2.
-        let line_pairs = vec![(Some(2usize), None)];
-        let patch_text =
-            generate_line_patch_for_repo(repo, Path::new("data.txt"), &line_pairs, true).unwrap();
-
-        assert!(
-            patch_text.contains("+beta\n"),
-            "unstaging should negate the deletion into '+beta', got:\n{patch_text}"
-        );
-    }
-
-    /// Staging a workdir addition preserves its '+' sign so applying the patch adds
-    /// the line to the index. Build an unstaged-only addition and stage it.
-    #[test]
-    fn line_patch_stage_addition_preserves_sign() {
-        let fixture = TempRepo::init();
-        fixture.commit_file("data.txt", "alpha\ngamma\n", "init");
-
-        // Insert "beta" in the working tree only (index→workdir addition at new line 2).
-        fixture.write_file("data.txt", "alpha\nbeta\ngamma\n");
-
-        let repo = fixture.repo();
-        let line_pairs = vec![(None, Some(2usize))];
-        let patch_text =
-            generate_line_patch_for_repo(repo, Path::new("data.txt"), &line_pairs, false).unwrap();
-
-        assert!(
-            patch_text.contains("+beta\n"),
-            "staging should preserve the '+beta' addition, got:\n{patch_text}"
-        );
-
-        // The generated patch must apply cleanly to the index.
-        let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-        repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-    }
-
-    /// Appending a line at the end of a long file makes the last matched line an
-    /// addition (old_lineno = None) inside a hunk that starts well past line 1.
-    /// The old `last_lineno + 1 - hunk_old_start` math underflowed u32 here
-    /// (BUG-13); counting emitted lines instead must produce an applicable patch.
-    #[test]
-    fn line_patch_stage_trailing_addition_no_underflow() {
-        let fixture = TempRepo::init();
-        let base: String = (1..=20).map(|i| format!("line{i}\n")).collect();
-        fixture.commit_file("data.txt", &base, "init");
-
-        // Append a line at the end; its hunk starts past line 1 and ends on the
-        // addition itself (old_lineno = None for that line).
-        fixture.write_file("data.txt", &format!("{base}appended\n"));
-
-        // The appended line sits at new line 21.
-        let repo = fixture.repo();
-        let line_pairs = vec![(None, Some(21usize))];
-        let patch_text =
-            generate_line_patch_for_repo(repo, Path::new("data.txt"), &line_pairs, false).unwrap();
-
-        assert!(
-            patch_text.contains("+appended\n"),
-            "patch should contain the appended line, got:\n{patch_text}"
-        );
-        // Underflow would yield "@@ -N,4294967292 ... @@"; assert no such count.
-        assert!(
-            !patch_text.contains("4294967292"),
-            "hunk header must not carry an underflowed count, got:\n{patch_text}"
-        );
-        let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-        repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-    }
-
-    /// The viewer draws only the start of a very long line, but staging works
-    /// from the repository, so the whole line reaches the index by hunk and by
-    /// line alike.
-    #[test]
-    fn a_very_long_changed_line_is_staged_whole() {
-        let long: String = (0..2 * 1024 * 1024)
-            .map(|i| char::from(b'a' + (i % 26) as u8))
-            .collect();
-        let staged_blob = |repo: &git2::Repository| {
-            let index = repo.index().unwrap();
-            let entry = index.get_path(Path::new("bundle.js"), 0).unwrap();
-            repo.find_blob(entry.id).unwrap().content().to_vec()
-        };
-
-        for by_line in [false, true] {
-            let fixture = TempRepo::init();
-            fixture.commit_file("bundle.js", "short\n", "init");
-            fixture.write_file("bundle.js", &format!("{long}\n"));
-            let repo = fixture.repo();
-
-            let patch_text = if by_line {
-                generate_line_patch_for_repo(
-                    repo,
-                    Path::new("bundle.js"),
-                    &[(Some(1usize), None), (None, Some(1usize))],
-                    false,
-                )
-            } else {
-                generate_hunk_patch_for_repo(repo, Path::new("bundle.js"), 0, false)
-            }
-            .unwrap();
-            let diff = git2::Diff::from_buffer(patch_text.as_bytes()).unwrap();
-            repo.apply(&diff, git2::ApplyLocation::Index, None).unwrap();
-
-            assert_eq!(
-                staged_blob(repo),
-                format!("{long}\n").into_bytes(),
-                "staged by {}",
-                if by_line { "line" } else { "hunk" }
-            );
-        }
     }
 
     // ── content options ───────────────────────────────────────────

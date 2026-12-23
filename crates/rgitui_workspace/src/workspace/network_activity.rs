@@ -244,6 +244,12 @@ impl Workspace {
         self.network.window_active = active;
         if active {
             self.network.active_since_last_fetch = true;
+            // Whatever the user did elsewhere, a watch that missed it included,
+            // shows as soon as they are back.
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                tab.project
+                    .update(cx, |project, _| project.recheck_checkouts_in_view());
+            }
         }
         for tab in &self.tabs {
             tab.issues_panel
@@ -326,6 +332,11 @@ impl Workspace {
             }
         }
         observation.announce
+    }
+
+    /// `project` is no longer open.
+    pub(super) fn forget_network_activity(&mut self, project: &Entity<GitProject>) {
+        self.network.repos.remove(&project.entity_id());
     }
 
     /// Credentials were edited in settings: let a repository whose automatic

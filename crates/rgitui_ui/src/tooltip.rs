@@ -1,8 +1,38 @@
+use std::time::{Duration, Instant};
+
 use gpui::prelude::*;
-use gpui::{div, rems, AnyView, App, Context, Font, Pixels, SharedString, TextRun, Window};
+use gpui::{
+    div, rems, AnyView, App, Context, Empty, Font, Global, MouseDownEvent, Pixels, SharedString,
+    TextRun, Window,
+};
 use rgitui_theme::{Color, MotionDuration, StyledExt, UiFont};
 
 use crate::{KeyBinding, Label, LabelSize, MotionExt};
+
+/// How long the pointer rests on a control before its tooltip shows: gpui's
+/// own delay, which nothing here changes.
+const SHOW_DELAY: Duration = Duration::from_millis(500);
+
+/// When a mouse button last went down in any window.
+struct LastPress(Instant);
+
+impl Global for LastPress {}
+
+/// Notes every press inside `root`, the outermost element of a window, for the
+/// tooltips in it: gpui does not call off a tooltip that is waiting to show
+/// when the control is pressed, so it would come up over whatever the press
+/// opened.
+pub fn track_presses<E: InteractiveElement>(root: E) -> E {
+    root.capture_any_mouse_down(|_: &MouseDownEvent, _, cx| {
+        let now = cx.background_executor().now();
+        cx.set_global(LastPress(now));
+    })
+}
+
+/// Whether a tooltip due at `now` was overtaken by a press while it waited.
+fn overtaken_by_press(pressed: Option<Instant>, now: Instant) -> bool {
+    pressed.is_some_and(|pressed| now.duration_since(pressed) < SHOW_DELAY)
+}
 
 /// Factory for creating tooltip closures suitable for GPUI's `.tooltip()` API.
 pub struct Tooltip;
@@ -48,6 +78,10 @@ impl Tooltip {
         meta: Option<SharedString>,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView {
         move |_window: &mut Window, cx: &mut App| {
+            let pressed = cx.try_global::<LastPress>().map(|press| press.0);
+            if overtaken_by_press(pressed, cx.background_executor().now()) {
+                return cx.new(|_| Empty).into();
+            }
             let text = text.clone();
             let shortcut = shortcut.clone();
             let meta = meta.clone();
@@ -109,6 +143,9 @@ pub struct TooltipView {
 
 impl Render for TooltipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::context_menu::a_menu_is_open(cx) {
+            return div().into_any_element();
+        }
         let rem_size = window.rem_size();
         let font = cx
             .try_global::<UiFont>()
@@ -171,13 +208,27 @@ impl Render for TooltipView {
                     })
                     .fade_in("tooltip-entrance", MotionDuration::Fast),
             )
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fixed_card_width;
+    use super::{fixed_card_width, overtaken_by_press, SHOW_DELAY};
     use gpui::px;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_press_while_a_tooltip_waits_calls_it_off() {
+        let pressed = Instant::now();
+        assert!(overtaken_by_press(Some(pressed), pressed));
+        assert!(overtaken_by_press(
+            Some(pressed),
+            pressed + Duration::from_millis(400)
+        ));
+        assert!(!overtaken_by_press(Some(pressed), pressed + SHOW_DELAY));
+        assert!(!overtaken_by_press(None, pressed));
+    }
 
     #[test]
     fn a_short_tooltip_is_as_wide_as_its_text() {

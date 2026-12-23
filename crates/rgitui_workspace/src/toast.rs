@@ -26,6 +26,10 @@ enum ToastAction {
     CopyMessage,
 }
 
+/// The least time a toast with a button stays. Three seconds are enough to read
+/// "Created commit a1b2c3d", not to decide to undo it.
+const ACTION_TOAST_MIN: Duration = Duration::from_secs(10);
+
 /// Internal state for a single active toast.
 struct ToastEntry {
     id: usize,
@@ -48,6 +52,15 @@ fn action_for(kind: ToastKind, custom: Option<ToastAction>) -> Option<ToastActio
         (None, ToastKind::Error) => Some(ToastAction::CopyMessage),
         (None, _) => None,
     }
+}
+
+/// How long a toast stays before it leaves by itself. `None` when it does not.
+fn stays_for(kind: ToastKind, action: Option<&ToastAction>) -> Option<Duration> {
+    let stays = kind.auto_dismiss_after()?;
+    Some(match action {
+        Some(ToastAction::Custom(..)) => stays.max(ACTION_TOAST_MIN),
+        _ => stays,
+    })
 }
 
 /// Adds `entry` to the stack, newest last.
@@ -86,17 +99,18 @@ impl ToastLayer {
     ///
     /// How long it stays is decided by its level: an error is sticky, because
     /// one hardcoded three-second timeout meant errors vanished before they
-    /// could be read.
+    /// could be read. Returns the id to [dismiss](Self::dismiss_toast) it by.
     pub fn show_toast(
         &mut self,
         message: impl Into<String>,
         kind: ToastKind,
         cx: &mut Context<Self>,
-    ) {
-        self.push(message.into(), kind, None, cx);
+    ) -> usize {
+        self.push(message.into(), kind, None, cx)
     }
 
-    /// Show a toast carrying a single action.
+    /// Show a toast carrying a single action. Returns the id to
+    /// [dismiss](Self::dismiss_toast) it by once the action is out of date.
     pub fn show_toast_with_action(
         &mut self,
         message: impl Into<String>,
@@ -104,12 +118,12 @@ impl ToastLayer {
         action_label: impl Into<String>,
         on_action: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
         let action = ToastAction::Custom(
             action_label.into(),
             Rc::new(Box::new(on_action) as rgitui_ui::ClickHandler),
         );
-        self.push(message.into(), kind, Some(action), cx);
+        self.push(message.into(), kind, Some(action), cx)
     }
 
     fn push(
@@ -118,9 +132,10 @@ impl ToastLayer {
         kind: ToastKind,
         action: Option<ToastAction>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
+        let stays = stays_for(kind, action.as_ref());
         insert_entry(
             &mut self.toasts,
             ToastEntry {
@@ -140,7 +155,7 @@ impl ToastLayer {
             self.hovered = None;
         }
 
-        if let Some(after) = kind.auto_dismiss_after() {
+        if let Some(after) = stays {
             cx.spawn(
                 async move |this: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     cx.background_executor().timer(after).await;
@@ -165,6 +180,7 @@ impl ToastLayer {
         }
 
         cx.notify();
+        id
     }
 
     /// Starts a timed-out toast's exit and removes it once the fade is over.
@@ -185,7 +201,7 @@ impl ToastLayer {
         .detach();
     }
 
-    fn dismiss_toast(&mut self, id: usize, cx: &mut Context<Self>) {
+    pub fn dismiss_toast(&mut self, id: usize, cx: &mut Context<Self>) {
         self.toasts.retain(|t| t.id != id);
         if self.hovered == Some(id) {
             self.hovered = None;
@@ -315,6 +331,20 @@ mod tests {
         }
         let ids: Vec<usize> = toasts.iter().map(|toast| toast.id).collect();
         assert_eq!(ids, vec![5, 6, 7]);
+    }
+
+    #[test]
+    fn a_toast_with_a_button_stays_long_enough_to_press_it() {
+        let undo = || ToastAction::Custom("Undo".into(), Rc::new(Box::new(|_, _, _| {})));
+        assert_eq!(
+            stays_for(ToastKind::Success, Some(&undo())),
+            Some(ACTION_TOAST_MIN)
+        );
+        assert_eq!(
+            stays_for(ToastKind::Success, None),
+            ToastKind::Success.auto_dismiss_after()
+        );
+        assert_eq!(stays_for(ToastKind::Error, Some(&undo())), None);
     }
 
     fn entry(id: usize, message: &str, kind: ToastKind) -> ToastEntry {

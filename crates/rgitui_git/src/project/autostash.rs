@@ -7,27 +7,22 @@
 //! the git directory and reapplies it when git itself concludes or aborts the
 //! operation.
 //!
-//! rgitui commits and aborts a merge, and resets, with libgit2, which knows
-//! nothing about that file. Left alone, a concluded or aborted merge would
-//! leave `MERGE_AUTOSTASH` behind and a reset would delete a rebase's copy with
-//! the rest of its state — either way the user's changes would be reachable
-//! only by object id. So each of those paths reads the parked stash first with
-//! [`pending_autostash`] and then does what git would have done at that point:
-//! [`restore_autostash`] after concluding or aborting (apply it, and if that
-//! conflicts, put it in the stash list where it can be seen and popped), or
-//! [`keep_pending_autostash`] before a reset (straight to the stash list).
-//! A rebase is continued and aborted by git itself, which handles its own.
+//! rgitui commits a merge with libgit2, which knows nothing about that file.
+//! Left alone, it would leave `MERGE_AUTOSTASH` behind and the user's changes
+//! reachable only by object id. So that path reads the parked stash first with
+//! [`pending_autostash`], and calls [`restore_autostash`] after concluding:
+//! apply it, and if that conflicts, put it in the stash list where it can be
+//! seen and popped. Git itself continues a rebase, aborts any operation and
+//! resets, and handles its own.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use git2::Repository;
 use gpui::Context;
 use rgitui_i18n::msg;
 
 use crate::types::*;
 
-use super::messages::error;
 use super::GitProject;
 
 /// Where git parks an autostash while an operation is stopped, relative to the
@@ -99,32 +94,6 @@ pub(super) fn restore_autostash(
     };
     forget(pending);
     restore
-}
-
-/// Move the autostash parked for the operation stopped in `repo` into the
-/// stash list, before a reset that discards that operation.
-///
-/// A mixed or hard reset in libgit2 clears merge and rebase state, the rebase's
-/// record of its autostash included, without restoring anything. Git's own
-/// reset stores the autostash as a stash entry at that point rather than
-/// reapplying it over a tree the user has just asked to reset; this does the
-/// same. If the stash cannot be stored the reset must not go ahead.
-pub(super) fn keep_pending_autostash(repo: &Repository, worktree_path: &Path) -> Result<()> {
-    let Some(pending) = pending_autostash(repo) else {
-        return Ok(());
-    };
-    let commit = pending.oid.to_string();
-    if !run_git(
-        worktree_path,
-        &["stash", "store", "-m", AUTOSTASH_MESSAGE, "-q", &commit],
-    ) {
-        return Err(error(msg!(
-            "git.autostash.restore_failed_detail",
-            commit = &commit
-        )));
-    }
-    forget(&pending);
-    Ok(())
 }
 
 fn run_git(worktree_path: &Path, args: &[&str]) -> bool {
@@ -295,32 +264,6 @@ mod tests {
             pending.oid.to_string()
         );
         assert!(!pending.file.exists());
-    }
-
-    #[test]
-    fn keeping_a_pending_autostash_moves_it_to_the_stash_list_untouched() {
-        let (repo, pending) = repo_with_parked_stash("rebase-merge/autostash");
-
-        keep_pending_autostash(repo.repo(), repo.path()).unwrap();
-
-        assert_eq!(
-            git(&repo, &["rev-parse", "refs/stash"]),
-            pending.oid.to_string()
-        );
-        assert!(!pending.file.exists());
-        // Stored, not applied: the tree is about to be reset.
-        assert_eq!(
-            std::fs::read_to_string(repo.path().join("notes.txt")).unwrap(),
-            "one\n"
-        );
-    }
-
-    #[test]
-    fn keeping_nothing_is_not_an_error() {
-        let repo = TempRepo::init();
-        repo.commit_file("notes.txt", "one\n", "add notes");
-        keep_pending_autostash(repo.repo(), repo.path()).unwrap();
-        assert_eq!(git(&repo, &["stash", "list"]), "");
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::accounts::{
 };
 use crate::github_api::{check_github_account, AccountCheck};
 use crate::github_device_flow::{self, supports_device_flow, DeviceFlowError, PollResult};
+use crate::settings_problems::secret_error_text;
 
 /// An account as the page edits it.
 #[derive(Debug, Clone)]
@@ -420,14 +421,19 @@ impl SettingsView {
         )
         .filter(|key| !key.is_empty());
         let skip_commit_hooks = self.accounts.skip_commit_hooks;
-        let result = cx.update_global::<SettingsState, _>(|state, _| {
-            state.replace_git_providers(providers);
+        let (removed, result) = cx.update_global::<SettingsState, _>(|state, _| {
+            let removed = state.replace_git_providers(providers);
             let git = &mut state.settings_mut().git;
             git.stored_signing_mode = Some(signing_mode);
             git.signing_key = signing_key;
             git.skip_commit_hooks = skip_commit_hooks;
-            state.save()
+            (removed, state.save())
         });
+        if let Err(error) = removed {
+            // The account is gone, but its token is still in the keyring.
+            log::error!("Failed to delete the token of a removed account: {error}");
+            self.set_feedback(secret_error_text(&error), true, cx);
+        }
         match result {
             Ok(()) => {
                 SettingsWindowActionGlobal::try_send(cx, SettingsWindowAction::SettingsChanged)
@@ -492,18 +498,19 @@ impl SettingsView {
 
     /// Store `token` for the account and check it with the forge. `announce`
     /// tells the workspace a sign-in finished, so an operation refused for
-    /// credentials can be retried.
+    /// credentials can be retried. Returns whether the token was stored; when
+    /// it was not, the reason is shown.
     fn set_account_token(
         &mut self,
         id: &str,
         token: Option<&str>,
         announce: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let stored = cx
             .update_global::<SettingsState, _>(|state, _| state.set_git_provider_token(id, token));
         let Some(index) = self.account_index(id) else {
-            return;
+            return false;
         };
         match stored {
             Ok(()) => {
@@ -521,8 +528,13 @@ impl SettingsView {
                         SettingsWindowAction::AccountConnected { host: account.host },
                     );
                 }
+                true
             }
-            Err(error) => self.set_feedback(error.to_string(), true, cx),
+            Err(error) => {
+                log::error!("Failed to change an account's token: {error}");
+                self.set_feedback(secret_error_text(&error), true, cx);
+                false
+            }
         }
     }
 
@@ -533,16 +545,18 @@ impl SettingsView {
             .unwrap_or_default();
         match sanitize_pasted_secret(&text) {
             Ok(token) => {
-                self.set_account_token(id, Some(&token), true, cx);
-                self.set_feedback(t!("settings.accounts.token_saved").to_string(), false, cx);
+                if self.set_account_token(id, Some(&token), true, cx) {
+                    self.set_feedback(t!("settings.accounts.token_saved").to_string(), false, cx);
+                }
             }
             Err(reason) => self.set_feedback(reason, true, cx),
         }
     }
 
     fn sign_out(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.set_account_token(id, None, false, cx);
-        self.set_feedback(t!("settings.accounts.signed_out").to_string(), false, cx);
+        if self.set_account_token(id, None, false, cx) {
+            self.set_feedback(t!("settings.accounts.signed_out").to_string(), false, cx);
+        }
     }
 
     /// Ask the forge who the account's token belongs to and what it may do.
@@ -675,13 +689,16 @@ impl SettingsView {
                         this.update(cx, |this, cx| {
                             this.accounts.device_flow = DeviceFlow::Idle;
                             this.accounts.ticker = None;
-                            this.accounts.created_for_sign_in = None;
-                            this.set_account_token(&account_id, Some(&token), true, cx);
-                            this.set_feedback(
-                                t!("settings.accounts.sign_in.done").to_string(),
-                                false,
-                                cx,
-                            );
+                            if this.set_account_token(&account_id, Some(&token), true, cx) {
+                                this.accounts.created_for_sign_in = None;
+                                this.set_feedback(
+                                    t!("settings.accounts.sign_in.done").to_string(),
+                                    false,
+                                    cx,
+                                );
+                            } else {
+                                this.drop_created_account(cx);
+                            }
                         })
                         .ok();
                         return;
@@ -868,17 +885,21 @@ impl SettingsView {
             Some(index) => self.accounts.accounts[index].id.clone(),
             None => self.add_account("github", None, cx),
         };
-        self.set_account_token(&id, Some(&token), true, cx);
-        self.delete_unscoped_token(cx);
+        // The token without a host is the only copy until the move succeeded.
+        if self.set_account_token(&id, Some(&token), true, cx) {
+            self.delete_unscoped_token(cx);
+        }
     }
 
     fn delete_unscoped_token(&mut self, cx: &mut Context<Self>) {
         let result = cx.update_global::<SettingsState, _>(|state, _| {
-            state.set_git_https_token(None)?;
-            state.save()
+            if let Err(error) = state.set_git_https_token(None) {
+                return Err(secret_error_text(&error).to_string());
+            }
+            state.save().map_err(|error| error.to_string())
         });
         if let Err(error) = result {
-            self.set_feedback(error.to_string(), true, cx);
+            self.set_feedback(error, true, cx);
         }
         cx.notify();
     }
@@ -2324,4 +2345,52 @@ fn key_choice(
                 .color(Color::Muted)
                 .truncate(),
         )
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use rgitui_test_support::ViewTest;
+
+    use super::*;
+
+    /// A settings page with one account that has no token yet.
+    fn open(init: fn(&mut gpui::App)) -> (ViewTest<SettingsView>, String) {
+        let mut view = ViewTest::open(move |_, cx| {
+            init(cx);
+            SettingsView::new(cx)
+        });
+        let id = view.update(|view, _, cx| view.add_account("gitlab", None, cx));
+        (view, id)
+    }
+
+    #[test]
+    fn a_token_that_could_not_be_stored_is_never_called_saved() {
+        let (mut view, id) = open(rgitui_settings::init_test_without_keyring);
+        view.update(|view, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("glpat-1".into()));
+            view.paste_token(&id, cx);
+            assert!(view.feedback_is_error);
+            assert_eq!(
+                view.feedback_message.as_deref(),
+                Some(t!("settings.keyring.none").as_ref())
+            );
+            let index = view.account_index(&id).expect("the account is still there");
+            assert!(!view.accounts.accounts[index].has_token);
+        });
+    }
+
+    #[test]
+    fn storing_and_removing_a_token_says_so() {
+        let (mut view, id) = open(rgitui_settings::init_test);
+        view.update(|view, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("glpat-1".into()));
+            view.paste_token(&id, cx);
+            assert!(!view.feedback_is_error);
+            let index = view.account_index(&id).expect("the account is there");
+            assert!(view.accounts.accounts[index].has_token);
+            view.sign_out(&id, cx);
+            assert!(!view.feedback_is_error);
+            assert!(!view.accounts.accounts[index].has_token);
+        });
+    }
 }

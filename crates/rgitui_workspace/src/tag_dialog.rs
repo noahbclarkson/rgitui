@@ -19,6 +19,8 @@ pub struct TagDialog {
     editor: Entity<TextInput>,
     target_oid: Option<git2::Oid>,
     target_sha_short: String,
+    /// The commit's subject, where it is known.
+    target_summary: Option<String>,
     error: Option<NameProblem>,
     /// Names already used by refs of this kind in the repository, so a
     /// clash is caught in the dialog rather than reported by git after it
@@ -62,6 +64,7 @@ impl TagDialog {
             editor,
             target_oid: None,
             target_sha_short: String::new(),
+            target_summary: None,
             error: None,
             taken: Vec::new(),
             visible: false,
@@ -70,10 +73,12 @@ impl TagDialog {
         }
     }
 
-    /// Show the dialog for creating a tag at the given commit.
+    /// Show the dialog for creating a tag at the given commit, naming it by
+    /// its subject too when `summary` is given.
     pub fn show_visible(
         &mut self,
         target_oid: git2::Oid,
+        summary: Option<String>,
         taken: Vec<String>,
         cx: &mut Context<Self>,
     ) {
@@ -83,6 +88,7 @@ impl TagDialog {
         self.editor.update(cx, |e, cx| e.clear(cx));
         self.set_error(None, cx);
         self.target_sha_short = target_oid.to_string()[..7].to_string();
+        self.target_summary = summary.filter(|summary| !summary.trim().is_empty());
         self.target_oid = Some(target_oid);
         cx.notify();
     }
@@ -158,10 +164,14 @@ impl Render for TagDialog {
             .icon(IconName::Tag)
             .child(
                 field(t!("tag_dialog.name"), self.editor.clone()).child(field_note(
-                    Some(t!(
-                        "tag_dialog.at_commit_ref",
-                        commit = self.target_sha_short
-                    )),
+                    Some(match &self.target_summary {
+                        Some(summary) => t!(
+                            "tag_dialog.at_commit_subject",
+                            commit = self.target_sha_short,
+                            subject = summary
+                        ),
+                        None => t!("tag_dialog.at_commit_ref", commit = self.target_sha_short),
+                    }),
                     self.error.as_ref().map(NameProblem::message),
                 )),
             )

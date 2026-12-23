@@ -1,7 +1,35 @@
 use futures::AsyncReadExt;
 use http_client::http::StatusCode;
-use http_client::HttpClient;
+use http_client::{AsyncBody, HttpClient, HttpRequestExt};
+use rgitui_i18n::{msg, msgp, Message};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long GitHub gets to answer. The HTTP client waits for ever on a
+/// connection that opened and then went quiet, as one does behind a captive
+/// portal or after the machine slept.
+const GITHUB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sends a request to GitHub and reads the whole answer, giving up after
+/// [`GITHUB_TIMEOUT`].
+pub(crate) async fn send_to_github(
+    http: &Arc<dyn HttpClient>,
+    request: http_client::http::request::Builder,
+    body: AsyncBody,
+) -> anyhow::Result<(http_client::http::response::Parts, String)> {
+    let response = http
+        .send(request.timeout(GITHUB_TIMEOUT).body(body)?)
+        .await?;
+    let (parts, mut body) = response.into_parts();
+    let mut text = String::new();
+    body.read_to_string(&mut text).await?;
+    Ok((parts, text))
+}
+
+/// What to say when a request got no answer at all.
+pub(crate) fn unreachable_message(error: &anyhow::Error) -> Message {
+    msg!("github.error.unreachable", error = format!("{error:#}"))
+}
 
 /// Error from a GitHub collection fetch. `auth_required` is set for 401/403/404
 /// responses — a missing/invalid token on a private repo reads as 404 — so
@@ -9,17 +37,18 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct GithubCollectionError {
     pub auth_required: bool,
-    pub message: String,
+    /// Boxed to keep the results that carry this small.
+    pub message: Box<Message>,
     pub rate_limit: GithubRateLimit,
     /// The HTTP status GitHub answered with, or `None` when no answer arrived.
     pub status: Option<u16>,
 }
 
 impl GithubCollectionError {
-    pub(crate) fn transport(message: String) -> Self {
+    pub(crate) fn transport(message: Message) -> Self {
         Self {
             auth_required: false,
-            message,
+            message: Box::new(message),
             rate_limit: GithubRateLimit::default(),
             status: None,
         }
@@ -134,8 +163,9 @@ pub(crate) async fn github_get_page(
     etag: Option<&str>,
 ) -> Result<GithubPage, GithubCollectionError> {
     if !is_supported_github_api_url(url) {
-        return Err(GithubCollectionError::transport(format!(
-            "Refusing to send GitHub credentials to {url}"
+        return Err(GithubCollectionError::transport(msg!(
+            "github.error.wrong_host",
+            url = url
         )));
     }
     let mut builder = http_client::http::Request::builder()
@@ -148,22 +178,18 @@ pub(crate) async fn github_get_page(
     if let Some(etag) = etag {
         builder = builder.header("If-None-Match", etag);
     }
-    let request = builder
-        .body(Default::default())
-        .map_err(|e: http_client::http::Error| GithubCollectionError::transport(e.to_string()))?;
-    let response = http
-        .send(request)
+    let (response, body) = send_to_github(http, builder, AsyncBody::empty())
         .await
-        .map_err(|e| GithubCollectionError::transport(e.to_string()))?;
-    let status = response.status();
-    let rate_limit = parse_rate_limit(response.headers());
+        .map_err(|error| GithubCollectionError::transport(unreachable_message(&error)))?;
+    let status = response.status;
+    let rate_limit = parse_rate_limit(&response.headers);
     let response_etag = response
-        .headers()
+        .headers
         .get("etag")
         .and_then(|value| value.to_str().ok())
         .map(String::from);
     let link = response
-        .headers()
+        .headers
         .get("link")
         .and_then(|value| value.to_str().ok())
         .map(String::from);
@@ -178,19 +204,13 @@ pub(crate) async fn github_get_page(
             rate_limit,
         });
     }
-    let mut body = String::new();
-    response
-        .into_body()
-        .read_to_string(&mut body)
-        .await
-        .map_err(|e| GithubCollectionError::transport(e.to_string()))?;
     if !status.is_success() {
         return Err(GithubCollectionError {
             auth_required: github_auth_required(status, &rate_limit),
-            message: format_rate_limited_error(
+            message: Box::new(format_rate_limited_error(
                 format_github_collection_error(status, &body, owner, repo),
                 &rate_limit,
-            ),
+            )),
             rate_limit,
             status: Some(status.as_u16()),
         });
@@ -244,15 +264,19 @@ fn parse_rate_limit(headers: &http_client::http::HeaderMap) -> GithubRateLimit {
     }
 }
 
-fn format_rate_limited_error(message: String, rate_limit: &GithubRateLimit) -> String {
+fn format_rate_limited_error(message: Message, rate_limit: &GithubRateLimit) -> Message {
     if rate_limit.remaining == Some(0) {
         if let Some(reset) = rate_limit.reset_epoch_seconds {
-            return format!("{message}. GitHub rate limit resets at Unix timestamp {reset}");
+            return msg!(
+                "github.error.rate_limit_reset",
+                message = message,
+                reset = reset
+            );
         }
-        return format!("{message}. GitHub API rate limit exhausted");
+        return msg!("github.error.rate_limited", message = message);
     }
     if let Some(retry_after) = rate_limit.retry_after_seconds {
-        return format!("{message}. Retry after {retry_after} seconds");
+        return msgp!("github.error.retry_after", retry_after, message = message);
     }
     message
 }
@@ -290,32 +314,49 @@ fn parse_last_page(value: &str) -> Option<usize> {
         .and_then(|page| page.parse().ok())
 }
 
+/// What GitHub says went wrong. For a request it could read but not accept,
+/// `message` is only "Validation Failed" and the reason is in `errors`, each
+/// a sentence, an object holding one, or an object naming a field and a code.
 fn github_error_detail(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
+    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let message = json.get("message")?.as_str()?;
+    let reasons: Vec<String> = json
+        .get("errors")
+        .and_then(|errors| errors.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|error| {
+            let text = |key: &str| error.get(key).and_then(|value| value.as_str());
+            error
+                .as_str()
+                .or_else(|| text("message"))
+                .map(String::from)
+                .or_else(|| Some(format!("{} {}", text("field")?, text("code")?)))
+        })
+        .collect();
+    if reasons.is_empty() {
+        Some(message.to_string())
+    } else {
+        Some(format!("{message}: {}", reasons.join(", ")))
+    }
 }
 
 /// Recognise GitHub's verbose 403 messages for org-level access restrictions and
 /// rewrite them into a short, actionable instruction. Returns `None` if the message
 /// does not match a known pattern.
-fn rewrite_org_restriction(msg: &str, owner: Option<&str>) -> Option<String> {
-    let org_label = owner
-        .map(|o| format!("'{}'", o))
-        .unwrap_or_else(|| "this".into());
-
-    if msg.contains("OAuth App access restrictions") {
-        return Some(format!(
-            "The {} org restricts third-party app access. Ask an admin to approve this PAT in org Settings -> Third-party Access -> Personal access tokens, or use a fine-grained PAT approved by the org.",
-            org_label
-        ));
+fn rewrite_org_restriction(detail: &str, owner: Option<&str>) -> Option<Message> {
+    if detail.contains("OAuth App access restrictions") {
+        return Some(match owner {
+            Some(owner) => msg!("github.error.app_restricted", owner = owner),
+            None => msg!("github.error.app_restricted.unnamed"),
+        });
     }
 
-    if msg.contains("SAML enforcement") || msg.contains("SAML single sign-on") {
-        return Some(format!(
-            "Your token needs SAML SSO authorization for the {} org. Open your PAT in GitHub settings and click 'Configure SSO' -> 'Authorize' for this org.",
-            org_label
-        ));
+    if detail.contains("SAML enforcement") || detail.contains("SAML single sign-on") {
+        return Some(match owner {
+            Some(owner) => msg!("github.error.sso_required", owner = owner),
+            None => msg!("github.error.sso_required.unnamed"),
+        });
     }
 
     None
@@ -326,32 +367,33 @@ pub(crate) fn format_github_collection_error(
     body: &str,
     owner: &str,
     repo: &str,
-) -> String {
-    let detail = github_error_detail(body);
-    match (status.as_u16(), detail) {
-        (404, _) => format!(
-            "Repository not found -- your token may not have access to {}/{}",
-            owner, repo
-        ),
-        (401, _) => "GitHub token is invalid or expired".into(),
-        (403, Some(msg)) => rewrite_org_restriction(&msg, Some(owner))
-            .unwrap_or_else(|| format!("Access denied: {}", msg)),
-        (_, Some(msg)) => format!("GitHub API error {}: {}", status, msg),
-        (_, None) => format!("GitHub API error: {}", status),
+) -> Message {
+    match (status.as_u16(), github_error_detail(body)) {
+        (404, _) => msg!("github.error.not_found", owner = owner, repo = repo),
+        (401, _) => msg!("github.error.bad_token"),
+        (403, Some(detail)) => rewrite_org_restriction(&detail, Some(owner))
+            .unwrap_or_else(|| msg!("github.error.access_denied", detail = detail)),
+        (_, detail) => status_message(status, detail),
     }
 }
 
-pub(crate) fn format_github_detail_error(status: StatusCode, body: &str) -> String {
-    match github_error_detail(body) {
-        Some(msg) => {
-            if status.as_u16() == 403 {
-                if let Some(rewritten) = rewrite_org_restriction(&msg, None) {
-                    return rewritten;
-                }
-            }
-            format!("GitHub API error {}: {}", status, msg)
-        }
-        None => format!("GitHub API error: {}", status),
+pub(crate) fn format_github_detail_error(status: StatusCode, body: &str) -> Message {
+    let detail = github_error_detail(body);
+    detail
+        .as_deref()
+        .filter(|_| status == StatusCode::FORBIDDEN)
+        .and_then(|detail| rewrite_org_restriction(detail, None))
+        .unwrap_or_else(|| status_message(status, detail))
+}
+
+fn status_message(status: StatusCode, detail: Option<String>) -> Message {
+    match detail {
+        Some(detail) => msg!(
+            "github.error.status_detail",
+            status = status.to_string(),
+            detail = detail
+        ),
+        None => msg!("github.error.status", status = status.to_string()),
     }
 }
 
@@ -431,7 +473,9 @@ pub(crate) fn parse_github_user_response(
     match status {
         200 => {
             let Ok(user) = serde_json::from_str::<GithubUser>(body) else {
-                return AccountCheck::Failed("GitHub sent an answer rgitui could not read".into());
+                return AccountCheck::Failed(
+                    msg!("github.error.unreadable").translated().to_string(),
+                );
             };
             let scopes = header("x-oauth-scopes").map(|scopes| {
                 scopes
@@ -456,10 +500,14 @@ pub(crate) fn parse_github_user_response(
         403 if header("x-github-sso").is_some_and(|sso| sso.starts_with("required")) => {
             AccountCheck::SsoRequired
         }
-        _ => AccountCheck::Failed(format_github_detail_error(
-            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            body,
-        )),
+        _ => AccountCheck::Failed(
+            format_github_detail_error(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                body,
+            )
+            .translated()
+            .to_string(),
+        ),
     }
 }
 
@@ -470,27 +518,21 @@ pub(crate) async fn check_github_account(
     token: &str,
 ) -> AccountCheck {
     let url = format!("{}/user", github_api_root(host));
-    let request = match http_client::http::Request::builder()
+    let request = http_client::http::Request::builder()
         .uri(&url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "rgitui")
-        .header("Authorization", format!("Bearer {token}"))
-        .body(Default::default())
-    {
-        Ok(request) => request,
-        Err(error) => return AccountCheck::Failed(error.to_string()),
-    };
-    let response = match http.send(request).await {
-        Ok(response) => response,
-        Err(error) => return AccountCheck::Offline(error.to_string()),
-    };
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let mut body = String::new();
-    if let Err(error) = response.into_body().read_to_string(&mut body).await {
-        return AccountCheck::Offline(error.to_string());
+        .header("Authorization", format!("Bearer {token}"));
+    match send_to_github(http, request, AsyncBody::empty()).await {
+        Ok((response, body)) => parse_github_user_response(
+            response.status.as_u16(),
+            &response.headers,
+            &body,
+            token,
+            chrono::Utc::now(),
+        ),
+        Err(error) => AccountCheck::Offline(format!("{error:#}")),
     }
-    parse_github_user_response(status, &headers, &body, token, chrono::Utc::now())
 }
 
 #[cfg(test)]
@@ -705,7 +747,8 @@ mod tests {
             reset_epoch_seconds: Some(1_750_000_000),
             ..Default::default()
         };
-        let message = format_rate_limited_error("Access denied".into(), &exhausted);
+        let message =
+            format_rate_limited_error(Message::verbatim("Access denied"), &exhausted).english();
         assert!(message.contains("rate limit resets"));
         assert!(message.contains("1750000000"));
         assert!(!github_auth_required(StatusCode::FORBIDDEN, &exhausted));
@@ -805,13 +848,13 @@ mod tests {
     fn only_401_and_404_invalidate_the_cache() {
         let error = |status| GithubCollectionError {
             status: Some(status),
-            ..GithubCollectionError::transport(String::new())
+            ..GithubCollectionError::transport(Message::verbatim(""))
         };
         assert!(error(401).invalidates_cache());
         assert!(error(404).invalidates_cache());
         assert!(!error(403).invalidates_cache());
         assert!(!error(500).invalidates_cache());
-        assert!(!GithubCollectionError::transport(String::new()).invalidates_cache());
+        assert!(!GithubCollectionError::transport(Message::verbatim("")).invalidates_cache());
     }
 
     #[test]
@@ -824,7 +867,7 @@ mod tests {
         );
 
         assert_eq!(
-            error,
+            error.english(),
             "Repository not found -- your token may not have access to noahbclarkson/rgitui"
         );
     }
@@ -838,7 +881,7 @@ mod tests {
             "rgitui",
         );
 
-        assert_eq!(error, "GitHub token is invalid or expired");
+        assert_eq!(error.english(), "GitHub token is invalid or expired");
     }
 
     #[test]
@@ -851,7 +894,7 @@ mod tests {
         );
 
         assert_eq!(
-            error,
+            error.english(),
             "Access denied: Resource not accessible by integration"
         );
     }
@@ -860,41 +903,43 @@ mod tests {
     fn collection_error_rewrites_oauth_app_restrictions() {
         let body = r#"{"message":"Although you appear to have the correct authorization credentials, the `acme` organization has enabled OAuth App access restrictions, meaning that data access to third-parties is limited. For more information on these restrictions, including how to enable this app, visit https://docs.github.com/articles/restricting-access-to-your-organizations-data/"}"#;
         let error = format_github_collection_error(StatusCode::FORBIDDEN, body, "acme", "widgets");
-        assert!(error.contains("'acme' org restricts third-party app access"));
-        assert!(error.contains("Personal access tokens"));
-        assert!(!error.contains("OAuth App access restrictions"));
+        assert!(error
+            .english()
+            .contains("'acme' org restricts third-party app access"));
+        assert!(error.english().contains("Personal access tokens"));
+        assert!(!error.english().contains("OAuth App access restrictions"));
     }
 
     #[test]
     fn collection_error_rewrites_saml_sso_enforcement() {
         let body = r#"{"message":"Resource protected by organization SAML enforcement. You must grant your personal token access to this organization."}"#;
         let error = format_github_collection_error(StatusCode::FORBIDDEN, body, "acme", "widgets");
-        assert!(error.contains("SAML SSO authorization"));
-        assert!(error.contains("'acme' org"));
-        assert!(error.contains("Configure SSO"));
+        assert!(error.english().contains("SAML SSO authorization"));
+        assert!(error.english().contains("'acme' org"));
+        assert!(error.english().contains("Configure SSO"));
     }
 
     #[test]
     fn detail_error_rewrites_oauth_app_restrictions_without_owner() {
         let body = r#"{"message":"the `acme` organization has enabled OAuth App access restrictions, meaning that data access to third-parties is limited."}"#;
         let error = format_github_detail_error(StatusCode::FORBIDDEN, body);
-        assert!(error.contains("third-party app access"));
-        assert!(error.contains("Personal access tokens"));
+        assert!(error.english().contains("third-party app access"));
+        assert!(error.english().contains("Personal access tokens"));
     }
 
     #[test]
     fn detail_error_rewrites_saml_sso_without_owner() {
         let body = r#"{"message":"Resource protected by organization SAML enforcement."}"#;
         let error = format_github_detail_error(StatusCode::FORBIDDEN, body);
-        assert!(error.contains("SAML SSO authorization"));
-        assert!(error.contains("Configure SSO"));
+        assert!(error.english().contains("SAML SSO authorization"));
+        assert!(error.english().contains("Configure SSO"));
     }
 
     #[test]
     fn detail_error_falls_back_to_plain_status_without_json_message() {
         let error = format_github_detail_error(StatusCode::BAD_GATEWAY, "upstream exploded");
 
-        assert_eq!(error, "GitHub API error: 502 Bad Gateway");
+        assert_eq!(error.english(), "GitHub API error: 502 Bad Gateway");
     }
 
     #[test]
@@ -934,7 +979,7 @@ mod tests {
             "owner",
             "repo",
         );
-        assert_eq!(error, "GitHub API error: 403 Forbidden");
+        assert_eq!(error.english(), "GitHub API error: 403 Forbidden");
     }
 
     #[test]
@@ -946,7 +991,7 @@ mod tests {
             "repo",
         );
         assert_eq!(
-            error,
+            error.english(),
             "GitHub API error 500 Internal Server Error: Something went wrong"
         );
     }
@@ -959,7 +1004,7 @@ mod tests {
             "owner",
             "repo",
         );
-        assert_eq!(error, "GitHub API error: 503 Service Unavailable");
+        assert_eq!(error.english(), "GitHub API error: 503 Service Unavailable");
     }
 
     #[test]
@@ -969,7 +1014,7 @@ mod tests {
             r#"{"message":"Request timed out"}"#,
         );
         assert_eq!(
-            error,
+            error.english(),
             "GitHub API error 504 Gateway Timeout: Request timed out"
         );
     }
@@ -977,6 +1022,75 @@ mod tests {
     #[test]
     fn detail_error_non_json_body_falls_back_to_status() {
         let error = format_github_detail_error(StatusCode::NOT_IMPLEMENTED, "NotImplemented");
-        assert_eq!(error, "GitHub API error: 501 Not Implemented");
+        assert_eq!(error.english(), "GitHub API error: 501 Not Implemented");
+    }
+
+    /// "Validation Failed" alone does not say what to change.
+    #[test]
+    fn a_rejected_request_says_why() {
+        let detail = |errors: &str| {
+            github_error_detail(&format!(
+                r#"{{"message":"Validation Failed","errors":{errors}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            detail(
+                r#"[{"resource":"PullRequest","code":"custom","message":"No commits between main and main"}]"#
+            ),
+            "Validation Failed: No commits between main and main"
+        );
+        assert_eq!(
+            detail(r#"["Can not approve your own pull request"]"#),
+            "Validation Failed: Can not approve your own pull request"
+        );
+        assert_eq!(
+            detail(r#"[{"resource":"PullRequest","field":"head","code":"invalid"}]"#),
+            "Validation Failed: head invalid"
+        );
+        assert_eq!(detail("[]"), "Validation Failed");
+    }
+
+    /// Answers every request with the time limit it was sent with.
+    struct TimeLimitEcho;
+
+    impl HttpClient for TimeLimitEcho {
+        fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&http_client::Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            request: http_client::http::Request<AsyncBody>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            anyhow::Result<http_client::http::Response<AsyncBody>>,
+        > {
+            let limit = request
+                .extensions()
+                .get::<http_client::RequestTimeout>()
+                .map(|timeout| timeout.0.as_secs().to_string())
+                .unwrap_or_default();
+            Box::pin(async move { Ok(http_client::http::Response::new(limit.into())) })
+        }
+    }
+
+    #[test]
+    fn requests_to_github_are_time_limited() {
+        let http: Arc<dyn HttpClient> = Arc::new(TimeLimitEcho);
+        let page = futures::executor::block_on(github_get_page(
+            &http,
+            "https://api.github.com/repos/o/r/pulls",
+            None,
+            "o",
+            "r",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(page.body.as_deref(), Some("30"));
     }
 }

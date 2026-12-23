@@ -20,7 +20,8 @@ pub use content::{
     format_bytes, ContentRequest, FileKind, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
 };
 pub use highlight::{
-    highlight_code_block, load_syntax_assets, syntax_theme_names, BlockHighlights,
+    highlight_code_block, load_syntax_assets, syntax_theme_names, BlockHighlights, CodeColors,
+    LineHighlights,
 };
 pub use image_view::{ImageZoom, MAX_DECODE_PIXELS, MAX_DISPLAY_EDGE, MAX_DISPLAY_PIXELS};
 pub use prose::{
@@ -46,8 +47,9 @@ use gpui::{
     WeakEntity, Window,
 };
 use rgitui_git::{
-    ConflictSnapshot, DiffLine, FileChangeKind, FileDiff, LineEnding, MergeSection,
-    ThreeWayFileDiff, WorktreePatchDirection, WorktreePatchScope, WorktreePatchSource,
+    ConflictSide, ConflictSnapshot, DiffLine, DiffSelection, FileChangeKind, FileDiff, LineEnding,
+    MergeSection, PartialAction, PartialChange, ThreeWayFileDiff, WorktreePatchDirection,
+    WorktreePatchScope, WorktreePatchSource,
 };
 use rgitui_i18n::{t, tp};
 use rgitui_settings::{DiffContentOptions, SettingsState, WordDiff};
@@ -61,7 +63,6 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
-use look::TextLook;
 use options::RowStyle;
 use styled::{Clipped, DraftLine, FullLine, LineKey, Palette, PaletteBuilder, StyledLine};
 
@@ -81,13 +82,10 @@ pub enum DiffViewerEvent {
         /// after staging or an edit on disk — rather than a new selection.
         refresh: bool,
     },
-    HunkStageRequested(usize),
-    HunkUnstageRequested(usize),
-    /// Request to stage only the given lines within the current file's diff.
-    /// Args: (old_file_line_nums, new_file_line_nums) — one entry per selected line.
-    LineStageRequested(Vec<(Option<usize>, Option<usize>)>),
-    /// Request to unstage only the given lines within the current staged diff.
-    LineUnstageRequested(Vec<(Option<usize>, Option<usize>)>),
+    /// Request to stage, unstage or discard hunks or lines of the diff on
+    /// screen. It carries that diff, so the git layer acts on what was drawn
+    /// even when the file or the index has moved on since.
+    PartialChangeRequested(PartialChange),
     /// Request to write the displayed source's content into the working tree
     /// (`Apply`) or take it back out (`Revert`), over `scope`.
     ///
@@ -103,6 +101,8 @@ pub enum DiffViewerEvent {
     /// variant carries the exact path and/or repository snapshot it was built
     /// from so the git layer can reject stale work.
     ConflictResolutionRequested(ConflictResolution),
+    /// The conflict on screen is to be read again from the repository.
+    ConflictReloadRequested { path: String },
     /// A hunk or line operation was asked for with nothing for it to act on.
     /// The workspace says why, so the key press is not silently lost.
     NothingToActOn(NothingToActOn),
@@ -119,6 +119,13 @@ pub enum DiffViewerEvent {
         source: DiffSource,
         generation: u64,
     },
+}
+
+/// What was finished when the last file of a list left the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NothingLeft {
+    AllStaged,
+    AllConflictsResolved,
 }
 
 /// Why a key press in the viewer did nothing.
@@ -165,25 +172,6 @@ pub enum ConflictResolution {
     },
 }
 
-impl DiffViewerEvent {
-    /// The request `operation` raises against hunk `index`.
-    ///
-    /// The single mapping from operation to event, so a hunk-header button and a
-    /// key binding for the same operation cannot disagree.
-    pub fn for_hunk(operation: DiffOperation, index: usize) -> Self {
-        match operation {
-            DiffOperation::Stage => DiffViewerEvent::HunkStageRequested(index),
-            DiffOperation::Unstage => DiffViewerEvent::HunkUnstageRequested(index),
-            DiffOperation::Apply | DiffOperation::Revert => {
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Hunk(index),
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffDisplayMode {
     #[default]
@@ -196,7 +184,7 @@ pub enum DiffDisplayMode {
 ///
 /// Which of these are available is a property of the content's provenance
 /// alone, and [`DiffSource::operations`] is the single place that decides it.
-/// A mutable working-tree source can be staged or unstaged; content from
+/// A mutable working-tree source can be staged, unstaged or discarded; content from
 /// anywhere else — a commit, a stash, a comparison of two revisions — cannot,
 /// but its changes can be applied to or reverted in the working tree, which are
 /// the hunk-level equivalents of a cherry-pick and a revert.
@@ -206,6 +194,8 @@ pub enum DiffOperation {
     Stage,
     /// Move index content back out to the working tree.
     Unstage,
+    /// Take a working-tree change out of the file, back to what is staged.
+    Discard,
     /// Write this source's version of the content into the working tree.
     Apply,
     /// Take this source's change back out of the working tree.
@@ -218,6 +208,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage_hunk"),
             DiffOperation::Unstage => t!("diff.op.unstage_hunk"),
+            DiffOperation::Discard => t!("diff.op.discard_hunk"),
             DiffOperation::Apply => t!("diff.op.apply_hunk"),
             DiffOperation::Revert => t!("diff.op.revert_hunk"),
         }
@@ -228,8 +219,31 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage"),
             DiffOperation::Unstage => t!("diff.op.unstage"),
+            DiffOperation::Discard => t!("diff.op.discard"),
             DiffOperation::Apply => t!("diff.op.apply"),
             DiffOperation::Revert => t!("diff.op.revert"),
+        }
+    }
+
+    /// What the operation does to `selection`, for buttons and menu entries
+    /// that act on a selection rather than on a given hunk.
+    pub fn selection_label(self, selection: &DiffSelection) -> SharedString {
+        match selection {
+            DiffSelection::Hunks(hunks) if hunks.len() == 1 => self.hunk_button_label(),
+            DiffSelection::Hunks(hunks) => match self {
+                DiffOperation::Stage => tp!("diff.op.stage_hunks", hunks.len()),
+                DiffOperation::Unstage => tp!("diff.op.unstage_hunks", hunks.len()),
+                DiffOperation::Discard => tp!("diff.op.discard_hunks", hunks.len()),
+                DiffOperation::Apply => tp!("diff.op.apply_hunks", hunks.len()),
+                DiffOperation::Revert => tp!("diff.op.revert_hunks", hunks.len()),
+            },
+            DiffSelection::Lines(lines) => match self {
+                DiffOperation::Stage => tp!("diff.op.stage_lines", lines.len()),
+                DiffOperation::Unstage => tp!("diff.op.unstage_lines", lines.len()),
+                DiffOperation::Discard => tp!("diff.op.discard_lines", lines.len()),
+                DiffOperation::Apply => tp!("diff.op.apply_lines", lines.len()),
+                DiffOperation::Revert => tp!("diff.op.revert_lines", lines.len()),
+            },
         }
     }
 
@@ -238,6 +252,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage_file"),
             DiffOperation::Unstage => t!("diff.op.unstage_file"),
+            DiffOperation::Discard => t!("diff.op.discard_file"),
             DiffOperation::Apply => t!("diff.op.apply_file"),
             DiffOperation::Revert => t!("diff.op.revert_file"),
         }
@@ -253,6 +268,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => "s",
             DiffOperation::Unstage => "u",
+            DiffOperation::Discard => "x",
             DiffOperation::Apply => "a",
             DiffOperation::Revert => "r",
         }
@@ -264,17 +280,36 @@ impl DiffOperation {
         matches!(self, DiffOperation::Stage | DiffOperation::Unstage)
     }
 
-    /// True for the two operations that rewrite files on disk. Callers must put
+    /// True for the operations that rewrite files on disk. Callers must put
     /// these on the undo stack, since nothing else records the previous contents.
     pub fn writes_files(self) -> bool {
-        matches!(self, DiffOperation::Apply | DiffOperation::Revert)
+        matches!(
+            self,
+            DiffOperation::Discard | DiffOperation::Apply | DiffOperation::Revert
+        )
     }
 
-    /// The git-layer direction this operation runs in, or `None` for the two
-    /// staging operations, which do not go through the patch machinery.
+    /// True for the operations that take a change out of a file on disk.
+    pub fn removes_changes(self) -> bool {
+        matches!(self, DiffOperation::Discard | DiffOperation::Revert)
+    }
+
+    /// The git-layer action on a working-tree or index diff, or `None` for the
+    /// two operations on content from elsewhere.
+    pub fn partial_action(self) -> Option<PartialAction> {
+        match self {
+            DiffOperation::Stage => Some(PartialAction::Stage),
+            DiffOperation::Unstage => Some(PartialAction::Unstage),
+            DiffOperation::Discard => Some(PartialAction::Discard),
+            DiffOperation::Apply | DiffOperation::Revert => None,
+        }
+    }
+
+    /// The git-layer direction this operation runs in, or `None` for those on a
+    /// working-tree or index diff, which have no revisions to patch from.
     pub fn patch_direction(self) -> Option<WorktreePatchDirection> {
         match self {
-            DiffOperation::Stage | DiffOperation::Unstage => None,
+            DiffOperation::Stage | DiffOperation::Unstage | DiffOperation::Discard => None,
             DiffOperation::Apply => Some(WorktreePatchDirection::Apply),
             DiffOperation::Revert => Some(WorktreePatchDirection::Revert),
         }
@@ -330,7 +365,7 @@ impl DiffSource {
     /// Every operation this content supports, in the order the UI offers them.
     pub fn operations(&self) -> &'static [DiffOperation] {
         match self {
-            DiffSource::Worktree => &[DiffOperation::Stage],
+            DiffSource::Worktree => &[DiffOperation::Stage, DiffOperation::Discard],
             DiffSource::Index => &[DiffOperation::Unstage],
             DiffSource::Commit(_) | DiffSource::Stash(_) | DiffSource::Compare { .. } => {
                 &[DiffOperation::Apply, DiffOperation::Revert]
@@ -419,41 +454,25 @@ impl DiffSource {
         if self.offers(requested) {
             return None;
         }
-        match (self, requested) {
-            (DiffSource::Worktree, DiffOperation::Unstage) => {
-                Some("These changes are not staged yet — press s to stage them first.".to_string())
-            }
-            (DiffSource::Index, DiffOperation::Stage) => {
-                Some("These changes are already staged — press u to unstage them.".to_string())
-            }
+        let reason = match (self, requested) {
+            (DiffSource::Worktree, DiffOperation::Unstage) => t!("diff.reject.not_staged"),
+            (DiffSource::Index, DiffOperation::Stage) => t!("diff.reject.staged"),
+            (DiffSource::Index, DiffOperation::Discard) => t!("diff.reject.staged_discard"),
             // A mutable source asked to apply or revert: that content is
             // already in the working tree, so there is nothing to bring in.
-            (DiffSource::Worktree | DiffSource::Index, _) => Some(
-                "These changes are already in your working tree — use s or u to move them \
-                 between the index and the working tree."
-                    .to_string(),
-            ),
-            (DiffSource::Commit(oid), _) => Some(format!(
-                "Commit {} is already committed and cannot be staged — press a to apply its \
-                 changes to your working tree, or select the file under Staged or Unstaged in \
-                 the sidebar.",
-                &oid[..7.min(oid.len())]
-            )),
-            (DiffSource::Stash(_), _) => Some(
-                "Stashed changes cannot be staged directly — press a to apply them to your \
-                 working tree, or pop the stash and stage it from the sidebar."
-                    .to_string(),
-            ),
-            (DiffSource::Compare { from, to }, _) => Some(format!(
-                "{from}...{to} is a comparison of two revisions and cannot be staged — press a \
-                 to apply its changes to your working tree instead."
-            )),
-            (DiffSource::Checkout { checkout, .. }, _) => Some(format!(
-                "This review includes uncommitted changes in {}, which can be read here but \
-                 not staged, applied or reverted — commit them there, then review it again.",
-                checkout_name(checkout)
-            )),
-        }
+            (DiffSource::Worktree | DiffSource::Index, _) => t!("diff.reject.in_working_tree"),
+            (DiffSource::Commit(oid), _) => {
+                t!("diff.reject.commit", commit = &oid[..7.min(oid.len())])
+            }
+            (DiffSource::Stash(_), _) => t!("diff.reject.stash"),
+            (DiffSource::Compare { from, to }, _) => {
+                t!("diff.reject.compare", from = from, to = to)
+            }
+            (DiffSource::Checkout { checkout, .. }, _) => {
+                t!("diff.reject.checkout", checkout = checkout_name(checkout))
+            }
+        };
+        Some(reason.to_string())
     }
 
     /// Badge shown in the diff viewer header. Content from outside the working
@@ -463,13 +482,21 @@ impl DiffSource {
         match self {
             DiffSource::Worktree => (t!("diff.badge.unstaged"), Color::Modified),
             DiffSource::Index => (t!("diff.badge.staged"), Color::Added),
-            DiffSource::Commit(_) => (t!("diff.badge.committed"), Color::Muted),
+            DiffSource::Commit(oid) => (
+                t!("diff.badge.committed_in", commit = short_oid(oid)),
+                Color::Muted,
+            ),
             DiffSource::Stash(_) => (t!("diff.badge.stashed"), Color::Muted),
             DiffSource::Compare { .. } | DiffSource::Checkout { .. } => {
                 (t!("diff.badge.compared"), Color::Muted)
             }
         }
     }
+}
+
+/// The first characters of a commit id, as many as the rest of the app shows.
+fn short_oid(oid: &str) -> &str {
+    oid.get(..7).unwrap_or(oid)
 }
 
 /// A checkout as a message names it: its directory, or the whole path when
@@ -543,11 +570,16 @@ enum SideBySideLineKind {
     Empty,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ThreeWayLineKind {
     Unchanged,
     Conflict,
     Resolved,
+    /// Words in place of content: a side that is deleted or binary, or a
+    /// result not chosen yet.
+    Placeholder,
+    /// Room beside another column's longer text.
+    Empty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,6 +622,18 @@ fn assemble_text_resolution(
     }
     Some(content)
 }
+
+/// Choices made in a conflict that has not been saved, kept while another file
+/// is on screen. They are given back only to the very same conflict.
+struct ConflictDraft {
+    path: PathBuf,
+    snapshot: ConflictSnapshot,
+    choices: Vec<Option<ConflictChoice>>,
+}
+
+/// The most files whose unsaved choices are kept; each holds a copy of its
+/// file as it was on disk.
+const MAX_CONFLICT_DRAFTS: usize = 32;
 
 fn conflict_progress_label(unresolved: usize, total: usize) -> SharedString {
     match (unresolved, total) {
@@ -653,8 +697,10 @@ enum ThreeWayRow {
         conflict_index: usize,
         conflict_count: usize,
         detail: ConflictDetail,
-        resolved: bool,
+        choice: Option<ConflictChoice>,
         allow_both: bool,
+        /// Whether taking the current or the incoming side deletes the file.
+        deletes: (bool, bool),
     },
     Triple {
         left_num: Option<usize>,
@@ -941,6 +987,15 @@ pub struct DiffViewer {
     display_longest_row_ix: usize,
     three_way_diff: Option<Arc<ThreeWayFileDiff>>,
     conflict_choices: Vec<Option<ConflictChoice>>,
+    /// The choices of conflicts left unsaved, oldest first.
+    conflict_drafts: VecDeque<ConflictDraft>,
+    /// Said in place of the usual invitation while nothing is shown.
+    nothing_left: Option<NothingLeft>,
+    /// What [`Self::content_stamped`] was last told.
+    content_stamp: Option<u64>,
+    /// The conflict to put the cursor on once its rows are ready, and whether
+    /// to scroll to it.
+    pending_conflict: Option<(usize, bool)>,
     scroll_handle: UniformListScrollHandle,
     /// Variable-height virtualized list state used by wrap-mode rendering.
     /// `gpui::list` caches per-row measurements in a SumTree so only the
@@ -950,6 +1005,7 @@ pub struct DiffViewer {
     highlighted_row: Option<usize>,
     selected_lines: Option<Range<usize>>,
     /// When true, selection tracks individual lines for partial hunk staging.
+    /// Kept from file to file, so lines can be staged across several.
     partial_mode: bool,
     selection_anchor: Option<usize>,
     mouse_selecting: bool,
@@ -988,10 +1044,11 @@ pub struct DiffViewer {
     /// an earlier one cannot show the spinner for a load that has just begun.
     loading_epoch: u64,
     /// True while the rows on screen belong to the previous version of the
-    /// displayed file and its new rows are being prepared. Hunk and line
-    /// operations wait for the new rows: an index into the old ones can name a
-    /// different hunk in the working tree.
+    /// displayed file and its new rows are being prepared.
     rows_stale: bool,
+    /// While [`Self::rows_stale`], the diff those rows were made from. Hunk and
+    /// line operations are asked for against it, since it is what the user sees.
+    drawn_diff: Option<Arc<FileDiff>>,
     /// True for a moment after the header's copy-path button is pressed, so
     /// the button can confirm the copy.
     path_copied: bool,
@@ -1210,6 +1267,13 @@ fn row_background(
     }
 }
 
+/// The changed lines picked in line mode, and the hunks they are in.
+#[derive(Clone)]
+pub(crate) struct PickedLines {
+    hunks: Vec<usize>,
+    lines: LineSelection,
+}
+
 /// Colours for [`hunk_action_group`], read once per render.
 #[derive(Clone, Copy)]
 struct HunkActionColors {
@@ -1223,21 +1287,31 @@ struct HunkActionColors {
 /// offers, in a small bordered group so they read as controls rather than as
 /// more of the header's text (after Zed's hunk controls). They fit the header
 /// row at the smallest button size and carry their key in the tooltip.
-/// Revert takes the change back out of files on disk, so it turns the error
-/// colour under the pointer — the warning arrives before the click, not after.
+/// Discard and Revert take the change back out of files on disk, so they turn
+/// the error colour under the pointer — the warning arrives before the click, not after.
 ///
 /// While whitespace is ignored the buttons are disabled and say why: the
 /// hunks on screen are not the ones a patch is built from.
+///
+/// With lines `picked` in the hunk the buttons act on those, and say so.
 fn hunk_action_group(
     view: &WeakEntity<DiffViewer>,
     operations: &'static [DiffOperation],
     hunk_index: usize,
+    picked: Option<&DiffSelection>,
     id_prefix: &'static str,
     colors: HunkActionColors,
     blocked: bool,
 ) -> gpui::Div {
+    let pressed = view.clone();
     let mut group = div()
         .h_flex()
+        // A press on the header row selects it, which would drop the picked
+        // lines before the button acts on them.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            pressed.update(cx, |this, cx| this.focus(window, cx)).ok();
+        })
         .flex_shrink_0()
         .items_center()
         .gap_0p5()
@@ -1249,9 +1323,19 @@ fn hunk_action_group(
     for &operation in operations {
         let view = view.clone();
         let destructive_hover = colors.destructive_hover;
+        let (label, description) = match picked {
+            Some(picked) => {
+                let label = operation.selection_label(picked);
+                (label.clone(), label)
+            }
+            None => (
+                operation.compact_hunk_button_label(),
+                operation.hunk_button_label(),
+            ),
+        };
         let button = Button::new(
             SharedString::from(format!("{id_prefix}-{}-{hunk_index}", operation.key())),
-            operation.compact_hunk_button_label(),
+            label,
         )
         .size(ButtonSize::None)
         .style(ButtonStyle::Subtle)
@@ -1262,7 +1346,7 @@ fn hunk_action_group(
         } else {
             button
                 .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                    operation.hunk_button_label(),
+                    description,
                     key_hint(operation.key()),
                 ))
                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1275,13 +1359,18 @@ fn hunk_action_group(
         group = group.child(
             div()
                 .rounded_small()
-                .when(!blocked && operation == DiffOperation::Revert, |wrapper| {
+                .when(!blocked && operation.removes_changes(), |wrapper| {
                     wrapper.hover(move |style| style.bg(destructive_hover))
                 })
                 .child(button),
         );
     }
     group
+}
+
+/// Whether what `handle` scrolls was wider than its viewport when last drawn.
+pub(crate) fn overflows_sideways(handle: &gpui::ScrollHandle) -> bool {
+    handle.max_offset().x > px(0.)
 }
 
 /// A gutter line number, or nothing for the side a line does not exist on.
@@ -1477,6 +1566,10 @@ impl DiffViewer {
             display_longest_row_ix: 0,
             three_way_diff: None,
             conflict_choices: Vec::new(),
+            conflict_drafts: VecDeque::new(),
+            nothing_left: None,
+            content_stamp: None,
+            pending_conflict: None,
             scroll_handle: UniformListScrollHandle::new(),
             wrap_list_state: ListState::new(0, ListAlignment::Top, px(200.)),
             focus_handle,
@@ -1495,6 +1588,7 @@ impl DiffViewer {
             loading_indicator_visible: false,
             loading_epoch: 0,
             rows_stale: false,
+            drawn_diff: None,
             path_copied: false,
             error: None,
             display_cache: DisplayCache::default(),
@@ -1681,6 +1775,7 @@ impl DiffViewer {
         self.loading = false;
         self.loading_indicator_visible = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.sync_wrap_list_state();
         self.highlighted_row = clamp_row(self.highlighted_row, self.row_count());
         cx.notify();
@@ -1690,6 +1785,7 @@ impl DiffViewer {
     /// has taken longer than [`LOADING_INDICATOR_DELAY`].
     fn begin_loading(&mut self, cx: &mut Context<Self>) {
         self.rows_stale = false;
+        self.drawn_diff = None;
         if self.loading {
             return;
         }
@@ -1713,9 +1809,12 @@ impl DiffViewer {
     }
 
     /// Whether hunk and line operations may act on the rows on screen: they
-    /// are diff rows, and they describe the file as it now is.
+    /// are diff rows, and the diff they show is known.
     fn rows_are_current(&self) -> bool {
-        !self.loading && !self.rows_stale && !self.reload_in_flight && self.row_set().is_diff()
+        !self.loading
+            && (!self.rows_stale || self.drawn_diff.is_some())
+            && !self.reload_in_flight
+            && self.row_set().is_diff()
     }
 
     /// Say why a hunk or line operation cannot run when the pane is not
@@ -1759,7 +1858,13 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.error = None;
-        self.reload_in_flight = false;
+        // Rows drawn under other options are not ones to act on.
+        let read_again = std::mem::take(&mut self.reload_in_flight);
+        if !is_refresh || read_again {
+            self.drawn_diff = None;
+        } else if !self.rows_stale {
+            self.drawn_diff = self.diff.clone();
+        }
         // Asked for before the options last changed.
         let asked_under_old_options = std::mem::take(&mut self.reload_pending);
         // Showing a standard diff supersedes any active conflict view. Clearing
@@ -1778,13 +1883,12 @@ impl DiffViewer {
         self.file_path = Some(path.clone());
         self.source = source;
         let cache_key = self.cache_key(&path);
-        // A refresh keeps the cursor and line mode so the next keystroke acts
-        // where the user was — pressing `s` again stages the hunk that moved up
+        // A refresh keeps the cursor so the next keystroke acts where the user
+        // was — pressing `s` again stages the hunk that moved up
         // into the cursor's place. The selection is dropped either way: its rows
         // no longer describe the same lines.
         if !is_refresh {
             self.highlighted_row = None;
-            self.partial_mode = false;
         }
         self.selected_lines = None;
         self.selection_anchor = None;
@@ -1826,10 +1930,12 @@ impl DiffViewer {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         log::debug!("DiffViewer::clear");
+        self.nothing_left = None;
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.error = None;
         // Nothing is on its way to be shown any more.
         self.reload_pending = false;
@@ -1844,7 +1950,6 @@ impl DiffViewer {
         self.conflict_choices.clear();
         self.highlighted_row = None;
         self.selected_lines = None;
-        self.partial_mode = false;
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
@@ -1853,6 +1958,12 @@ impl DiffViewer {
         self.reset_presentation(cx);
         self.sync_wrap_list_state();
         cx.notify();
+    }
+
+    /// Clear the viewer after its last file is dealt with, saying so.
+    pub fn clear_after(&mut self, finished: NothingLeft, cx: &mut Context<Self>) {
+        self.clear(cx);
+        self.nothing_left = Some(finished);
     }
 
     /// Let go of what this viewer keeps only to be quick when it is looked at
@@ -1957,7 +2068,16 @@ impl DiffViewer {
         // the content is historical.
         self.source = DiffSource::Worktree;
         let diff = Arc::new(diff);
-        self.conflict_choices = vec![None; diff.conflict_count()];
+        self.conflict_choices = self
+            .conflict_drafts
+            .iter()
+            .find(|draft| draft.path == diff.path && draft.snapshot == diff.snapshot)
+            .map(|draft| draft.choices.clone())
+            .filter(|choices| choices.len() == diff.conflict_count())
+            .unwrap_or_else(|| vec![None; diff.conflict_count()]);
+        // The file opens on its first question, not on its first line.
+        let first_open = self.conflict_choices.iter().position(Option::is_none);
+        self.pending_conflict = Some((first_open.unwrap_or(0), true));
         self.three_way_diff = Some(Arc::clone(&diff));
         self.clear_three_way_rows();
         // Switch to the three-way renderer. This must precede `sync_wrap_list_state`,
@@ -1965,7 +2085,6 @@ impl DiffViewer {
         self.display_mode = DiffDisplayMode::ThreeWay;
         self.highlighted_row = None;
         self.selected_lines = None;
-        self.partial_mode = false;
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
@@ -1993,11 +2112,17 @@ impl DiffViewer {
     ) {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         let generation = self.preparation_generation;
-        let look = self.row_style.look;
+        let style = self.row_style.clone();
+        let changed_word_bg = HighlightStyle {
+            background_color: Some(Color::Conflict.color(cx).opacity(0.25)),
+            ..HighlightStyle::default()
+        };
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let rows = cx
                 .background_executor()
-                .spawn(async move { Self::compute_three_way_rows(&diff, &choices, &look) })
+                .spawn(async move {
+                    Self::compute_three_way_rows(&diff, &choices, &style, changed_word_bg)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if !should_apply_prepared(this.preparation_generation, generation) {
@@ -2006,6 +2131,9 @@ impl DiffViewer {
                 this.install_three_way_rows(rows);
                 this.loading = false;
                 this.sync_wrap_list_state();
+                if let Some((conflict, scroll)) = this.pending_conflict.take() {
+                    this.put_cursor_on_conflict(conflict, scroll);
+                }
                 cx.notify();
             })
             .ok();
@@ -2032,7 +2160,6 @@ impl DiffViewer {
         self.conflict_choices.clear();
         self.highlighted_row = None;
         self.selected_lines = None;
-        self.partial_mode = false;
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
@@ -2076,7 +2203,6 @@ impl DiffViewer {
         self.clear_diff_rows();
         self.highlighted_row = None;
         self.selected_lines = None;
-        self.partial_mode = false;
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
@@ -2115,7 +2241,6 @@ impl DiffViewer {
         self.conflict_choices.clear();
         self.highlighted_row = None;
         self.selected_lines = None;
-        self.partial_mode = false;
         self.selection_anchor = None;
         self.mouse_selecting = false;
         self.file_menu_open = false;
@@ -2133,6 +2258,7 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.reload_in_flight = false;
         self.error = Some(message.into());
         cx.notify();
@@ -2272,16 +2398,18 @@ impl DiffViewer {
     }
 
     /// Whether the active layout renders through the wrap-mode `gpui::list`
-    /// (backed by `wrap_list_state`) rather than the uniform list. Unified,
-    /// side-by-side and the whole file follow the `diff_wrap_lines` setting;
+    /// (backed by `wrap_list_state`) rather than the uniform list. Unified and
+    /// the whole file follow the `wrap_lines` setting and side by side, whose
+    /// halves are too narrow for most lines, `wrap_lines_in_split`;
     /// the three columns of a conflict always wrap so they stay aligned, and a
     /// rendered document is prose.
     fn wrap_active(&self, cx: &App) -> bool {
-        cx.global::<SettingsState>().settings().diff.wrap_lines
-            || matches!(
-                self.row_set(),
-                views::RowSet::ThreeWay | views::RowSet::Markdown
-            )
+        let diff = &cx.global::<SettingsState>().settings().diff;
+        match self.row_set() {
+            views::RowSet::ThreeWay | views::RowSet::Markdown => true,
+            views::RowSet::Split => diff.wrap_lines_in_split,
+            views::RowSet::Unified | views::RowSet::File | views::RowSet::None => diff.wrap_lines,
+        }
     }
 
     /// Reveal row `ix` in whichever scrollable container is currently active.
@@ -2521,47 +2649,88 @@ impl DiffViewer {
     /// Requests staging of the hunks — or, in partial mode, the individual
     /// lines — under the current selection, falling back to the cursor's hunk.
     pub fn stage_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_staging(DiffOperation::Stage, cx);
+        self.request_on_selection(DiffOperation::Stage, cx);
     }
 
     /// Requests unstaging of the hunks — or lines — under the current selection.
     pub fn unstage_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_staging(DiffOperation::Unstage, cx);
+        self.request_on_selection(DiffOperation::Unstage, cx);
     }
 
-    /// Stage or unstage, per `operation`, what the selection covers: its change
-    /// lines in line mode, otherwise the hunks it touches, falling back to the
-    /// cursor's hunk.
-    fn request_staging(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        // Only the working tree can be staged and only the index unstaged;
-        // committed and stashed content has neither.
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
+    /// Requests that the hunks — or lines — under the current selection be taken
+    /// out of the file, back to what is staged.
+    pub fn discard_selection(&mut self, cx: &mut Context<Self>) {
+        self.request_on_selection(DiffOperation::Discard, cx);
+    }
+
+    /// Every operation the displayed diff supports. A file git does not track
+    /// has nothing to discard a part of it to; the sidebar discards it whole.
+    pub(crate) fn operations(&self) -> &'static [DiffOperation] {
+        let untracked = self.source == DiffSource::Worktree
+            && self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.kind == FileChangeKind::Added);
+        if untracked {
+            &[DiffOperation::Stage]
+        } else {
+            self.source.operations()
         }
-        if self.partial_mode {
-            // Deletions flow through with additions: the git layer matches
-            // additions on the new side and deletions on the old side, so
-            // dropping them would make staging a pure deletion a silent no-op.
-            let line_pairs = self.change_lines_under_selection();
-            if line_pairs.is_empty() {
-                self.report_nothing_to_act_on(cx);
-            } else if operation == DiffOperation::Stage {
-                cx.emit(DiffViewerEvent::LineStageRequested(line_pairs));
-            } else {
-                cx.emit(DiffViewerEvent::LineUnstageRequested(line_pairs));
+    }
+
+    /// Ask for `operation` on what the selection covers: its change lines in
+    /// line mode, otherwise the hunks it touches, falling back to the cursor's
+    /// hunk. Does nothing when the displayed content does not support the
+    /// operation, so its key is inert rather than wrong.
+    pub(crate) fn request_on_selection(
+        &mut self,
+        operation: DiffOperation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_request(operation, cx) {
+            match self.selection_to_act_on() {
+                Some(selection) => self.request(operation, selection, cx),
+                None => self.report_nothing_to_act_on(cx),
             }
+        }
+    }
+
+    /// Whether `operation` can run on the rows on screen, having said why when
+    /// the user can do something about it.
+    fn can_request(&mut self, operation: DiffOperation, cx: &mut Context<Self>) -> bool {
+        self.operations().contains(&operation)
+            && !self.report_not_in_diff(cx)
+            && self.rows_are_current()
+            && !self.refuse_while_whitespace_ignored(cx)
+    }
+
+    /// Ask the workspace to run `operation` on `selection` of the displayed
+    /// diff, in one request whatever it spans: requests in flight over the same
+    /// file or index would race.
+    fn request(
+        &mut self,
+        operation: DiffOperation,
+        selection: DiffSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = operation.partial_action() else {
+            let scope = match selection {
+                DiffSelection::Lines(lines) => WorktreePatchScope::Lines(lines),
+                DiffSelection::Hunks(hunks) => match hunks.as_slice() {
+                    [only] => WorktreePatchScope::Hunk(*only),
+                    several => WorktreePatchScope::Lines(self.changes_in_hunks(several)),
+                },
+            };
+            cx.emit(DiffViewerEvent::WorktreePatchRequested { operation, scope });
             return;
-        }
-        let hunks = self.hunks_to_act_on();
-        if hunks.is_empty() {
-            self.report_nothing_to_act_on(cx);
-        }
-        for request in self.hunk_requests(operation, &hunks) {
-            cx.emit(request);
+        };
+        if let Some(displayed) = self.drawn_diff.clone().or_else(|| self.diff.clone()) {
+            cx.emit(DiffViewerEvent::PartialChangeRequested(PartialChange {
+                action,
+                displayed,
+                options: self.content_options,
+                selection,
+            }));
         }
     }
 
@@ -2577,33 +2746,6 @@ impl DiffViewer {
         ignored
     }
 
-    /// The requests that run `operation` on `hunks`. A hunk patch is built
-    /// from the diff git makes by default, so under other context lines or
-    /// another algorithm the hunks on screen are not the ones it would be
-    /// built from; then the hunks go as one request for their changed lines.
-    fn hunk_requests(&self, operation: DiffOperation, hunks: &[usize]) -> Vec<DiffViewerEvent> {
-        if self.content_options.has_default_hunks() {
-            return hunks
-                .iter()
-                .map(|&hunk| DiffViewerEvent::for_hunk(operation, hunk))
-                .collect();
-        }
-        let lines = self.changes_in_hunks(hunks);
-        if lines.is_empty() {
-            return Vec::new();
-        }
-        vec![match operation {
-            DiffOperation::Stage => DiffViewerEvent::LineStageRequested(lines),
-            DiffOperation::Unstage => DiffViewerEvent::LineUnstageRequested(lines),
-            DiffOperation::Apply | DiffOperation::Revert => {
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Lines(lines),
-                }
-            }
-        }]
-    }
-
     /// Requests staging of just the hunk under the cursor.
     pub fn stage_current_hunk(&mut self, cx: &mut Context<Self>) {
         self.request_current_hunk(DiffOperation::Stage, cx);
@@ -2615,38 +2757,63 @@ impl DiffViewer {
     }
 
     fn request_current_hunk(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
-        }
-        match self.current_hunk_index() {
-            Some(idx) => {
-                for request in self.hunk_requests(operation, &[idx]) {
-                    cx.emit(request);
-                }
+        if self.can_request(operation, cx) {
+            match self.current_hunk_index() {
+                Some(index) => self.request(operation, DiffSelection::Hunks(vec![index]), cx),
+                None => self.report_nothing_to_act_on(cx),
             }
-            None => self.report_nothing_to_act_on(cx),
         }
     }
 
-    /// Run `operation` on hunk `index` from its header button.
+    /// Run `operation` from the header button of hunk `index`: on the hunk,
+    /// which takes the cursor, or on the picked lines when it holds some of
+    /// them, as its label says.
     fn request_hunk_operation(
         &mut self,
         operation: DiffOperation,
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.source.offers(operation)
-            && self.rows_are_current()
-            && !self.refuse_while_whitespace_ignored(cx)
-        {
-            for request in self.hunk_requests(operation, &[index]) {
-                cx.emit(request);
-            }
+        if self.can_request(operation, cx) {
+            let selection = match self.picked_lines() {
+                Some(picked) if picked.hunks.contains(&index) => DiffSelection::Lines(picked.lines),
+                _ => {
+                    let header =
+                        (0..self.row_count()).find(|&row| self.hunk_of_header(row) == Some(index));
+                    self.highlighted_row = header.or(self.highlighted_row);
+                    self.selected_lines = None;
+                    self.selection_anchor = None;
+                    self.text_selection.clear();
+                    cx.notify();
+                    DiffSelection::Hunks(vec![index])
+                }
+            };
+            self.request(operation, selection, cx);
         }
+    }
+
+    /// The changed lines picked in line mode, or `None` when none are.
+    pub(crate) fn picked_lines(&self) -> Option<PickedLines> {
+        if !self.partial_mode {
+            return None;
+        }
+        let (rows, side) = self.action_rows()?;
+        let mut lines = self.lines_under_selection(rows.clone(), side);
+        lines.retain(Self::is_change_line);
+        (!lines.is_empty()).then(|| PickedLines {
+            hunks: self.hunks_under_selection(rows),
+            lines,
+        })
+    }
+
+    /// What an operation without a hunk of its own acts on.
+    pub(crate) fn selection_to_act_on(&self) -> Option<DiffSelection> {
+        if self.partial_mode {
+            let lines = self.change_lines_under_selection();
+            return (!lines.is_empty()).then_some(DiffSelection::Lines(lines));
+        }
+        let hunks = self.hunks_to_act_on();
+        (!hunks.is_empty()).then_some(DiffSelection::Hunks(hunks))
     }
 
     /// Tell the user why a hunk or line operation did nothing.
@@ -2680,13 +2847,13 @@ impl DiffViewer {
     /// The counterpart of [`Self::stage_selection`] for content that has no
     /// staging route: a commit, a stash entry, or a comparison of two revisions.
     pub fn apply_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_worktree_patch(DiffOperation::Apply, cx);
+        self.request_on_selection(DiffOperation::Apply, cx);
     }
 
     /// Requests that the displayed source's change be taken back out of the
     /// working tree, over the same granularity [`Self::apply_selection`] uses.
     pub fn revert_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_worktree_patch(DiffOperation::Revert, cx);
+        self.request_on_selection(DiffOperation::Revert, cx);
     }
 
     /// Requests that the whole file be brought to the displayed source's version,
@@ -2747,7 +2914,7 @@ impl DiffViewer {
             .operations()
             .iter()
             .copied()
-            .filter(|operation| operation.writes_files())
+            .filter(|operation| operation.patch_direction().is_some())
             .collect()
     }
 
@@ -2763,57 +2930,6 @@ impl DiffViewer {
             scope: WorktreePatchScope::File,
         });
         cx.notify();
-    }
-
-    /// Ask the workspace to apply or revert `operation` over the granularity the
-    /// current selection implies. Silently does nothing when the displayed
-    /// content does not support the operation, so the key is inert rather than
-    /// wrong on a working-tree diff.
-    fn request_worktree_patch(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
-        }
-        match self.selected_patch_scope() {
-            Some(scope) => cx.emit(DiffViewerEvent::WorktreePatchRequested { operation, scope }),
-            None => self.report_nothing_to_act_on(cx),
-        }
-    }
-
-    /// The scope an apply/revert should cover: line-level when the user has turned
-    /// on partial mode, otherwise the hunk under the cursor, or the hunks the row
-    /// selection spans.
-    ///
-    /// Several selected hunks collapse into one `Lines` scope. These operations
-    /// read the file off disk and write it back, so two requests in flight over
-    /// the same file would race; one request covering every selected line cannot.
-    fn selected_patch_scope(&self) -> Option<WorktreePatchScope> {
-        if self.partial_mode {
-            let lines = self.change_lines_under_selection();
-            if lines.is_empty() {
-                return None;
-            }
-            return Some(WorktreePatchScope::Lines(lines));
-        }
-
-        let hunks = self.hunks_to_act_on();
-        match hunks.as_slice() {
-            [] => None,
-            [only] if self.content_options.has_default_hunks() => {
-                Some(WorktreePatchScope::Hunk(*only))
-            }
-            several => {
-                let lines = self.changes_in_hunks(several);
-                if lines.is_empty() {
-                    None
-                } else {
-                    Some(WorktreePatchScope::Lines(lines))
-                }
-            }
-        }
     }
 
     /// Returns the hunk index at or before the currently highlighted row.
@@ -3136,8 +3252,57 @@ impl DiffViewer {
         }
     }
 
+    /// Moves the cursor to conflict `index`'s header, with a little of what
+    /// comes before it in view when it is scrolled to.
+    fn put_cursor_on_conflict(&mut self, index: usize, scroll: bool) {
+        /// Rows shown above the header.
+        const LEAD: usize = 2;
+        let row = self.three_way_rows.iter().position(|row| {
+            matches!(row, ThreeWayRow::HunkHeader { conflict_index, .. } if *conflict_index == index)
+        });
+        let Some(row) = row else {
+            return;
+        };
+        self.highlighted_row = Some(row);
+        if scroll {
+            self.wrap_list_state.scroll_to(gpui::ListOffset {
+                item_ix: row.saturating_sub(LEAD),
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    /// Keep the choices made so far, for when the reader comes back to this
+    /// file from another one.
+    fn keep_conflict_draft(&mut self) {
+        let Some(diff) = self.three_way_diff.as_ref() else {
+            return;
+        };
+        self.conflict_drafts.retain(|draft| draft.path != diff.path);
+        if self.conflict_choices.iter().any(Option::is_some) {
+            self.conflict_drafts.push_back(ConflictDraft {
+                path: diff.path.clone(),
+                snapshot: diff.snapshot.clone(),
+                choices: self.conflict_choices.clone(),
+            });
+            if self.conflict_drafts.len() > MAX_CONFLICT_DRAFTS {
+                self.conflict_drafts.pop_front();
+            }
+        }
+    }
+
+    /// Forget the choices kept for conflicts that are over: the merge was
+    /// finished or aborted.
+    pub fn forget_conflict_drafts(&mut self) {
+        self.conflict_drafts.clear();
+    }
+
     fn target_conflict_index(&self) -> Option<usize> {
-        self.selected_conflict_index()
+        // Rows on their way will move the cursor there: a second key pressed
+        // before they arrive is meant for that conflict already.
+        self.pending_conflict
+            .map(|(index, _)| index)
+            .or_else(|| self.selected_conflict_index())
             .or_else(|| self.conflict_choices.iter().position(Option::is_none))
             .or_else(|| (!self.conflict_choices.is_empty()).then_some(0))
     }
@@ -3152,6 +3317,19 @@ impl DiffViewer {
             return;
         };
         *slot = choice;
+        // A choice leads to the next conflict without one, below and then
+        // from the top; the last one leaves the reader where they are.
+        let count = self.conflict_choices.len();
+        let next = choice.and_then(|_| {
+            (1..count)
+                .map(|step| (conflict_index + step) % count)
+                .find(|index| self.conflict_choices[*index].is_none())
+        });
+        self.pending_conflict = Some(match next {
+            Some(next) => (next, true),
+            None => (conflict_index, false),
+        });
+        self.keep_conflict_draft();
         self.rebuild_three_way_rows(cx);
     }
 
@@ -3207,6 +3385,7 @@ impl DiffViewer {
         for choice in &mut self.conflict_choices {
             choice.get_or_insert(ConflictChoice::Ours);
         }
+        self.keep_conflict_draft();
         self.rebuild_three_way_rows(cx);
     }
 
@@ -3214,6 +3393,7 @@ impl DiffViewer {
         for choice in &mut self.conflict_choices {
             choice.get_or_insert(ConflictChoice::Theirs);
         }
+        self.keep_conflict_draft();
         self.rebuild_three_way_rows(cx);
     }
 
@@ -3265,6 +3445,15 @@ impl DiffViewer {
                     snapshot: diff.snapshot.clone(),
                 },
             ));
+        }
+    }
+
+    /// Read the conflict again, after the file or the index changed under it.
+    fn reload_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(diff) = self.three_way_diff.as_ref() {
+            cx.emit(DiffViewerEvent::ConflictReloadRequested {
+                path: diff.path.display().to_string(),
+            });
         }
     }
 
@@ -3613,7 +3802,6 @@ impl DiffViewer {
             .items_center()
             .flex_shrink_0()
             .gap(px(6.))
-            .ml(px(8.))
             // The row under the note starts a selection on mouse down; a
             // press on the note is for the note.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -3802,13 +3990,18 @@ impl DiffViewer {
         rows
     }
 
-    /// The rows of a conflict, and the palette their whitespace marks index:
-    /// its lines have no syntax colours, but are drawn the way `look` draws.
+    /// The rows of a conflict and the palette their colours index. Lines the
+    /// two sides have in the same places have the words that differ marked
+    /// with `changed_word_bg`.
     fn compute_three_way_rows(
         diff: &ThreeWayFileDiff,
         choices: &[Option<ConflictChoice>],
-        look: &TextLook,
+        style: &RowStyle,
+        changed_word_bg: HighlightStyle,
     ) -> (Vec<ThreeWayRow>, Palette) {
+        /// A column's line in the making.
+        type Cell = (Option<usize>, StyledLine, ThreeWayLineKind);
+
         let mut rows = Vec::new();
         let mut conflict_index = 0;
         let mut left_line = 1;
@@ -3817,15 +4010,32 @@ impl DiffViewer {
         let mut next_id = 0;
         let mut palette = PaletteBuilder::default();
         let conflict_count = diff.conflict_count();
-        let mut styled = |text: &str, next_id: &mut u32| {
-            Self::plain_styled(text, next_id).with_look(look, &mut palette)
+        let syntax_highlighter = style.syntax.highlighter();
+        let path = diff.path.display().to_string();
+        let mut highlighter = Self::syntax_line_highlighter(&path, &syntax_highlighter);
+        // A cut line keeps its whole text, under an id of its own: a conflict
+        // view has no diff to read it back from.
+        let mut code = |text: &str, changed: Vec<Range<usize>>, palette: &mut PaletteBuilder| {
+            let mut draft = Self::highlight_text(text, &mut highlighter, || {
+                let id = next_id;
+                next_id += 1;
+                FullLine::Text {
+                    id,
+                    text: SharedString::from(text),
+                }
+            });
+            if !draft.is_clipped() {
+                draft.apply_word_highlights(changed, Vec::new(), changed_word_bg, changed_word_bg);
+            }
+            draft.finish(palette, &style.look)
         };
+        let has_lines = |exists: bool| exists && !diff.is_binary && !diff.is_special_file;
 
         for section in &diff.sections {
             match section {
                 MergeSection::Resolved(content) => {
                     for line in Self::display_lines(content, false) {
-                        let styled = styled(&line, &mut next_id);
+                        let styled = code(&line, Vec::new(), &mut palette);
                         rows.push(ThreeWayRow::Triple {
                             left_num: next_line_number(&mut left_line, true),
                             left_styled: styled.clone(),
@@ -3846,18 +4056,6 @@ impl DiffViewer {
                 } => {
                     let choice = choices.get(conflict_index).copied().flatten();
                     let allow_both = diff.supports_text_resolution();
-                    let left_has_real_lines =
-                        diff.ours_exists && !diff.is_binary && !diff.is_special_file;
-                    let right_has_real_lines =
-                        diff.theirs_exists && !diff.is_binary && !diff.is_special_file;
-                    let result_has_real_lines = match choice {
-                        Some(ConflictChoice::Ours) => left_has_real_lines,
-                        Some(ConflictChoice::Theirs) => right_has_real_lines,
-                        Some(ConflictChoice::BothOursFirst | ConflictChoice::BothTheirsFirst) => {
-                            allow_both
-                        }
-                        None => false,
-                    };
                     let detail = if diff.is_binary {
                         ConflictDetail::Binary
                     } else if diff.is_special_file {
@@ -3873,85 +4071,138 @@ impl DiffViewer {
                         conflict_index,
                         conflict_count,
                         detail,
-                        resolved: choice.is_some(),
+                        choice,
                         allow_both,
+                        deletes: (!diff.ours_exists, !diff.theirs_exists),
                     });
 
-                    let mut ours_lines = Self::display_lines(ours, diff.is_binary);
-                    let mut theirs_lines = Self::display_lines(theirs, diff.is_binary);
-                    if !diff.ours_exists {
-                        ours_lines = vec![t!("diff.conflict.deleted").to_string()];
-                    }
-                    if !diff.theirs_exists {
-                        theirs_lines = vec![t!("diff.conflict.deleted").to_string()];
-                    }
-                    let mut result_lines = match choice {
-                        Some(ConflictChoice::Ours) => ours_lines.clone(),
-                        Some(ConflictChoice::Theirs) => theirs_lines.clone(),
-                        Some(ConflictChoice::BothOursFirst) => ours_lines
+                    let ours_lines = Self::display_lines(ours, diff.is_binary);
+                    let theirs_lines = Self::display_lines(theirs, diff.is_binary);
+                    // As in a diff, lines are only compared word by word when
+                    // the two sides pair up.
+                    let pair_up = allow_both && ours_lines.len() == theirs_lines.len();
+                    let changed: Vec<WordSpans> = if pair_up {
+                        ours_lines
                             .iter()
-                            .chain(theirs_lines.iter())
-                            .cloned()
-                            .collect(),
-                        Some(ConflictChoice::BothTheirsFirst) => theirs_lines
-                            .iter()
-                            .chain(ours_lines.iter())
-                            .cloned()
-                            .collect(),
-                        None => vec![t!("diff.conflict.unresolved").to_string()],
+                            .zip(&theirs_lines)
+                            .map(|(ours, theirs)| {
+                                let spans = Self::changed_spans(ours, theirs, style.word_diff);
+                                if Self::mostly_replaced(ours, theirs, &spans) {
+                                    WordSpans::default()
+                                } else {
+                                    spans
+                                }
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
                     };
-                    if ours_lines.is_empty() {
-                        ours_lines.push(String::new());
+                    let placeholder = |text: SharedString| StyledLine::plain(text);
+                    let mut side = |lines: &[String],
+                                    exists: bool,
+                                    counter: &mut usize,
+                                    spans: fn(&WordSpans) -> &Vec<Range<usize>>|
+                     -> Vec<Cell> {
+                        if !exists {
+                            return vec![(
+                                None,
+                                placeholder(t!("diff.conflict.deleted")),
+                                ThreeWayLineKind::Placeholder,
+                            )];
+                        }
+                        if !has_lines(exists) {
+                            return lines
+                                .iter()
+                                .map(|line| {
+                                    (
+                                        None,
+                                        placeholder(line.clone().into()),
+                                        ThreeWayLineKind::Placeholder,
+                                    )
+                                })
+                                .collect();
+                        }
+                        lines
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, line)| {
+                                let marks = changed.get(ix).map(spans).cloned();
+                                (
+                                    next_line_number(counter, true),
+                                    code(line, marks.unwrap_or_default(), &mut palette),
+                                    ThreeWayLineKind::Conflict,
+                                )
+                            })
+                            .collect()
+                    };
+                    let mut left = side(&ours_lines, diff.ours_exists, &mut left_line, |spans| {
+                        &spans.0
+                    });
+                    let mut right = side(
+                        &theirs_lines,
+                        diff.theirs_exists,
+                        &mut right_line,
+                        |spans| &spans.1,
+                    );
+                    let picked: Vec<&Cell> = match choice {
+                        None => Vec::new(),
+                        Some(ConflictChoice::Ours) => left.iter().collect(),
+                        Some(ConflictChoice::Theirs) => right.iter().collect(),
+                        Some(ConflictChoice::BothOursFirst) => left.iter().chain(&right).collect(),
+                        Some(ConflictChoice::BothTheirsFirst) => {
+                            right.iter().chain(&left).collect()
+                        }
+                    };
+                    let result_exists = match choice {
+                        Some(ConflictChoice::Ours) => diff.ours_exists,
+                        Some(ConflictChoice::Theirs) => diff.theirs_exists,
+                        _ => true,
+                    };
+                    let mut middle: Vec<Cell> = if choice.is_none() {
+                        vec![(
+                            None,
+                            placeholder(t!("diff.conflict.unresolved")),
+                            ThreeWayLineKind::Placeholder,
+                        )]
+                    } else if !result_exists {
+                        vec![(
+                            None,
+                            placeholder(t!("diff.conflict.result_deleted")),
+                            ThreeWayLineKind::Resolved,
+                        )]
+                    } else {
+                        picked
+                            .into_iter()
+                            .map(|(number, line, _)| {
+                                (
+                                    next_line_number(&mut mid_line, number.is_some()),
+                                    line.clone(),
+                                    ThreeWayLineKind::Resolved,
+                                )
+                            })
+                            .collect()
+                    };
+                    // A side with nothing here still gets a row to show it.
+                    let row_count = left.len().max(middle.len()).max(right.len()).max(1);
+                    for column in [&mut left, &mut middle, &mut right] {
+                        column.resize_with(row_count, || {
+                            (None, StyledLine::plain(""), ThreeWayLineKind::Empty)
+                        });
                     }
-                    if theirs_lines.is_empty() {
-                        theirs_lines.push(String::new());
-                    }
-                    if result_lines.is_empty() {
-                        result_lines.push(String::new());
-                    }
-                    let line_count = ours_lines
-                        .len()
-                        .max(result_lines.len())
-                        .max(theirs_lines.len());
-                    for line_index in 0..line_count {
+                    for ((left, middle), right) in left.into_iter().zip(middle).zip(right) {
+                        let (left_num, left_styled, left_kind) = left;
+                        let (mid_num, mid_styled, mid_kind) = middle;
+                        let (right_num, right_styled, right_kind) = right;
                         rows.push(ThreeWayRow::Triple {
-                            left_num: next_line_number(
-                                &mut left_line,
-                                left_has_real_lines && line_index < ours_lines.len(),
-                            ),
-                            left_styled: styled(
-                                ours_lines.get(line_index).map(String::as_str).unwrap_or(""),
-                                &mut next_id,
-                            ),
-                            left_kind: ThreeWayLineKind::Conflict,
-                            mid_num: next_line_number(
-                                &mut mid_line,
-                                result_has_real_lines && line_index < result_lines.len(),
-                            ),
-                            mid_styled: styled(
-                                result_lines
-                                    .get(line_index)
-                                    .map(String::as_str)
-                                    .unwrap_or(""),
-                                &mut next_id,
-                            ),
-                            mid_kind: if choice.is_some() {
-                                ThreeWayLineKind::Resolved
-                            } else {
-                                ThreeWayLineKind::Conflict
-                            },
-                            right_num: next_line_number(
-                                &mut right_line,
-                                right_has_real_lines && line_index < theirs_lines.len(),
-                            ),
-                            right_styled: styled(
-                                theirs_lines
-                                    .get(line_index)
-                                    .map(String::as_str)
-                                    .unwrap_or(""),
-                                &mut next_id,
-                            ),
-                            right_kind: ThreeWayLineKind::Conflict,
+                            left_num,
+                            left_styled,
+                            left_kind,
+                            mid_num,
+                            mid_styled,
+                            mid_kind,
+                            right_num,
+                            right_styled,
+                            right_kind,
                         });
                     }
                     conflict_index += 1;
@@ -3973,20 +4224,6 @@ impl DiffViewer {
             .map(|line| line.strip_suffix('\n').unwrap_or(line))
             .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
             .collect()
-    }
-
-    /// A conflict line without colours, cut short if too long to draw. A cut
-    /// line keeps its whole text, under the next id from `next_id`: a conflict
-    /// view has no diff to read it back from.
-    fn plain_styled(text: &str, next_id: &mut u32) -> StyledLine {
-        StyledLine::plain_clipped(text, || {
-            let id = *next_id;
-            *next_id += 1;
-            FullLine::Text {
-                id,
-                text: SharedString::from(text),
-            }
-        })
     }
 
     fn compute_display_rows(
@@ -4031,8 +4268,12 @@ impl DiffViewer {
                         if del.draft.is_clipped() || add.draft.is_clipped() {
                             continue;
                         }
-                        let (del_spans, add_spans) =
+                        let spans =
                             Self::changed_spans(&del.draft.text, &add.draft.text, style.word_diff);
+                        if Self::mostly_replaced(&del.draft.text, &add.draft.text, &spans) {
+                            continue;
+                        }
+                        let (del_spans, add_spans) = spans;
                         del.draft.apply_word_highlights(
                             del_spans,
                             Vec::new(),
@@ -4290,9 +4531,6 @@ impl DiffViewer {
         let del_spans = Self::merge_nearby_spans(del_spans, 1);
         let add_spans = Self::merge_nearby_spans(add_spans, 1);
 
-        // Extend each span to include immediately adjacent punctuation
-        // (e.g. trailing parens/brackets) so `overflow_y_hidden()` highlights
-        // as one block instead of stopping before the `()`.
         let del_spans = Self::extend_spans_to_punctuation(del_spans, old_trimmed);
         let add_spans = Self::extend_spans_to_punctuation(add_spans, new_trimmed);
 
@@ -4361,89 +4599,126 @@ impl DiffViewer {
         merged
     }
 
-    /// Extend each span to absorb immediately adjacent punctuation so
-    /// highlights cover complete expressions like `func()` or `arr[i]`.
+    /// Extend each span over the empty pair of brackets it calls or indexes
+    /// with, so `name()`, `name!()` and `name[]` are each marked as one. Any
+    /// other punctuation is only marked when it changed itself: a bracket
+    /// closing something outside the span is not part of the change.
     fn extend_spans_to_punctuation(spans: Vec<Range<usize>>, text: &str) -> Vec<Range<usize>> {
         spans
             .into_iter()
             .map(|span| {
-                let mut end = span.end;
-                let bytes = text.as_bytes();
-                while end < bytes.len() {
-                    let ch = bytes[end];
-                    if ch == b'('
-                        || ch == b')'
-                        || ch == b'['
-                        || ch == b']'
-                        || ch == b'{'
-                        || ch == b'}'
-                        || ch == b'.'
-                        || ch == b','
-                        || ch == b';'
-                        || ch == b':'
-                        || ch == b'<'
-                        || ch == b'>'
-                    {
-                        end += 1;
-                    } else {
-                        break;
-                    }
-                }
-                span.start..end
+                let rest = &text[span.end..];
+                let pair = ["()", "[]", "!()", "![]"]
+                    .into_iter()
+                    .find(|pair| rest.starts_with(pair))
+                    .map_or(0, str::len);
+                span.start..span.end + pair
             })
             .collect()
+    }
+
+    /// Whether the two lines have too little in common for marking what
+    /// changed to say anything: nearly all of both would be marked.
+    fn mostly_replaced(old_text: &str, new_text: &str, spans: &WordSpans) -> bool {
+        /// The share of a line, in percent, below which what it kept is
+        /// coincidence.
+        const MIN_KEPT_PERCENT: usize = 30;
+        let kept_too_little = |text: &str, changed: &[Range<usize>]| {
+            let mut total = 0;
+            let mut kept = 0;
+            for (ix, _) in text.char_indices().filter(|(_, ch)| !ch.is_whitespace()) {
+                total += 1;
+                kept += usize::from(!changed.iter().any(|span| span.contains(&ix)));
+            }
+            kept * 100 < total * MIN_KEPT_PERCENT
+        };
+        kept_too_little(old_text, &spans.0) && kept_too_little(new_text, &spans.1)
     }
 }
 
 /// Height of one row in the diff viewer's file-operations menu, in pixels at
 /// the default UI font size, like the lengths below; they grow with it.
-const FILE_MENU_ITEM_HEIGHT: f32 = 28.0;
+const FILE_MENU_ITEM_HEIGHT: f32 = 26.0;
 /// Minimum width of the file-operations menu.
 const FILE_MENU_WIDTH: f32 = 220.0;
 /// The width of the View popover.
-const VIEW_MENU_WIDTH: f32 = 300.0;
+const VIEW_MENU_WIDTH: f32 = 430.0;
+/// The width of the names in the View popover, which its choices line up
+/// after.
+const VIEW_MENU_LABEL_WIDTH: f32 = 116.0;
 /// The height of the header's first line.
-const HEADER_HEIGHT: f32 = 26.0;
+const HEADER_HEIGHT: f32 = 32.0;
 /// Where the header's menus open, from the top of the viewer.
-const HEADER_MENU_TOP: f32 = 28.0;
+const HEADER_MENU_TOP: f32 = 34.0;
+/// The least room the position among the changes takes, so stepping from one
+/// to the next, or to another file, leaves the controls after it in place.
+const CHANGE_POSITION_WIDTH: f32 = 76.0;
 /// Where the menus' dismiss backdrop starts, from the top of the viewer. Must
 /// clear the header so the toggle buttons stay clickable.
 const HEADER_MENU_BACKDROP_TOP: f32 = HEADER_HEIGHT;
 
-/// One option of the View popover: its name and a row of choices, the
-/// current one selected. Choosing one writes it to the diff settings.
+/// A frame for buttons of which exactly one is chosen, so they read as one
+/// choice rather than as separate actions.
+fn segmented_control(cx: &App) -> gpui::Div {
+    let colors = cx.colors();
+    div()
+        .h_flex()
+        .flex_none()
+        .p_px()
+        .gap_px()
+        .rounded_medium()
+        .bg(colors.element_background)
+}
+
+/// One of the buttons of a [`segmented_control`].
+fn segment(id: impl Into<ElementId>, label: SharedString, selected: bool) -> Button {
+    Button::new(id, label)
+        .size(ButtonSize::Compact)
+        .style(ButtonStyle::Subtle)
+        .selected(selected)
+        .color(if selected {
+            Color::Default
+        } else {
+            Color::Muted
+        })
+}
+
+/// One option of the View popover: its name and its choices, the current one
+/// selected. Choosing one writes it to the diff settings.
 fn view_option<T: Copy + PartialEq + 'static>(
     id: &'static str,
     label: SharedString,
     choices: Vec<(T, SharedString)>,
     current: T,
     set: fn(&mut rgitui_settings::DiffSettings, T),
+    cx: &App,
 ) -> gpui::Div {
-    let mut row = div().flex().flex_row().flex_wrap().gap_0p5();
+    let mut row = segmented_control(cx);
     for (ix, (value, text)) in choices.into_iter().enumerate() {
-        let selected = value == current;
         row = row.child(
-            Button::new(ElementId::NamedInteger(id.into(), ix as u64), text)
-                .size(ButtonSize::Compact)
-                .style(if selected {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .selected(selected)
-                .color(Color::Muted)
-                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    options::update_diff_settings(cx, |diff| set(diff, value));
-                }),
+            segment(
+                ElementId::NamedInteger(id.into(), ix as u64),
+                text,
+                value == current,
+            )
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                options::update_diff_settings(cx, |diff| set(diff, value));
+            }),
         );
     }
+    // A pane too narrow for the two side by side stacks them.
     div()
-        .v_flex()
-        .gap_1()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
         .child(
-            Label::new(label)
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
+            div().w(rems_from_px(VIEW_MENU_LABEL_WIDTH)).child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            ),
         )
         .child(row)
 }
@@ -4456,39 +4731,42 @@ impl DiffViewer {
             return div().into_any_element();
         }
         let revision = self.source.revision_label().unwrap_or_default();
-        // An overflow button rather than a word: "File" is now one of the
-        // views beside it, and these are the pane's two rarely used actions.
+        // An overflow button rather than a word: "File" is one of the views
+        // beside it, and these are the pane's rarely used actions.
+        self.header_menu_button(t!("diff.file.tooltip", revision = revision), cx)
+            .into_any_element()
+    }
+
+    /// The button that opens the header's menu of rarely used actions.
+    fn header_menu_button(&self, tooltip: SharedString, cx: &mut Context<Self>) -> IconButton {
         IconButton::new("diff-file-menu", IconName::MoreHorizontal)
             .size(ButtonSize::Compact)
-            .style(if self.file_menu_open {
-                ButtonStyle::Filled
-            } else {
-                ButtonStyle::Subtle
-            })
+            .style(ButtonStyle::Subtle)
+            .selected(self.file_menu_open)
             .color(Color::Muted)
-            .tooltip(t!("diff.file.tooltip", revision = revision))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .tooltip(tooltip)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.file_menu_open = !this.file_menu_open;
                 this.view_menu_open = false;
+                // Escape closes the menu, and reaches the focused pane.
+                this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
-            .into_any_element()
     }
 
     /// The header's View button, which opens the popover of diff options.
     fn render_view_menu_button(&self, cx: &mut Context<Self>) -> AnyElement {
         Button::new("diff-view-menu", t!("diff.view"))
             .size(ButtonSize::Compact)
-            .style(if self.view_menu_open {
-                ButtonStyle::Filled
-            } else {
-                ButtonStyle::Subtle
-            })
+            .style(ButtonStyle::Subtle)
             .selected(self.view_menu_open)
             .color(Color::Muted)
+            .icon(IconName::ChevronDown)
+            .icon_position(rgitui_ui::IconPosition::End)
             .tooltip(t!("diff.view.tooltip"))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.toggle_view_menu(cx);
+                this.focus_handle.focus(window, cx);
             }))
             .into_any_element()
     }
@@ -4500,9 +4778,29 @@ impl DiffViewer {
         cx.notify();
     }
 
-    /// Wrap long lines, or stop wrapping them, in every diff.
+    /// Close the open header menu. Returns whether there was one.
+    pub(crate) fn close_header_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.view_menu_open || self.file_menu_visible();
+        self.view_menu_open = false;
+        self.file_menu_open = false;
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// Wrap long lines, or stop wrapping them, in every diff laid out as this
+    /// one is: side by side has a setting of its own.
     pub fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
-        options::update_diff_settings(cx, |diff| diff.wrap_lines = !diff.wrap_lines);
+        let split = self.row_set() == views::RowSet::Split;
+        options::update_diff_settings(cx, |diff| {
+            let wrap = if split {
+                &mut diff.wrap_lines_in_split
+            } else {
+                &mut diff.wrap_lines
+            };
+            *wrap = !*wrap;
+        });
     }
 
     /// Mark all whitespace, or stop marking any, in every diff.
@@ -4531,14 +4829,17 @@ impl DiffViewer {
             }
         };
         let digits = |n: usize| SharedString::from(n.to_string());
+        let wrap = self.wrap_active(cx);
+        let view = cx.weak_entity();
         let card = div()
             .id("diff-view-menu-popover")
             .v_flex()
             .w_full()
             .max_h_full()
-            .p_2()
-            .gap_2()
+            .p_3()
+            .gap_1p5()
             .elevation_2(cx)
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
@@ -4546,22 +4847,31 @@ impl DiffViewer {
                 },
             )
             .child(
-                rgitui_ui::Checkbox::new("diff-view-wrap", check(diff.wrap_lines))
-                    .label(t!("diff.view.wrap"))
-                    .on_toggle(|_, cx| {
-                        options::update_diff_settings(cx, |diff| {
-                            diff.wrap_lines = !diff.wrap_lines
-                        });
-                    }),
-            )
-            .child(
-                rgitui_ui::Checkbox::new("diff-view-numbers", check(diff.show_line_numbers))
-                    .label(t!("diff.view.line_numbers"))
-                    .on_toggle(|_, cx| {
-                        options::update_diff_settings(cx, |diff| {
-                            diff.show_line_numbers = !diff.show_line_numbers
-                        });
-                    }),
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .child(
+                        rgitui_ui::Checkbox::new("diff-view-wrap", check(wrap))
+                            .label(t!("diff.view.wrap"))
+                            .on_toggle(move |_, cx| {
+                                view.update(cx, |this, cx| this.toggle_wrap(cx)).ok();
+                            }),
+                    )
+                    .child(
+                        rgitui_ui::Checkbox::new(
+                            "diff-view-numbers",
+                            check(diff.show_line_numbers),
+                        )
+                        .label(t!("diff.view.line_numbers"))
+                        .on_toggle(|_, cx| {
+                            options::update_diff_settings(cx, |diff| {
+                                diff.show_line_numbers = !diff.show_line_numbers
+                            });
+                        }),
+                    ),
             )
             .child(view_option(
                 "diff-view-whitespace",
@@ -4576,6 +4886,7 @@ impl DiffViewer {
                 ],
                 diff.show_whitespace,
                 |diff, value| diff.show_whitespace = value,
+                cx,
             ))
             .child(view_option(
                 "diff-view-ignore-whitespace",
@@ -4597,6 +4908,7 @@ impl DiffViewer {
                 ],
                 diff.ignore_whitespace,
                 |diff, value| diff.ignore_whitespace = value,
+                cx,
             ))
             .child(view_option(
                 "diff-view-context",
@@ -4613,6 +4925,7 @@ impl DiffViewer {
                     .collect(),
                 diff.context_lines,
                 |diff, value| diff.context_lines = value,
+                cx,
             ))
             .child(view_option(
                 "diff-view-word-diff",
@@ -4624,6 +4937,7 @@ impl DiffViewer {
                 ],
                 diff.word_diff,
                 |diff, value| diff.word_diff = value,
+                cx,
             ))
             .child(view_option(
                 "diff-view-tab-width",
@@ -4634,6 +4948,7 @@ impl DiffViewer {
                     .collect(),
                 diff.tab_width,
                 |diff, value| diff.tab_width = value,
+                cx,
             ))
             .child(view_option(
                 "diff-view-algorithm",
@@ -4645,6 +4960,7 @@ impl DiffViewer {
                 ],
                 diff.algorithm,
                 |diff, value| diff.algorithm = value,
+                cx,
             ));
         // The diff panel can be shorter than the options are tall. The frame
         // spans what is left of the panel under the header and the card
@@ -4654,10 +4970,20 @@ impl DiffViewer {
             .top(rems_from_px(HEADER_MENU_TOP))
             .right(px(8.))
             .bottom(px(8.))
-            .w(rems_from_px(VIEW_MENU_WIDTH))
+            .left(px(8.))
             .flex()
             .flex_col()
-            .child(rgitui_ui::scrollable("diff-view-menu-scroll", card))
+            .items_end()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(rems_from_px(VIEW_MENU_WIDTH))
+                    .max_h_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(rgitui_ui::scrollable("diff-view-menu-scroll", card)),
+            )
             .into_any_element()
     }
 
@@ -4666,7 +4992,8 @@ impl DiffViewer {
     /// Both the menu and its dismiss backdrop are gated on this, so the backdrop
     /// can never outlive the menu and swallow clicks over the diff body.
     fn file_menu_visible(&self) -> bool {
-        self.file_menu_open && !self.file_menu_operations().is_empty()
+        self.file_menu_open
+            && (self.three_way_diff.is_some() || !self.file_menu_operations().is_empty())
     }
 
     /// A backdrop over the diff body that dismisses the open header menu: the
@@ -4687,12 +5014,13 @@ impl DiffViewer {
                 .left_0()
                 .right_0()
                 .bottom_0()
+                // The rows under an open menu do not answer the pointer: a
+                // hunk's button lighting up beneath it would look pressable.
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.file_menu_open = false;
-                        this.view_menu_open = false;
-                        cx.notify();
+                        this.close_header_menu(cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -4709,8 +5037,6 @@ impl DiffViewer {
         if !self.file_menu_visible() {
             return None;
         }
-        let operations = self.file_menu_operations();
-        let colors = cx.colors();
         let revision = self.source.revision_label();
 
         let mut menu = div()
@@ -4722,6 +5048,7 @@ impl DiffViewer {
             .min_w(rems_from_px(FILE_MENU_WIDTH))
             .p_1()
             .elevation_2(cx)
+            .occlude()
             // Clicking inside the menu must not reach the viewer's own click
             // handler, which would steal focus and re-render underneath.
             .on_mouse_down(
@@ -4731,9 +5058,35 @@ impl DiffViewer {
                 },
             );
 
+        if self.three_way_diff.is_some() {
+            menu = menu
+                .child(self.header_menu_item(
+                    "conflict-open-editor",
+                    t!("diff.conflict.open_file"),
+                    Some("E"),
+                    Self::open_conflict_in_editor,
+                    cx,
+                ))
+                .child(self.header_menu_item(
+                    "conflict-stage-working",
+                    t!("diff.conflict.stage_working_copy"),
+                    None,
+                    Self::stage_conflict_working_copy,
+                    cx,
+                ))
+                .child(self.header_menu_item(
+                    "conflict-reload",
+                    t!("diff.conflict.reload"),
+                    None,
+                    Self::reload_conflict,
+                    cx,
+                ));
+            return Some(menu.into_any_element());
+        }
+
         if let Some(revision) = &revision {
             menu = menu.child(
-                div().px_1p5().pb_0p5().child(
+                div().px_2().pt_0p5().pb_1().child(
                     Label::new(SharedString::from(revision.clone()))
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
@@ -4741,37 +5094,57 @@ impl DiffViewer {
             );
         }
 
-        for operation in operations {
-            let hover_bg = colors.ghost_element_hover;
-            let active_bg = colors.ghost_element_active;
-            menu = menu.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "diff-file-menu-{}",
-                        operation.key()
-                    )))
-                    .h_flex()
-                    .w_full()
-                    .h(rems_from_px(FILE_MENU_ITEM_HEIGHT))
-                    .px_1p5()
-                    .gap_1()
-                    .items_center()
-                    .rounded_medium()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.request_whole_file_patch(operation, cx);
-                    }))
-                    .child(
-                        Label::new(operation.file_menu_label())
-                            .size(LabelSize::Small)
-                            .color(Color::Default),
-                    ),
-            );
+        for operation in self.file_menu_operations() {
+            menu = menu.child(self.header_menu_item(
+                operation.key(),
+                operation.file_menu_label(),
+                None,
+                move |this, cx| this.request_whole_file_patch(operation, cx),
+                cx,
+            ));
         }
 
         Some(menu.into_any_element())
+    }
+
+    /// An entry of the header's menu, in the metrics of the app's other menus.
+    fn header_menu_item(
+        &self,
+        key: &'static str,
+        label: SharedString,
+        shortcut: Option<&'static str>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = cx.colors();
+        let hover_bg = colors.ghost_element_hover;
+        let active_bg = colors.ghost_element_active;
+        div()
+            .id(SharedString::from(format!("diff-file-menu-{key}")))
+            .h_flex()
+            .w_full()
+            .h(rems_from_px(FILE_MENU_ITEM_HEIGHT))
+            .px_2()
+            .gap_4()
+            .rounded_medium()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.file_menu_open = false;
+                run(this, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Label::new(label).size(LabelSize::Small)),
+            )
+            .children(shortcut.map(|shortcut| {
+                Label::new(shortcut)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+            }))
     }
 
     /// The pane itself: focus target, key context and the end of a mouse
@@ -4848,8 +5221,19 @@ impl DiffViewer {
                 div().into_any_element()
             }
         } else if self.diff.is_none() && self.three_way_diff.is_none() {
-            EmptyState::new(t!("diff.empty.title"))
-                .description(t!("diff.empty.description"))
+            let (title, description) = match self.nothing_left {
+                None => (t!("diff.empty.title"), t!("diff.empty.description")),
+                Some(NothingLeft::AllStaged) => (
+                    t!("diff.empty.all_staged.title"),
+                    t!("diff.empty.all_staged.description"),
+                ),
+                Some(NothingLeft::AllConflictsResolved) => (
+                    t!("diff.empty.all_resolved.title"),
+                    t!("diff.empty.all_resolved.description"),
+                ),
+            };
+            EmptyState::new(title)
+                .description(description)
                 .into_any_element()
         } else if !is_conflict && self.row_count() == 0 {
             self.render_no_changes(cx)
@@ -4896,7 +5280,7 @@ impl DiffViewer {
                 None => (IconName::File, Color::Muted),
             }
         };
-        let (state_label, state_color) = self.source.badge();
+        let (state_label, state_color) = self.source_badge();
         let full_path: SharedString = path.to_string().into();
 
         let title = div()
@@ -4912,9 +5296,11 @@ impl DiffViewer {
             .tooltip(rgitui_ui::Tooltip::text(full_path.clone()))
             .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .child(Label::new(SharedString::from(name.to_string())).size(LabelSize::Small)),
+                div().flex_shrink_0().child(
+                    Label::new(SharedString::from(name.to_string()))
+                        .size(LabelSize::Small)
+                        .weight(FontWeight::MEDIUM),
+                ),
             )
             .when(!directory.is_empty(), |element| {
                 element.child(
@@ -4941,25 +5327,29 @@ impl DiffViewer {
             })
             // A separator keeps the state from reading as the end of the path.
             // A conflict leaves it out: the icon and the progress count on the
-            // right already say it, and the resolver needs the room.
-            .when(!is_conflict, |title| {
-                title.child(
-                    div()
-                        .h_flex()
-                        .flex_shrink_0()
-                        .gap_1p5()
-                        .child(
-                            Label::new("\u{00B7}")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                        .child(
-                            Label::new(state_label)
-                                .size(LabelSize::XSmall)
-                                .color(state_color),
-                        ),
-                )
-            });
+            // right already say it, and the resolver needs the room. So does a
+            // file with no changes, such as one opened from a search.
+            .when_some(
+                state_label.filter(|_| !is_conflict),
+                |title, state_label| {
+                    title.child(
+                        div()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(
+                                Label::new("\u{00B7}")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Placeholder),
+                            )
+                            .child(
+                                Label::new(state_label)
+                                    .size(LabelSize::XSmall)
+                                    .color(state_color),
+                            ),
+                    )
+                },
+            );
 
         let copied = self.path_copied;
         let copy_button = IconButton::new(
@@ -5027,7 +5417,12 @@ impl DiffViewer {
                     );
                 }
                 if let Some(position) = self.position_label() {
-                    controls = controls.child(self.render_change_stepper(position, cx));
+                    controls = controls.child(self.render_change_stepper(
+                        position,
+                        Color::Muted,
+                        (t!("diff.change.previous"), t!("diff.change.next")),
+                        cx,
+                    ));
                 }
             }
             // A change with no lines — a binary file, a mode change — has no
@@ -5040,14 +5435,19 @@ impl DiffViewer {
                     ),
                 );
             }
+            // What not every file has comes first, and the controls every file
+            // has keep one distance from the pane's edge: Split is in the same
+            // place on the next file.
+            if let Some(toggle) = self.render_rendered_toggle(cx) {
+                controls = controls.child(toggle);
+            }
             // Picking lines is for acting on them: content that offers no
             // operation has nothing to pick them for.
             if show_controls
                 && presentation == views::Presentation::Changes
-                && !self.source.operations().is_empty()
+                && !self.operations().is_empty()
             {
                 let line_keys = self
-                    .source
                     .operations()
                     .iter()
                     .map(|operation| key_hint(operation.key()).to_string())
@@ -5056,11 +5456,8 @@ impl DiffViewer {
                 controls = controls.child(
                     Button::new("diff-line-mode", t!("diff.lines"))
                         .size(ButtonSize::Compact)
-                        .style(if self.partial_mode {
-                            ButtonStyle::Filled
-                        } else {
-                            ButtonStyle::Subtle
-                        })
+                        .style(ButtonStyle::Subtle)
+                        .icon(IconName::Menu)
                         .selected(self.partial_mode)
                         .color(Color::Muted)
                         .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
@@ -5081,9 +5478,6 @@ impl DiffViewer {
             } else if self.offers_text_views() {
                 controls = controls.child(self.render_mode_switch(cx));
             }
-            if let Some(toggle) = self.render_rendered_toggle(cx) {
-                controls = controls.child(toggle);
-            }
             if presentation != views::Presentation::Image {
                 controls = controls.child(self.render_view_menu_button(cx));
             }
@@ -5091,88 +5485,8 @@ impl DiffViewer {
                 controls = controls.child(self.render_file_menu_button(cx));
             }
         }
-        if show_controls {
-            let unresolved = self.unresolved_conflict_count();
-            let total_conflicts = self
-                .three_way_diff
-                .as_ref()
-                .map(|diff| diff.conflict_count())
-                .unwrap_or(0);
-            controls = controls.when(is_conflict, |element| {
-                element
-                    .child(
-                        div().pr_1().child(
-                            Label::new(conflict_progress_label(unresolved, total_conflicts))
-                                .size(LabelSize::XSmall)
-                                .color(if unresolved == 0 {
-                                    Color::Added
-                                } else {
-                                    Color::Conflict
-                                }),
-                        ),
-                    )
-                    .child(
-                        Button::new("conflict-all-current", t!("diff.conflict.all_current"))
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Subtle)
-                            .tooltip(t!("diff.conflict.all_current.tooltip"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.use_current_for_all_conflicts(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("conflict-all-incoming", t!("diff.conflict.all_incoming"))
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Subtle)
-                            .tooltip(t!("diff.conflict.all_incoming.tooltip"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.use_incoming_for_all_conflicts(cx);
-                            })),
-                    )
-                    .child(
-                        IconButton::new("conflict-open-editor", IconName::ExternalLink)
-                            .size(ButtonSize::Compact)
-                            .color(Color::Muted)
-                            .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                t!("diff.conflict.open_file.tooltip"),
-                                "E",
-                            ))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_conflict_in_editor(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(
-                            "conflict-stage-working",
-                            t!("diff.conflict.stage_working_copy"),
-                        )
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Outlined)
-                        .tooltip(t!("diff.conflict.stage_working_copy.tooltip"))
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.stage_conflict_working_copy(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        Button::new("conflict-save", t!("diff.conflict.save"))
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Filled)
-                            .disabled(unresolved > 0)
-                            .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                                if unresolved > 0 {
-                                    t!("diff.conflict.save.blocked")
-                                } else {
-                                    t!("diff.conflict.save.tooltip")
-                                },
-                                CONFLICT_SAVE_KEY,
-                            ))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.save_conflict_result(cx);
-                            })),
-                    )
-            });
+        if show_controls && is_conflict {
+            controls = controls.children(self.render_conflict_controls(cx));
         }
 
         // In a narrow pane the controls wrap onto a second line under the
@@ -5187,8 +5501,7 @@ impl DiffViewer {
                 .w_full()
                 .min_h(rems_from_px(HEADER_HEIGHT))
                 .flex_shrink_0()
-                .pl_2()
-                .pr_1()
+                .px_2()
                 .gap_x_2()
                 .bg(toolbar_bg)
                 .border_b_1()
@@ -5199,10 +5512,114 @@ impl DiffViewer {
         )
     }
 
+    /// The badge naming where the content is from. `None` for a file in the
+    /// working tree that has no changes there.
+    fn source_badge(&self) -> (Option<SharedString>, Color) {
+        let unchanged = self.source == DiffSource::Worktree
+            && self.diff.as_ref().is_some_and(|diff| {
+                diff.hunks.is_empty()
+                    && diff.kind == FileChangeKind::Modified
+                    && self.content_is_unchanged()
+            });
+        if unchanged {
+            return (None, Color::Muted);
+        }
+        let (label, color) = self.source.badge();
+        (Some(label), color)
+    }
+
+    /// The controls of the conflict resolver: how far along it is, a step to
+    /// each conflict, one side for all that are left, and the save that
+    /// finishes the file.
+    fn render_conflict_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let unresolved = self.unresolved_conflict_count();
+        let total = self.conflict_choices.len();
+        let mut controls = vec![self
+            .render_change_stepper(
+                conflict_progress_label(unresolved, total),
+                if unresolved == 0 {
+                    Color::Added
+                } else {
+                    Color::Conflict
+                },
+                (
+                    t!("diff.conflict.previous.tooltip"),
+                    t!("diff.conflict.next.tooltip"),
+                ),
+                cx,
+            )
+            .into_any_element()];
+        // One conflict has buttons of its own that do the same.
+        if total > 1 {
+            controls.push(
+                segmented_control(cx)
+                    .child(
+                        segment(
+                            "conflict-all-current",
+                            t!("diff.conflict.all_current"),
+                            false,
+                        )
+                        .disabled(unresolved == 0)
+                        .tooltip(t!("diff.conflict.all_current.tooltip"))
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.use_current_for_all_conflicts(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        segment(
+                            "conflict-all-incoming",
+                            t!("diff.conflict.all_incoming"),
+                            false,
+                        )
+                        .disabled(unresolved == 0)
+                        .tooltip(t!("diff.conflict.all_incoming.tooltip"))
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.use_incoming_for_all_conflicts(cx);
+                            },
+                        )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        controls.push(
+            self.header_menu_button(t!("diff.conflict.menu.tooltip"), cx)
+                .into_any_element(),
+        );
+        controls.push(
+            Button::new("conflict-save", t!("diff.conflict.save"))
+                .size(ButtonSize::Compact)
+                .style(ButtonStyle::Primary)
+                .disabled(unresolved > 0)
+                .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
+                    if unresolved > 0 {
+                        t!("diff.conflict.save.blocked")
+                    } else {
+                        t!("diff.conflict.save.tooltip")
+                    },
+                    CONFLICT_SAVE_KEY,
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.save_conflict_result(cx);
+                }))
+                .into_any_element(),
+        );
+        controls
+    }
+
     /// Where the cursor is among the changes — `position` — between the
     /// buttons that step to the previous and the next one, which carry the
-    /// keys that do the same.
-    fn render_change_stepper(&self, position: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// keys that do the same. `tooltips` name the two, previous first.
+    fn render_change_stepper(
+        &self,
+        position: SharedString,
+        color: Color,
+        tooltips: (SharedString, SharedString),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (previous, next) = tooltips;
         div()
             .h_flex()
             .gap_0p5()
@@ -5211,27 +5628,23 @@ impl DiffViewer {
                 IconButton::new("diff-previous-change", IconName::ChevronUp)
                     .size(ButtonSize::Compact)
                     .color(Color::Muted)
-                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                        t!("diff.change.previous"),
-                        "[",
-                    ))
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(previous, "["))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.select_prev_hunk(cx);
                     })),
             )
             .child(
-                Label::new(position)
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                div()
+                    .h_flex()
+                    .justify_center()
+                    .min_w(rems_from_px(CHANGE_POSITION_WIDTH))
+                    .child(Label::new(position).size(LabelSize::XSmall).color(color)),
             )
             .child(
                 IconButton::new("diff-next-change", IconName::ChevronDown)
                     .size(ButtonSize::Compact)
                     .color(Color::Muted)
-                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                        t!("diff.change.next"),
-                        "]",
-                    ))
+                    .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(next, "]"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.select_next_hunk(cx);
                     })),
@@ -5270,20 +5683,10 @@ impl DiffViewer {
                       tooltip: SharedString,
                       key: &'static str,
                       selected: bool| {
-            Button::new(id, label)
-                .size(ButtonSize::Compact)
-                .style(if selected {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .selected(selected)
-                .color(Color::Muted)
+            segment(id, label, selected)
                 .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint(key)))
         };
-        div()
-            .h_flex()
-            .gap_0p5()
+        segmented_control(cx)
             .child(
                 option(
                     "diff-mode-unified",
@@ -5337,11 +5740,8 @@ impl DiffViewer {
         Some(
             Button::new("diff-preview", t!("diff.preview"))
                 .size(ButtonSize::Compact)
-                .style(if selected {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
+                .style(ButtonStyle::Subtle)
+                .icon(IconName::Eye)
                 .selected(selected)
                 .color(Color::Muted)
                 .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(tooltip, key_hint("m")))
@@ -5350,6 +5750,67 @@ impl DiffViewer {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// A column's heading in the conflict view: which side it is and the
+    /// branch and commit it came from, or `fallback` where neither is known.
+    fn conflict_column_title(
+        label: SharedString,
+        side: Option<&ConflictSide>,
+        fallback: SharedString,
+        cx: &App,
+    ) -> gpui::Div {
+        let name = side.and_then(|side| side.name.clone());
+        let commit = side.and_then(|side| side.oid).map(|oid| oid.to_string());
+        let detail = match (&name, &commit) {
+            (None, None) => Some(fallback),
+            (name, _) => name.clone().map(SharedString::from),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .h_flex()
+            .h(rems_from_px(26.))
+            .px_2()
+            .gap_1p5()
+            .child(
+                div().flex_shrink_0().child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .weight(FontWeight::SEMIBOLD),
+                ),
+            )
+            // One line high and wrapping, so that a narrow column drops the
+            // commit rather than the name.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
+                    .h(rems_from_px(18.))
+                    .line_height(rems_from_px(18.))
+                    .overflow_hidden()
+                    .gap_x_1p5()
+                    .children(detail.map(|detail| {
+                        div().max_w_full().child(
+                            Label::new(detail)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                    }))
+                    .children(commit.map(|commit: String| {
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .code_font_family(cx)
+                            .text_color(cx.colors().text_placeholder)
+                            .child(SharedString::from(short_oid(&commit).to_string()))
+                    })),
+            )
     }
 
     /// Where the displayed file was renamed or copied from, as the header
@@ -5501,63 +5962,40 @@ impl Render for DiffViewer {
         }
 
         if self.display_mode == DiffDisplayMode::ThreeWay {
-            let column = |label: SharedString, detail: SharedString, border: bool| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .h_flex()
-                    .h(rems_from_px(24.))
-                    .px(px(8.))
-                    .gap_1()
-                    .items_center()
-                    .when(border, |element| {
-                        element.border_r_1().border_color(border_variant)
-                    })
-                    .child(
-                        div().flex_shrink_0().child(
-                            Label::new(label)
-                                .size(LabelSize::XSmall)
-                                .weight(FontWeight::SEMIBOLD),
-                        ),
-                    )
-                    .child(
-                        div().min_w_0().child(
-                            Label::new(detail)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                    )
-            };
+            let sides = self.three_way_diff.as_ref().map(|diff| &diff.sides);
+            let divided = |column: gpui::Div| column.border_r_1().border_color(border_variant);
             container = container.child(
                 div()
                     .w_full()
+                    .flex_none()
                     .h_flex()
                     .bg(toolbar_bg)
                     .border_b_1()
                     .border_color(border_variant)
-                    .child(column(
+                    .child(divided(Self::conflict_column_title(
                         t!("diff.conflict.column.current"),
+                        sides.map(|sides| &sides.current),
                         t!("diff.conflict.column.current_detail"),
-                        true,
-                    ))
-                    .child(column(
+                        cx,
+                    )))
+                    .child(divided(Self::conflict_column_title(
                         t!("diff.conflict.column.result"),
+                        None,
                         t!("diff.conflict.column.result_detail"),
-                        true,
-                    ))
-                    .child(column(
+                        cx,
+                    )))
+                    .child(Self::conflict_column_title(
                         t!("diff.conflict.column.incoming"),
+                        sides.map(|sides| &sides.incoming),
                         t!("diff.conflict.column.incoming_detail"),
-                        false,
+                        cx,
                     )),
             );
         }
 
-        // Wrap the list in a row container that holds a vertical scrollbar on
-        // the right, then append a horizontal scrollbar below when lines are
-        // not wrapped: the unified list scrolls sideways as a whole, the two
+        // The vertical scrollbar lies over the rows, whose colours run to the
+        // pane's edge; a horizontal one goes below them while unwrapped lines
+        // run past it: the unified list scrolls sideways as a whole, the two
         // sides of the side-by-side view by the offset they share. The
         // conflict view always wraps. Wrap mode is backed by `gpui::list`, so
         // the vertical scrollbar drives `ListState`; unwrapped, the uniform
@@ -5574,12 +6012,14 @@ impl Render for DiffViewer {
                     px(row_height),
                 ),
             )
+            .overlay()
             .into_any_element()
         } else {
             Scrollbar::vertical(
                 "diff-vscroll",
                 self.scroll_handle.0.borrow().base_handle.clone(),
             )
+            .overlay()
             .into_any_element()
         };
 
@@ -5597,24 +6037,26 @@ impl Render for DiffViewer {
                     .min_w_0()
                     .v_flex()
                     .child(self.text_selection.tracker())
-                    .child(list),
-            )
-            .child(vscroll);
+                    .child(list)
+                    .child(vscroll),
+            );
 
         let mut body = div().v_flex().flex_grow(1.0).min_h(px(0.)).child(list_row);
         if !wrap_enabled {
             match display_mode {
                 DiffDisplayMode::Unified => {
                     let h_handle = self.scroll_handle.0.borrow().base_handle.clone();
-                    body = body.child(Scrollbar::horizontal("diff-hscroll", h_handle));
+                    if overflows_sideways(&h_handle) {
+                        body = body.child(Scrollbar::horizontal("diff-hscroll", h_handle));
+                    }
                 }
-                DiffDisplayMode::SideBySide => {
+                DiffDisplayMode::SideBySide if overflows_sideways(&self.split_scroll) => {
                     body = body.child(Scrollbar::horizontal(
                         "diff-split-hscroll",
                         self.split_scroll.clone(),
                     ));
                 }
-                DiffDisplayMode::ThreeWay => {}
+                DiffDisplayMode::SideBySide | DiffDisplayMode::ThreeWay => {}
             }
         }
         container = container.child(body);
@@ -5656,6 +6098,7 @@ mod tests {
             is_binary: false,
             is_special_file: false,
             result_mode: 0o100644,
+            sides: Default::default(),
         }
     }
 
@@ -5778,7 +6221,8 @@ mod tests {
         let rows = DiffViewer::compute_three_way_rows(
             &diff,
             &[Some(ConflictChoice::Ours)],
-            &TextLook::default(),
+            &RowStyle::for_tests(),
+            HighlightStyle::default(),
         )
         .0;
         let numbers = rows
@@ -5924,7 +6368,7 @@ mod tests {
             "a commit diff must not claim to be unstaged"
         );
         assert_ne!(label, "Staged");
-        assert_eq!(label, "Committed");
+        assert_eq!(label, "Committed in 9f2c1ab");
     }
 
     #[test]
@@ -6050,6 +6494,7 @@ mod tests {
     fn hunk_button_labels_match_the_action() {
         assert_eq!(DiffOperation::Stage.hunk_button_label(), "Stage Hunk");
         assert_eq!(DiffOperation::Unstage.hunk_button_label(), "Unstage Hunk");
+        assert_eq!(DiffOperation::Discard.hunk_button_label(), "Discard Hunk");
         assert_eq!(DiffOperation::Apply.hunk_button_label(), "Apply Hunk");
         assert_eq!(DiffOperation::Revert.hunk_button_label(), "Revert Hunk");
         assert_eq!(DiffOperation::Stage.compact_hunk_button_label(), "Stage");
@@ -6063,9 +6508,8 @@ mod tests {
 
     #[test]
     fn staging_a_commit_diff_is_rejected_with_an_actionable_message() {
-        // A staging request from a commit diff would reach
-        // `GitProject::stage_hunk_at`, which resolves the hunk index against the
-        // working tree — staging unrelated uncommitted edits.
+        // A staging request from a commit diff would act on the working tree,
+        // staging unrelated uncommitted edits.
         for action in [DiffOperation::Stage, DiffOperation::Unstage] {
             let message = DiffSource::Commit(OID.to_string())
                 .reject_operation(action)
@@ -6221,6 +6665,7 @@ mod tests {
         let operations = [
             DiffOperation::Stage,
             DiffOperation::Unstage,
+            DiffOperation::Discard,
             DiffOperation::Apply,
             DiffOperation::Revert,
         ];
@@ -6863,13 +7308,34 @@ mod tests {
         let (del_spans, add_spans) =
             DiffViewer::compute_word_diff("compute(x, y)", "compute(a, b)");
         // Changed tokens: "x" → "a" and "y" → "b" reported as separate spans.
-        // Spans are extended to absorb adjacent punctuation for visual grouping.
-        assert_eq!(del_spans.len(), 2);
-        assert_eq!(del_spans[0], 8..10); // "x" extended with trailing comma
-        assert_eq!(del_spans[1], 11..13); // "y" extended with trailing )
-        assert_eq!(add_spans.len(), 2);
-        assert_eq!(add_spans[0], 8..10); // "a" extended with trailing comma
-        assert_eq!(add_spans[1], 11..13); // "b" extended with trailing )
+        // The comma and the bracket after them did not change.
+        assert_eq!(del_spans, [8..9, 11..12]);
+        assert_eq!(add_spans, [8..9, 11..12]);
+    }
+
+    #[test]
+    fn only_the_number_is_marked_when_an_argument_changes() {
+        let (del_spans, add_spans) = DiffViewer::compute_word_diff("f(41);", "f(9);");
+        assert_eq!(del_spans, vec![2..4]);
+        assert_eq!(add_spans, vec![2..3]);
+        // A pair the changed name owns is marked with it.
+        let (del_spans, _) = DiffViewer::compute_word_diff("x = old!();", "x = new!();");
+        assert_eq!(del_spans, vec![4..10]);
+    }
+
+    #[test]
+    fn a_line_replaced_whole_is_not_marked_word_by_word() {
+        let replaced = |old: &str, new: &str| {
+            let spans = DiffViewer::changed_spans(old, new, WordDiff::Words);
+            DiffViewer::mostly_replaced(old, new, &spans)
+        };
+        assert!(replaced("two", "TWO"));
+        assert!(!replaced("let two = f(2);", "let two = f(3);"));
+        assert!(
+            !replaced("a", "a and much more after it"),
+            "one side kept everything it had"
+        );
+        assert!(!replaced("same", "same   "), "only spacing changed");
     }
 
     #[test]
@@ -7260,8 +7726,7 @@ mod tests {
 /// The pure tests above prove `DiffSource` classifies content correctly. These
 /// drive a real `DiffViewer` in a headless GPUI window and press the actual
 /// staging keys, which is the only way to show that no staging request escapes
-/// a source that cannot be staged. A request that did would reach
-/// `GitProject::stage_hunk_at`, which resolves the hunk index against the
+/// a source that cannot be staged. A request that did would act on the
 /// working tree — staging unrelated uncommitted edits.
 #[cfg(test)]
 mod view_tests {
@@ -7270,8 +7735,8 @@ mod view_tests {
     use gpui::prelude::*;
     use gpui::{div, Context, Entity, Render, Window};
     use rgitui_git::{
-        ConflictSnapshot, DiffHunk, DiffLine, FileChangeKind, FileDiff, MergeSection,
-        ThreeWayFileDiff,
+        ConflictSnapshot, DiffHunk, DiffLine, DiffSelection, FileChangeKind, FileDiff,
+        MergeSection, ThreeWayFileDiff,
     };
     use rgitui_test_support::ViewTest;
 
@@ -7329,11 +7794,17 @@ mod view_tests {
         }
 
         /// [`Self::request_events`] as debug strings, for assertions that only
-        /// care that nothing (or one named thing) came out.
+        /// care that nothing (or one named thing) came out. A request on part of
+        /// the diff leaves that diff out.
         fn requests(&self) -> Vec<String> {
             self.request_events()
                 .iter()
-                .map(|event| format!("{event:?}"))
+                .map(|event| match event {
+                    DiffViewerEvent::PartialChangeRequested(change) => {
+                        format!("{:?} {:?}", change.action, change.selection)
+                    }
+                    event => format!("{event:?}"),
+                })
                 .collect()
         }
     }
@@ -7475,7 +7946,7 @@ mod view_tests {
             });
             probe.read(|probe, _| probe.requests())
         };
-        assert_eq!(stage_all(&mut probe), vec!["HunkStageRequested(0)"]);
+        assert_eq!(stage_all(&mut probe), vec!["Stage Hunks([0])"]);
 
         let rows_before = probe.read(|probe, cx| probe.viewer.read(cx).row_count());
         probe.update(|probe, _window, cx| {
@@ -7492,7 +7963,7 @@ mod view_tests {
         assert!(rows_after > rows_before, "the line is shown whole");
         assert_eq!(
             stage_all(&mut probe),
-            vec!["LineStageRequested([(Some(1), None), (None, Some(1))])"]
+            vec!["Stage Lines([(Some(1), None), (None, Some(1))])"]
         );
     }
 
@@ -7503,7 +7974,7 @@ mod view_tests {
         let requests = staging_requests_after_stage_then_unstage(DiffSource::Worktree);
         assert_eq!(
             requests,
-            vec!["HunkStageRequested(0)".to_string()],
+            vec!["Stage Hunks([0])".to_string()],
             "an unstaged working-tree diff must still stage on `s` (and ignore `u`)"
         );
     }
@@ -7514,7 +7985,7 @@ mod view_tests {
         let requests = staging_requests_after_stage_then_unstage(DiffSource::Index);
         assert_eq!(
             requests,
-            vec!["HunkUnstageRequested(0)".to_string()],
+            vec!["Unstage Hunks([0])".to_string()],
             "a staged diff must still unstage on `u` (and ignore `s`)"
         );
     }
@@ -7814,24 +8285,151 @@ mod view_tests {
 
     #[test]
     fn a_hunk_header_button_and_the_key_raise_the_same_request() {
-        // Both routes go through `for_hunk`, so neither can drift from the other.
-        for operation in [DiffOperation::Apply, DiffOperation::Revert] {
-            assert_eq!(
-                DiffViewerEvent::for_hunk(operation, 3),
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Hunk(3),
-                }
-            );
+        for (source, operation) in [
+            (DiffSource::Worktree, DiffOperation::Stage),
+            (DiffSource::Worktree, DiffOperation::Discard),
+            (DiffSource::Index, DiffOperation::Unstage),
+            (DiffSource::Commit(OID.to_string()), DiffOperation::Apply),
+            (DiffSource::Commit(OID.to_string()), DiffOperation::Revert),
+        ] {
+            let button = requests_after(source.clone(), |viewer, cx| {
+                viewer.request_hunk_operation(operation, 0, cx)
+            });
+            let key = requests_after(source, |viewer, cx| {
+                viewer.request_on_selection(operation, cx)
+            });
+            assert_eq!(button.len(), 1, "{operation:?}");
+            assert_eq!(button, key);
         }
+    }
+
+    #[test]
+    fn a_request_carries_the_diff_on_screen_and_every_hunk_selected() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, many_hunk_diff(3), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.select_all_lines(cx);
+                viewer.stage_selection(cx);
+            });
+        });
+        probe.read(|probe, _| {
+            let events = probe.request_events();
+            let [DiffViewerEvent::PartialChangeRequested(change)] = events.as_slice() else {
+                panic!("one request for the whole selection, got {events:?}");
+            };
+            assert_eq!(change.selection, DiffSelection::Hunks(vec![0, 1, 2]));
+            assert_eq!(*change.displayed, many_hunk_diff(3));
+        });
+    }
+
+    #[test]
+    fn only_a_tracked_file_s_unstaged_changes_can_be_discarded() {
+        let requests = requests_after(DiffSource::Worktree, |viewer, cx| {
+            viewer.discard_selection(cx)
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests_after(DiffSource::Index, |viewer, cx| {
+            viewer.discard_selection(cx)
+        })
+        .is_empty());
+
+        let mut probe = ViewTest::open(StagingProbe::new);
+        let untracked = FileDiff {
+            kind: FileChangeKind::Added,
+            ..one_hunk_diff()
+        };
+        show(&mut probe, untracked, DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                assert_eq!(viewer.operations(), &[DiffOperation::Stage]);
+                viewer.select_all_lines(cx);
+                viewer.discard_selection(cx);
+            });
+        });
+        probe.read(|probe, _| assert!(probe.request_events().is_empty()));
+    }
+
+    #[test]
+    fn picked_lines_are_what_a_hunks_buttons_act_on() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                // Rows picked outside line mode stand for their hunk.
+                viewer.begin_mouse_selection(3, false, cx);
+                assert!(viewer.picked_lines().is_none());
+                viewer.toggle_partial_mode(cx);
+                viewer.begin_mouse_selection(3, false, cx);
+                viewer.extend_mouse_selection(4, cx);
+                let selection = viewer.selection_to_act_on().unwrap();
+                assert_eq!(
+                    DiffOperation::Stage.selection_label(&selection),
+                    "Stage 2 Lines"
+                );
+                viewer.request_hunk_operation(DiffOperation::Stage, 0, cx);
+            });
+        });
         assert_eq!(
-            DiffViewerEvent::for_hunk(DiffOperation::Stage, 3),
-            DiffViewerEvent::HunkStageRequested(3)
+            probe.read(|probe, _| probe.requests()),
+            ["Stage Lines([(Some(3), None), (None, Some(2))])"]
         );
+    }
+
+    /// The press of a click on the button used to land on the header row below
+    /// it as well, and replaced the picked lines with that row.
+    #[test]
+    fn clicking_a_hunk_button_keeps_the_lines_picked() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        let width = probe.update(|_, window, _| f32::from(window.viewport_size().width));
+        let mut requests = Vec::new();
+        // From below the header, whose own buttons are not the ones meant.
+        for y in (36..100).step_by(6) {
+            for from_right in (10..200).step_by(12) {
+                probe.update(|probe, _, cx| {
+                    probe.events.clear();
+                    probe.viewer.update(cx, |viewer, cx| {
+                        viewer.partial_mode = true;
+                        viewer.selection_anchor = Some(3);
+                        viewer.selected_lines = Some(3..5);
+                        cx.notify();
+                    });
+                });
+                probe.draw();
+                probe.simulate_click(
+                    gpui::point(gpui::px(width - from_right as f32), gpui::px(y as f32)),
+                    gpui::MouseButton::Left,
+                );
+                requests.extend(probe.read(|probe, _| probe.requests()));
+            }
+        }
+        let lines = "Lines([(Some(3), None), (None, Some(2))])";
+        requests.sort();
+        requests.dedup();
         assert_eq!(
-            DiffViewerEvent::for_hunk(DiffOperation::Unstage, 3),
-            DiffViewerEvent::HunkUnstageRequested(3)
+            requests,
+            [format!("Discard {lines}"), format!("Stage {lines}")]
         );
+    }
+
+    #[test]
+    fn a_right_click_outside_the_selection_moves_to_the_row_clicked() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, many_hunk_diff(2), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.begin_mouse_selection(1, false, cx);
+                viewer.deploy_context_menu(Default::default(), Some(1), cx);
+                assert_eq!(viewer.selected_lines, Some(1..2));
+                let last = viewer.row_count() - 1;
+                viewer.deploy_context_menu(Default::default(), Some(last), cx);
+                assert_eq!(
+                    viewer.selection_to_act_on(),
+                    Some(DiffSelection::Hunks(vec![1]))
+                );
+            });
+        });
     }
 
     #[test]
@@ -7872,6 +8470,7 @@ mod view_tests {
             is_binary: false,
             is_special_file: false,
             result_mode: 0o100644,
+            sides: Default::default(),
         };
 
         probe.update(|probe, _window, cx| {
@@ -7903,6 +8502,134 @@ mod view_tests {
                 )]
             );
         });
+    }
+
+    fn two_conflicts() -> ThreeWayFileDiff {
+        let conflict = |name: &str| MergeSection::Conflict {
+            ancestor: b"base\n".to_vec(),
+            ours: format!("current {name}\n").into_bytes(),
+            theirs: format!("incoming {name}\n").into_bytes(),
+        };
+        ThreeWayFileDiff {
+            path: PATH.into(),
+            sections: vec![
+                MergeSection::Resolved(b"line\n".repeat(60)),
+                conflict("a"),
+                MergeSection::Resolved(b"line\n".repeat(60)),
+                conflict("b"),
+            ],
+            snapshot: ConflictSnapshot {
+                ancestor_oid: None,
+                ancestor_mode: None,
+                ours_oid: None,
+                ours_mode: None,
+                theirs_oid: None,
+                theirs_mode: None,
+                worktree: rgitui_git::ConflictWorktreeSnapshot::Missing,
+            },
+            ancestor_exists: true,
+            ours_exists: true,
+            theirs_exists: true,
+            is_binary: false,
+            is_special_file: false,
+            result_mode: 0o100644,
+            sides: Default::default(),
+        }
+    }
+
+    fn show_conflict(probe: &mut ViewTest<StagingProbe>, diff: ThreeWayFileDiff) {
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.set_three_way_diff(diff, cx));
+        });
+        probe.draw();
+        probe.draw();
+    }
+
+    #[test]
+    fn a_conflict_opens_on_its_first_question_and_moves_on_once_answered() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show_conflict(&mut probe, two_conflicts());
+        probe.read(|probe, cx| {
+            let viewer = probe.viewer.read(cx);
+            assert_eq!(viewer.selected_conflict_index(), Some(0));
+            assert!(viewer.wrap_list_state.logical_scroll_top().item_ix > 0);
+        });
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.use_current_for_conflict(cx));
+        });
+        probe.draw();
+        probe.read(|probe, cx| {
+            assert_eq!(probe.viewer.read(cx).selected_conflict_index(), Some(1));
+        });
+    }
+
+    #[test]
+    fn choices_survive_a_look_at_another_file() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show_conflict(&mut probe, two_conflicts());
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.use_current_for_conflict(cx));
+        });
+        show(&mut probe, one_hunk_diff(), DiffSource::Worktree);
+        show_conflict(&mut probe, two_conflicts());
+        let choices = |probe: &mut ViewTest<StagingProbe>| {
+            probe.read(|probe, cx| probe.viewer.read(cx).conflict_choices.clone())
+        };
+        assert_eq!(choices(&mut probe), [Some(ConflictChoice::Ours), None]);
+
+        // The same path in another conflict is another question.
+        let mut changed = two_conflicts();
+        changed.snapshot.ours_mode = Some(0o100755);
+        show_conflict(&mut probe, changed);
+        assert_eq!(choices(&mut probe), [None, None]);
+
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, _| viewer.forget_conflict_drafts());
+        });
+        show_conflict(&mut probe, two_conflicts());
+        assert_eq!(choices(&mut probe), [None, None]);
+    }
+
+    #[test]
+    fn escape_closes_an_open_menu_before_it_clears_the_selection() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, one_hunk_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.begin_mouse_selection(1, false, cx);
+                viewer.toggle_view_menu(cx);
+                assert!(viewer.clear_selection(cx));
+                assert!(!viewer.view_menu_open);
+                assert!(viewer.selected_lines.is_some(), "the selection is kept");
+                assert!(viewer.clear_selection(cx));
+                assert!(viewer.selected_lines.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn line_mode_stays_on_from_one_file_to_the_next() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, one_hunk_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe
+                .viewer
+                .update(cx, |viewer, cx| viewer.toggle_partial_mode(cx));
+        });
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.set_diff(one_hunk_diff(), "other.rs".into(), DiffSource::Worktree, cx)
+            });
+        });
+        probe.read(|probe, cx| assert!(probe.viewer.read(cx).partial_mode));
     }
 
     #[test]
@@ -8001,6 +8728,7 @@ mod view_tests {
             is_binary: false,
             is_special_file: false,
             result_mode: 0o100644,
+            sides: Default::default(),
         };
 
         let (initial_generation, chosen_generation, rebuilt_inline) =
@@ -8064,6 +8792,7 @@ mod view_tests {
             is_binary: false,
             is_special_file: false,
             result_mode: 0o100644,
+            sides: Default::default(),
         };
 
         probe.update(|probe, _window, cx| {
@@ -8114,6 +8843,7 @@ mod view_tests {
             is_binary: true,
             is_special_file: false,
             result_mode: 0o100644,
+            sides: Default::default(),
         };
 
         probe.update(|probe, _window, cx| {
@@ -8366,17 +9096,17 @@ mod view_tests {
         });
         probe.read(|probe, _| {
             assert_eq!(
-                probe.request_events().last(),
-                Some(&DiffViewerEvent::HunkStageRequested(0))
+                probe.requests().last().map(String::as_str),
+                Some("Stage Hunks([0])")
             );
         });
     }
 
-    /// While a refreshed diff's rows are prepared, the old rows stay on screen
-    /// but must not be staged from: a hunk index into them can name a different
-    /// hunk in the working tree.
+    /// While a refreshed diff's rows are prepared, the old rows stay on screen,
+    /// and what is asked for on them is asked for against the diff they show: a
+    /// hunk index into it can name a different hunk of the one that follows.
     #[test]
-    fn hunk_operations_wait_for_refreshed_rows() {
+    fn hunk_operations_on_old_rows_name_the_diff_they_show() {
         let mut probe = ViewTest::open(StagingProbe::new);
         show(&mut probe, many_hunk_diff(3), DiffSource::Worktree);
         probe.update(|probe, _, cx| {
@@ -8392,7 +9122,15 @@ mod view_tests {
                 viewer.stage_selection(cx);
             });
         });
-        probe.read(|probe, _| assert!(probe.request_events().is_empty()));
+        probe.read(|probe, cx| {
+            let events = probe.request_events();
+            let [DiffViewerEvent::PartialChangeRequested(change)] = events.as_slice() else {
+                panic!("one request, got {events:?}");
+            };
+            assert_eq!(*change.displayed, many_hunk_diff(3));
+            let viewer = probe.viewer.read(cx);
+            assert!(!viewer.rows_stale && viewer.drawn_diff.is_none());
+        });
     }
 
     /// The empty, loading and error states used to be drawn without the
@@ -8507,7 +9245,7 @@ mod view_tests {
         show(&mut probe, substitution_diff(), DiffSource::Worktree);
         // From inside "old two" to inside "new one".
         select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
-        assert_eq!(stage_and_collect(&mut probe), vec!["HunkStageRequested(0)"]);
+        assert_eq!(stage_and_collect(&mut probe), vec!["Stage Hunks([0])"]);
 
         probe.update(|probe, _, cx| {
             probe
@@ -8517,7 +9255,7 @@ mod view_tests {
         select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(Some(3), None), (None, Some(2))])"]
+            vec!["Stage Lines([(Some(3), None), (None, Some(2))])"]
         );
     }
 
@@ -8535,13 +9273,13 @@ mod view_tests {
         select_text(&mut probe, at(1, 2, 0), at(1, 3, 3));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(Some(2), None), (Some(3), None)])"],
+            vec!["Stage Lines([(Some(2), None), (Some(3), None)])"],
             "the old side's selection stages its deletions alone"
         );
         select_text(&mut probe, at(2, 3, 0), at(2, 3, 3));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(None, Some(3))])"]
+            vec!["Stage Lines([(None, Some(3))])"]
         );
     }
 
@@ -8772,8 +9510,7 @@ mod view_tests {
         });
         assert!(probe.read(|probe, _| probe.requests()).is_empty());
 
-        // The diff arrives: its hunk goes as its lines, since a hunk patch is
-        // built from git's own hunks.
+        // The diff arrives, and the request says what it was computed under.
         show(&mut probe, substitution_diff(), DiffSource::Worktree);
         probe.update(|probe, _, cx| {
             probe.events.clear();
@@ -8783,14 +9520,13 @@ mod view_tests {
             });
         });
         let requests = probe.read(|probe, _| probe.request_events());
+        let [DiffViewerEvent::PartialChangeRequested(change)] = requests.as_slice() else {
+            panic!("one request, got {requests:?}");
+        };
+        assert_eq!(change.selection, DiffSelection::Hunks(vec![0]));
         assert_eq!(
-            requests,
-            vec![DiffViewerEvent::LineStageRequested(vec![
-                (Some(2), None),
-                (Some(3), None),
-                (None, Some(2)),
-                (None, Some(3)),
-            ])]
+            change.options.context_lines,
+            rgitui_settings::ContextLines::Ten
         );
     }
 
