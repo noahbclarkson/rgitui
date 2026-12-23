@@ -142,6 +142,7 @@ fn english_messages_env(
 }
 
 pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, BisectLogEntry};
+pub use auth::url_without_credentials;
 pub use blame::{compute_blame, BlameEntry, BlameLine};
 pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
 pub use diff::{

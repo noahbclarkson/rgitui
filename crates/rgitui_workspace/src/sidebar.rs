@@ -3250,7 +3250,7 @@ impl Sidebar {
                         let name: SharedString = remote.name.clone().into();
                         let full_url = remote.url.as_deref().or(remote.push_url.as_deref());
                         let url: SharedString = match full_url {
-                            Some(url) => url.to_owned().into(),
+                            Some(url) => rgitui_git::url_without_credentials(url).into(),
                             None => t!("sidebar.remote.no_url"),
                         };
                         let short: SharedString = match full_url {
