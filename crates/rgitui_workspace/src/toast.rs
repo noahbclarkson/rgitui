@@ -99,14 +99,14 @@ impl ToastLayer {
     ///
     /// How long it stays is decided by its level: an error is sticky, because
     /// one hardcoded three-second timeout meant errors vanished before they
-    /// could be read.
+    /// could be read. Returns the id to [dismiss](Self::dismiss_toast) it by.
     pub fn show_toast(
         &mut self,
         message: impl Into<String>,
         kind: ToastKind,
         cx: &mut Context<Self>,
-    ) {
-        self.push(message.into(), kind, None, cx);
+    ) -> usize {
+        self.push(message.into(), kind, None, cx)
     }
 
     /// Show a toast carrying a single action. Returns the id to

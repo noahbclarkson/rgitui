@@ -639,10 +639,7 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         modal: false,
         label: "selectable text",
     },
-    // Overlays and dialogs. `modal: true` marks the ones
-    // `Workspace::any_overlay_active` counts; the three that it does not are
-    // spelled out below, so this table stays a description of what the app does
-    // rather than of what it ought to do.
+    // Overlays and dialogs, all of which `Workspace::any_overlay_active` counts.
     KeyContextNode {
         context: "CommandPalette List",
         parent: Some("Workspace"),
@@ -733,24 +730,22 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         modal: true,
         label: "the stash-branch dialog",
     },
-    // These three are not in `any_overlay_active`, so global shortcuts stay live
-    // behind them.
     KeyContextNode {
         context: "CreatePrDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the pull request dialog",
     },
     KeyContextNode {
         context: "RepoCloneDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the clone dialog",
     },
     KeyContextNode {
         context: "StashSaveDialog",
         parent: Some("Workspace"),
-        modal: false,
+        modal: true,
         label: "the stash dialog",
     },
 ];

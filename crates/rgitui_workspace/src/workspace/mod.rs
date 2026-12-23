@@ -7,10 +7,13 @@ mod key_handler;
 mod layout;
 mod network_activity;
 mod operations;
+mod outcome;
 mod state;
 mod tabs;
 mod undo;
 mod update_checker;
+#[cfg(test)]
+mod view_tests;
 mod workspaces;
 mod worktrees;
 
@@ -22,7 +25,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{div, Bounds, Context, Entity, EventEmitter, Render, Window, WindowHandle};
+use gpui::{div, Bounds, Context, Entity, EventEmitter, Focusable, Render, Window, WindowHandle};
 use rgitui_ai::AiGenerator;
 use rgitui_git::GitProject;
 use rgitui_i18n::Message;
@@ -271,6 +274,10 @@ pub(super) struct ProjectTab {
     pub seen_worktrees: crate::worktree_seen::SeenWorktrees,
     pub unseen_worktrees: std::collections::HashSet<PathBuf>,
     pub worktrees_panel: Entity<crate::worktrees_panel::WorktreesPanel>,
+    /// The workspace's listeners on the entities above. They hold strong
+    /// handles to one another's entities, so they go with the tab: left
+    /// behind, they would keep a closed repository open and watched.
+    pub _subscriptions: std::rc::Rc<[gpui::Subscription]>,
 }
 
 impl ProjectTab {
@@ -336,6 +343,70 @@ impl ProjectTab {
     pub(super) fn bottom_focus_stranded(&self, window: &Window, cx: &gpui::App) -> bool {
         self.bottom_view_with_focus(window, cx)
             .is_some_and(|focused| focused != self.bottom_panel_mode)
+    }
+
+    /// Which of the right column's views holds focus, whether or not it is the
+    /// one being drawn.
+    pub(super) fn right_view_with_focus(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<RightPanelMode> {
+        let views = [
+            (
+                RightPanelMode::Details,
+                self.detail_panel.read(cx).is_focused(window),
+            ),
+            (
+                RightPanelMode::Issues,
+                self.issues_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::PullRequests,
+                self.prs_panel.focus_handle(cx).contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::BranchHealth,
+                self.branch_health_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+            (
+                RightPanelMode::Stashes,
+                self.stashes_panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+            ),
+        ];
+        views
+            .into_iter()
+            .find_map(|(mode, focused)| focused.then_some(mode))
+    }
+
+    /// Whether the right column's view changed while the one before it held
+    /// focus.
+    pub(super) fn right_focus_stranded(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.right_view_with_focus(window, cx)
+            .is_some_and(|focused| focused != self.right_panel_mode)
+    }
+
+    /// Focus the view the right column shows. Only that one is drawn; focusing
+    /// another would strand focus.
+    fn focus_right_panel(&self, window: &mut Window, cx: &mut gpui::App) {
+        let handle = match self.right_panel_mode {
+            RightPanelMode::Details => {
+                self.detail_panel
+                    .update(cx, |panel, cx| panel.focus(window, cx));
+                return;
+            }
+            RightPanelMode::Issues => self.issues_panel.focus_handle(cx),
+            RightPanelMode::PullRequests => self.prs_panel.focus_handle(cx),
+            RightPanelMode::BranchHealth => self.branch_health_panel.focus_handle(cx),
+            RightPanelMode::Stashes => self.stashes_panel.focus_handle(cx),
+        };
+        window.focus(&handle, cx);
     }
 
     pub(super) fn current_view_cache_key(&self, cx: &gpui::App) -> Option<ViewCacheKey> {
@@ -443,17 +514,19 @@ pub(super) struct ActiveOperation {
     pub started_at: Instant,
 }
 
-/// Stores the result of a completed git operation for display in the output bar.
+/// What git printed for an operation that succeeded, once asked for.
 #[derive(Clone)]
 pub(super) struct OperationOutput {
     pub operation: Message,
-    pub output: Message,
-    pub is_error: bool,
-    pub timestamp: Instant,
-    pub expanded: bool,
+    pub output: gpui::SharedString,
 }
 
-pub(super) const OPERATION_OUTPUT_AUTO_HIDE_SECS: u64 = 10;
+/// What the status bar says for a few seconds after something happened.
+#[derive(Clone)]
+pub(super) struct StatusMessage {
+    pub text: Message,
+    pub is_error: bool,
+}
 
 /// A pending "new release available" banner shown above the status bar.
 #[derive(Debug, Clone)]
@@ -476,7 +549,7 @@ pub struct Workspace {
     pub(super) focus: FocusState,
     pub(super) toast_layer: Entity<ToastLayer>,
     pub(super) active_workspace_id: Option<String>,
-    pub(super) status_message: Option<Message>,
+    pub(super) status_message: Option<StatusMessage>,
     pub(super) status_message_gen: u64,
     pub(super) undo_stack: UndoStack,
     pub(super) layout_save_task: Option<gpui::Task<()>>,
@@ -505,6 +578,8 @@ pub struct Workspace {
     /// Workspaces switched away from, most recent first, with their tabs
     /// still open.
     pub(super) parked_workspaces: Vec<(String, workspaces::ParkedWorkspace)>,
+    /// Repositories of the open workspace that could not be opened.
+    pub(super) unavailable_repos: Vec<tabs::UnavailableRepo>,
     /// When each project last fetched in this session, as a Unix timestamp.
     pub(super) last_fetched: std::collections::HashMap<gpui::EntityId, i64>,
 }
@@ -618,6 +693,7 @@ impl Workspace {
             content_bounds: Bounds::default(),
             right_panel_bounds: Bounds::default(),
             right_tab_scroll: gpui::ScrollHandle::new(),
+            project_tab_scroll: gpui::ScrollHandle::new(),
         };
         layout.apply(&layout_settings);
 
@@ -638,6 +714,8 @@ impl Workspace {
                 create_pr_dialog,
                 repo_clone_dialog,
                 workspace_dialog,
+                stash_target: None,
+                pull_request_target: None,
             },
             overlays: OverlayState {
                 command_palette,
@@ -684,6 +762,7 @@ impl Workspace {
             home,
             home_visible: false,
             parked_workspaces: Vec::new(),
+            unavailable_repos: Vec::new(),
             last_fetched: Default::default(),
         }
     }
@@ -788,7 +867,16 @@ impl Workspace {
     /// as a [`Message`] and translated when drawn, so it follows a language
     /// change.
     pub(super) fn set_status_message(&mut self, message: Message, cx: &mut Context<Self>) {
-        self.status_message = Some(message);
+        self.set_status(message, false, cx);
+    }
+
+    /// [`Self::set_status_message`] for something that went wrong.
+    pub(super) fn set_status_error(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.set_status(message, true, cx);
+    }
+
+    fn set_status(&mut self, text: Message, is_error: bool, cx: &mut Context<Self>) {
+        self.status_message = Some(StatusMessage { text, is_error });
         self.status_message_gen += 1;
         let gen = self.status_message_gen;
         cx.spawn(
@@ -1055,12 +1143,7 @@ impl Workspace {
     }
 
     /// Show a temporary toast notification.
-    pub(super) fn show_toast(
-        &mut self,
-        text: impl Into<String>,
-        kind: ToastKind,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
         let message = text.into();
         self.toast_layer
             .update(cx, |layer, cx| layer.show_toast(message.clone(), kind, cx));
@@ -1125,10 +1208,22 @@ impl Workspace {
             .and_then(|p| p.read(cx).default_branch().map(String::from))
             .unwrap_or_else(|| "main".to_string());
         let repo_path = self.effective_worktree_path(cx);
+        self.dialogs.pull_request_target = Some(tab.prs_panel.downgrade());
         self.dialogs.create_pr_dialog.update(cx, |d, cx| {
             d.configure(token, owner, repo, cx);
             d.show_visible(head, base, repo_path, cx);
         });
+    }
+
+    /// Ask for a message and stash the changes of the checkout in view.
+    pub(super) fn open_stash_save_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.active_project().map(Entity::downgrade) else {
+            return;
+        };
+        self.dialogs.stash_target = Some((project, self.effective_worktree_path(cx)));
+        self.dialogs
+            .stash_save_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(cx));
     }
 
     /// Detect which panel currently has focus.
@@ -1144,7 +1239,7 @@ impl Workspace {
             if tab.graph.read(cx).is_focused(window) {
                 return Some(FocusedPanel::Graph);
             }
-            if tab.detail_panel.read(cx).is_focused(window) {
+            if tab.right_view_with_focus(window, cx).is_some() {
                 return Some(FocusedPanel::DetailPanel);
             }
             // Every view the bottom panel can show counts: with the graph hidden,
@@ -1186,9 +1281,7 @@ impl Workspace {
                 FocusedPanel::Graph => {
                     tab.graph.update(cx, |g, cx| g.focus(window, cx));
                 }
-                FocusedPanel::DetailPanel => {
-                    tab.detail_panel.update(cx, |d, cx| d.focus(window, cx));
-                }
+                FocusedPanel::DetailPanel => tab.focus_right_panel(window, cx),
                 // Only the view the bottom panel is showing is drawn; focusing
                 // any other would strand focus on an element missing from the
                 // frame.

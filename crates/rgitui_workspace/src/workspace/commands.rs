@@ -68,6 +68,32 @@ fn count_changed_files(status: &WorkingTreeStatus) -> (usize, usize) {
     (tracked.len(), untracked)
 }
 
+/// Whether `cmd` is about the repository in front, so running it from the home
+/// screen goes back to that repository first. Run behind the home screen it
+/// would seem to do nothing.
+fn acts_on_open_tab(cmd: CommandId) -> bool {
+    !matches!(
+        cmd,
+        CommandId::CommandPalette
+            | CommandId::Settings
+            | CommandId::OpenKeymap
+            | CommandId::OpenThemeEditor
+            | CommandId::Shortcuts
+            | CommandId::Quit
+            | CommandId::Undo
+            | CommandId::OpenRepo
+            | CommandId::PushAll
+            | CommandId::PullAll
+            | CommandId::WorkspaceHome
+            | CommandId::RestoreLastWorkspace
+            | CommandId::SwitchWorkspace
+            | CommandId::NewWorkspace
+            | CommandId::RenameWorkspace
+            | CommandId::DeleteWorkspace
+            | CommandId::DuplicateWorkspace
+    )
+}
+
 impl Workspace {
     /// Entry point for keyboard-invoked commands.
     ///
@@ -81,6 +107,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The home screen has no panels to move between.
+        if self.home_shown() && matches!(cmd, CommandId::FocusNextPanel | CommandId::FocusPrevPanel)
+        {
+            return;
+        }
+        if acts_on_open_tab(cmd) && cmd != CommandId::CloseTab {
+            self.hide_home(cx);
+        }
         match cmd {
             CommandId::CommandPalette => {
                 self.overlays.command_palette.update(cx, |palette, cx| {
@@ -488,6 +522,13 @@ impl Workspace {
     }
 
     pub(super) fn execute_command(&mut self, cmd: CommandId, cx: &mut Context<Self>) {
+        if self.home_shown() && acts_on_open_tab(cmd) {
+            self.hide_home(cx);
+            // The tab was out of sight: show what would be closed instead.
+            if cmd == CommandId::CloseTab {
+                return;
+            }
+        }
         match cmd {
             CommandId::Settings => {
                 self.open_or_focus_settings(cx);
@@ -595,6 +636,23 @@ impl Workspace {
         }
     }
 
+    /// Show `view` in the right column, bringing the column back if it is
+    /// hidden, or go back to the details if it is showing already. Returns
+    /// whether `view` is now shown.
+    fn toggle_right_view(&mut self, view: RightPanelMode, cx: &mut Context<Self>) -> bool {
+        let hidden = self.layout.visibility.right_panel_hidden;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        let shown = hidden || tab.right_panel_mode != view;
+        tab.right_panel_mode = if shown { view } else { RightPanelMode::Details };
+        if hidden {
+            self.toggle_right_panel(cx);
+        }
+        cx.notify();
+        shown
+    }
+
     pub(super) fn execute_tab_command(
         &mut self,
         cmd: CommandId,
@@ -682,9 +740,7 @@ impl Workspace {
                 });
             }
             CommandId::StashSave => {
-                self.dialogs.stash_save_dialog.update(cx, |d, cx| {
-                    d.show_visible(cx);
-                });
+                self.open_stash_save_dialog(cx);
             }
             CommandId::StashPop => {
                 self.pop_latest_stash(cx);
@@ -949,51 +1005,20 @@ impl Workspace {
                 }
             }
             CommandId::ToggleIssues => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::Issues {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::Issues;
-                    }
-                    cx.notify();
-                }
+                self.toggle_right_view(RightPanelMode::Issues, cx);
             }
             CommandId::TogglePullRequests => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::PullRequests {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::PullRequests;
-                    }
-                    cx.notify();
-                }
+                self.toggle_right_view(RightPanelMode::PullRequests, cx);
             }
             CommandId::ToggleBranchHealth => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::BranchHealth {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::BranchHealth;
-                        let bh = active_tab.branch_health_panel.clone();
-                        bh.update(cx, |panel, cx| {
-                            panel.refresh(cx);
-                        });
-                    }
-                    cx.notify();
+                if self.toggle_right_view(RightPanelMode::BranchHealth, cx) {
+                    tab.branch_health_panel
+                        .update(cx, |panel, cx| panel.refresh(cx));
                 }
             }
             CommandId::ToggleStashes => {
-                if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-                    if active_tab.right_panel_mode == RightPanelMode::Stashes {
-                        active_tab.right_panel_mode = RightPanelMode::Details;
-                    } else {
-                        active_tab.right_panel_mode = RightPanelMode::Stashes;
-                        let sp = active_tab.stashes_panel.clone();
-                        sp.update(cx, |panel, cx| {
-                            panel.refresh(cx);
-                        });
-                    }
-                    cx.notify();
+                if self.toggle_right_view(RightPanelMode::Stashes, cx) {
+                    tab.stashes_panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
             }
             CommandId::StashBranch => {
@@ -1589,7 +1614,10 @@ impl Workspace {
 
 /// Branches and their pull requests.
 impl Workspace {
-    pub(super) fn subscribe_prs_panel(panel: &Entity<crate::PrsPanel>, cx: &mut Context<Self>) {
+    pub(super) fn subscribe_prs_panel(
+        panel: &Entity<crate::PrsPanel>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
         cx.subscribe(panel, |this, panel, event: &crate::PrsPanelEvent, cx| {
             if let crate::PrsPanelEvent::BranchPullRequestsChanged = event {
                 let active = this
@@ -1616,7 +1644,6 @@ impl Workspace {
                 }
             }
         })
-        .detach();
     }
 
     /// Each branch of the active repository that has an open pull request,

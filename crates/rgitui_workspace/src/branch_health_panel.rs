@@ -132,6 +132,12 @@ impl BranchHealthPanel {
     }
 }
 
+impl gpui::Focusable for BranchHealthPanel {
+    fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for BranchHealthPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();

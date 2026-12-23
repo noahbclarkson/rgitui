@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use gpui::{Bounds, Entity, EntityId, FocusHandle, Pixels, WeakEntity, WeakFocusHandle};
-use rgitui_git::{GitOperationState, GitOperationUpdate, GitProject};
+use rgitui_git::{
+    GitOperationKind, GitOperationState, GitOperationUpdate, GitProject, OperationFailure,
+};
 
 use crate::{
     BranchDialog, CommandPalette, CommitPanel, ConfirmDialog, CreatePrDialog, InteractiveRebase,
@@ -55,6 +57,8 @@ pub(crate) struct LayoutState {
     /// Where the right column's tab strip is scrolled, when it is too narrow
     /// for every tab.
     pub right_tab_scroll: gpui::ScrollHandle,
+    /// Where the strip of repository tabs is scrolled.
+    pub project_tab_scroll: gpui::ScrollHandle,
 }
 
 impl LayoutState {
@@ -114,6 +118,11 @@ pub(crate) struct DialogState {
     pub create_pr_dialog: Entity<CreatePrDialog>,
     pub repo_clone_dialog: Entity<RepoCloneDialog>,
     pub workspace_dialog: Entity<crate::WorkspaceDialog>,
+    /// The checkout the stash dialog was opened for, and the pull request
+    /// panel the pull request dialog was: another tab may be in front by the
+    /// time the dialog is done.
+    pub stash_target: Option<(WeakEntity<GitProject>, std::path::PathBuf)>,
+    pub pull_request_target: Option<WeakEntity<crate::PrsPanel>>,
 }
 
 /// Overlay entities (command palette, settings, etc).
@@ -166,20 +175,42 @@ pub(crate) struct TabOperations {
     pub active_git_operation: Option<GitOperationUpdate>,
     pub last_failed_git_operation: Option<GitOperationUpdate>,
     pub active_operations: Vec<ActiveOperation>,
+    /// What git printed for an operation that succeeded, while it is shown.
     pub last_operation_output: Option<OperationOutput>,
+    /// Whether the last failure came in the middle of a merge, rebase or the
+    /// like, so it no longer matters once that is over.
+    pub failed_mid_operation: bool,
+    /// Whether the failure banner shows all that git said.
+    pub failure_details_open: bool,
+    /// The toasts on screen for failures of this repository.
+    pub failure_toasts: Vec<FailureToast>,
+}
+
+/// A toast that reports a failed operation, so it can go once it is out of
+/// date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailureToast {
+    pub id: usize,
+    pub kind: GitOperationKind,
+    /// See [`TabOperations::failed_mid_operation`].
+    pub mid_operation: bool,
+    /// It stands in for a banner that shows once the repository is on screen.
+    pub banner_waiting: bool,
 }
 
 impl TabOperations {
-    /// Put away the last failure, along with the output shown for it.
+    /// Put away the last failure.
     pub fn clear_failure(&mut self) {
         self.last_failed_git_operation = None;
-        self.last_operation_output.take_if(|output| output.is_error);
+        self.failed_mid_operation = false;
+        self.failure_details_open = false;
     }
 
     /// Take in a report from the repository's `GitProject`.
     pub fn note(&mut self, update: &GitOperationUpdate) {
         if update.state == GitOperationState::Running {
             self.active_git_operation = Some(update.clone());
+            self.last_operation_output = None;
             self.active_operations.push(ActiveOperation {
                 id: update.id,
                 label: update.summary.clone(),
@@ -190,12 +221,17 @@ impl TabOperations {
         self.active_operations.retain(|op| op.id != update.id);
         self.active_git_operation.take_if(|op| op.id == update.id);
         match update.state {
-            GitOperationState::Failed => self.last_failed_git_operation = Some(update.clone()),
+            GitOperationState::Failed => {
+                if super::outcome::has_banner(update) {
+                    self.clear_failure();
+                    self.last_failed_git_operation = Some(update.clone());
+                }
+            }
             GitOperationState::Succeeded => {
                 if self
                     .last_failed_git_operation
                     .as_ref()
-                    .is_some_and(|failed| update.kind.settles(failed.kind))
+                    .is_some_and(|failed| settles(update.kind, failed))
                 {
                     self.clear_failure();
                 }
@@ -203,6 +239,14 @@ impl TabOperations {
             GitOperationState::Running | GitOperationState::Cancelled => {}
         }
     }
+}
+
+/// Whether `kind` succeeding puts the failure in `failed` behind the user.
+fn settles(kind: GitOperationKind, failed: &GitOperationUpdate) -> bool {
+    kind.settles(failed.kind)
+        // What the push was refused for has been pulled.
+        || (kind == GitOperationKind::Pull
+            && failed.failure == Some(OperationFailure::PushRejected))
 }
 
 /// Focus management state.

@@ -1822,6 +1822,20 @@ impl SettingsState {
         self.settings.layout = layout;
     }
 
+    /// Records that `repo` is the one in front in workspace `workspace_id`.
+    pub fn set_active_repo(&mut self, workspace_id: &str, repo: &Path) {
+        if let Some(workspace) = self
+            .settings
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == workspace_id)
+        {
+            if let Some(index) = workspace.repos.iter().position(|path| path == repo) {
+                workspace.active_repo_index = index;
+            }
+        }
+    }
+
     pub fn save_workspace_snapshot(
         &mut self,
         workspace_id: Option<&str>,
@@ -3508,6 +3522,19 @@ mod tests {
         assert_eq!(first_id, second_id);
         assert_eq!(state.settings.workspaces.len(), 1);
         assert_eq!(state.settings.workspaces[0].repos.len(), 2);
+        assert_eq!(state.settings.workspaces[0].active_repo_index, 1);
+    }
+
+    #[test]
+    fn the_repository_in_front_is_recorded_by_path() {
+        let mut state = test_settings_state();
+        let repos = vec![PathBuf::from("/tmp/repo-a"), PathBuf::from("/tmp/repo-b")];
+        let id = state
+            .save_workspace_snapshot(None, repos, 0, LayoutSettings::default())
+            .expect("save_workspace_snapshot should return an id for non-empty repo lists");
+        state.set_active_repo(&id, Path::new("/tmp/repo-b"));
+        assert_eq!(state.settings.workspaces[0].active_repo_index, 1);
+        state.set_active_repo(&id, Path::new("/tmp/elsewhere"));
         assert_eq!(state.settings.workspaces[0].active_repo_index, 1);
     }
 

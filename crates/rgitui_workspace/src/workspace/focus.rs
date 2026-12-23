@@ -14,7 +14,8 @@
 //! each of them handing focus back, the workspace watches from its render. Focus
 //! is recorded on every frame with no overlay open, so the target is wherever the
 //! user last was however the overlay was opened, and it is handed back only once
-//! the last open overlay has closed.
+//! the last open overlay has closed. An overlay opened over a dialog, as the
+//! command palette can be, hands focus back to the dialog the same way.
 
 use gpui::{Context, WeakFocusHandle, Window};
 
@@ -26,55 +27,49 @@ use super::{BottomPanelMode, FocusedPanel, Workspace};
 pub(crate) enum OverlayTransition<T> {
     /// Nothing to hand back this frame.
     Steady,
-    /// The last open overlay closed. Carries what held focus before the first of
-    /// them opened, if anything did.
+    /// The last open overlay closed, or the one on top of another. Carries what
+    /// held focus before it opened, if anything did.
     Closed(Option<T>),
 }
 
-/// Remembers where focus was before an overlay opened.
+/// Remembers where focus was before each open overlay opened.
 ///
 /// Generic over the recorded target so the transitions can be tested without a
 /// window.
 pub(crate) struct OverlayFocus<T> {
-    overlay_open: bool,
-    return_to: Option<T>,
+    /// What held focus while this many overlays were open; the last entry is
+    /// for as many as are open now.
+    held: Vec<Option<T>>,
 }
 
 impl<T> Default for OverlayFocus<T> {
     fn default() -> Self {
-        Self {
-            overlay_open: false,
-            return_to: None,
-        }
+        Self { held: vec![None] }
     }
 }
 
 impl<T> OverlayFocus<T> {
     /// Advances by one frame.
     ///
-    /// While no overlay is open, `focused` is recorded. Once one opens the
-    /// recording is left as it is, so the overlay's own input never becomes the
-    /// target, and a chain of overlays — a palette command that opens a dialog —
-    /// returns to where the user started.
+    /// While the number of open overlays stays the same, `focused` is recorded.
+    /// Once another opens the recording is left as it is, so the overlay's own
+    /// input never becomes the target, and a chain of overlays — a palette
+    /// command that opens a dialog — returns to where the user started.
     pub(crate) fn observe(
         &mut self,
-        overlay_open: bool,
+        open_overlays: usize,
         focused: impl FnOnce() -> Option<T>,
     ) -> OverlayTransition<T> {
-        match (self.overlay_open, overlay_open) {
-            (false, false) => {
-                self.return_to = focused();
-                OverlayTransition::Steady
-            }
-            (true, false) => {
-                self.overlay_open = false;
-                OverlayTransition::Closed(self.return_to.take())
-            }
-            (_, true) => {
-                self.overlay_open = true;
-                OverlayTransition::Steady
-            }
+        let were_open = self.held.len() - 1;
+        if open_overlays < were_open {
+            self.held.truncate(open_overlays + 1);
+            return OverlayTransition::Closed(self.held[open_overlays].take());
         }
+        self.held.resize_with(open_overlays + 1, || None);
+        if open_overlays == were_open {
+            self.held[open_overlays] = focused();
+        }
+        OverlayTransition::Steady
     }
 }
 
@@ -115,8 +110,8 @@ impl Workspace {
     /// overlay is open, and hands it back after the last one closes or after the
     /// panel holding it is swapped out.
     pub(super) fn track_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let overlay_open = self.any_overlay_visible(cx);
-        let transition = self.focus.overlay_focus.observe(overlay_open, || {
+        let open_overlays = self.open_overlays(cx);
+        let transition = self.focus.overlay_focus.observe(open_overlays, || {
             window.focused(cx).map(|handle| handle.downgrade())
         });
         let drawn = self
@@ -128,7 +123,7 @@ impl Workspace {
             OverlayTransition::Closed(return_to) => Some((return_to, FocusedPanel::Graph)),
             // An open overlay holds focus itself; a panel swapped out underneath
             // it is dealt with once the overlay closes.
-            OverlayTransition::Steady if overlay_open => None,
+            OverlayTransition::Steady if open_overlays > 0 => None,
             OverlayTransition::Steady => replacement.map(|panel| (None, panel)),
         };
         if let Some((return_to, fallback)) = hand_back {
@@ -157,7 +152,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.any_overlay_visible(cx) || focus_reaches_workspace(window) {
+        if self.any_overlay_active(cx) {
+            // The dialog that was underneath takes the keyboard back, wherever
+            // the overlay above it left it. One that was swapped for another
+            // is no longer drawn, and the other has focused itself.
+            if let Some(handle) = return_to.and_then(|handle| handle.upgrade()) {
+                let focused = window.focused(cx);
+                window.focus(&handle, cx);
+                if !focus_reaches_workspace(window) {
+                    if let Some(focused) = focused {
+                        window.focus(&focused, cx);
+                    }
+                }
+            }
+            return;
+        }
+        if focus_reaches_workspace(window) {
             return;
         }
         log::debug!(
@@ -193,15 +203,15 @@ mod tests {
     fn returns_to_what_was_focused_before_the_overlay_opened() {
         let mut focus = OverlayFocus::default();
         assert_eq!(
-            focus.observe(false, || Some("graph")),
+            focus.observe(0, || Some("graph")),
             OverlayTransition::Steady
         );
         assert_eq!(
-            focus.observe(true, || Some("palette input")),
+            focus.observe(1, || Some("palette input")),
             OverlayTransition::Steady
         );
         assert_eq!(
-            focus.observe(false, || Some("palette input")),
+            focus.observe(0, || Some("palette input")),
             OverlayTransition::Closed(Some("graph"))
         );
     }
@@ -209,11 +219,11 @@ mod tests {
     #[test]
     fn records_the_latest_focus_however_the_overlay_was_opened() {
         let mut focus = OverlayFocus::default();
-        focus.observe(false, || Some("sidebar"));
-        focus.observe(false, || Some("graph"));
-        focus.observe(true, || None);
+        focus.observe(0, || Some("sidebar"));
+        focus.observe(0, || Some("graph"));
+        focus.observe(1, || None);
         assert_eq!(
-            focus.observe(false, || None),
+            focus.observe(0, || None),
             OverlayTransition::Closed(Some("graph"))
         );
     }
@@ -221,16 +231,34 @@ mod tests {
     #[test]
     fn waits_until_every_chained_overlay_has_closed() {
         let mut focus = OverlayFocus::default();
-        focus.observe(false, || Some("graph"));
-        focus.observe(true, || Some("palette input"));
+        focus.observe(0, || Some("graph"));
+        focus.observe(1, || Some("palette input"));
         // "Create Branch" hid the palette in the same update that opened the
         // dialog, so no frame is drawn with neither on screen.
         assert_eq!(
-            focus.observe(true, || Some("branch name")),
+            focus.observe(1, || Some("branch name")),
             OverlayTransition::Steady
         );
         assert_eq!(
-            focus.observe(false, || Some("branch name")),
+            focus.observe(0, || Some("branch name")),
+            OverlayTransition::Closed(Some("graph"))
+        );
+    }
+
+    #[test]
+    fn the_palette_closing_over_a_dialog_returns_to_the_dialog() {
+        let mut focus = OverlayFocus::default();
+        focus.observe(0, || Some("graph"));
+        focus.observe(1, || Some("confirm button"));
+        focus.observe(1, || Some("confirm button"));
+        focus.observe(2, || Some("palette input"));
+        focus.observe(2, || Some("palette input"));
+        assert_eq!(
+            focus.observe(1, || Some("palette input")),
+            OverlayTransition::Closed(Some("confirm button"))
+        );
+        assert_eq!(
+            focus.observe(0, || Some("confirm button")),
             OverlayTransition::Closed(Some("graph"))
         );
     }
@@ -238,16 +266,16 @@ mod tests {
     #[test]
     fn hands_focus_back_once_per_close() {
         let mut focus = OverlayFocus::default();
-        focus.observe(false, || Some("graph"));
-        focus.observe(true, || None);
-        focus.observe(false, || None);
+        focus.observe(0, || Some("graph"));
+        focus.observe(1, || None);
+        focus.observe(0, || None);
         assert_eq!(
-            focus.observe(false, || Some("sidebar")),
+            focus.observe(0, || Some("sidebar")),
             OverlayTransition::Steady
         );
-        focus.observe(true, || None);
+        focus.observe(1, || None);
         assert_eq!(
-            focus.observe(false, || None),
+            focus.observe(0, || None),
             OverlayTransition::Closed(Some("sidebar"))
         );
     }
@@ -255,11 +283,8 @@ mod tests {
     #[test]
     fn an_overlay_open_from_the_first_frame_has_nothing_to_return_to() {
         let mut focus = OverlayFocus::<&str>::default();
-        focus.observe(true, || None);
-        assert_eq!(
-            focus.observe(false, || None),
-            OverlayTransition::Closed(None)
-        );
+        focus.observe(1, || None);
+        assert_eq!(focus.observe(0, || None), OverlayTransition::Closed(None));
     }
 
     #[test]

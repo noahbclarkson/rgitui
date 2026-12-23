@@ -132,11 +132,17 @@ impl AppRoot {
                 if let Some(snapshot) = init.startup_workspace {
                     if let Err(error) = ws.restore_workspace_snapshot(snapshot, cx) {
                         log::error!("Failed to restore saved workspace: {}", error);
+                        ws.show_toast(error.to_string(), rgitui_workspace::ToastKind::Error, cx);
                     }
                 } else {
                     for repo_path in init.repos_to_open {
                         if let Err(error) = ws.open_repo(repo_path, cx) {
                             log::error!("Failed to open repo: {}", error);
+                            ws.show_toast(
+                                error.to_string(),
+                                rgitui_workspace::ToastKind::Error,
+                                cx,
+                            );
                         }
                     }
                     ws.refresh_all_tabs_prioritized(cx);
@@ -145,6 +151,7 @@ impl AppRoot {
                 for repo_path in init.repos_to_open {
                     if let Err(error) = ws.open_repo(repo_path, cx) {
                         log::error!("Failed to open repo: {}", error);
+                        ws.show_toast(error.to_string(), rgitui_workspace::ToastKind::Error, cx);
                     }
                 }
                 ws.refresh_all_tabs_prioritized(cx);
