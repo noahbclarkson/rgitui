@@ -54,15 +54,7 @@ impl Workspace {
         // Normalise UNC/WSL2 paths on Windows before any validation or open.
         let path = rgitui_git::normalize_repo_path(path);
         log::info!("open_repo: path={}", path.display());
-        // Check if already open
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.project.read(cx).repo_path() == path)
-        {
-            log::debug!("open_repo: already open at tab {}", idx);
-            self.home_visible = false;
-            self.set_active_tab(idx, cx);
+        if self.show_open_repo(&path, cx) {
             return Ok(());
         }
 
@@ -93,6 +85,12 @@ impl Workspace {
         );
         if let Some(err) = open_error {
             anyhow::bail!("{}", err);
+        }
+        // git resolves symbolic links and short Windows names, so only now is
+        // the path the one another tab of this repository goes by.
+        let resolved = project.read(cx).repo_path().to_path_buf();
+        if self.show_open_repo(&resolved, cx) {
+            return Ok(());
         }
         // Refresh is orchestrated by the caller to prioritize the active tab.
 
@@ -316,6 +314,21 @@ impl Workspace {
         Ok(())
     }
 
+    /// Bring the tab of the repository at `path` to the front, if it has one.
+    fn show_open_repo(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.project.read(cx).repo_path() == path)
+        else {
+            return false;
+        };
+        log::debug!("open_repo: already open at tab {}", index);
+        self.home_visible = false;
+        self.set_active_tab(index, cx);
+        true
+    }
+
     /// Bring tab `index` to the front.
     ///
     /// Every tab switch goes through here. The project in front refreshes on
@@ -537,8 +550,12 @@ impl Workspace {
         self.apply_layout_settings(&snapshot.layout);
 
         let mut unavailable = Vec::new();
+        let mut in_front = 0;
         for (position, repo_path) in snapshot.repos.iter().enumerate() {
             match self.open_tab(repo_path.clone(), cx) {
+                // Taken from the tab just opened: its path need not be spelled
+                // the way the workspace has it.
+                Ok(()) if position == snapshot.active_repo_index => in_front = self.active_tab,
                 Ok(()) => {}
                 Err(error) => {
                     unavailable.push(UnavailableRepo {
@@ -565,11 +582,7 @@ impl Workspace {
             );
         }
 
-        let in_front = snapshot
-            .repos
-            .get(snapshot.active_repo_index)
-            .and_then(|path| self.tab_of_repo(path, cx));
-        self.active_tab = in_front.unwrap_or(0);
+        self.active_tab = in_front;
         self.mark_active_project(cx);
         self.layout
             .project_tab_scroll
@@ -586,13 +599,6 @@ impl Workspace {
         self.persist_workspace_snapshot(cx);
         cx.notify();
         Ok(())
-    }
-
-    fn tab_of_repo(&self, path: &Path, cx: &Context<Self>) -> Option<usize> {
-        let path = rgitui_git::normalize_repo_path(path.to_path_buf());
-        self.tabs
-            .iter()
-            .position(|tab| tab.project.read(cx).repo_path() == path)
     }
 
     /// Say which repositories of the workspace just opened are missing, and

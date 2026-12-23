@@ -580,6 +580,9 @@ easier to read and to use from the keyboard.
   write the result differently, so rgitui went on asking for more marks.
 - **A file that took a folder's place can be unstaged**, and its diff no
   longer mixes in what was in the folder.
+- **A repository opened through a symbolic link is recognised as the one it
+  is.** Reopening a workspace brings the right tab to the front, and opening
+  the repository again no longer adds a second tab.
 
 ## [0.6.1] - 2026-12-12
 

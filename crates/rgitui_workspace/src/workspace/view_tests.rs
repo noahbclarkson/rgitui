@@ -237,11 +237,10 @@ fn a_right_column_view_comes_back_with_the_column() {
 fn a_missing_repository_stays_in_its_workspace() {
     let repos = [TempRepo::with_commits(1), TempRepo::with_commits(1)];
     let missing = repos[0].path().with_file_name("not-connected");
-    let paths = vec![
-        repos[0].path().to_path_buf(),
-        missing,
-        repos[1].path().to_path_buf(),
-    ];
+    // As git spells them: a temporary folder can be behind a symbolic link or a
+    // short Windows name.
+    let resolved = |repo: &TempRepo| repo.repo().workdir().unwrap().to_path_buf();
+    let paths = vec![resolved(&repos[0]), missing, resolved(&repos[1])];
     let saved = |cx: &gpui::App| {
         cx.global::<rgitui_settings::SettingsState>()
             .most_recent_workspace()
@@ -255,7 +254,7 @@ fn a_missing_repository_stays_in_its_workspace() {
         let snapshot = saved(cx);
         workspace.restore_workspace_snapshot(snapshot, cx).unwrap();
         assert_eq!(workspace.tabs.len(), 2);
-        assert_eq!(workspace.active_tab, 1, "found by path, not by position");
+        assert_eq!(workspace.active_tab, 1, "the missing one has no tab");
         assert_eq!(saved(cx).repos, paths);
         assert_eq!(saved(cx).active_repo_index, 2);
 
@@ -264,6 +263,29 @@ fn a_missing_repository_stays_in_its_workspace() {
         assert_eq!(after.repos.len(), 2);
         assert!(after.repos.contains(&paths[1]));
         assert_eq!(after.repos[after.active_repo_index], paths[2]);
+    });
+}
+
+/// Git reports the folder behind a link, not the link.
+#[cfg(unix)]
+#[test]
+fn a_repository_behind_a_link_is_the_same_repository() {
+    let repos = [TempRepo::with_commits(1), TempRepo::with_commits(1)];
+    let link = repos[0].path().join("link");
+    std::os::unix::fs::symlink(repos[1].path(), &link).unwrap();
+
+    let mut workspace = open(&[]);
+    workspace.update(|workspace, _, cx| {
+        let settings = cx.global_mut::<rgitui_settings::SettingsState>();
+        let paths = vec![repos[0].path().to_path_buf(), link.clone()];
+        settings.save_workspace_snapshot(None, paths, 1, Default::default());
+        let snapshot = settings.most_recent_workspace().cloned().unwrap();
+        workspace.restore_workspace_snapshot(snapshot, cx).unwrap();
+        assert_eq!((workspace.tabs.len(), workspace.active_tab), (2, 1));
+
+        workspace.set_active_tab(0, cx);
+        workspace.open_repo(link, cx).unwrap();
+        assert_eq!((workspace.tabs.len(), workspace.active_tab), (2, 1));
     });
 }
 

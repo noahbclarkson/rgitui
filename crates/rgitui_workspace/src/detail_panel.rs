@@ -3077,7 +3077,6 @@ mod tests {
             );
             (row.file_name.to_string(), row.dir_path.to_string())
         };
-        let dir = |parts: &[&str]| parts.iter().collect::<PathBuf>().display().to_string();
         assert_eq!(
             row("src/a.rs", "src/b.rs"),
             ("a.rs → b.rs".into(), "src".into())
@@ -3085,7 +3084,7 @@ mod tests {
         assert_eq!(row("a.rs", "src/a.rs"), ("a.rs".into(), ". → src".into()));
         assert_eq!(
             row("lib/x/a.rs", "src/a.rs"),
-            ("a.rs".into(), format!("{} → src", dir(&["lib", "x"])))
+            ("a.rs".into(), "lib/x → src".into())
         );
     }
 
