@@ -293,3 +293,65 @@ fn a_revert_that_stops_is_not_a_failure_and_leaves_nothing_behind() {
     assert_eq!(failures(&workspace), (None, 0));
     drop(project);
 }
+
+/// A changed file's blame and history open from the sidebar, over the diff that
+/// would otherwise be shown.
+#[test]
+fn a_changed_file_opens_straight_to_its_blame_or_history() {
+    let repo = TempRepo::init();
+    repo.commit_file("file.txt", "one\n", "one");
+    repo.write_file("file.txt", "two\n");
+    let mut workspace = open(&[&repo]);
+    for (event, mode) in [
+        (
+            crate::SidebarEvent::ShowFileBlame {
+                path: "file.txt".into(),
+                staged: false,
+            },
+            BottomPanelMode::Blame,
+        ),
+        (
+            crate::SidebarEvent::ShowFileHistory {
+                path: "file.txt".into(),
+                staged: false,
+            },
+            BottomPanelMode::FileHistory,
+        ),
+    ] {
+        let sidebar = workspace.read(|workspace, _| workspace.tabs[0].sidebar.clone());
+        workspace.update(|_, _, cx| sidebar.update(cx, |_, cx| cx.emit(event)));
+        settle(&mut workspace);
+        workspace.read(|workspace, cx| {
+            let tab = &workspace.tabs[0];
+            assert_eq!(tab.bottom_panel_mode, mode);
+            assert_eq!(tab.diff_viewer.read(cx).file_path(), Some("file.txt"));
+        });
+    }
+}
+
+/// Discarding a folder asks first, and says when files will be deleted.
+#[test]
+fn discarding_a_folder_asks_first_and_then_discards_all_of_it() {
+    let repo = TempRepo::init();
+    repo.commit_file("src/a.txt", "one\n", "one");
+    repo.write_file("src/a.txt", "two\n");
+    repo.write_file("src/new.txt", "new\n");
+    let mut workspace = open(&[&repo]);
+    let sidebar = workspace.read(|workspace, _| workspace.tabs[0].sidebar.clone());
+    workspace.update(|_, _, cx| {
+        sidebar.update(cx, |_, cx| {
+            cx.emit(crate::SidebarEvent::DiscardFiles {
+                folder: "src".into(),
+                paths: vec!["src/a.txt".into(), "src/new.txt".into()],
+            })
+        })
+    });
+    settle(&mut workspace);
+    assert!(dialog_open(&workspace));
+    assert!(repo.path().join("src/new.txt").exists());
+
+    press(&mut workspace, "enter");
+    let kept = std::fs::read_to_string(repo.path().join("src/a.txt")).unwrap();
+    assert_eq!(kept.trim_end(), "one");
+    assert!(!repo.path().join("src/new.txt").exists());
+}

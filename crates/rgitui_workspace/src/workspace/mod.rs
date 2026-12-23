@@ -3,6 +3,7 @@ mod bottom_views;
 mod census;
 mod commands;
 mod events;
+mod file_actions;
 mod focus;
 mod key_handler;
 mod layout;

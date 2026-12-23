@@ -17,6 +17,13 @@ pub enum ConfirmAction {
     DiscardFile(String),
     /// Discard an untracked file, which deletes it.
     DeleteUntrackedFile(String),
+    /// Discard the unstaged changes to `paths`, all inside `folder`. The
+    /// `untracked` ones among them are deleted.
+    DiscardFiles {
+        folder: String,
+        paths: Vec<PathBuf>,
+        untracked: usize,
+    },
     /// Discard the changes to `files` tracked files.
     DiscardAll {
         files: usize,
@@ -187,6 +194,7 @@ impl ConfirmDialog {
         match action {
             Some(
                 ConfirmAction::DiscardFile(_)
+                | ConfirmAction::DiscardFiles { .. }
                 | ConfirmAction::DiscardPart { .. }
                 | ConfirmAction::DiscardAll { .. },
             ) => {
@@ -223,6 +231,28 @@ impl ConfirmDialog {
             ConfirmAction::DeleteUntrackedFile(path) => (
                 t!("confirm.title.delete_untracked_file"),
                 t!("confirm.body.delete_untracked_file", path = path),
+            ),
+            ConfirmAction::DiscardFiles {
+                folder,
+                paths,
+                untracked,
+            } => (
+                t!("confirm.title.discard_file"),
+                if *untracked == paths.len() {
+                    tp!(
+                        "confirm.body.delete_untracked_files",
+                        *untracked,
+                        folder = folder
+                    )
+                } else if *untracked > 0 {
+                    tp!(
+                        "confirm.body.discard_files_untracked",
+                        *untracked,
+                        folder = folder
+                    )
+                } else {
+                    tp!("confirm.body.discard_files", paths.len(), folder = folder)
+                },
             ),
             ConfirmAction::PushAll(repositories) => (
                 t!("confirm.push_all"),

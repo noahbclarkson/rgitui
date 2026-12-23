@@ -243,6 +243,12 @@ impl Workspace {
         let project_weak = project.downgrade();
         let branch_health_panel =
             cx.new(|cx| crate::BranchHealthPanel::new(cx, project_weak.clone()));
+        subscriptions.push(cx.subscribe(
+            &branch_health_panel,
+            |this, _, event: &crate::BranchHealthEvent, cx| {
+                this.handle_branch_health_event(event, cx);
+            },
+        ));
         let stashes_panel =
             cx.new(|cx| crate::StashesPanel::new(cx, project_weak, workspace_weak.clone()));
 

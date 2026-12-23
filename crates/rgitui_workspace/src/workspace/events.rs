@@ -801,6 +801,12 @@ pub(super) fn subscribe_confirm_dialog(
                                     .detach();
                             });
                         }
+                        ConfirmAction::DiscardFiles { paths, .. } => {
+                            let worktree_path = this.effective_worktree_path(cx);
+                            project.update(cx, |proj, cx| {
+                                proj.discard_changes_at(paths, &worktree_path, cx).detach();
+                            });
+                        }
                         ConfirmAction::DiscardPart { change, worktree } => {
                             start_partial_change(this, &project, change.clone(), worktree, cx);
                         }
@@ -1450,8 +1456,7 @@ pub(super) fn subscribe_project(
                                     // pane for a file that's left the change set.
                                     dv.update(cx, |dv, cx| dv.clear(cx));
                                     dp.update(cx, |dp, cx| dp.clear_working_file(cx));
-                                    sidebar
-                                        .update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
+                                    sidebar.update(cx, |sidebar, cx| sidebar.clear_selection(cx));
                                 } else {
                                     dv.update(cx, |dv, cx| {
                                         let source = DiffSource::working_tree(is_staged);
@@ -1531,51 +1536,18 @@ pub(super) fn subscribe_sidebar(
             | SidebarEvent::WorktreeSetLocked(..)
             | SidebarEvent::WorktreePrune
             | SidebarEvent::BranchReview(_) => this.handle_worktree_sidebar_event(event, cx),
+            SidebarEvent::StageFiles(_)
+            | SidebarEvent::UnstageFiles(_)
+            | SidebarEvent::OpenFile(_)
+            | SidebarEvent::RevealPath(_)
+            | SidebarEvent::ShowFileHistory { .. }
+            | SidebarEvent::ShowFileBlame { .. }
+            | SidebarEvent::IgnorePath(_) => {
+                this.handle_file_sidebar_event(&project, &sidebar_ref, event, cx)
+            }
             SidebarEvent::FileSelected { path, staged } => {
                 log::info!("FileSelected: path={} staged={}", path, staged);
-                let path_buf = std::path::PathBuf::from(path);
-                let p = path.clone();
-                let is_staged = *staged;
-                let repo_path = this.effective_worktree_path(cx);
-                let dv = diff_viewer.clone();
-                let source = DiffSource::working_tree(is_staged);
-                let request_generation = dv.update(cx, |dv, cx| {
-                    dv.set_diff_loading(p.clone(), source.clone(), cx)
-                });
-                show_file_in_details(this, &sidebar_ref, path, is_staged, cx);
-                let options = diff_content_options(cx);
-
-                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            rgitui_git::compute_file_diff(&repo_path, &path_buf, is_staged, options)
-                        })
-                        .await;
-                    cx.update(|cx| match result {
-                        Ok(diff) => {
-                            dv.update(cx, |dv, cx| {
-                                if dv.generation() != request_generation
-                                    || dv.file_path() != Some(p.as_str())
-                                {
-                                    return;
-                                }
-                                dv.set_diff(diff, p, source, cx)
-                            });
-                        }
-                        Err(error) => {
-                            log::error!("Failed to get diff: {}", error);
-                            dv.update(cx, |dv, cx| {
-                                if dv.generation() == request_generation
-                                    && dv.file_path() == Some(p.as_str())
-                                {
-                                    dv.set_error(format!("Failed to load '{}': {}", p, error), cx);
-                                }
-                            });
-                        }
-                    });
-                })
-                .detach();
+                this.show_working_file(&sidebar_ref, path, *staged, None, cx);
             }
             SidebarEvent::ConflictFileSelected(path) => {
                 let path_buf = std::path::PathBuf::from(path);
@@ -1697,9 +1669,29 @@ pub(super) fn subscribe_sidebar(
                     cd.show_visible(action, cx);
                 });
             }
+            SidebarEvent::DiscardFiles { folder, paths } => {
+                let untracked = this.tabs.get(this.active_tab).map_or(0, |tab| {
+                    let (status, _) = active_worktree_status(tab, tab.project.read(cx));
+                    status
+                        .unstaged
+                        .iter()
+                        .filter(|file| file.kind == rgitui_git::FileChangeKind::Untracked)
+                        .filter(|file| paths.contains(&file.path))
+                        .count()
+                });
+                if !paths.is_empty() {
+                    let action = ConfirmAction::DiscardFiles {
+                        folder: folder.clone(),
+                        paths: paths.clone(),
+                        untracked,
+                    };
+                    this.dialogs.confirm_dialog.update(cx, |cd, cx| {
+                        cd.show_visible(action, cx);
+                    });
+                }
+            }
             SidebarEvent::StashSelected(oid) => {
                 let oid = *oid;
-                sidebar_ref.update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
                 let repo_path = project.read(cx).repo_path().to_path_buf();
                 let dv = diff_viewer.clone();
                 let dp = detail_panel_ref.clone();
@@ -1798,6 +1790,7 @@ pub(super) fn subscribe_sidebar(
             SidebarEvent::TagSelected(name) => {
                 let proj = project.read(cx);
                 if let Ok(oid) = proj.resolve_tag_to_oid(name) {
+                    sidebar_ref.update(cx, |sidebar, _| sidebar.selection_leads_to(oid));
                     if let Some(tab) = this.tabs.get(this.active_tab) {
                         tab.graph.update(cx, |g, cx| {
                             g.scroll_to_commit(oid, cx);
@@ -1843,6 +1836,7 @@ pub(super) fn subscribe_sidebar(
             SidebarEvent::BranchSelected(name) => {
                 let proj = project.read(cx);
                 if let Ok(oid) = proj.resolve_branch_to_oid(name) {
+                    sidebar_ref.update(cx, |sidebar, _| sidebar.selection_leads_to(oid));
                     if let Some(tab) = this.tabs.get(this.active_tab) {
                         tab.graph.update(cx, |g, cx| {
                             g.scroll_to_commit(oid, cx);
@@ -1852,7 +1846,7 @@ pub(super) fn subscribe_sidebar(
                     log::warn!("Could not resolve branch '{}' to a commit", name);
                 }
             }
-            SidebarEvent::BranchCopyName(name) => {
+            SidebarEvent::CopyText(name) => {
                 let name = name.clone();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()));
                 this.show_toast(
@@ -2150,7 +2144,7 @@ pub(super) fn subscribe_graph(
                     // The diff shows the commit's files from here on.
                     if let Some(tab) = this.tabs.iter().find(|tab| tab.graph == graph_entity) {
                         tab.sidebar
-                            .update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
+                            .update(cx, |sidebar, cx| sidebar.commit_shown(commit_oid, cx));
                     }
 
                     // Extract everything we need from the project before
@@ -2545,7 +2539,7 @@ pub(super) fn subscribe_graph(
                         .map(|tab| tab.sidebar.clone());
                     if let Some(sidebar) = sidebar {
                         sidebar.update(cx, |sidebar, cx| {
-                            sidebar.clear_selected_file(cx);
+                            sidebar.clear_selection(cx);
                             if let Some((path, staged)) = first {
                                 sidebar.select_file(&path, staged, cx);
                             }
@@ -2704,7 +2698,7 @@ pub(super) fn subscribe_detail_panel(
 
 /// Lists the checkout's changes in the details, with `path` marked, while the
 /// diff shows that file, and moves the graph onto the row they belong to.
-fn show_file_in_details(
+pub(super) fn show_file_in_details(
     workspace: &Workspace,
     sidebar: &Entity<Sidebar>,
     path: &str,
