@@ -641,6 +641,7 @@ pub fn compute_three_way_conflict_diff(
         is_binary,
         is_special_file,
         result_mode,
+        sides: super::conflict_sides::conflict_sides(&repo),
     })
 }
 

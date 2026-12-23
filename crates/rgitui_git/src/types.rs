@@ -629,6 +629,24 @@ pub struct ThreeWayFileDiff {
     pub is_special_file: bool,
     /// File mode selected by libgit2 for an assembled text result.
     pub result_mode: u32,
+    /// What the two sides are called.
+    pub sides: ConflictSides,
+}
+
+/// Where one side of a conflict came from, as far as it is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictSide {
+    /// The branch the side is on.
+    pub name: Option<String>,
+    pub oid: Option<git2::Oid>,
+}
+
+/// Where the current ("ours") and incoming ("theirs") sides of a conflict came
+/// from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictSides {
+    pub current: ConflictSide,
+    pub incoming: ConflictSide,
 }
 
 impl ThreeWayFileDiff {

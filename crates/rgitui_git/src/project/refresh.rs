@@ -776,9 +776,9 @@ fn parse_co_authors(message: &str) -> (String, Vec<Signature>) {
 }
 
 /// Record separator that won't appear in commit messages.
-const LOG_RECORD_SEP: &str = "\x1e";
+pub(super) const LOG_RECORD_SEP: &str = "\x1e";
 /// Field separator within a single commit-log record.
-const LOG_FIELD_SEP: &str = "\x1d";
+pub(super) const LOG_FIELD_SEP: &str = "\x1d";
 
 /// The `--format` argument value for the commit-log subprocess, shared by the
 /// full-refresh loader and the incremental load-more loader so the field layout
