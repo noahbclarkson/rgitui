@@ -357,6 +357,21 @@ impl Workspace {
         );
     }
 
+    /// Merge `branch` into the checkout in view.
+    pub(super) fn merge(
+        &mut self,
+        project: &Entity<GitProject>,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_with_head_undo(
+            project,
+            msg!("workspace.undo.label.merge", branch = &branch),
+            move |proj, worktree_path, cx| proj.merge_branch_at(&branch, worktree_path, cx),
+            cx,
+        );
+    }
+
     /// Reset the checkout in view to `target`: a commit id, or `HEAD`.
     pub(super) fn reset(
         &mut self,

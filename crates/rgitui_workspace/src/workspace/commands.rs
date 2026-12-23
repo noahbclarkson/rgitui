@@ -1759,12 +1759,7 @@ impl Workspace {
                         .detach()
                 });
             }
-            RefPickerMode::Merge => {
-                project.update(cx, |proj, cx| {
-                    proj.merge_branch_at(&picked.name, &worktree_path, cx)
-                        .detach()
-                });
-            }
+            RefPickerMode::Merge => self.merge(&project, picked.name.clone(), cx),
             RefPickerMode::Delete => self.confirm_branch_delete(picked.name.clone(), cx),
         }
     }

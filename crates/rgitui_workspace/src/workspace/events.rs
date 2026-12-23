@@ -1827,11 +1827,7 @@ pub(super) fn subscribe_sidebar(
                 );
             }
             SidebarEvent::MergeBranch(name) => {
-                let name = name.clone();
-                let worktree_path = this.effective_worktree_path(cx);
-                project.update(cx, |proj, cx| {
-                    proj.merge_branch_at(&name, &worktree_path, cx).detach();
-                });
+                this.merge(&project, name.clone(), cx);
             }
             SidebarEvent::BranchCreate => {
                 let taken = this.local_branch_names(cx);

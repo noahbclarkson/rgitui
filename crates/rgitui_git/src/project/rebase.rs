@@ -343,7 +343,7 @@ impl GitProject {
                             operation_id,
                             GitOperationKind::Rebase,
                             msgp!("git.rebase.done", entry_count),
-                            (Some(msg!("git.rebase.detail")), None, branch_name.clone()),
+                            (None, None, branch_name.clone()),
                             cx,
                         );
                         return Ok(());

@@ -832,9 +832,7 @@ impl GitProject {
                                 kind,
                                 msg,
                                 (
-                                    details
-                                        .map(Message::verbatim)
-                                        .or(Some(msg!("git.push.detail"))),
+                                    details.map(Message::verbatim),
                                     Some(remote_name.clone()),
                                     Some(remote_branch_name.clone()),
                                 ),

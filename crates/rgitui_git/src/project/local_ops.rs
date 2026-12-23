@@ -2094,7 +2094,7 @@ impl GitProject {
                                     operation_id,
                                     GitOperationKind::Merge,
                                     summary,
-                                    (Some(msg!("git.merge.detail")), None, current_branch.clone()),
+                                    (None, None, current_branch.clone()),
                                     cx,
                                 );
                                 Ok(())

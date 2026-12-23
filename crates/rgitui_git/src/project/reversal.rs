@@ -662,6 +662,28 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_whole_merge_takes_its_files_away_and_leaves_no_merge() {
+        for how in ["--no-ff", "--ff-only"] {
+            let repo = TempRepo::init();
+            repo.commit_file("a.txt", "one\n", "first");
+            git(repo.path(), &["checkout", "-qb", "side"]);
+            repo.commit_file("b.txt", "side\n", "on side");
+            git(repo.path(), &["checkout", "-q", "-"]);
+            repo.write_file("a.txt", "edited\n");
+            let before = position(&repo);
+            git(repo.path(), &["merge", "-q", "--no-edit", how, "side"]);
+            let head_move =
+                HeadMove::between(&before, position(&repo), HeadRestore::Files).unwrap();
+
+            undo(&repo, &Reversal::MoveHead(head_move)).unwrap();
+
+            assert_eq!(repo.head_oid(), before.oid, "{how}");
+            assert_eq!(repo.repo().state(), git2::RepositoryState::Clean, "{how}");
+            assert_eq!(porcelain(repo.path()), " M a.txt\n", "{how}");
+        }
+    }
+
+    #[test]
     fn undoing_an_amended_merge_does_not_start_a_merge() {
         let repo = TempRepo::init();
         repo.commit_file("a.txt", "one\n", "first");
