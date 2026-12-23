@@ -326,6 +326,39 @@ pub struct AgentPattern {
     pub email: String,
 }
 
+/// What the commit graph's rows show, chosen in its own Display Settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphDisplaySettings {
+    /// How many characters of each hash are shown, 0 for the length git
+    /// abbreviates to.
+    pub sha_length: u8,
+    pub author_column: bool,
+    /// The author's email after their name.
+    pub author_email: bool,
+    pub date_column: bool,
+    /// Dates rather than how long ago.
+    pub absolute_dates: bool,
+    pub avatars: bool,
+    pub lanes: bool,
+    pub ref_badges: bool,
+}
+
+impl Default for GraphDisplaySettings {
+    fn default() -> Self {
+        Self {
+            sha_length: 0,
+            author_column: true,
+            author_email: false,
+            date_column: true,
+            absolute_dates: false,
+            avatars: true,
+            lanes: true,
+            ref_badges: true,
+        }
+    }
+}
+
 /// Where the commit graph shows who wrote each commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -539,6 +572,8 @@ pub struct AppSettings {
     pub graph_node_style: GraphNodeStyle,
     #[serde(default = "default_show_subject_column")]
     pub show_subject_column: bool,
+    #[serde(default)]
+    pub graph_display: GraphDisplaySettings,
     #[serde(default = "default_author_column_width")]
     pub author_column_width: f32,
     #[serde(default = "default_date_column_width")]
@@ -1501,6 +1536,7 @@ impl Default for AppSettings {
             graph_style: GraphStyle::default(),
             graph_node_style: GraphNodeStyle::default(),
             show_subject_column: default_show_subject_column(),
+            graph_display: GraphDisplaySettings::default(),
             author_column_width: default_author_column_width(),
             date_column_width: default_date_column_width(),
             graph_column_max_width: default_graph_column_max_width(),
@@ -3563,6 +3599,29 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(r#"{ "version": 3 }"#).unwrap();
         assert_eq!(settings.graph_node_style, GraphNodeStyle::Avatars);
         assert!(!settings.reduce_motion);
+    }
+
+    /// A file from before these were saved, or one naming only some of them,
+    /// keeps the defaults for the rest.
+    #[test]
+    fn the_graph_display_settings_are_saved_and_default_one_by_one() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.graph_display, GraphDisplaySettings::default());
+
+        let settings: AppSettings = serde_json::from_str(
+            r#"{ "graph_display": { "author_column": false, "absolute_dates": true } }"#,
+        )
+        .unwrap();
+        let expected = GraphDisplaySettings {
+            author_column: false,
+            absolute_dates: true,
+            ..Default::default()
+        };
+        assert_eq!(settings.graph_display, expected);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let again: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.graph_display, expected);
     }
 
     #[test]
