@@ -7,7 +7,7 @@
 //! keys are gpui actions bound in the `TextInput` key context (see
 //! [`text_input_key_bindings`]); because that context sits deeper than any
 //! panel or workspace context, a focused field always wins its own keys:
-//! Ctrl+Z undoes typing rather than reaching the workspace's stash shortcut.
+//! Ctrl+Z undoes typing rather than reaching the workspace's undo.
 //!
 //! The editing rules (selection, grapheme and word movement, undo history)
 //! are in [`editing`], free of gpui and unit-tested there. Geometry (wrapping,

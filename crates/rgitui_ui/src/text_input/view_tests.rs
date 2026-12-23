@@ -14,7 +14,7 @@ use super::{text_input_key_bindings, TextInput, TextInputEvent};
 actions!(text_input_test, [OuterUndo, OuterCancel]);
 
 /// The field under a root that, like the workspace, binds the same keys to
-/// something else: Ctrl+Z to a stash, Escape to closing an overlay.
+/// something else: Ctrl+Z to undoing a commit, Escape to closing an overlay.
 struct Host {
     input: Entity<TextInput>,
     outer_undo: usize,
@@ -128,7 +128,7 @@ fn undo_in_a_field_undoes_typing_and_never_reaches_the_workspace() {
     assert_eq!(
         host.read(|host, _| host.outer_undo),
         0,
-        "Ctrl+Z reached the stash shortcut"
+        "Ctrl+Z reached the workspace"
     );
 
     host.simulate_keystroke(&primary("shift-z"));

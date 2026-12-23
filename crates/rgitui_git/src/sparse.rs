@@ -10,8 +10,7 @@
 //! disk, and a checkout refuses to touch a file that is not there.
 //!
 //! Status readers filter the false deletions out with [`StatusFilter`]; the
-//! operations that write the working tree go through the git CLI instead
-//! while [`is_sparse`] says the checkout has such entries.
+//! operations that write the working tree go through the git CLI.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,14 +20,6 @@ use git2::{Index, IndexEntry, IndexEntryExtendedFlag, Repository, Status, Status
 /// Whether git keeps `entry` out of the working tree.
 pub(crate) fn is_skip_worktree(entry: &IndexEntry) -> bool {
     IndexEntryExtendedFlag::from_bits_truncate(entry.flags_extended).is_skip_worktree()
-}
-
-/// Whether any entry of `repo`'s index is kept out of the working tree: a
-/// sparse checkout, or a file marked with `git update-index --skip-worktree`.
-/// A repository without an index (bare, or unreadable) is not sparse.
-pub(crate) fn is_sparse(repo: &Repository) -> bool {
-    repo.index()
-        .is_ok_and(|index| index.iter().any(|entry| is_skip_worktree(&entry)))
 }
 
 /// The paths, as the index stores them, that git keeps out of the working tree.
@@ -150,16 +141,6 @@ mod tests {
     use super::test_support::sparse_repo;
     use super::*;
     use rgitui_test_support::TempRepo;
-
-    #[test]
-    fn a_sparse_checkout_is_sparse_and_an_ordinary_one_is_not() {
-        let sparse = sparse_repo();
-        assert!(is_sparse(&Repository::open(sparse.path()).unwrap()));
-
-        let plain = TempRepo::init();
-        plain.commit_file("a.txt", "a\n", "initial");
-        assert!(!is_sparse(&Repository::open(plain.path()).unwrap()));
-    }
 
     #[test]
     fn the_files_a_sparse_checkout_leaves_out_are_not_deleted() {

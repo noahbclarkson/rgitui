@@ -7,7 +7,7 @@ use gpui::{
     FontWeight, HighlightStyle, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
-use rgitui_i18n::{key, t, tp};
+use rgitui_i18n::{key, t, tp, Message};
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     overlay, overlay_card, KeyBinding, Label, LabelSize, OverlayPlacement, Scrollbar, TextInput,
@@ -50,6 +50,10 @@ pub struct CommandContext {
     /// True when HEAD was switched away from a local branch that still exists,
     /// so there is a branch to switch back to.
     pub has_previous_branch: bool,
+    /// True when a recent operation can be undone.
+    pub can_undo: bool,
+    /// True when the worktree in view has untracked files.
+    pub has_untracked: bool,
 }
 
 impl CommandContext {
@@ -68,12 +72,26 @@ impl CommandContext {
             has_multi_commit_selection: false,
             ai_ready: false,
             has_previous_branch: false,
+            can_undo: false,
+            has_untracked: false,
         }
     }
 
     /// Records whether there is a previous branch to switch back to.
     pub fn with_previous_branch(mut self, has_previous_branch: bool) -> Self {
         self.has_previous_branch = has_previous_branch;
+        self
+    }
+
+    /// Records whether there is an operation to undo.
+    pub fn with_undo(mut self, can_undo: bool) -> Self {
+        self.can_undo = can_undo;
+        self
+    }
+
+    /// Records whether the worktree in view has untracked files.
+    pub fn with_untracked(mut self, has_untracked: bool) -> Self {
+        self.has_untracked = has_untracked;
         self
     }
 
@@ -129,6 +147,8 @@ impl CommandContext {
             has_multi_commit_selection: false,
             ai_ready: false,
             has_previous_branch: false,
+            can_undo: false,
+            has_untracked: false,
         }
     }
 }
@@ -156,6 +176,16 @@ pub(crate) const fn has_changes(ctx: CommandContext) -> bool {
 /// Show only when there is a previous branch to switch back to.
 pub(crate) const fn has_previous_branch(ctx: CommandContext) -> bool {
     ctx.has_previous_branch
+}
+
+/// Show only when a recent operation can be undone.
+pub(crate) const fn can_undo(ctx: CommandContext) -> bool {
+    ctx.can_undo
+}
+
+/// Show only when there are untracked files.
+pub(crate) const fn has_untracked(ctx: CommandContext) -> bool {
+    ctx.has_untracked
 }
 
 /// Show only when the repository worktree is clean (no uncommitted changes).
@@ -294,6 +324,8 @@ pub struct CommandPalette {
     focus_handle: FocusHandle,
     /// Pre-computed git context for context-sensitive command filtering.
     context: CommandContext,
+    /// What Undo would take back, shown in place of its description.
+    undo_label: Option<Message>,
     /// Commands run from the palette this session, most recent first. They
     /// lead the list when the query is empty, as in Zed's palette, so running
     /// the same command again is Ctrl+Shift+P, Enter.
@@ -508,7 +540,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             key!("palette.command.clean_untracked"),
             key!("palette.description.clean_untracked"),
             key!("palette.category.git"),
-        ),
+        )
+        .with_predicate(has_untracked),
         PaletteCommand::new(
             CommandId::ResetHard,
             key!("palette.command.reset_hard"),
@@ -722,7 +755,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
             key!("palette.command.undo"),
             key!("palette.description.undo"),
             key!("palette.category.edit"),
-        ),
+        )
+        .with_predicate(can_undo),
         PaletteCommand::new(
             CommandId::BisectStart,
             key!("palette.command.bisect_start"),
@@ -998,7 +1032,7 @@ fn unavailable_reason(
 ) -> Option<SharedString> {
     use std::ptr::fn_addr_eq;
     type Predicate = fn(CommandContext) -> bool;
-    let reasons: [(Predicate, &'static str); 11] = [
+    let reasons: [(Predicate, &'static str); 13] = [
         (has_remotes, key!("palette.unavailable.remotes")),
         (has_changes, key!("palette.unavailable.changes")),
         (has_staged, key!("palette.unavailable.staged")),
@@ -1019,6 +1053,8 @@ fn unavailable_reason(
             key!("palette.unavailable.multi_selection"),
         ),
         (ai_ready, key!("palette.unavailable.ai")),
+        (can_undo, key!("palette.unavailable.undo")),
+        (has_untracked, key!("palette.unavailable.untracked")),
     ];
     if fn_addr_eq(predicate, ai_ready as Predicate) && !context.has_staged {
         return Some(t!("palette.unavailable.staged"));
@@ -1067,6 +1103,7 @@ impl CommandPalette {
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             context: CommandContext::none(),
+            undo_label: None,
             recent: Vec::new(),
         }
     }
@@ -1100,6 +1137,11 @@ impl CommandPalette {
     /// Called by the workspace whenever the project state changes.
     pub fn set_context(&mut self, context: CommandContext) {
         self.context = context;
+    }
+
+    /// Say what Undo would take back.
+    pub fn set_undo_label(&mut self, label: Option<Message>) {
+        self.undo_label = label;
     }
 
     fn update_filter(&mut self, cx: &mut Context<Self>) {
@@ -1229,6 +1271,7 @@ impl Render for CommandPalette {
             let hover_bg = colors.ghost_element_hover;
             let accent = colors.text_accent;
             let context = self.context;
+            let undo_label = self.undo_label.clone();
 
             let commands: Arc<Vec<PaletteCommand>> = Arc::new(self.commands.clone());
             let filtered: Arc<Vec<PaletteMatch>> = Arc::new(self.filtered.clone());
@@ -1271,7 +1314,10 @@ impl Render for CommandPalette {
                                     .collect();
 
                             let secondary: Option<SharedString> = if row.available {
-                                Some(cmd.description())
+                                Some(match &undo_label {
+                                    Some(label) if cmd.id == CommandId::Undo => label.translated(),
+                                    _ => cmd.description(),
+                                })
                             } else {
                                 unavailable_reason(cmd.predicate, context)
                             };

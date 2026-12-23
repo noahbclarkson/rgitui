@@ -50,8 +50,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `secondary-enter` | `Workspace && !modal` | `rgitui::Commit` | Commit the staged changes using the message in the commit panel. |
 | `secondary-s` | `Workspace && !modal` | `rgitui::StageAll` | Stage every change in the working tree. |
 | `secondary-shift-s` or `secondary-u` | `Workspace && !modal` | `rgitui::UnstageAll` | Unstage everything currently staged. |
-| `secondary-z` | `Workspace && !modal` | `rgitui::StashSave` | Stash the working tree and index. |
-| `secondary-shift-z` | `Workspace && !modal` | `rgitui::StashPop` | Apply the latest stash entry and drop it. |
+| `secondary-alt-s` | `Workspace && !modal && !TextInput` | `rgitui::StashSave` | Stash the working tree and index. |
+| `secondary-alt-p` | `Workspace && !modal && !TextInput` | `rgitui::StashPop` | Apply the latest stash entry and drop it. |
 | _unbound_ | — | `rgitui::StashApply` | Apply the latest stash entry and keep it. |
 | _unbound_ | — | `rgitui::StashDrop` | Delete a stash entry. |
 | `secondary-b` | `Workspace && !modal` | `rgitui::CreateBranch` | Create a new branch. |
@@ -92,7 +92,7 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `secondary-shift-b` | `Workspace && !modal` | `rgitui::SwitchBranch` | Pick a branch or tag to check out. |
 | _unbound_ | — | `rgitui::SwitchToPreviousBranch` | Check out the branch HEAD was on before, like `git switch -`. |
 | _unbound_ | — | `rgitui::Blame` | Blame the selected file. |
-| _unbound_ | — | `rgitui::Undo` | Undo the last git operation. |
+| `secondary-z` | `Workspace && !modal && !TextInput` | `rgitui::Undo` | Undo the last git operation. |
 | _unbound_ | — | `rgitui::FileHistory` | Show the commit history of the selected file. |
 | _unbound_ | — | `rgitui::Reflog` | Show the reflog. |
 | _unbound_ | — | `rgitui::Submodules` | Show the submodule list. |

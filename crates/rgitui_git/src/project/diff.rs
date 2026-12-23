@@ -720,27 +720,16 @@ pub fn compute_commit_diff(
     result
 }
 
-/// The diff of stash entry `index`, computed under `options`. A stash commit
-/// is a merge of `HEAD` and the index, so its first parent is exactly what the
-/// stash holds and its files carry no first-parent note.
+/// The diff of stash `oid`, computed under `options`. A stash commit is a merge
+/// of `HEAD` and the index, so its first parent is exactly what the stash holds
+/// and its files carry no first-parent note.
 pub fn compute_stash_diff(
     repo_path: &Path,
-    index: usize,
+    oid: git2::Oid,
     options: DiffContentOptions,
 ) -> Result<CommitDiff> {
-    let mut repo = Repository::open(repo_path)?;
-    let mut stash_oid: Option<git2::Oid> = None;
-    repo.stash_foreach(|idx, _msg, oid| {
-        if idx == index {
-            stash_oid = Some(*oid);
-            false // stop early — found the target stash
-        } else {
-            true
-        }
-    })?;
-    let stash_oid =
-        stash_oid.ok_or_else(|| anyhow::anyhow!("Stash index {} out of range", index))?;
-    let commit = repo.find_commit(stash_oid)?;
+    let repo = Repository::open(repo_path)?;
+    let commit = repo.find_commit(oid)?;
     Ok(against_first_parent(&repo, &commit, options)?.0)
 }
 

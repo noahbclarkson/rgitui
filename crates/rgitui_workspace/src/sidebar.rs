@@ -46,11 +46,11 @@ pub enum SidebarEvent {
     TagSelected(String),
     TagCheckout(String),
     TagDelete(String),
-    StashSelected(usize),
-    StashApply(usize),
-    StashDrop(usize),
-    StashPop(usize),
-    StashBranch(usize),
+    StashSelected(git2::Oid),
+    StashApply(git2::Oid),
+    StashDrop(git2::Oid),
+    StashPop(git2::Oid),
+    StashBranch(git2::Oid),
     WorktreeSelected(usize),
     WorktreeCreate,
     WorktreeRemove(usize),
@@ -385,8 +385,8 @@ pub struct Sidebar {
     staged: Rc<Vec<FileStatus>>,
     unstaged: Rc<Vec<FileStatus>>,
     selected_file: Option<(String, bool)>,
-    /// Currently selected stash index (persists after click for visual highlight).
-    selected_stash: Option<usize>,
+    /// Currently selected stash (persists after click for visual highlight).
+    selected_stash: Option<git2::Oid>,
     /// Currently selected tag name (persists after click for visual highlight).
     selected_tag: Option<String>,
     /// Currently selected worktree index (persists after click for visual highlight).
@@ -1063,7 +1063,9 @@ impl Sidebar {
                 }
             }
             SidebarItem::Stash(i) => {
-                cx.emit(SidebarEvent::StashSelected(i));
+                if let Some(stash) = self.stashes.get(i) {
+                    cx.emit(SidebarEvent::StashSelected(stash.oid));
+                }
             }
             SidebarItem::Worktree(i) => {
                 cx.emit(SidebarEvent::WorktreeSelected(i));
@@ -1179,7 +1181,11 @@ impl Sidebar {
                     cx.emit(SidebarEvent::TagDelete(tag.name.clone()));
                 }
             }
-            SidebarItem::Stash(i) => cx.emit(SidebarEvent::StashDrop(i)),
+            SidebarItem::Stash(i) => {
+                if let Some(stash) = self.stashes.get(i) {
+                    cx.emit(SidebarEvent::StashDrop(stash.oid));
+                }
+            }
             SidebarItem::LocalBranch(i) => {
                 if let Some(branch) = self.local_branches.get(i) {
                     let checkouts = BranchCheckouts::new(&self.worktrees, self.selected_worktree);
@@ -1307,10 +1313,12 @@ impl Sidebar {
             return;
         }
         self.flattened_stashes = Rc::new((0..stashes.len()).collect());
+        self.selected_stash = self
+            .selected_stash
+            .filter(|oid| stashes.iter().any(|stash| stash.oid == *oid));
         self.stashes = Rc::new(stashes);
-        self.selected_stash = None;
-        // An open stash menu names its stash by position, and positions have
-        // just changed: Pop from it would take whichever stash is there now.
+        // An open stash menu sits beside the row it was opened on, and the rows
+        // have just moved.
         if matches!(
             self.row_menu,
             Some(RowMenuState {
@@ -2259,7 +2267,7 @@ enum RowMenuTarget {
         name: String,
         is_head: bool,
     },
-    Stash(usize),
+    Stash(git2::Oid),
     Worktree {
         index: usize,
         is_current: bool,
@@ -2361,27 +2369,27 @@ impl RowMenuTarget {
                     ),
                 ]
             }
-            RowMenuTarget::Stash(index) => vec![
+            RowMenuTarget::Stash(oid) => vec![
                 RowMenuItem::new(
                     IconName::Check,
                     t!("sidebar.apply_stash"),
-                    SidebarEvent::StashApply(*index),
+                    SidebarEvent::StashApply(*oid),
                 ),
                 RowMenuItem::new(
                     IconName::Undo,
                     t!("sidebar.pop_stash"),
-                    SidebarEvent::StashPop(*index),
+                    SidebarEvent::StashPop(*oid),
                 ),
                 RowMenuItem::new(
                     IconName::GitBranch,
                     t!("sidebar.stash_menu.create_branch"),
-                    SidebarEvent::StashBranch(*index),
+                    SidebarEvent::StashBranch(*oid),
                 ),
                 None,
                 RowMenuItem::destructive(
                     IconName::Trash,
                     t!("common.drop_stash.tooltip"),
-                    SidebarEvent::StashDrop(*index),
+                    SidebarEvent::StashDrop(*oid),
                 ),
             ],
             RowMenuTarget::Worktree {
@@ -3708,9 +3716,9 @@ impl Sidebar {
                     .map(|i| {
                         let stash = &stashes[i];
                         let nav_index = nav_base + i;
-                        let selected = selected_stash == Some(stash.index);
+                        let selected = selected_stash == Some(stash.oid);
                         let message: SharedString = stash.message.clone().into();
-                        let stash_index = stash.index;
+                        let oid = stash.oid;
                         let w_click = sidebar.clone();
                         let w_menu = sidebar.clone();
                         style
@@ -3722,14 +3730,14 @@ impl Sidebar {
                             )
                             .tooltip(Tooltip::with_meta(
                                 message.clone(),
-                                SharedString::from(format!("stash@{{{stash_index}}}")),
+                                SharedString::from(format!("stash@{{{}}}", stash.index)),
                             ))
                             .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 Self::place_cursor(&w_click, nav_index, cx);
                                 w_click
                                     .update(cx, |this, cx| {
-                                        this.selected_stash = Some(stash_index);
-                                        cx.emit(SidebarEvent::StashSelected(stash_index));
+                                        this.selected_stash = Some(oid);
+                                        cx.emit(SidebarEvent::StashSelected(oid));
                                     })
                                     .ok();
                             })
@@ -3740,7 +3748,7 @@ impl Sidebar {
                                     w_menu
                                         .update(cx, |this, cx| {
                                             this.show_row_menu(
-                                                RowMenuTarget::Stash(stash_index),
+                                                RowMenuTarget::Stash(oid),
                                                 event.position,
                                                 cx,
                                             );
@@ -3759,7 +3767,7 @@ impl Sidebar {
                                         t!("sidebar.apply_stash"),
                                         Color::Default,
                                         &sidebar,
-                                        SidebarEvent::StashApply(stash_index),
+                                        SidebarEvent::StashApply(oid),
                                     ),
                                     row_action(
                                         ElementId::NamedInteger("pop-stash".into(), i as u64),
@@ -3767,7 +3775,7 @@ impl Sidebar {
                                         t!("sidebar.pop_stash"),
                                         Color::Muted,
                                         &sidebar,
-                                        SidebarEvent::StashPop(stash_index),
+                                        SidebarEvent::StashPop(oid),
                                     ),
                                     row_action(
                                         ElementId::NamedInteger("branch-stash".into(), i as u64),
@@ -3775,7 +3783,7 @@ impl Sidebar {
                                         t!("common.stash_branch.tooltip"),
                                         Color::Muted,
                                         &sidebar,
-                                        SidebarEvent::StashBranch(stash_index),
+                                        SidebarEvent::StashBranch(oid),
                                     ),
                                     destructive_gap(),
                                     row_action(
@@ -3784,7 +3792,7 @@ impl Sidebar {
                                         t!("common.drop_stash.tooltip"),
                                         Color::Deleted,
                                         &sidebar,
-                                        SidebarEvent::StashDrop(stash_index),
+                                        SidebarEvent::StashDrop(oid),
                                     ),
                                 ],
                             ))
@@ -5021,7 +5029,7 @@ mod tests {
                 name: "topic".into(),
                 is_head: false,
             },
-            RowMenuTarget::Stash(1),
+            RowMenuTarget::Stash(git2::Oid::ZERO_SHA1),
         ] {
             let items = target.items();
             let last = items
@@ -5037,7 +5045,7 @@ mod tests {
 
     #[test]
     fn a_menu_is_measured_from_its_entries_and_separators() {
-        let items = RowMenuTarget::Stash(0).items();
+        let items = RowMenuTarget::Stash(git2::Oid::ZERO_SHA1).items();
         let size = row_menu_size(&items);
         let expected = 4.0 * ROW_MENU_ITEM_HEIGHT
             + ROW_MENU_SEPARATOR_HEIGHT
@@ -5755,7 +5763,11 @@ mod popover_view_tests {
         host.update(|host, _, cx| {
             host.sidebar.update(cx, |sidebar, cx| {
                 sidebar.update_stashes(vec![stash(0, 1)], cx);
-                sidebar.show_row_menu(RowMenuTarget::Stash(0), point(px(40.), px(200.)), cx);
+                sidebar.show_row_menu(
+                    RowMenuTarget::Stash(git2::Oid::ZERO_SHA1),
+                    point(px(40.), px(200.)),
+                    cx,
+                );
                 sidebar.update_stashes(vec![stash(0, 2), stash(1, 1)], cx);
                 assert!(sidebar.row_menu.is_none());
             });
@@ -5768,7 +5780,11 @@ mod popover_view_tests {
         host.draw();
         host.update(|host, _, cx| {
             host.sidebar.update(cx, |sidebar, cx| {
-                sidebar.show_row_menu(RowMenuTarget::Stash(0), point(px(40.), px(200.)), cx);
+                sidebar.show_row_menu(
+                    RowMenuTarget::Stash(git2::Oid::ZERO_SHA1),
+                    point(px(40.), px(200.)),
+                    cx,
+                );
             });
         });
         host.draw();

@@ -31,9 +31,9 @@
 // invocation site; `always_show` is the default and is referenced through
 // `$crate`, so it is not imported here.
 use crate::command_palette::{
-    ai_ready, has_changes, has_github_token, has_multi_commit_selection, has_previous_branch,
-    has_remotes, has_staged, has_stashes, in_progress_operation, is_bisecting, worktree_clean,
-    CommandContext,
+    ai_ready, can_undo, has_changes, has_github_token, has_multi_commit_selection,
+    has_previous_branch, has_remotes, has_staged, has_stashes, has_untracked,
+    in_progress_operation, is_bisecting, worktree_clean, CommandContext,
 };
 
 /// Static description of a single command.
@@ -91,9 +91,9 @@ commands! {
         /// Unstage everything currently staged.
         UnstageAll ["secondary-shift-s", "secondary-u"] if has_changes;
         /// Stash the working tree and index.
-        StashSave "secondary-z" if has_changes;
+        StashSave "secondary-alt-s" in "Workspace && !modal && !TextInput" if has_changes;
         /// Apply the latest stash entry and drop it.
-        StashPop "secondary-shift-z" if has_stashes;
+        StashPop "secondary-alt-p" in "Workspace && !modal && !TextInput" if has_stashes;
         /// Apply the latest stash entry and keep it.
         StashApply unbound if has_stashes;
         /// Delete a stash entry.
@@ -121,7 +121,7 @@ commands! {
         /// Discard every uncommitted change.
         DiscardAll unbound if has_changes;
         /// Delete untracked files.
-        CleanUntracked unbound;
+        CleanUntracked unbound if has_untracked;
         /// Reset the working tree and index to HEAD.
         ResetHard unbound if has_changes;
         /// Abort the merge, rebase, cherry-pick or revert in progress.
@@ -176,8 +176,10 @@ commands! {
         SwitchToPreviousBranch unbound if has_previous_branch;
         /// Blame the selected file.
         Blame unbound;
+        // Not from a text field: undoing a commit instead of a typo there would
+        // come as a surprise.
         /// Undo the last git operation.
-        Undo unbound;
+        Undo "secondary-z" in "Workspace && !modal && !TextInput" if can_undo;
         /// Show the commit history of the selected file.
         FileHistory unbound;
         /// Show the reflog.

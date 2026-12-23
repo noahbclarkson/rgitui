@@ -648,6 +648,7 @@ impl Workspace {
             operations: OperationState {
                 active_git_operation: None,
                 last_failed_git_operation: None,
+                last_success: None,
                 auth_retry: None,
                 active_operations: Vec::new(),
                 last_operation_output: None,
@@ -1067,6 +1068,7 @@ impl Workspace {
     ///
     /// An error that names the fix but does not offer it makes the user go
     /// find it; `[Open Settings]` and `[Retry]` belong on the toast itself.
+    /// Returns the toast's id.
     pub(super) fn show_toast_with_action(
         &mut self,
         text: impl Into<String>,
@@ -1074,12 +1076,12 @@ impl Workspace {
         action_label: impl Into<String>,
         on_action: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
         let message = text.into();
         let action_label = action_label.into();
         self.toast_layer.update(cx, |layer, cx| {
             layer.show_toast_with_action(message, kind, action_label, on_action, cx)
-        });
+        })
     }
 
     pub fn active_project(&self) -> Option<&Entity<GitProject>> {
