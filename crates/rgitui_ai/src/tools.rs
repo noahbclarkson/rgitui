@@ -643,8 +643,17 @@ fn execute_get_file_content(repo_path: &Path, relative_path: &str) -> Result<Str
     // inside the repo that resolves onto `.git/config` would otherwise pass
     // the name check above.
     if let Ok(resolved) = canonical_file.strip_prefix(&canonical_repo) {
-        if let Some(reason) = denied_path(&resolved.to_string_lossy()) {
+        let resolved = resolved.to_string_lossy();
+        if let Some(reason) = denied_path(&resolved) {
             return Err(reason.message(relative_path));
+        }
+        // A tracked symlink pointing at an ignored file would otherwise read
+        // the local secret the ignore rule exists to keep out of git.
+        if is_git_ignored(repo_path, &resolved) {
+            return Err(format!(
+                "Refused: {} resolves to git-ignored {}, which may hold local secrets.",
+                relative_path, resolved
+            ));
         }
     }
 
@@ -1217,6 +1226,42 @@ mod tests {
         assert!(output.contains("[.env: 1 lines changed, content withheld]"));
         assert!(output.contains("[Cargo.lock: 1 lines changed, lockfile, content omitted]"));
         assert!(output.contains("+fn main() {}"), "{output}");
+    }
+
+    /// A symlink committed to the repository can point at a file the
+    /// repository ignores, typically where a local secret lives. The name
+    /// check sees only the innocent link name, so the resolved target has to
+    /// be checked against the ignore rules too.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_symlink_to_a_git_ignored_file_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".gitignore"), "local-secret.txt\n").unwrap();
+        fs::write(
+            dir.path().join("local-secret.txt"),
+            "TOKEN=super-secret-value\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("local-secret.txt", dir.path().join("tracked-link")).unwrap();
+        git(&["add", ".gitignore", "tracked-link"]);
+
+        let error = execute_get_file_content(dir.path(), "tracked-link").unwrap_err();
+        assert!(error.contains("Refused"), "{error}");
+        assert!(error.contains("git-ignored"), "{error}");
+        assert!(!error.contains("super-secret-value"), "{error}");
     }
 
     #[test]

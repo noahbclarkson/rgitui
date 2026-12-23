@@ -122,6 +122,29 @@ pub(crate) fn classify_auth_failure(output: &str, remote_url: Option<&str>) -> O
     })
 }
 
+/// Strip embedded userinfo from a remote URL so it can be logged without
+/// leaking a token. Both `scheme://user:token@host/...` and scp-style
+/// `user@host:path` forms are handled; URLs without userinfo are unchanged.
+pub(crate) fn redact_url_credentials(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://{host}{tail}");
+        }
+        return trimmed.to_string();
+    }
+    if let Some((authority, path)) = trimmed.split_once(':') {
+        if !authority.contains('/') {
+            if let Some((_, host)) = authority.rsplit_once('@') {
+                return format!("{host}:{path}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// The host of the first `'http(s)://…'` URL git quotes in its output.
 fn quoted_url_host(output: &str) -> Option<String> {
     let start = output.find("'http")?;
@@ -1094,6 +1117,44 @@ mod tests {
         SshSetup {
             command: Some(command.to_string()),
             program: false,
+        }
+    }
+
+    #[test]
+    fn credentialed_urls_are_redacted_before_logging() {
+        assert_eq!(
+            redact_url_credentials("https://user:token@github.com/o/r.git"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            redact_url_credentials("http://alice:s3cret@git.corp.com:8443/o/r"),
+            "http://git.corp.com:8443/o/r"
+        );
+        assert_eq!(
+            redact_url_credentials("ssh://user:token@github.com/o/r.git"),
+            "ssh://github.com/o/r.git"
+        );
+        assert_eq!(
+            redact_url_credentials("git@github.com:o/r.git"),
+            "github.com:o/r.git"
+        );
+        // The SSH-fallback log line names the URL through this helper.
+        let line = format!(
+            "SSH auth failed, retrying with HTTPS rewriting for {}",
+            redact_url_credentials("https://user:token@github.com/o/r.git")
+        );
+        assert!(!line.contains("token"), "{line}");
+        assert!(!line.contains("user:"), "{line}");
+    }
+
+    #[test]
+    fn plain_urls_are_left_unchanged_by_redaction() {
+        for url in [
+            "https://github.com/o/r.git",
+            "http://example.com/o/r",
+            "ssh://gitlab.com/o/r.git",
+        ] {
+            assert_eq!(redact_url_credentials(url), url);
         }
     }
 
