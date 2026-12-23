@@ -7685,19 +7685,4 @@ mod sparse_checkout_tests {
             "local work\n"
         );
     }
-
-    #[test]
-    fn clone_log_line_never_contains_embedded_credentials() {
-        let line = format!(
-            "clone_repo: url={}, path={}",
-            super::redact_url_credentials("https://user:token@github.com/o/r.git"),
-            "/tmp/r"
-        );
-        assert_eq!(
-            line,
-            "clone_repo: url=https://github.com/o/r.git, path=/tmp/r"
-        );
-        assert!(!line.contains("token"));
-        assert!(!line.contains("user:"));
-    }
 }

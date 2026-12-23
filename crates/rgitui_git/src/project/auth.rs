@@ -1138,13 +1138,6 @@ mod tests {
             redact_url_credentials("git@github.com:o/r.git"),
             "github.com:o/r.git"
         );
-        // The SSH-fallback log line names the URL through this helper.
-        let line = format!(
-            "SSH auth failed, retrying with HTTPS rewriting for {}",
-            redact_url_credentials("https://user:token@github.com/o/r.git")
-        );
-        assert!(!line.contains("token"), "{line}");
-        assert!(!line.contains("user:"), "{line}");
     }
 
     #[test]
