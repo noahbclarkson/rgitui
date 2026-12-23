@@ -16,6 +16,7 @@ use rgitui_ui::{
 };
 
 use crate::keymap;
+use crate::workspace::ReflogSource;
 use crate::CommandId;
 
 /// Splits a reflog message into the operation git recorded and what it says
@@ -116,6 +117,18 @@ impl ReflogAction {
 /// Group name the row's hover actions key their visibility on.
 const REFLOG_ROW_GROUP: &str = "reflog-row";
 
+/// Where the entry at `row` of `before` is in `after`, a later reading of the
+/// same reflog: newer entries are added above it, and the oldest drop out.
+fn row_in_later_reading(
+    before: &[ReflogEntryInfo],
+    after: &[ReflogEntryInfo],
+    row: usize,
+) -> Option<usize> {
+    let entry = before.get(row)?;
+    let key = |entry: &ReflogEntryInfo| (entry.new_oid, entry.old_oid, entry.time);
+    after.iter().position(|other| key(other) == key(entry))
+}
+
 /// A reflog viewer panel that shows HEAD reflog entries.
 pub struct ReflogView {
     entries: Arc<Vec<ReflogEntryInfo>>,
@@ -123,6 +136,8 @@ pub struct ReflogView {
     focus_handle: FocusHandle,
     selected_row: Option<usize>,
     highlighted_row: Option<usize>,
+    /// What `entries` were read for.
+    source: Option<ReflogSource>,
 }
 
 impl EventEmitter<ReflogViewEvent> for ReflogView {}
@@ -135,19 +150,44 @@ impl ReflogView {
             focus_handle: cx.focus_handle(),
             selected_row: None,
             highlighted_row: None,
+            source: None,
         }
     }
 
-    pub fn set_entries(&mut self, entries: Vec<ReflogEntryInfo>, cx: &mut Context<Self>) {
+    /// What the entries on screen were read for.
+    pub(crate) fn source(&self) -> Option<&ReflogSource> {
+        self.source.as_ref()
+    }
+
+    /// Show `entries`, read for `source`. The reflog only grows at the top, so
+    /// the rows picked out before stay picked out where they have moved to.
+    pub(crate) fn set_entries(
+        &mut self,
+        entries: Vec<ReflogEntryInfo>,
+        source: ReflogSource,
+        cx: &mut Context<Self>,
+    ) {
+        let same_checkout = self
+            .source
+            .as_ref()
+            .is_some_and(|previous| previous.same_checkout(&source));
+        let moved = |row: Option<usize>| {
+            row.filter(|_| same_checkout)
+                .and_then(|row| row_in_later_reading(&self.entries, &entries, row))
+        };
+        self.highlighted_row = moved(self.highlighted_row);
+        self.selected_row = moved(self.selected_row);
         self.entries = Arc::new(entries);
-        self.highlighted_row = None;
-        self.selected_row = None;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.source = Some(source);
+        if self.highlighted_row.is_none() {
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.entries = Arc::new(Vec::new());
+        self.source = None;
         self.highlighted_row = None;
         self.selected_row = None;
         cx.notify();
@@ -516,6 +556,29 @@ impl ReflogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_row_is_followed_as_the_reflog_grows() {
+        let entry = |byte: u8| ReflogEntryInfo {
+            new_oid: git2::Oid::from_bytes(&[byte; 20]).unwrap(),
+            old_oid: git2::Oid::ZERO_SHA1,
+            new_short_id: String::new(),
+            old_short_id: String::new(),
+            message: None,
+            committer: String::new(),
+            time: chrono::DateTime::UNIX_EPOCH,
+        };
+        let before = [entry(2), entry(1)];
+        let after = [entry(4), entry(3), entry(2), entry(1)];
+        assert_eq!(row_in_later_reading(&before, &after, 0), Some(2));
+        assert_eq!(row_in_later_reading(&before, &after[..3], 0), Some(2));
+        // No longer listed, or another reflog altogether.
+        assert_eq!(row_in_later_reading(&after, &before, 0), None);
+        assert_eq!(
+            row_in_later_reading(&before, &[entry(7), entry(8)], 1),
+            None
+        );
+    }
 
     #[test]
     fn a_reflog_message_splits_into_its_operation_and_detail() {

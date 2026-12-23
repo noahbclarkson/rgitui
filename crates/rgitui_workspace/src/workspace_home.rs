@@ -8,7 +8,7 @@
 //! repositories at a time, and kept for the session, so rows draw at once and
 //! fill in.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -76,6 +76,18 @@ pub(crate) enum Glance {
     Missing,
     /// Something is there, but not a repository git can read.
     Unreadable,
+}
+
+/// What a repository's row says about its HEAD: the branch, which may have no
+/// commits yet, or that it is on none.
+fn glance_head(glance: &RepoGlance) -> SharedString {
+    match &glance.branch {
+        Some(branch) if glance.last_commit_time.is_none() => {
+            t!("workspace.home.repo.no_commits", branch = branch)
+        }
+        Some(branch) => branch.clone().into(),
+        None => t!("workspace.home.repo.detached"),
+    }
 }
 
 /// Reads what the home screen shows for `path`. Runs off the UI thread.
@@ -181,6 +193,9 @@ pub struct WorkspaceHome {
     selected: Option<usize>,
     /// What is known about each repository, kept for the session.
     glances: HashMap<PathBuf, Glance>,
+    /// Repositories whose glance is from an earlier visit and is to be read
+    /// again.
+    stale_glances: HashSet<PathBuf>,
     /// Repositories waiting to be read, shared with the readers.
     glance_queue: Arc<Mutex<VecDeque<PathBuf>>>,
     /// Whether any reader is still working through the queue.
@@ -226,6 +241,7 @@ impl WorkspaceHome {
             entries: Vec::new(),
             selected: None,
             glances: HashMap::new(),
+            stale_glances: HashSet::new(),
             glance_queue: Arc::new(Mutex::new(VecDeque::new())),
             glance_readers: 0,
             menu_open: None,
@@ -237,12 +253,14 @@ impl WorkspaceHome {
     }
 
     /// Reloads the lists from settings, clears the filter and focuses it,
-    /// and starts reading the repositories not read yet this session.
+    /// and starts reading every recent repository again. What was read last
+    /// time stays on screen until the new reading lands.
     pub fn open(&mut self, can_dismiss: bool, cx: &mut Context<Self>) {
         self.can_dismiss = can_dismiss;
         self.menu_open = None;
         self.opening = None;
         self.filter.update(cx, |filter, cx| filter.clear(cx));
+        self.stale_glances = self.glances.keys().cloned().collect();
         self.reload(cx);
         self.selected = None;
         self.focus_requested = true;
@@ -272,6 +290,7 @@ impl WorkspaceHome {
     /// repository the user just located or initialised.
     pub fn forget_glance(&mut self, path: &Path) {
         self.glances.remove(path);
+        self.stale_glances.remove(path);
     }
 
     /// Marks a row as opening, or clears the mark.
@@ -290,16 +309,18 @@ impl WorkspaceHome {
         self.selected = self.selected.filter(|index| *index < self.entries.len());
     }
 
-    /// Queues every recent repository not read yet and starts readers for
-    /// them, at most [`GLANCE_WORKERS`] at once.
+    /// Queues every recent repository with no fresh glance and starts readers
+    /// for them, at most [`GLANCE_WORKERS`] at once.
     fn read_glances(&mut self, cx: &mut Context<Self>) {
         {
             let mut queue = self.glance_queue.lock().unwrap_or_else(|e| e.into_inner());
             for path in &self.repos {
-                if !self.glances.contains_key(path) && !queue.contains(path) {
+                let fresh = self.glances.contains_key(path) && !self.stale_glances.contains(path);
+                if !fresh && !queue.contains(path) {
                     queue.push_back(path.clone());
                 }
             }
+            self.stale_glances.clear();
             if queue.is_empty() {
                 return;
             }
@@ -725,12 +746,9 @@ impl WorkspaceHome {
                                     .color(Color::Muted),
                             )
                             .child(
-                                Label::new(match &glance.branch {
-                                    Some(branch) => SharedString::from(branch.clone()),
-                                    None => t!("workspace.home.repo.detached"),
-                                })
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
+                                Label::new(glance_head(glance))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
                             ),
                     )
                     .when(glance.changed_files > 0, |el| {
@@ -1263,6 +1281,22 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect()
+    }
+
+    #[test]
+    fn a_repository_without_commits_names_its_branch() {
+        let glance = |branch: Option<&str>, last_commit_time| RepoGlance {
+            branch: branch.map(str::to_string),
+            last_commit_time,
+            ..RepoGlance::default()
+        };
+        let commit_time = Some(10);
+        assert_eq!(glance_head(&glance(Some("main"), commit_time)), "main");
+        assert_eq!(
+            glance_head(&glance(Some("main"), None)),
+            "main, no commits yet"
+        );
+        assert_eq!(glance_head(&glance(None, commit_time)), "Detached HEAD");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod bottom_views;
 #[cfg(feature = "perf")]
 mod census;
 mod commands;
@@ -14,6 +15,7 @@ mod update_checker;
 mod workspaces;
 mod worktrees;
 
+pub(crate) use bottom_views::ReflogSource;
 pub(crate) use layout::open_editor;
 pub(crate) use state::*;
 pub(crate) use undo::{UndoAction, UndoStack};

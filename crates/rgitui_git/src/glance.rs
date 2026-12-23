@@ -12,7 +12,8 @@ use git2::{BranchType, Repository, RepositoryInitOptions, StatusOptions};
 /// project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoGlance {
-    /// The checked-out branch, or `None` while HEAD is detached or unborn.
+    /// The checked-out branch, or `None` while HEAD is detached. It has no
+    /// commits yet when `last_commit_time` is `None`.
     pub branch: Option<String>,
     /// Files with uncommitted changes, staged or not, untracked included.
     pub changed_files: usize,
@@ -37,11 +38,7 @@ pub fn repo_glance(path: &Path) -> Result<RepoGlance> {
         .with_context(|| format!("{} is not a Git repository", path.display()))?;
 
     let head = repo.head().ok();
-    let branch = head
-        .as_ref()
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().ok())
-        .map(str::to_owned);
+    let branch = crate::project::checked_out_branch(&repo);
     let head_commit = head.as_ref().and_then(|head| head.peel_to_commit().ok());
 
     let (ahead, behind) = match (&branch, &head_commit) {
@@ -156,6 +153,7 @@ mod tests {
     fn an_unborn_branch_has_no_commit() {
         let repo = TempRepo::init();
         let glance = repo_glance(repo.path()).expect("a repository");
+        assert_eq!(glance.branch.as_deref(), Some(TempRepo::DEFAULT_BRANCH));
         assert!(glance.last_commit_subject.is_none());
         assert!(glance.last_commit_time.is_none());
     }

@@ -19,8 +19,18 @@ use std::process::Command;
 /// A failure caused by credentials carries an [`AuthFailure`] naming the host
 /// and what went wrong; its text is still git's own output.
 pub(crate) fn run_git_network_command(repo_path: &Path, args: &[&str]) -> Result<Option<String>> {
-    let auth = current_git_auth_runtime();
     let remote_url = resolve_remote_url(repo_path, args);
+    run_git_network_command_to(repo_path, args, remote_url)
+}
+
+/// [`run_git_network_command`] for a command whose arguments name no remote:
+/// `remote_url` is where it will connect to.
+pub(crate) fn run_git_network_command_to(
+    repo_path: &Path,
+    args: &[&str],
+    remote_url: Option<String>,
+) -> Result<Option<String>> {
+    let auth = current_git_auth_runtime();
 
     // --- First attempt: run as-is (with SSH key / HTTPS token if configured) ---
     let result = run_git_command(repo_path, args, &auth, &remote_url, false);

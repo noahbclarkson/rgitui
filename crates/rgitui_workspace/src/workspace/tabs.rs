@@ -112,7 +112,7 @@ impl Workspace {
         super::events::subscribe_blame_view(cx, &blame_view, &graph);
         super::events::subscribe_file_history_view(cx, &file_history_view, &graph);
         super::events::subscribe_reflog_view(cx, &project, &reflog_view, &graph);
-        super::events::subscribe_bisect_view(cx, &project, &bisect_view, &graph);
+        super::events::subscribe_bisect_view(cx, &bisect_view, &graph);
         super::events::subscribe_submodule_view(cx, &submodule_view, &project);
         super::events::subscribe_global_search(cx, &global_search_view);
 
@@ -310,7 +310,7 @@ impl Workspace {
         CommandContext::from_parts(
             !proj.remotes().is_empty(),
             proj.has_changes(),
-            proj.repo_state(),
+            proj.repo_state_at(&tab.effective_repo_path(cx)),
             !proj.stashes().is_empty(),
             !proj.status().staged.is_empty(),
             has_token,

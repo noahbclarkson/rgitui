@@ -11,7 +11,8 @@ use crate::ref_picker::{
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
 use rgitui_git::{
-    BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions, WorkingTreeStatus,
+    BisectMark, BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions,
+    WorkingTreeStatus,
 };
 use rgitui_graph::GraphViewEvent;
 
@@ -872,18 +873,12 @@ impl Workspace {
             CommandId::FileHistory => {
                 self.toggle_file_history_view(tab, cx);
             }
-            CommandId::Reflog => {
-                self.toggle_reflog_view(tab, cx);
-            }
+            CommandId::Reflog => self.toggle_listed_view(BottomPanelMode::Reflog, cx),
             CommandId::WorktreesOverview => self.toggle_worktrees_overview(cx),
             CommandId::ReviewChanges => self.review_checkout_in_view(cx),
             CommandId::PruneWorktrees => self.prune_worktrees(cx),
-            CommandId::Bisect => {
-                self.toggle_bisect_view(tab, cx);
-            }
-            CommandId::Submodules => {
-                self.toggle_submodule_view(tab, cx);
-            }
+            CommandId::Bisect => self.toggle_listed_view(BottomPanelMode::Bisect, cx),
+            CommandId::Submodules => self.toggle_listed_view(BottomPanelMode::Submodules, cx),
             CommandId::GlobalSearch => {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                     if tab.bottom_panel_mode == BottomPanelMode::GlobalSearch {
@@ -898,56 +893,11 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            CommandId::BisectStart => {
-                let state = tab.project.read(cx).repo_state();
-                if matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.already"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_start(cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectGood => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_good(None, cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectBad => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_bad(None, cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectReset => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_reset(cx).detach();
-                    });
-                }
-            }
-            CommandId::BisectSkip => {
-                let state = tab.project.read(cx).repo_state();
-                if !matches!(state, rgitui_git::RepoState::Bisect) {
-                    self.show_toast(t!("workspace.bisect.none"), ToastKind::Warning, cx);
-                } else {
-                    tab.project.update(cx, |proj, cx| {
-                        proj.bisect_skip(None, cx).detach();
-                    });
-                }
-            }
+            CommandId::BisectStart => self.start_bisect(cx),
+            CommandId::BisectGood => self.mark_bisect(BisectMark::Good, None, cx),
+            CommandId::BisectBad => self.mark_bisect(BisectMark::Bad, None, cx),
+            CommandId::BisectSkip => self.mark_bisect(BisectMark::Skip, None, cx),
+            CommandId::BisectReset => self.end_bisect(cx),
             CommandId::ToggleIssues => {
                 if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
                     if active_tab.right_panel_mode == RightPanelMode::Issues {
@@ -1227,169 +1177,6 @@ impl Workspace {
                 self.show_toast(t!("workspace.history.preparing"), ToastKind::Info, cx);
             }
         }
-    }
-
-    fn toggle_reflog_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Reflog {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        self.load_reflog(tab.project.clone(), cx);
-    }
-
-    /// Shows HEAD's reflog of the checkout in view in `project`'s tab.
-    pub(super) fn load_reflog(&mut self, project: Entity<GitProject>, cx: &mut Context<Self>) {
-        let checkout = |workspace: &Self, cx: &gpui::App| {
-            let tab = workspace.tabs.iter().find(|tab| tab.project == project)?;
-            Some(match &tab.inspecting_worktree {
-                Some(inspecting) => inspecting.path.clone(),
-                None => tab.project.read(cx).repo_path().to_path_buf(),
-            })
-        };
-        let Some(worktree_path) = checkout(self, cx) else {
-            return;
-        };
-        let task = project.update(cx, |proj, cx| {
-            proj.reflog_async_at("HEAD".to_string(), &worktree_path, cx)
-        });
-        let project = project.clone();
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(entries) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            let Some(tab) =
-                                workspace.tabs.iter_mut().find(|tab| tab.project == project)
-                            else {
-                                return;
-                            };
-                            // Another checkout came into view meanwhile, and
-                            // asked for its own.
-                            let in_view = match &tab.inspecting_worktree {
-                                Some(inspecting) => inspecting.path == worktree_path,
-                                None => project.read(cx).repo_path() == worktree_path,
-                            };
-                            if !in_view {
-                                return;
-                            }
-                            tab.bottom_panel_mode = BottomPanelMode::Reflog;
-                            tab.reflog_view
-                                .update(cx, |view, cx| view.set_entries(entries, cx));
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.reflog.failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
-    }
-
-    fn toggle_submodule_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Submodules {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        let project = tab.project.clone();
-        let submodule_view = tab.submodule_view.clone();
-        let active_tab_index = self.active_tab;
-
-        let task = project.update(cx, |proj, cx| proj.submodules_async(cx));
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(submodules) => {
-                    cx.update(|cx| {
-                        submodule_view.update(cx, |sv, cx| {
-                            sv.set_submodules(submodules, cx);
-                        });
-                        let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Submodules;
-                            }
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.submodules.failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
-    }
-
-    fn toggle_bisect_view(&mut self, tab: &ProjectTab, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.tabs.get_mut(self.active_tab) {
-            if active_tab.bottom_panel_mode == BottomPanelMode::Bisect {
-                active_tab.bottom_panel_mode = BottomPanelMode::Diff;
-                cx.notify();
-                return;
-            }
-        }
-
-        let project = tab.project.clone();
-        let bisect_view = tab.bisect_view.clone();
-        let active_tab_index = self.active_tab;
-
-        let task = project.update(cx, |proj, cx| proj.bisect_log_async(cx));
-
-        cx.spawn(
-            async move |this, cx: &mut gpui::AsyncApp| match task.await {
-                Ok(entries) => {
-                    cx.update(|cx| {
-                        bisect_view.update(cx, |bv, cx| {
-                            bv.set_entries(entries, cx);
-                        });
-                        let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Bisect;
-                            }
-                            cx.notify();
-                        });
-                    });
-                }
-                Err(e) => {
-                    cx.update(|cx| {
-                        let _ = this.update(cx, |workspace, cx| {
-                            workspace.show_toast(
-                                t!("workspace.bisect.log_failed", error = e),
-                                ToastKind::Error,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            },
-        )
-        .detach();
     }
 
     /// Bring an open Blame or History view up to date with the blame and

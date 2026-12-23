@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::refresh::{lock, Dirty, RefreshCaches, RefreshRequest};
+use super::refresh::{linked_checkout_exists, lock, Dirty, RefreshCaches, RefreshRequest};
 use super::{GitProject, GitProjectEvent, RefreshData};
 
 /// How often the watcher looks at what the filesystem events have marked.
@@ -43,6 +43,13 @@ const INACTIVE_FINGERPRINT_FALLBACK: Duration = Duration::from_secs(30);
 /// in a checkout nobody watches is ever noticed.
 const UNWATCHED_STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often a checkout whose status could not be read is tried again.
+const UNREAD_STATUS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many refreshes in a row have to fail before the user is told. One can
+/// fail for a ref that is locked at that moment.
+const FAILURES_TO_REPORT: u32 = 3;
+
 /// Bound on the directories each checkout remembers the ignore answer for.
 const IGNORE_MEMO_LIMIT: usize = 4096;
 
@@ -54,6 +61,12 @@ const IGNORE_MEMO_LIMIT: usize = 4096;
 /// writing to it.
 pub(super) fn gather_floor(last_gather: Duration) -> Duration {
     MIN_GATHER_GAP.max(last_gather.mul_f64(1.5))
+}
+
+/// How long to leave a repository alone after `failures` refreshes in a row
+/// failed: two seconds, doubling to at most a minute.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.min(6)).min(Duration::from_secs(60))
 }
 
 /// Fold a file's length and mtime into `hasher`. Returns whether the file's
@@ -89,7 +102,8 @@ const IN_PROGRESS_FILES: [&str; 6] = [
 /// ~2s, some network/WSL/SMB mounts) are still told apart. Loose ref files are
 /// covered by metadata plus their directory mtimes instead — see
 /// [`scan_refs`]. The stash reflog and the config are included because the
-/// stash list and the remotes are read from them.
+/// stash list and the remotes are read from them, and the worktree registry
+/// because adding, removing or locking a worktree need not move a ref.
 ///
 /// `None` when the directory holds none of it, which is not a repository.
 fn refs_fingerprint(common_dir: &Path) -> Option<u64> {
@@ -111,6 +125,15 @@ fn refs_fingerprint(common_dir: &Path) -> Option<u64> {
             mix_file_meta(&mut hasher, &path);
         } else {
             scan_refs(&path, &mut refs_acc);
+        }
+    }
+    if let Ok(worktrees) = std::fs::read_dir(common_dir.join("worktrees")) {
+        for dir in worktrees.flatten().map(|entry| entry.path()) {
+            let mut entry_hasher = DefaultHasher::new();
+            dir.hash(&mut entry_hasher);
+            linked_checkout_exists(&dir).hash(&mut entry_hasher);
+            dir.join("locked").exists().hash(&mut entry_hasher);
+            refs_acc ^= entry_hasher.finish();
         }
     }
     refs_acc.hash(&mut hasher);
@@ -145,6 +168,8 @@ pub(super) fn checkout_fingerprint(git_dir: &Path, common_dir: &Path) -> u64 {
     for name in IN_PROGRESS_FILES {
         git_dir.join(name).exists().hash(&mut hasher);
     }
+    // Written on every mark, which need not move HEAD.
+    mix_file_meta(&mut hasher, &git_dir.join("BISECT_LOG"));
     hasher.finish()
 }
 
@@ -511,6 +536,15 @@ fn is_ignore_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == ".gitignore") || path.ends_with("info/exclude")
 }
 
+/// What the watcher loop has for the UI thread.
+enum WatcherMessage {
+    Refresh(Box<WatcherRefresh>),
+    /// Refreshes keep failing, and what is on screen is getting old.
+    RefreshFailed(anyhow::Error),
+    /// Changes will be missed. Sent once.
+    WatchFailed(notify::Error),
+}
+
 /// A refresh the watcher gathered, on its way to the UI thread.
 struct WatcherRefresh {
     data: RefreshData,
@@ -541,7 +575,13 @@ struct WatchLoop {
     unwatched: Vec<PathBuf>,
     last_scan: Instant,
     last_unwatched_refresh: Instant,
+    last_unread_retry: Instant,
     next_gather: Instant,
+    /// How many refreshes in a row have failed.
+    failures: u32,
+    /// Why the filesystem is not, or not fully, watched, until reported.
+    watch_error: Option<notify::Error>,
+    watch_error_reported: bool,
 }
 
 impl WatchLoop {
@@ -565,11 +605,17 @@ impl WatchLoop {
             let caches = caches.clone();
             let main_root = repo_path.clone();
             notify::recommended_watcher(move |result: Result<notify::Event, notify::Error>| {
-                if let Ok(event) = result {
-                    route_event(&event, &main_root, &ignore, &git_dirty, &caches);
+                match result {
+                    Ok(event) => route_event(&event, &main_root, &ignore, &git_dirty, &caches),
+                    // Whatever this was about went unseen.
+                    Err(e) => {
+                        log::warn!("Filesystem watcher error: {}", e);
+                        rescan_watched(&main_root, &ignore, &git_dirty, &caches);
+                    }
                 }
             })
         };
+        let mut watch_error = None;
         let watcher = match watcher {
             Ok(mut watcher) => {
                 if let Err(e) = watcher.watch(&repo_path, RecursiveMode::Recursive) {
@@ -577,6 +623,7 @@ impl WatchLoop {
                         "Failed to watch repository directory for filesystem changes: {}",
                         e
                     );
+                    watch_error = Some(e);
                 }
                 // A linked worktree or a `.git` file pointing elsewhere puts
                 // the git directory outside the tree just watched, and without
@@ -588,12 +635,14 @@ impl WatchLoop {
                     }
                     if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
                         log::warn!("Failed to watch git directory {}: {}", dir.display(), e);
+                        watch_error.get_or_insert(e);
                     }
                 }
                 Some(watcher)
             }
             Err(e) => {
                 log::warn!("Failed to create filesystem watcher: {}", e);
+                watch_error = Some(e);
                 None
             }
         };
@@ -618,11 +667,15 @@ impl WatchLoop {
             unwatched: Vec::new(),
             last_scan: now,
             last_unwatched_refresh: now,
+            last_unread_retry: now,
             next_gather: now,
+            failures: 0,
+            watch_error,
+            watch_error_reported: false,
         }
     }
 
-    async fn run(mut self, refreshes: smol::channel::Sender<WatcherRefresh>) {
+    async fn run(mut self, messages: smol::channel::Sender<WatcherMessage>) {
         loop {
             smol::Timer::after(TICK).await;
             // The project is gone: stop, which drops the notify watcher.
@@ -635,6 +688,16 @@ impl WatchLoop {
                 None => false,
             };
             drop(state);
+            if let Some(error) = self.watch_error.take() {
+                if !std::mem::replace(&mut self.watch_error_reported, true)
+                    && messages
+                        .send(WatcherMessage::WatchFailed(error))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
 
             // Fingerprint the git directories only when the watcher saw one
             // change, the watched set changed, or the fallback is due. The
@@ -676,6 +739,11 @@ impl WatchLoop {
                 }
             }
 
+            if self.last_unread_retry.elapsed() >= UNREAD_STATUS_INTERVAL {
+                self.last_unread_retry = Instant::now();
+                self.caches.retry_unread();
+            }
+
             if !self.caches.has_dirty() || Instant::now() < self.next_gather {
                 continue;
             }
@@ -703,18 +771,28 @@ impl WatchLoop {
             let started = Instant::now();
             let gathered = request.gather();
             self.next_gather = Instant::now() + gather_floor(started.elapsed());
-            match gathered {
+            let message = match gathered {
                 Ok(data) => {
                     log::debug!("watcher: refresh gathered in {:?}", started.elapsed());
-                    if refreshes
-                        .send(WatcherRefresh { data, generation })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    self.failures = 0;
+                    WatcherMessage::Refresh(Box::new(WatcherRefresh { data, generation }))
                 }
-                Err(e) => log::debug!("watcher: refresh failed: {}", e),
+                // What it had taken on is marked dirty again, so the next try
+                // reads it.
+                Err(e) => {
+                    self.failures += 1;
+                    self.next_gather = self
+                        .next_gather
+                        .max(Instant::now() + retry_delay(self.failures));
+                    log::warn!("watcher: refresh failed: {:#}", e);
+                    if self.failures != FAILURES_TO_REPORT {
+                        continue;
+                    }
+                    WatcherMessage::RefreshFailed(e)
+                }
+            };
+            if messages.send(message).await.is_err() {
+                break;
             }
         }
     }
@@ -743,6 +821,10 @@ impl WatchLoop {
             for added in desired.difference(&self.watched) {
                 if let Err(e) = watcher.watch(added, RecursiveMode::Recursive) {
                     log::warn!("Failed to watch worktree {}: {}", added.display(), e);
+                    // One that is gone has nothing to watch.
+                    if added.exists() {
+                        self.watch_error.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -780,6 +862,12 @@ fn route_event(
     git_dirty: &AtomicBool,
     caches: &RefreshCaches,
 ) {
+    // Events were dropped: a queue overflowed, or the platform coalesced a
+    // burst. There is no telling what they were about.
+    if event.need_rescan() {
+        rescan_watched(main_root, ignore, git_dirty, caches);
+        return;
+    }
     let changes_files = matches!(
         event.kind,
         notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
@@ -798,6 +886,23 @@ fn route_event(
         }
         let root = ignore.owner(path).unwrap_or(main_root).to_path_buf();
         caches.mark_root_dirty(&root);
+    }
+}
+
+/// Have the next refresh read every watched checkout and look at the git
+/// directories, because changes went unseen.
+fn rescan_watched(
+    main_root: &Path,
+    ignore: &Mutex<IgnoreRepos>,
+    git_dirty: &AtomicBool,
+    caches: &RefreshCaches,
+) {
+    git_dirty.store(true, Ordering::Relaxed);
+    let mut ignore = lock(ignore);
+    ignore.forget_answers();
+    caches.mark_root_dirty(main_root);
+    for entry in &ignore.repos {
+        caches.mark_root_dirty(&entry.root);
     }
 }
 
@@ -830,7 +935,7 @@ impl GitProject {
             .is_some_and(|settings| settings.settings().watch_all_worktrees);
         self.sync_watch_state();
 
-        let (sender, receiver) = smol::channel::bounded::<WatcherRefresh>(1);
+        let (sender, receiver) = smol::channel::bounded::<WatcherMessage>(1);
         let repo_path = self.repo_path.clone();
         let caches = self.refresh_caches.clone();
         let state = Arc::downgrade(&self.watch);
@@ -841,11 +946,19 @@ impl GitProject {
             .detach();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            while let Ok(refresh) = receiver.recv().await {
-                let applied = cx.update(|cx| {
-                    this.update(cx, |this, cx| this.apply_watcher_refresh(refresh, cx))
+            while let Ok(message) = receiver.recv().await {
+                let handled = cx.update(|cx| {
+                    this.update(cx, |this, cx| match message {
+                        WatcherMessage::Refresh(refresh) => {
+                            this.apply_watcher_refresh(*refresh, cx)
+                        }
+                        WatcherMessage::RefreshFailed(e) => this.refresh_failed(&e, cx),
+                        WatcherMessage::WatchFailed(e) => cx.emit(GitProjectEvent::WatchFailed(
+                            super::error_message(&anyhow::Error::new(e)),
+                        )),
+                    })
                 });
-                if applied.is_err() {
+                if handled.is_err() {
                     break;
                 }
             }
@@ -1061,6 +1174,13 @@ mod tests {
         // differs, never to be reproducible across a round trip.
     }
 
+    #[test]
+    fn a_repository_that_keeps_failing_is_left_alone_for_longer() {
+        assert_eq!(retry_delay(1), Duration::from_secs(2));
+        assert_eq!(retry_delay(3), Duration::from_secs(8));
+        assert_eq!(retry_delay(40), Duration::from_secs(60));
+    }
+
     /// The accumulator must not depend on `read_dir` ordering.
     #[test]
     fn fingerprint_is_stable_across_repeated_scans() {
@@ -1163,6 +1283,18 @@ mod ignore_repos_tests {
     /// The checkout [`repo_with_worktree`] added, inside its temp directory.
     fn worktree_path(elsewhere: &tempfile::TempDir) -> PathBuf {
         elsewhere.path().join("feature")
+    }
+
+    /// Adding a detached worktree, or deleting a worktree's folder, moves no
+    /// ref.
+    #[test]
+    fn fingerprint_tracks_the_worktrees() {
+        let (repo, elsewhere) = repo_with_worktree();
+        let git_dir = repo.repo().path().to_path_buf();
+        let baseline = refs_fingerprint(&git_dir).unwrap();
+
+        std::fs::remove_dir_all(worktree_path(&elsewhere)).unwrap();
+        assert_ne!(baseline, refs_fingerprint(&git_dir).unwrap());
     }
 
     #[test]

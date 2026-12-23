@@ -19,18 +19,15 @@ const MAX_GREP_MATCHES: usize = 5_000;
 const MAX_GREP_MATCHES_PER_FILE: usize = 200;
 
 impl GitProject {
-    /// Run `git grep` synchronously.
-    pub fn git_grep(&self, pattern: &str) -> Result<SearchResults> {
-        git_grep(self.repo_path(), pattern)
-    }
-
-    /// Run `git grep` asynchronously.
-    pub fn git_grep_async(
+    /// Run `git grep` over the checkout at `worktree_path`, on a background
+    /// thread.
+    pub fn git_grep_async_at(
         &self,
         pattern: String,
+        worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<SearchResults>> {
-        let repo_path = self.repo_path().to_path_buf();
+        let repo_path = worktree_path.to_path_buf();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
                 .spawn(async move { git_grep(&repo_path, &pattern) })
@@ -49,8 +46,22 @@ pub fn git_grep(repo_path: &Path, pattern: &str) -> Result<SearchResults> {
         // files, whose "matches" are no line anyone can read. `-e` keeps a
         // pattern starting with `-` from being parsed as an option (searching
         // for "-v" or "-f/etc/passwd" would otherwise change what the command
-        // does); the trailing `--` closes the empty pathspec list.
-        .args(["grep", "-n", "-z", "-I", "-e", pattern, "--"])
+        // does); the trailing `--` closes the empty pathspec list. The rest
+        // undoes what the user's own configuration may add to a line, or take
+        // from what is searched.
+        .args([
+            "grep",
+            "-n",
+            "-z",
+            "-I",
+            "--no-color",
+            "--no-column",
+            "--full-name",
+            "--no-recurse-submodules",
+            "-e",
+            pattern,
+            "--",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -352,6 +363,28 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// `color.ui=always` put escape codes around the path, which then opened
+    /// nothing, and `grep.column` a number in front of the text.
+    #[test]
+    fn the_users_grep_configuration_does_not_change_the_results() {
+        let repo = TempRepo::init();
+        repo.commit_file("src/a.rs", "let needle = 1;\n", "initial\n");
+        let mut config = repo.repo().config().unwrap();
+        for (key, value) in [
+            ("color.ui", "always"),
+            ("grep.column", "true"),
+            ("grep.fullName", "false"),
+        ] {
+            config.set_str(key, value).unwrap();
+        }
+
+        let results = git_grep(repo.path(), "needle").unwrap().matches;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, PathBuf::from("src/a.rs"));
+        assert_eq!(results[0].line_number, 1);
+        assert_eq!(results[0].content, "let needle = 1;");
     }
 
     #[test]

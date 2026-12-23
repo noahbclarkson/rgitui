@@ -226,17 +226,7 @@ impl GlobalSearchView {
                     cx.notify();
                 }
                 TextInputEvent::Submit => {
-                    if !this.query.trim().is_empty() {
-                        this.search_generation = this.search_generation.wrapping_add(1);
-                        this.loading = true;
-                        this.reset_results();
-                        this.error = None;
-                        this.searched_query = this.query.clone();
-                        cx.emit(GlobalSearchViewEvent::SearchSubmit {
-                            query: this.query.clone(),
-                            generation: this.search_generation,
-                        });
-                    }
+                    this.search(cx);
                     cx.stop_propagation();
                 }
                 TextInputEvent::Blurred => {}
@@ -261,6 +251,29 @@ impl GlobalSearchView {
             query_input,
             visible: false,
             search_generation: 0,
+        }
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.loading = true;
+        self.reset_results();
+        self.error = None;
+        self.searched_query = self.query.clone();
+        cx.emit(GlobalSearchViewEvent::SearchSubmit {
+            query: self.query.clone(),
+            generation: self.search_generation,
+        });
+        cx.notify();
+    }
+
+    /// Another checkout came into view: what was found is not in it.
+    pub fn checkout_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.searched_query.is_empty() && self.query == self.searched_query {
+            self.search(cx);
         }
     }
 
