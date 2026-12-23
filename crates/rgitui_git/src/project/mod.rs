@@ -22,6 +22,7 @@ mod refresh;
 mod review;
 mod search;
 mod signing;
+mod staging;
 mod submodule;
 mod watcher;
 mod worktree_patch;
@@ -171,6 +172,7 @@ pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
     GpgSecretKey, SignPlan, SignatureFormat,
 };
+pub use staging::{apply_partial_change, DiffSelection, PartialAction, PartialChange};
 pub use submodule::{
     compute_submodules, submodule_init, submodule_init_all, submodule_update, submodule_update_all,
     SubmoduleInfo,
@@ -370,7 +372,7 @@ pub enum GitProjectEvent {
     /// Emitted after ahead/behind for all branches has been recomputed in the background.
     AheadBehindRefreshed,
     OperationUpdated(GitOperationUpdate),
-    /// An apply/revert rewrote working-tree files on disk. Carries what those
+    /// An apply, a revert or a partial discard rewrote working-tree files on disk. Carries what those
     /// files held beforehand, which is the only record of it: the previous
     /// contents are not recoverable from git state.
     WorktreePatchApplied {

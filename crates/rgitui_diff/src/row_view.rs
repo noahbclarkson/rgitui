@@ -20,7 +20,7 @@ use gpui::{
     HighlightStyle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollHandle,
     SharedString, StyledText, TextRun, TextStyle, WeakEntity, Window,
 };
-use rgitui_git::LineEnding;
+use rgitui_git::{DiffSelection, LineEnding};
 use rgitui_i18n::t;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -238,7 +238,10 @@ impl DiffViewer {
             highlighted_row: self.highlighted_row,
             selected_lines: self.selected_lines.clone(),
             selecting_text: self.selecting_text(),
-            hunk_operations: self.source.operations(),
+            hunk_operations: self.operations(),
+            picked_lines: self
+                .picked_lines()
+                .map(|picked| (picked.hunks, DiffSelection::Lines(picked.lines))),
             hunk_operations_blocked: self.content_options.ignores_whitespace(),
             hunk_action_colors,
             colors: row_colors,
@@ -380,6 +383,9 @@ pub(crate) struct RowPainter {
     /// as well, which laid two or three shades over the rows a drag crossed.
     pub selecting_text: bool,
     pub hunk_operations: &'static [DiffOperation],
+    /// The lines picked in line mode with the hunks they are in, whose buttons
+    /// act on them.
+    pub picked_lines: Option<(Vec<usize>, DiffSelection)>,
     /// Whitespace is ignored, so the hunks on screen are not the ones a patch
     /// would be built from: their buttons are shown disabled.
     pub hunk_operations_blocked: bool,
@@ -666,6 +672,10 @@ impl RowPainter {
                 &self.view,
                 self.hunk_operations,
                 hunk_index,
+                self.picked_lines
+                    .as_ref()
+                    .filter(|(hunks, _)| hunks.contains(&hunk_index))
+                    .map(|(_, lines)| lines),
                 id_prefix,
                 self.hunk_action_colors,
                 self.hunk_operations_blocked,

@@ -150,6 +150,9 @@ pub(crate) struct OperationState {
     /// to start a second generation while one is running, so one slot is all
     /// there can ever be.
     pub ai_target: Option<AiGenerationTarget>,
+    /// The parts of the diff on screen that were sent to be staged, unstaged
+    /// or discarded, so pressing the same button twice asks once.
+    pub partial_changes: Vec<rgitui_git::PartialChange>,
 }
 
 /// Focus management state.

@@ -499,7 +499,7 @@ impl DiffViewer {
     }
 
     /// The hunk whose header is row `row`, in the diff layouts.
-    fn hunk_of_header(&self, row: usize) -> Option<usize> {
+    pub(crate) fn hunk_of_header(&self, row: usize) -> Option<usize> {
         match self.row_set() {
             RowSet::Unified => match self.display_rows.get(row)? {
                 DisplayRow::HunkHeader { hunk_index, .. } => Some(*hunk_index),
@@ -555,7 +555,8 @@ impl DiffViewer {
     }
 
     /// Open the context menu at `position`. A press outside the selection
-    /// moves the cursor to the row pressed first, so the menu acts on it.
+    /// ends it and moves the cursor to the row pressed first, so the menu acts
+    /// on that.
     pub(crate) fn deploy_context_menu(
         &mut self,
         position: Point<Pixels>,
@@ -567,6 +568,9 @@ impl DiffViewer {
                 .action_rows()
                 .is_some_and(|(rows, _)| rows.contains(&row));
             if !inside {
+                self.selected_lines = None;
+                self.selection_anchor = None;
+                self.text_selection.clear();
                 self.highlighted_row = Some(row);
             }
         }
@@ -588,7 +592,35 @@ impl DiffViewer {
             )
         };
         let can_copy = self.text_selection.has_selection() || self.selected_lines.is_some();
-        let menu = ContextMenu::new()
+        let mut menu = ContextMenu::new();
+        if in_diff && !self.operations().is_empty() {
+            // First what the hunk's own buttons do, over all that is selected.
+            let target = self.selection_to_act_on();
+            let blocked = target.is_none() || self.content_options.ignores_whitespace();
+            for &operation in self.operations() {
+                let label = match &target {
+                    Some(selection) => operation.selection_label(selection),
+                    None => operation.hunk_button_label(),
+                };
+                let view = cx.weak_entity();
+                menu = menu.item(
+                    ContextMenuItem::new(label)
+                        .shortcut(operation.key())
+                        .destructive(operation.removes_changes())
+                        .disabled(blocked)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            view.update(cx, |this, cx| {
+                                this.context_menu = None;
+                                this.request_on_selection(operation, cx);
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+            }
+            menu = menu.separator();
+        }
+        let menu = menu
             .item(
                 item(t!("diff.menu.copy"), CopyKind::Selection, can_copy, cx).shortcut(
                     if cfg!(target_os = "macos") {

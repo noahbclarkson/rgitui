@@ -652,6 +652,7 @@ impl Workspace {
                 active_operations: Vec::new(),
                 last_operation_output: None,
                 ai_target: None,
+                partial_changes: Vec::new(),
             },
             focus: FocusState {
                 overlay_focus: focus::OverlayFocus::default(),

@@ -10,7 +10,7 @@ use rgitui_ai::{AiEvent, AiGenerator, GenerationId};
 use rgitui_diff::{ConflictResolution, DiffOperation, DiffSource, DiffViewer, DiffViewerEvent};
 use rgitui_git::{
     CommitCheckout, CommitInfo, GitOperationKind, GitOperationState, GitProject, GitProjectEvent,
-    RebaseEntryAction, RebasePlanEntry, Signature,
+    PartialAction, PartialChange, RebaseEntryAction, RebasePlanEntry, Signature,
 };
 use rgitui_graph::{GraphView, GraphViewEvent, WorktreeGraphInfo};
 use rgitui_i18n::msg;
@@ -679,6 +679,9 @@ pub(super) fn subscribe_confirm_dialog(
                                 proj.discard_changes_at(&[path_buf], &worktree_path, cx)
                                     .detach();
                             });
+                        }
+                        ConfirmAction::DiscardPart { change, worktree } => {
+                            start_partial_change(this, &project, change.clone(), worktree, cx);
                         }
                         ConfirmAction::ForcePush => {
                             let worktree_path = this.effective_worktree_path(cx);
@@ -3128,15 +3131,15 @@ pub(super) fn subscribe_diff_viewer(
 
             if let Some(path) = file_path {
                 // Backstop: never honour a request the displayed source does not
-                // offer. `stage_hunk_at` and friends resolve the hunk index
-                // against the *working tree*, and apply/revert rewrite files on
-                // disk, so a request that outlived the content it was raised over
-                // would hit changes the user is not looking at.
+                // offer. Discarding and apply/revert rewrite files on disk, so a
+                // request that outlived the content it was raised over would hit
+                // changes the user is not looking at.
                 let requested = match event {
-                    DiffViewerEvent::HunkStageRequested(_)
-                    | DiffViewerEvent::LineStageRequested(_) => Some(DiffOperation::Stage),
-                    DiffViewerEvent::HunkUnstageRequested(_)
-                    | DiffViewerEvent::LineUnstageRequested(_) => Some(DiffOperation::Unstage),
+                    DiffViewerEvent::PartialChangeRequested(change) => Some(match change.action {
+                        PartialAction::Stage => DiffOperation::Stage,
+                        PartialAction::Unstage => DiffOperation::Unstage,
+                        PartialAction::Discard => DiffOperation::Discard,
+                    }),
                     DiffViewerEvent::WorktreePatchRequested { operation, .. } => Some(*operation),
                     DiffViewerEvent::ConflictResolutionRequested(_) => None,
                     DiffViewerEvent::DiffChanged { .. }
@@ -3165,37 +3168,23 @@ pub(super) fn subscribe_diff_viewer(
                     .map(|tab| tab.effective_repo_path(cx))
                     .unwrap_or_else(|| this.effective_worktree_path(cx));
                 match event {
-                    DiffViewerEvent::HunkStageRequested(hunk_idx) => {
-                        let idx = *hunk_idx;
-                        project.update(cx, |proj, cx| {
-                            proj.stage_hunk_at(&path, idx, &worktree_path, cx).detach();
-                        });
-                    }
-                    DiffViewerEvent::HunkUnstageRequested(hunk_idx) => {
-                        let idx = *hunk_idx;
-                        project.update(cx, |proj, cx| {
-                            proj.unstage_hunk_at(&path, idx, &worktree_path, cx)
-                                .detach();
-                        });
-                    }
-                    DiffViewerEvent::LineStageRequested(line_pairs) => {
-                        let pairs = line_pairs.clone();
-                        project.update(cx, |proj, cx| {
-                            proj.stage_lines_at(&path, &pairs, &worktree_path, cx)
-                                .detach();
-                        });
-                    }
-                    DiffViewerEvent::LineUnstageRequested(line_pairs) => {
-                        let pairs = line_pairs.clone();
-                        project.update(cx, |proj, cx| {
-                            proj.unstage_lines_at(&path, &pairs, &worktree_path, cx)
-                                .detach();
-                        });
+                    DiffViewerEvent::PartialChangeRequested(change) => {
+                        let change = change.clone();
+                        if change.action == PartialAction::Discard {
+                            let action = ConfirmAction::DiscardPart {
+                                change,
+                                worktree: worktree_path,
+                            };
+                            this.confirm_destructive(action, None, cx);
+                        } else {
+                            start_partial_change(this, &project, change, &worktree_path, cx);
+                        }
                     }
                     DiffViewerEvent::WorktreePatchRequested { operation, scope } => {
                         // The patch is generated from the displayed source's tree
                         // pair, so applying a hunk of a comparison brings the
                         // other revision's content in rather than the index's.
+                        let content = diff_viewer_ref.read(cx).content_options();
                         let source = diff_viewer_ref.read(cx).source().patch_source();
                         let Some(source) = source else {
                             this.show_toast(
@@ -3215,6 +3204,7 @@ pub(super) fn subscribe_diff_viewer(
                                 source,
                                 scope,
                                 direction,
+                                content,
                                 &worktree_path,
                                 cx,
                             )
@@ -3332,6 +3322,44 @@ pub(super) fn subscribe_diff_viewer(
     })
     .detach();
 }
+
+/// Stage, unstage or discard part of the diff on screen, unless that very part
+/// was asked for already: the button stays where it is until the refreshed diff
+/// is drawn, and a double click on it would ask for a change that is made.
+fn start_partial_change(
+    this: &mut Workspace,
+    project: &Entity<GitProject>,
+    change: PartialChange,
+    worktree_path: &std::path::Path,
+    cx: &mut Context<Workspace>,
+) {
+    let requested = &mut this.operations.partial_changes;
+    requested.retain(|earlier| Arc::ptr_eq(&earlier.displayed, &change.displayed));
+    if requested.contains(&change) {
+        return;
+    }
+    requested.push(change.clone());
+    let task = project.update(cx, |project, cx| {
+        project.apply_partial_change_at(change.clone(), worktree_path, cx)
+    });
+    cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+        // A failure is reported by the operation, and can be tried again at once.
+        if task.await.is_ok() {
+            cx.background_executor().timer(REDRAW_GRACE).await;
+        }
+        this.update(cx, |this, _| {
+            this.operations
+                .partial_changes
+                .retain(|requested| *requested != change);
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// How long after a change is made the diff it was made from may still be on
+/// screen, its buttons with it.
+const REDRAW_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a diff has to stay on screen before its blame and history are
 /// prefetched.

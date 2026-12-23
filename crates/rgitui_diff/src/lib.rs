@@ -46,8 +46,9 @@ use gpui::{
     WeakEntity, Window,
 };
 use rgitui_git::{
-    ConflictSnapshot, DiffLine, FileChangeKind, FileDiff, LineEnding, MergeSection,
-    ThreeWayFileDiff, WorktreePatchDirection, WorktreePatchScope, WorktreePatchSource,
+    ConflictSnapshot, DiffLine, DiffSelection, FileChangeKind, FileDiff, LineEnding, MergeSection,
+    PartialAction, PartialChange, ThreeWayFileDiff, WorktreePatchDirection, WorktreePatchScope,
+    WorktreePatchSource,
 };
 use rgitui_i18n::{t, tp};
 use rgitui_settings::{DiffContentOptions, SettingsState, WordDiff};
@@ -81,13 +82,10 @@ pub enum DiffViewerEvent {
         /// after staging or an edit on disk — rather than a new selection.
         refresh: bool,
     },
-    HunkStageRequested(usize),
-    HunkUnstageRequested(usize),
-    /// Request to stage only the given lines within the current file's diff.
-    /// Args: (old_file_line_nums, new_file_line_nums) — one entry per selected line.
-    LineStageRequested(Vec<(Option<usize>, Option<usize>)>),
-    /// Request to unstage only the given lines within the current staged diff.
-    LineUnstageRequested(Vec<(Option<usize>, Option<usize>)>),
+    /// Request to stage, unstage or discard hunks or lines of the diff on
+    /// screen. It carries that diff, so the git layer acts on what was drawn
+    /// even when the file or the index has moved on since.
+    PartialChangeRequested(PartialChange),
     /// Request to write the displayed source's content into the working tree
     /// (`Apply`) or take it back out (`Revert`), over `scope`.
     ///
@@ -165,25 +163,6 @@ pub enum ConflictResolution {
     },
 }
 
-impl DiffViewerEvent {
-    /// The request `operation` raises against hunk `index`.
-    ///
-    /// The single mapping from operation to event, so a hunk-header button and a
-    /// key binding for the same operation cannot disagree.
-    pub fn for_hunk(operation: DiffOperation, index: usize) -> Self {
-        match operation {
-            DiffOperation::Stage => DiffViewerEvent::HunkStageRequested(index),
-            DiffOperation::Unstage => DiffViewerEvent::HunkUnstageRequested(index),
-            DiffOperation::Apply | DiffOperation::Revert => {
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Hunk(index),
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffDisplayMode {
     #[default]
@@ -196,7 +175,7 @@ pub enum DiffDisplayMode {
 ///
 /// Which of these are available is a property of the content's provenance
 /// alone, and [`DiffSource::operations`] is the single place that decides it.
-/// A mutable working-tree source can be staged or unstaged; content from
+/// A mutable working-tree source can be staged, unstaged or discarded; content from
 /// anywhere else — a commit, a stash, a comparison of two revisions — cannot,
 /// but its changes can be applied to or reverted in the working tree, which are
 /// the hunk-level equivalents of a cherry-pick and a revert.
@@ -206,6 +185,8 @@ pub enum DiffOperation {
     Stage,
     /// Move index content back out to the working tree.
     Unstage,
+    /// Take a working-tree change out of the file, back to what is staged.
+    Discard,
     /// Write this source's version of the content into the working tree.
     Apply,
     /// Take this source's change back out of the working tree.
@@ -218,6 +199,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage_hunk"),
             DiffOperation::Unstage => t!("diff.op.unstage_hunk"),
+            DiffOperation::Discard => t!("diff.op.discard_hunk"),
             DiffOperation::Apply => t!("diff.op.apply_hunk"),
             DiffOperation::Revert => t!("diff.op.revert_hunk"),
         }
@@ -228,8 +210,31 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage"),
             DiffOperation::Unstage => t!("diff.op.unstage"),
+            DiffOperation::Discard => t!("diff.op.discard"),
             DiffOperation::Apply => t!("diff.op.apply"),
             DiffOperation::Revert => t!("diff.op.revert"),
+        }
+    }
+
+    /// What the operation does to `selection`, for buttons and menu entries
+    /// that act on a selection rather than on a given hunk.
+    pub fn selection_label(self, selection: &DiffSelection) -> SharedString {
+        match selection {
+            DiffSelection::Hunks(hunks) if hunks.len() == 1 => self.hunk_button_label(),
+            DiffSelection::Hunks(hunks) => match self {
+                DiffOperation::Stage => tp!("diff.op.stage_hunks", hunks.len()),
+                DiffOperation::Unstage => tp!("diff.op.unstage_hunks", hunks.len()),
+                DiffOperation::Discard => tp!("diff.op.discard_hunks", hunks.len()),
+                DiffOperation::Apply => tp!("diff.op.apply_hunks", hunks.len()),
+                DiffOperation::Revert => tp!("diff.op.revert_hunks", hunks.len()),
+            },
+            DiffSelection::Lines(lines) => match self {
+                DiffOperation::Stage => tp!("diff.op.stage_lines", lines.len()),
+                DiffOperation::Unstage => tp!("diff.op.unstage_lines", lines.len()),
+                DiffOperation::Discard => tp!("diff.op.discard_lines", lines.len()),
+                DiffOperation::Apply => tp!("diff.op.apply_lines", lines.len()),
+                DiffOperation::Revert => tp!("diff.op.revert_lines", lines.len()),
+            },
         }
     }
 
@@ -238,6 +243,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => t!("diff.op.stage_file"),
             DiffOperation::Unstage => t!("diff.op.unstage_file"),
+            DiffOperation::Discard => t!("diff.op.discard_file"),
             DiffOperation::Apply => t!("diff.op.apply_file"),
             DiffOperation::Revert => t!("diff.op.revert_file"),
         }
@@ -253,6 +259,7 @@ impl DiffOperation {
         match self {
             DiffOperation::Stage => "s",
             DiffOperation::Unstage => "u",
+            DiffOperation::Discard => "x",
             DiffOperation::Apply => "a",
             DiffOperation::Revert => "r",
         }
@@ -264,17 +271,36 @@ impl DiffOperation {
         matches!(self, DiffOperation::Stage | DiffOperation::Unstage)
     }
 
-    /// True for the two operations that rewrite files on disk. Callers must put
+    /// True for the operations that rewrite files on disk. Callers must put
     /// these on the undo stack, since nothing else records the previous contents.
     pub fn writes_files(self) -> bool {
-        matches!(self, DiffOperation::Apply | DiffOperation::Revert)
+        matches!(
+            self,
+            DiffOperation::Discard | DiffOperation::Apply | DiffOperation::Revert
+        )
     }
 
-    /// The git-layer direction this operation runs in, or `None` for the two
-    /// staging operations, which do not go through the patch machinery.
+    /// True for the operations that take a change out of a file on disk.
+    pub fn removes_changes(self) -> bool {
+        matches!(self, DiffOperation::Discard | DiffOperation::Revert)
+    }
+
+    /// The git-layer action on a working-tree or index diff, or `None` for the
+    /// two operations on content from elsewhere.
+    pub fn partial_action(self) -> Option<PartialAction> {
+        match self {
+            DiffOperation::Stage => Some(PartialAction::Stage),
+            DiffOperation::Unstage => Some(PartialAction::Unstage),
+            DiffOperation::Discard => Some(PartialAction::Discard),
+            DiffOperation::Apply | DiffOperation::Revert => None,
+        }
+    }
+
+    /// The git-layer direction this operation runs in, or `None` for those on a
+    /// working-tree or index diff, which have no revisions to patch from.
     pub fn patch_direction(self) -> Option<WorktreePatchDirection> {
         match self {
-            DiffOperation::Stage | DiffOperation::Unstage => None,
+            DiffOperation::Stage | DiffOperation::Unstage | DiffOperation::Discard => None,
             DiffOperation::Apply => Some(WorktreePatchDirection::Apply),
             DiffOperation::Revert => Some(WorktreePatchDirection::Revert),
         }
@@ -330,7 +356,7 @@ impl DiffSource {
     /// Every operation this content supports, in the order the UI offers them.
     pub fn operations(&self) -> &'static [DiffOperation] {
         match self {
-            DiffSource::Worktree => &[DiffOperation::Stage],
+            DiffSource::Worktree => &[DiffOperation::Stage, DiffOperation::Discard],
             DiffSource::Index => &[DiffOperation::Unstage],
             DiffSource::Commit(_) | DiffSource::Stash(_) | DiffSource::Compare { .. } => {
                 &[DiffOperation::Apply, DiffOperation::Revert]
@@ -426,6 +452,10 @@ impl DiffSource {
             (DiffSource::Index, DiffOperation::Stage) => {
                 Some("These changes are already staged — press u to unstage them.".to_string())
             }
+            (DiffSource::Index, DiffOperation::Discard) => Some(
+                "These changes are staged — press u to unstage them before discarding them."
+                    .to_string(),
+            ),
             // A mutable source asked to apply or revert: that content is
             // already in the working tree, so there is nothing to bring in.
             (DiffSource::Worktree | DiffSource::Index, _) => Some(
@@ -988,10 +1018,11 @@ pub struct DiffViewer {
     /// an earlier one cannot show the spinner for a load that has just begun.
     loading_epoch: u64,
     /// True while the rows on screen belong to the previous version of the
-    /// displayed file and its new rows are being prepared. Hunk and line
-    /// operations wait for the new rows: an index into the old ones can name a
-    /// different hunk in the working tree.
+    /// displayed file and its new rows are being prepared.
     rows_stale: bool,
+    /// While [`Self::rows_stale`], the diff those rows were made from. Hunk and
+    /// line operations are asked for against it, since it is what the user sees.
+    drawn_diff: Option<Arc<FileDiff>>,
     /// True for a moment after the header's copy-path button is pressed, so
     /// the button can confirm the copy.
     path_copied: bool,
@@ -1210,6 +1241,13 @@ fn row_background(
     }
 }
 
+/// The changed lines picked in line mode, and the hunks they are in.
+#[derive(Clone)]
+pub(crate) struct PickedLines {
+    hunks: Vec<usize>,
+    lines: LineSelection,
+}
+
 /// Colours for [`hunk_action_group`], read once per render.
 #[derive(Clone, Copy)]
 struct HunkActionColors {
@@ -1223,21 +1261,31 @@ struct HunkActionColors {
 /// offers, in a small bordered group so they read as controls rather than as
 /// more of the header's text (after Zed's hunk controls). They fit the header
 /// row at the smallest button size and carry their key in the tooltip.
-/// Revert takes the change back out of files on disk, so it turns the error
-/// colour under the pointer — the warning arrives before the click, not after.
+/// Discard and Revert take the change back out of files on disk, so they turn
+/// the error colour under the pointer — the warning arrives before the click, not after.
 ///
 /// While whitespace is ignored the buttons are disabled and say why: the
 /// hunks on screen are not the ones a patch is built from.
+///
+/// With lines `picked` in the hunk the buttons act on those, and say so.
 fn hunk_action_group(
     view: &WeakEntity<DiffViewer>,
     operations: &'static [DiffOperation],
     hunk_index: usize,
+    picked: Option<&DiffSelection>,
     id_prefix: &'static str,
     colors: HunkActionColors,
     blocked: bool,
 ) -> gpui::Div {
+    let pressed = view.clone();
     let mut group = div()
         .h_flex()
+        // A press on the header row selects it, which would drop the picked
+        // lines before the button acts on them.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            pressed.update(cx, |this, cx| this.focus(window, cx)).ok();
+        })
         .flex_shrink_0()
         .items_center()
         .gap_0p5()
@@ -1249,9 +1297,19 @@ fn hunk_action_group(
     for &operation in operations {
         let view = view.clone();
         let destructive_hover = colors.destructive_hover;
+        let (label, description) = match picked {
+            Some(picked) => {
+                let label = operation.selection_label(picked);
+                (label.clone(), label)
+            }
+            None => (
+                operation.compact_hunk_button_label(),
+                operation.hunk_button_label(),
+            ),
+        };
         let button = Button::new(
             SharedString::from(format!("{id_prefix}-{}-{hunk_index}", operation.key())),
-            operation.compact_hunk_button_label(),
+            label,
         )
         .size(ButtonSize::None)
         .style(ButtonStyle::Subtle)
@@ -1262,7 +1320,7 @@ fn hunk_action_group(
         } else {
             button
                 .tooltip_fn(rgitui_ui::Tooltip::with_shortcut(
-                    operation.hunk_button_label(),
+                    description,
                     key_hint(operation.key()),
                 ))
                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1275,7 +1333,7 @@ fn hunk_action_group(
         group = group.child(
             div()
                 .rounded_small()
-                .when(!blocked && operation == DiffOperation::Revert, |wrapper| {
+                .when(!blocked && operation.removes_changes(), |wrapper| {
                     wrapper.hover(move |style| style.bg(destructive_hover))
                 })
                 .child(button),
@@ -1495,6 +1553,7 @@ impl DiffViewer {
             loading_indicator_visible: false,
             loading_epoch: 0,
             rows_stale: false,
+            drawn_diff: None,
             path_copied: false,
             error: None,
             display_cache: DisplayCache::default(),
@@ -1681,6 +1740,7 @@ impl DiffViewer {
         self.loading = false;
         self.loading_indicator_visible = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.sync_wrap_list_state();
         self.highlighted_row = clamp_row(self.highlighted_row, self.row_count());
         cx.notify();
@@ -1690,6 +1750,7 @@ impl DiffViewer {
     /// has taken longer than [`LOADING_INDICATOR_DELAY`].
     fn begin_loading(&mut self, cx: &mut Context<Self>) {
         self.rows_stale = false;
+        self.drawn_diff = None;
         if self.loading {
             return;
         }
@@ -1713,9 +1774,12 @@ impl DiffViewer {
     }
 
     /// Whether hunk and line operations may act on the rows on screen: they
-    /// are diff rows, and they describe the file as it now is.
+    /// are diff rows, and the diff they show is known.
     fn rows_are_current(&self) -> bool {
-        !self.loading && !self.rows_stale && !self.reload_in_flight && self.row_set().is_diff()
+        !self.loading
+            && (!self.rows_stale || self.drawn_diff.is_some())
+            && !self.reload_in_flight
+            && self.row_set().is_diff()
     }
 
     /// Say why a hunk or line operation cannot run when the pane is not
@@ -1759,7 +1823,13 @@ impl DiffViewer {
         self.generation = self.generation.wrapping_add(1);
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.error = None;
-        self.reload_in_flight = false;
+        // Rows drawn under other options are not ones to act on.
+        let read_again = std::mem::take(&mut self.reload_in_flight);
+        if !is_refresh || read_again {
+            self.drawn_diff = None;
+        } else if !self.rows_stale {
+            self.drawn_diff = self.diff.clone();
+        }
         // Asked for before the options last changed.
         let asked_under_old_options = std::mem::take(&mut self.reload_pending);
         // Showing a standard diff supersedes any active conflict view. Clearing
@@ -1830,6 +1900,7 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.error = None;
         // Nothing is on its way to be shown any more.
         self.reload_pending = false;
@@ -2133,6 +2204,7 @@ impl DiffViewer {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.loading = false;
         self.rows_stale = false;
+        self.drawn_diff = None;
         self.reload_in_flight = false;
         self.error = Some(message.into());
         cx.notify();
@@ -2521,47 +2593,88 @@ impl DiffViewer {
     /// Requests staging of the hunks — or, in partial mode, the individual
     /// lines — under the current selection, falling back to the cursor's hunk.
     pub fn stage_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_staging(DiffOperation::Stage, cx);
+        self.request_on_selection(DiffOperation::Stage, cx);
     }
 
     /// Requests unstaging of the hunks — or lines — under the current selection.
     pub fn unstage_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_staging(DiffOperation::Unstage, cx);
+        self.request_on_selection(DiffOperation::Unstage, cx);
     }
 
-    /// Stage or unstage, per `operation`, what the selection covers: its change
-    /// lines in line mode, otherwise the hunks it touches, falling back to the
-    /// cursor's hunk.
-    fn request_staging(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        // Only the working tree can be staged and only the index unstaged;
-        // committed and stashed content has neither.
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
+    /// Requests that the hunks — or lines — under the current selection be taken
+    /// out of the file, back to what is staged.
+    pub fn discard_selection(&mut self, cx: &mut Context<Self>) {
+        self.request_on_selection(DiffOperation::Discard, cx);
+    }
+
+    /// Every operation the displayed diff supports. A file git does not track
+    /// has nothing to discard a part of it to; the sidebar discards it whole.
+    pub(crate) fn operations(&self) -> &'static [DiffOperation] {
+        let untracked = self.source == DiffSource::Worktree
+            && self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.kind == FileChangeKind::Added);
+        if untracked {
+            &[DiffOperation::Stage]
+        } else {
+            self.source.operations()
         }
-        if self.partial_mode {
-            // Deletions flow through with additions: the git layer matches
-            // additions on the new side and deletions on the old side, so
-            // dropping them would make staging a pure deletion a silent no-op.
-            let line_pairs = self.change_lines_under_selection();
-            if line_pairs.is_empty() {
-                self.report_nothing_to_act_on(cx);
-            } else if operation == DiffOperation::Stage {
-                cx.emit(DiffViewerEvent::LineStageRequested(line_pairs));
-            } else {
-                cx.emit(DiffViewerEvent::LineUnstageRequested(line_pairs));
+    }
+
+    /// Ask for `operation` on what the selection covers: its change lines in
+    /// line mode, otherwise the hunks it touches, falling back to the cursor's
+    /// hunk. Does nothing when the displayed content does not support the
+    /// operation, so its key is inert rather than wrong.
+    pub(crate) fn request_on_selection(
+        &mut self,
+        operation: DiffOperation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_request(operation, cx) {
+            match self.selection_to_act_on() {
+                Some(selection) => self.request(operation, selection, cx),
+                None => self.report_nothing_to_act_on(cx),
             }
+        }
+    }
+
+    /// Whether `operation` can run on the rows on screen, having said why when
+    /// the user can do something about it.
+    fn can_request(&mut self, operation: DiffOperation, cx: &mut Context<Self>) -> bool {
+        self.operations().contains(&operation)
+            && !self.report_not_in_diff(cx)
+            && self.rows_are_current()
+            && !self.refuse_while_whitespace_ignored(cx)
+    }
+
+    /// Ask the workspace to run `operation` on `selection` of the displayed
+    /// diff, in one request whatever it spans: requests in flight over the same
+    /// file or index would race.
+    fn request(
+        &mut self,
+        operation: DiffOperation,
+        selection: DiffSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = operation.partial_action() else {
+            let scope = match selection {
+                DiffSelection::Lines(lines) => WorktreePatchScope::Lines(lines),
+                DiffSelection::Hunks(hunks) => match hunks.as_slice() {
+                    [only] => WorktreePatchScope::Hunk(*only),
+                    several => WorktreePatchScope::Lines(self.changes_in_hunks(several)),
+                },
+            };
+            cx.emit(DiffViewerEvent::WorktreePatchRequested { operation, scope });
             return;
-        }
-        let hunks = self.hunks_to_act_on();
-        if hunks.is_empty() {
-            self.report_nothing_to_act_on(cx);
-        }
-        for request in self.hunk_requests(operation, &hunks) {
-            cx.emit(request);
+        };
+        if let Some(displayed) = self.drawn_diff.clone().or_else(|| self.diff.clone()) {
+            cx.emit(DiffViewerEvent::PartialChangeRequested(PartialChange {
+                action,
+                displayed,
+                options: self.content_options,
+                selection,
+            }));
         }
     }
 
@@ -2577,33 +2690,6 @@ impl DiffViewer {
         ignored
     }
 
-    /// The requests that run `operation` on `hunks`. A hunk patch is built
-    /// from the diff git makes by default, so under other context lines or
-    /// another algorithm the hunks on screen are not the ones it would be
-    /// built from; then the hunks go as one request for their changed lines.
-    fn hunk_requests(&self, operation: DiffOperation, hunks: &[usize]) -> Vec<DiffViewerEvent> {
-        if self.content_options.has_default_hunks() {
-            return hunks
-                .iter()
-                .map(|&hunk| DiffViewerEvent::for_hunk(operation, hunk))
-                .collect();
-        }
-        let lines = self.changes_in_hunks(hunks);
-        if lines.is_empty() {
-            return Vec::new();
-        }
-        vec![match operation {
-            DiffOperation::Stage => DiffViewerEvent::LineStageRequested(lines),
-            DiffOperation::Unstage => DiffViewerEvent::LineUnstageRequested(lines),
-            DiffOperation::Apply | DiffOperation::Revert => {
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Lines(lines),
-                }
-            }
-        }]
-    }
-
     /// Requests staging of just the hunk under the cursor.
     pub fn stage_current_hunk(&mut self, cx: &mut Context<Self>) {
         self.request_current_hunk(DiffOperation::Stage, cx);
@@ -2615,38 +2701,63 @@ impl DiffViewer {
     }
 
     fn request_current_hunk(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
-        }
-        match self.current_hunk_index() {
-            Some(idx) => {
-                for request in self.hunk_requests(operation, &[idx]) {
-                    cx.emit(request);
-                }
+        if self.can_request(operation, cx) {
+            match self.current_hunk_index() {
+                Some(index) => self.request(operation, DiffSelection::Hunks(vec![index]), cx),
+                None => self.report_nothing_to_act_on(cx),
             }
-            None => self.report_nothing_to_act_on(cx),
         }
     }
 
-    /// Run `operation` on hunk `index` from its header button.
+    /// Run `operation` from the header button of hunk `index`: on the hunk,
+    /// which takes the cursor, or on the picked lines when it holds some of
+    /// them, as its label says.
     fn request_hunk_operation(
         &mut self,
         operation: DiffOperation,
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.source.offers(operation)
-            && self.rows_are_current()
-            && !self.refuse_while_whitespace_ignored(cx)
-        {
-            for request in self.hunk_requests(operation, &[index]) {
-                cx.emit(request);
-            }
+        if self.can_request(operation, cx) {
+            let selection = match self.picked_lines() {
+                Some(picked) if picked.hunks.contains(&index) => DiffSelection::Lines(picked.lines),
+                _ => {
+                    let header =
+                        (0..self.row_count()).find(|&row| self.hunk_of_header(row) == Some(index));
+                    self.highlighted_row = header.or(self.highlighted_row);
+                    self.selected_lines = None;
+                    self.selection_anchor = None;
+                    self.text_selection.clear();
+                    cx.notify();
+                    DiffSelection::Hunks(vec![index])
+                }
+            };
+            self.request(operation, selection, cx);
         }
+    }
+
+    /// The changed lines picked in line mode, or `None` when none are.
+    pub(crate) fn picked_lines(&self) -> Option<PickedLines> {
+        if !self.partial_mode {
+            return None;
+        }
+        let (rows, side) = self.action_rows()?;
+        let mut lines = self.lines_under_selection(rows.clone(), side);
+        lines.retain(Self::is_change_line);
+        (!lines.is_empty()).then(|| PickedLines {
+            hunks: self.hunks_under_selection(rows),
+            lines,
+        })
+    }
+
+    /// What an operation without a hunk of its own acts on.
+    pub(crate) fn selection_to_act_on(&self) -> Option<DiffSelection> {
+        if self.partial_mode {
+            let lines = self.change_lines_under_selection();
+            return (!lines.is_empty()).then_some(DiffSelection::Lines(lines));
+        }
+        let hunks = self.hunks_to_act_on();
+        (!hunks.is_empty()).then_some(DiffSelection::Hunks(hunks))
     }
 
     /// Tell the user why a hunk or line operation did nothing.
@@ -2680,13 +2791,13 @@ impl DiffViewer {
     /// The counterpart of [`Self::stage_selection`] for content that has no
     /// staging route: a commit, a stash entry, or a comparison of two revisions.
     pub fn apply_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_worktree_patch(DiffOperation::Apply, cx);
+        self.request_on_selection(DiffOperation::Apply, cx);
     }
 
     /// Requests that the displayed source's change be taken back out of the
     /// working tree, over the same granularity [`Self::apply_selection`] uses.
     pub fn revert_selection(&mut self, cx: &mut Context<Self>) {
-        self.request_worktree_patch(DiffOperation::Revert, cx);
+        self.request_on_selection(DiffOperation::Revert, cx);
     }
 
     /// Requests that the whole file be brought to the displayed source's version,
@@ -2747,7 +2858,7 @@ impl DiffViewer {
             .operations()
             .iter()
             .copied()
-            .filter(|operation| operation.writes_files())
+            .filter(|operation| operation.patch_direction().is_some())
             .collect()
     }
 
@@ -2763,57 +2874,6 @@ impl DiffViewer {
             scope: WorktreePatchScope::File,
         });
         cx.notify();
-    }
-
-    /// Ask the workspace to apply or revert `operation` over the granularity the
-    /// current selection implies. Silently does nothing when the displayed
-    /// content does not support the operation, so the key is inert rather than
-    /// wrong on a working-tree diff.
-    fn request_worktree_patch(&mut self, operation: DiffOperation, cx: &mut Context<Self>) {
-        if !self.source.offers(operation)
-            || self.report_not_in_diff(cx)
-            || !self.rows_are_current()
-            || self.refuse_while_whitespace_ignored(cx)
-        {
-            return;
-        }
-        match self.selected_patch_scope() {
-            Some(scope) => cx.emit(DiffViewerEvent::WorktreePatchRequested { operation, scope }),
-            None => self.report_nothing_to_act_on(cx),
-        }
-    }
-
-    /// The scope an apply/revert should cover: line-level when the user has turned
-    /// on partial mode, otherwise the hunk under the cursor, or the hunks the row
-    /// selection spans.
-    ///
-    /// Several selected hunks collapse into one `Lines` scope. These operations
-    /// read the file off disk and write it back, so two requests in flight over
-    /// the same file would race; one request covering every selected line cannot.
-    fn selected_patch_scope(&self) -> Option<WorktreePatchScope> {
-        if self.partial_mode {
-            let lines = self.change_lines_under_selection();
-            if lines.is_empty() {
-                return None;
-            }
-            return Some(WorktreePatchScope::Lines(lines));
-        }
-
-        let hunks = self.hunks_to_act_on();
-        match hunks.as_slice() {
-            [] => None,
-            [only] if self.content_options.has_default_hunks() => {
-                Some(WorktreePatchScope::Hunk(*only))
-            }
-            several => {
-                let lines = self.changes_in_hunks(several);
-                if lines.is_empty() {
-                    None
-                } else {
-                    Some(WorktreePatchScope::Lines(lines))
-                }
-            }
-        }
     }
 
     /// Returns the hunk index at or before the currently highlighted row.
@@ -5044,10 +5104,9 @@ impl DiffViewer {
             // operation has nothing to pick them for.
             if show_controls
                 && presentation == views::Presentation::Changes
-                && !self.source.operations().is_empty()
+                && !self.operations().is_empty()
             {
                 let line_keys = self
-                    .source
                     .operations()
                     .iter()
                     .map(|operation| key_hint(operation.key()).to_string())
@@ -6050,6 +6109,7 @@ mod tests {
     fn hunk_button_labels_match_the_action() {
         assert_eq!(DiffOperation::Stage.hunk_button_label(), "Stage Hunk");
         assert_eq!(DiffOperation::Unstage.hunk_button_label(), "Unstage Hunk");
+        assert_eq!(DiffOperation::Discard.hunk_button_label(), "Discard Hunk");
         assert_eq!(DiffOperation::Apply.hunk_button_label(), "Apply Hunk");
         assert_eq!(DiffOperation::Revert.hunk_button_label(), "Revert Hunk");
         assert_eq!(DiffOperation::Stage.compact_hunk_button_label(), "Stage");
@@ -6063,9 +6123,8 @@ mod tests {
 
     #[test]
     fn staging_a_commit_diff_is_rejected_with_an_actionable_message() {
-        // A staging request from a commit diff would reach
-        // `GitProject::stage_hunk_at`, which resolves the hunk index against the
-        // working tree — staging unrelated uncommitted edits.
+        // A staging request from a commit diff would act on the working tree,
+        // staging unrelated uncommitted edits.
         for action in [DiffOperation::Stage, DiffOperation::Unstage] {
             let message = DiffSource::Commit(OID.to_string())
                 .reject_operation(action)
@@ -6221,6 +6280,7 @@ mod tests {
         let operations = [
             DiffOperation::Stage,
             DiffOperation::Unstage,
+            DiffOperation::Discard,
             DiffOperation::Apply,
             DiffOperation::Revert,
         ];
@@ -7260,8 +7320,7 @@ mod tests {
 /// The pure tests above prove `DiffSource` classifies content correctly. These
 /// drive a real `DiffViewer` in a headless GPUI window and press the actual
 /// staging keys, which is the only way to show that no staging request escapes
-/// a source that cannot be staged. A request that did would reach
-/// `GitProject::stage_hunk_at`, which resolves the hunk index against the
+/// a source that cannot be staged. A request that did would act on the
 /// working tree — staging unrelated uncommitted edits.
 #[cfg(test)]
 mod view_tests {
@@ -7270,8 +7329,8 @@ mod view_tests {
     use gpui::prelude::*;
     use gpui::{div, Context, Entity, Render, Window};
     use rgitui_git::{
-        ConflictSnapshot, DiffHunk, DiffLine, FileChangeKind, FileDiff, MergeSection,
-        ThreeWayFileDiff,
+        ConflictSnapshot, DiffHunk, DiffLine, DiffSelection, FileChangeKind, FileDiff,
+        MergeSection, ThreeWayFileDiff,
     };
     use rgitui_test_support::ViewTest;
 
@@ -7329,11 +7388,17 @@ mod view_tests {
         }
 
         /// [`Self::request_events`] as debug strings, for assertions that only
-        /// care that nothing (or one named thing) came out.
+        /// care that nothing (or one named thing) came out. A request on part of
+        /// the diff leaves that diff out.
         fn requests(&self) -> Vec<String> {
             self.request_events()
                 .iter()
-                .map(|event| format!("{event:?}"))
+                .map(|event| match event {
+                    DiffViewerEvent::PartialChangeRequested(change) => {
+                        format!("{:?} {:?}", change.action, change.selection)
+                    }
+                    event => format!("{event:?}"),
+                })
                 .collect()
         }
     }
@@ -7475,7 +7540,7 @@ mod view_tests {
             });
             probe.read(|probe, _| probe.requests())
         };
-        assert_eq!(stage_all(&mut probe), vec!["HunkStageRequested(0)"]);
+        assert_eq!(stage_all(&mut probe), vec!["Stage Hunks([0])"]);
 
         let rows_before = probe.read(|probe, cx| probe.viewer.read(cx).row_count());
         probe.update(|probe, _window, cx| {
@@ -7492,7 +7557,7 @@ mod view_tests {
         assert!(rows_after > rows_before, "the line is shown whole");
         assert_eq!(
             stage_all(&mut probe),
-            vec!["LineStageRequested([(Some(1), None), (None, Some(1))])"]
+            vec!["Stage Lines([(Some(1), None), (None, Some(1))])"]
         );
     }
 
@@ -7503,7 +7568,7 @@ mod view_tests {
         let requests = staging_requests_after_stage_then_unstage(DiffSource::Worktree);
         assert_eq!(
             requests,
-            vec!["HunkStageRequested(0)".to_string()],
+            vec!["Stage Hunks([0])".to_string()],
             "an unstaged working-tree diff must still stage on `s` (and ignore `u`)"
         );
     }
@@ -7514,7 +7579,7 @@ mod view_tests {
         let requests = staging_requests_after_stage_then_unstage(DiffSource::Index);
         assert_eq!(
             requests,
-            vec!["HunkUnstageRequested(0)".to_string()],
+            vec!["Unstage Hunks([0])".to_string()],
             "a staged diff must still unstage on `u` (and ignore `s`)"
         );
     }
@@ -7814,24 +7879,150 @@ mod view_tests {
 
     #[test]
     fn a_hunk_header_button_and_the_key_raise_the_same_request() {
-        // Both routes go through `for_hunk`, so neither can drift from the other.
-        for operation in [DiffOperation::Apply, DiffOperation::Revert] {
-            assert_eq!(
-                DiffViewerEvent::for_hunk(operation, 3),
-                DiffViewerEvent::WorktreePatchRequested {
-                    operation,
-                    scope: WorktreePatchScope::Hunk(3),
-                }
-            );
+        for (source, operation) in [
+            (DiffSource::Worktree, DiffOperation::Stage),
+            (DiffSource::Worktree, DiffOperation::Discard),
+            (DiffSource::Index, DiffOperation::Unstage),
+            (DiffSource::Commit(OID.to_string()), DiffOperation::Apply),
+            (DiffSource::Commit(OID.to_string()), DiffOperation::Revert),
+        ] {
+            let button = requests_after(source.clone(), |viewer, cx| {
+                viewer.request_hunk_operation(operation, 0, cx)
+            });
+            let key = requests_after(source, |viewer, cx| {
+                viewer.request_on_selection(operation, cx)
+            });
+            assert_eq!(button.len(), 1, "{operation:?}");
+            assert_eq!(button, key);
         }
+    }
+
+    #[test]
+    fn a_request_carries_the_diff_on_screen_and_every_hunk_selected() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, many_hunk_diff(3), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.select_all_lines(cx);
+                viewer.stage_selection(cx);
+            });
+        });
+        probe.read(|probe, _| {
+            let events = probe.request_events();
+            let [DiffViewerEvent::PartialChangeRequested(change)] = events.as_slice() else {
+                panic!("one request for the whole selection, got {events:?}");
+            };
+            assert_eq!(change.selection, DiffSelection::Hunks(vec![0, 1, 2]));
+            assert_eq!(*change.displayed, many_hunk_diff(3));
+        });
+    }
+
+    #[test]
+    fn only_a_tracked_file_s_unstaged_changes_can_be_discarded() {
+        let requests = requests_after(DiffSource::Worktree, |viewer, cx| {
+            viewer.discard_selection(cx)
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests_after(DiffSource::Index, |viewer, cx| {
+            viewer.discard_selection(cx)
+        })
+        .is_empty());
+
+        let mut probe = ViewTest::open(StagingProbe::new);
+        let untracked = FileDiff {
+            kind: FileChangeKind::Added,
+            ..one_hunk_diff()
+        };
+        show(&mut probe, untracked, DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                assert_eq!(viewer.operations(), &[DiffOperation::Stage]);
+                viewer.select_all_lines(cx);
+                viewer.discard_selection(cx);
+            });
+        });
+        probe.read(|probe, _| assert!(probe.request_events().is_empty()));
+    }
+
+    #[test]
+    fn picked_lines_are_what_a_hunks_buttons_act_on() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                // Rows picked outside line mode stand for their hunk.
+                viewer.begin_mouse_selection(3, false, cx);
+                assert!(viewer.picked_lines().is_none());
+                viewer.toggle_partial_mode(cx);
+                viewer.begin_mouse_selection(3, false, cx);
+                viewer.extend_mouse_selection(4, cx);
+                let selection = viewer.selection_to_act_on().unwrap();
+                assert_eq!(
+                    DiffOperation::Stage.selection_label(&selection),
+                    "Stage 2 Lines"
+                );
+                viewer.request_hunk_operation(DiffOperation::Stage, 0, cx);
+            });
+        });
         assert_eq!(
-            DiffViewerEvent::for_hunk(DiffOperation::Stage, 3),
-            DiffViewerEvent::HunkStageRequested(3)
+            probe.read(|probe, _| probe.requests()),
+            ["Stage Lines([(Some(3), None), (None, Some(2))])"]
         );
+    }
+
+    /// The press of a click on the button used to land on the header row below
+    /// it as well, and replaced the picked lines with that row.
+    #[test]
+    fn clicking_a_hunk_button_keeps_the_lines_picked() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, substitution_diff(), DiffSource::Worktree);
+        let width = probe.update(|_, window, _| f32::from(window.viewport_size().width));
+        let mut requests = Vec::new();
+        for y in (24..100).step_by(6) {
+            for from_right in (10..200).step_by(12) {
+                probe.update(|probe, _, cx| {
+                    probe.events.clear();
+                    probe.viewer.update(cx, |viewer, cx| {
+                        viewer.partial_mode = true;
+                        viewer.selection_anchor = Some(3);
+                        viewer.selected_lines = Some(3..5);
+                        cx.notify();
+                    });
+                });
+                probe.draw();
+                probe.simulate_click(
+                    gpui::point(gpui::px(width - from_right as f32), gpui::px(y as f32)),
+                    gpui::MouseButton::Left,
+                );
+                requests.extend(probe.read(|probe, _| probe.requests()));
+            }
+        }
+        let lines = "Lines([(Some(3), None), (None, Some(2))])";
+        requests.sort();
+        requests.dedup();
         assert_eq!(
-            DiffViewerEvent::for_hunk(DiffOperation::Unstage, 3),
-            DiffViewerEvent::HunkUnstageRequested(3)
+            requests,
+            [format!("Discard {lines}"), format!("Stage {lines}")]
         );
+    }
+
+    #[test]
+    fn a_right_click_outside_the_selection_moves_to_the_row_clicked() {
+        let mut probe = ViewTest::open(StagingProbe::new);
+        show(&mut probe, many_hunk_diff(2), DiffSource::Worktree);
+        probe.update(|probe, _, cx| {
+            probe.viewer.update(cx, |viewer, cx| {
+                viewer.begin_mouse_selection(1, false, cx);
+                viewer.deploy_context_menu(Default::default(), Some(1), cx);
+                assert_eq!(viewer.selected_lines, Some(1..2));
+                let last = viewer.row_count() - 1;
+                viewer.deploy_context_menu(Default::default(), Some(last), cx);
+                assert_eq!(
+                    viewer.selection_to_act_on(),
+                    Some(DiffSelection::Hunks(vec![1]))
+                );
+            });
+        });
     }
 
     #[test]
@@ -8366,17 +8557,17 @@ mod view_tests {
         });
         probe.read(|probe, _| {
             assert_eq!(
-                probe.request_events().last(),
-                Some(&DiffViewerEvent::HunkStageRequested(0))
+                probe.requests().last().map(String::as_str),
+                Some("Stage Hunks([0])")
             );
         });
     }
 
-    /// While a refreshed diff's rows are prepared, the old rows stay on screen
-    /// but must not be staged from: a hunk index into them can name a different
-    /// hunk in the working tree.
+    /// While a refreshed diff's rows are prepared, the old rows stay on screen,
+    /// and what is asked for on them is asked for against the diff they show: a
+    /// hunk index into it can name a different hunk of the one that follows.
     #[test]
-    fn hunk_operations_wait_for_refreshed_rows() {
+    fn hunk_operations_on_old_rows_name_the_diff_they_show() {
         let mut probe = ViewTest::open(StagingProbe::new);
         show(&mut probe, many_hunk_diff(3), DiffSource::Worktree);
         probe.update(|probe, _, cx| {
@@ -8392,7 +8583,15 @@ mod view_tests {
                 viewer.stage_selection(cx);
             });
         });
-        probe.read(|probe, _| assert!(probe.request_events().is_empty()));
+        probe.read(|probe, cx| {
+            let events = probe.request_events();
+            let [DiffViewerEvent::PartialChangeRequested(change)] = events.as_slice() else {
+                panic!("one request, got {events:?}");
+            };
+            assert_eq!(*change.displayed, many_hunk_diff(3));
+            let viewer = probe.viewer.read(cx);
+            assert!(!viewer.rows_stale && viewer.drawn_diff.is_none());
+        });
     }
 
     /// The empty, loading and error states used to be drawn without the
@@ -8507,7 +8706,7 @@ mod view_tests {
         show(&mut probe, substitution_diff(), DiffSource::Worktree);
         // From inside "old two" to inside "new one".
         select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
-        assert_eq!(stage_and_collect(&mut probe), vec!["HunkStageRequested(0)"]);
+        assert_eq!(stage_and_collect(&mut probe), vec!["Stage Hunks([0])"]);
 
         probe.update(|probe, _, cx| {
             probe
@@ -8517,7 +8716,7 @@ mod view_tests {
         select_text(&mut probe, at(0, 3, 2), at(0, 4, 1));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(Some(3), None), (None, Some(2))])"]
+            vec!["Stage Lines([(Some(3), None), (None, Some(2))])"]
         );
     }
 
@@ -8535,13 +8734,13 @@ mod view_tests {
         select_text(&mut probe, at(1, 2, 0), at(1, 3, 3));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(Some(2), None), (Some(3), None)])"],
+            vec!["Stage Lines([(Some(2), None), (Some(3), None)])"],
             "the old side's selection stages its deletions alone"
         );
         select_text(&mut probe, at(2, 3, 0), at(2, 3, 3));
         assert_eq!(
             stage_and_collect(&mut probe),
-            vec!["LineStageRequested([(None, Some(3))])"]
+            vec!["Stage Lines([(None, Some(3))])"]
         );
     }
 
@@ -8772,8 +8971,7 @@ mod view_tests {
         });
         assert!(probe.read(|probe, _| probe.requests()).is_empty());
 
-        // The diff arrives: its hunk goes as its lines, since a hunk patch is
-        // built from git's own hunks.
+        // The diff arrives, and the request says what it was computed under.
         show(&mut probe, substitution_diff(), DiffSource::Worktree);
         probe.update(|probe, _, cx| {
             probe.events.clear();
@@ -8783,14 +8981,13 @@ mod view_tests {
             });
         });
         let requests = probe.read(|probe, _| probe.request_events());
+        let [DiffViewerEvent::PartialChangeRequested(change)] = requests.as_slice() else {
+            panic!("one request, got {requests:?}");
+        };
+        assert_eq!(change.selection, DiffSelection::Hunks(vec![0]));
         assert_eq!(
-            requests,
-            vec![DiffViewerEvent::LineStageRequested(vec![
-                (Some(2), None),
-                (Some(3), None),
-                (None, Some(2)),
-                (None, Some(3)),
-            ])]
+            change.options.context_lines,
+            rgitui_settings::ContextLines::Ten
         );
     }
 

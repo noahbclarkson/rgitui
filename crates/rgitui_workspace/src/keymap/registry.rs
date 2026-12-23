@@ -340,6 +340,8 @@ commands! {
         StageSelection ["s", "shift-s"] [hidden];
         /// Unstage the hunks or lines under the diff selection.
         UnstageSelection ["u", "shift-u"] [hidden];
+        /// Discard the unstaged hunks or lines under the diff selection.
+        DiscardSelection ["x", "shift-x"] [hidden];
         /// Stage the hunk under the diff cursor.
         StageCurrentHunk "alt-s" [hidden];
         /// Unstage the hunk under the diff cursor.
