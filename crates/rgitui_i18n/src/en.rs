@@ -1267,6 +1267,7 @@ english_messages! {
     "palette.description.unstage_all" => "Unstage everything that is staged.",
     "palette.description.workspace_home" => "Return to the workspace home screen.",
     "palette.description.worktrees_overview" => "Show every worktree with its branch, how far it is from main, its changes and when it was last edited.",
+    "palette.hint.clear" => "Esc to clear",
     "palette.hint.dismiss" => "Esc to close",
     "palette.hint.navigate" => "↑↓ to move",
     "palette.hint.run" => "Enter to run",
