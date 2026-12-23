@@ -6,7 +6,7 @@ mod refs;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1376,6 +1376,42 @@ impl CommitSelection {
     }
 }
 
+/// The checkout the window shows, as the graph last heard of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checkout {
+    path: PathBuf,
+    head: Option<git2::Oid>,
+}
+
+/// A row the graph selects on its own once it is there: see
+/// [`GraphView::follow_checkout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// The checkout's pending changes, or HEAD when it has none.
+    PendingOrHead,
+    Head,
+}
+
+/// Where the selection goes when the checkout shown goes from `previous` to
+/// `current`, or `None` to leave it. `selected` is the only commit selected,
+/// `idle` whether nothing is.
+fn follow_step(
+    previous: Option<&Checkout>,
+    current: &Checkout,
+    selected: Option<git2::Oid>,
+    idle: bool,
+) -> Option<Follow> {
+    let Some(previous) = previous else {
+        return idle.then_some(Follow::PendingOrHead);
+    };
+    // Another checkout came to the front; that is not HEAD moving.
+    if previous.path != current.path || previous.head == current.head {
+        return None;
+    }
+    let was_on_head = selected.is_some() && selected == previous.head;
+    (idle || was_on_head).then_some(Follow::Head)
+}
+
 /// The commit graph panel.
 pub struct GraphView {
     commits: Arc<Vec<CommitInfo>>,
@@ -1411,6 +1447,11 @@ pub struct GraphView {
     /// Commit to scroll to once the commit list is refreshed and it is present.
     /// Set when a commit is revealed before the page holding it has loaded.
     pending_scroll: Option<PendingScroll>,
+    /// The checkout the selection follows, once its status is known.
+    checkout: Option<Checkout>,
+    /// The row to select as soon as it is laid out. Any selection made
+    /// meanwhile replaces it.
+    follow: Option<Follow>,
     /// Whose commits are listed: everyone's, agents' or humans'. Applied to
     /// whatever list the workspace hands over, so it survives refreshes and
     /// paging.
@@ -1522,6 +1563,8 @@ impl GraphView {
             graph_focus: cx.focus_handle(),
             all_commits_loaded: false,
             pending_scroll: None,
+            checkout: None,
+            follow: None,
             author_kind_filter: AuthorKindFilter::All,
             settings_button_hovered: false,
             date_tick: None,
@@ -1690,10 +1733,7 @@ impl GraphView {
                 // Capture selection against the currently displayed snapshot. Commits and
                 // rows must be swapped together: pairing new commits with old rows can index
                 // the wrong commit while a background graph computation is in flight.
-                let prev_selected_oid = this.selected_oid;
-                let prev_selected_index = this.selected_index;
-                let prev_selected_worktree =
-                    prev_selected_index.is_some_and(|index| this.is_worktree_row(index));
+                let prev_worktree = this.selected_worktree();
                 // The multi-selection is remembered by OID too: commit indices
                 // shift whenever commits are loaded, filtered or reordered.
                 let prev_selected_oids: Vec<git2::Oid> = this
@@ -1717,23 +1757,7 @@ impl GraphView {
                 );
                 this.recompute_worktree_positions();
 
-                // Restore selection if the previously selected commit still exists
-                if let Some(prev_oid) = prev_selected_oid {
-                    if let Some(new_index) = this.commits.iter().position(|c| c.oid == prev_oid) {
-                        this.selected_index = this.list_index_for_commit_index(new_index);
-                    } else {
-                        this.selected_index = None;
-                        this.selected_oid = None;
-                    }
-                } else if prev_selected_worktree {
-                    if prev_selected_index.is_some_and(|index| index >= this.total_list_items()) {
-                        this.selected_index = None;
-                    } else {
-                        this.selected_index = prev_selected_index;
-                    }
-                } else {
-                    this.selected_index = None;
-                }
+                this.restore_cursor(prev_worktree);
 
                 // Members that survived the reload keep their place in the
                 // selection; the rest are dropped along with their commits.
@@ -1764,6 +1788,7 @@ impl GraphView {
                         PendingScrollStep::Wait => {}
                     }
                 }
+                this.apply_follow(cx);
 
                 cx.notify();
             })
@@ -1812,6 +1837,12 @@ impl GraphView {
             },
             cx,
         );
+    }
+
+    /// Selects the commit at `oid`, an ancestor of one that is loaded, and
+    /// scrolls to it, loading history until it arrives.
+    pub fn reveal_ancestor(&mut self, oid: git2::Oid, cx: &mut Context<Self>) {
+        self.reveal_head(oid, cx);
     }
 
     /// Select the commit a worktree is on and scroll to it with the worktree's
@@ -1874,9 +1905,117 @@ impl GraphView {
             .into_iter()
             .filter(|info| info.staged_count > 0 || info.unstaged_count > 0)
             .collect();
+        let selected_worktree = self.selected_worktree();
         self.worktree_infos = filtered;
         self.recompute_worktree_positions();
+        self.restore_cursor(selected_worktree);
         cx.notify();
+    }
+
+    /// Tells the graph which checkout the window shows and the commit it is
+    /// on, after its commits and worktree rows were updated.
+    ///
+    /// The first time, with nothing selected yet, this selects the checkout's
+    /// pending changes, or HEAD when there are none. From then on, a selection
+    /// that was on HEAD stays on it when a commit, an amend or a checkout moves
+    /// it; one the user put anywhere else is left alone.
+    pub fn follow_checkout(
+        &mut self,
+        path: &Path,
+        head: Option<git2::Oid>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = Checkout {
+            path: path.to_path_buf(),
+            head,
+        };
+        let idle = self.selected_index.is_none() && self.pending_scroll.is_none();
+        let selected = self.selected_oid.filter(|_| self.selection.len() <= 1);
+        if let Some(follow) = follow_step(self.checkout.as_ref(), &current, selected, idle) {
+            self.follow = Some(follow);
+        }
+        self.checkout = Some(current);
+        self.apply_follow(cx);
+    }
+
+    /// Selects the row [`Self::follow`] waits for, if it has been laid out.
+    fn apply_follow(&mut self, cx: &mut Context<Self>) {
+        let (Some(follow), Some(checkout)) = (self.follow, self.checkout.as_ref()) else {
+            return;
+        };
+        let pending_row = match follow {
+            Follow::PendingOrHead => self.list_index_for_worktree(&checkout.path),
+            Follow::Head => None,
+        };
+        let row = pending_row.or_else(|| {
+            let head = checkout.head?;
+            let commit_index = self.commits.iter().position(|commit| commit.oid == head)?;
+            self.list_index_for_commit_index(commit_index)
+        });
+        if let Some(row) = row {
+            self.select_list_index(row, cx);
+        }
+    }
+
+    /// Moves the cursor onto the pending-changes row of the worktree at `path`
+    /// because one of its files is being shown. The file is what was asked
+    /// for, so this does not announce the row as selected.
+    pub fn mark_worktree_selected(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(row) = self.list_index_for_worktree(path) else {
+            return;
+        };
+        self.follow = None;
+        if self.selected_index == Some(row) {
+            return;
+        }
+        self.selected_index = Some(row);
+        self.selected_oid = None;
+        self.selection.clear();
+        self.sync_selected_rows();
+        cx.emit(GraphViewEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    fn list_index_for_worktree(&self, path: &Path) -> Option<usize> {
+        self.worktree_row_positions
+            .iter()
+            .find(|position| {
+                self.worktree_infos
+                    .get(position.worktree_idx)
+                    .is_some_and(|info| info.worktree_path == path)
+            })
+            .map(|position| position.list_index)
+    }
+
+    /// The worktree whose row the cursor is on.
+    fn selected_worktree(&self) -> Option<PathBuf> {
+        let position = self.worktree_row_at_list_index(self.selected_index?)?;
+        let info = self.worktree_infos.get(position.worktree_idx)?;
+        Some(info.worktree_path.clone())
+    }
+
+    /// Puts the cursor back on the commit, or the pending changes of
+    /// `worktree`, it was on before the rows changed. Rows appear and
+    /// disappear above it, so its index does not say which row that was.
+    fn restore_cursor(&mut self, worktree: Option<PathBuf>) {
+        self.selected_index = match (self.selected_oid, &worktree) {
+            (Some(oid), _) => self
+                .commits
+                .iter()
+                .position(|commit| commit.oid == oid)
+                .and_then(|index| self.list_index_for_commit_index(index)),
+            (None, Some(path)) => self.list_index_for_worktree(path),
+            (None, None) => None,
+        };
+        if self.selected_index.is_some() {
+            return;
+        }
+        self.selected_oid = None;
+        // Its changes were committed or discarded: what is left to show of the
+        // checkout is the commit it is on.
+        if worktree.is_some() && worktree.as_ref() == self.checkout.as_ref().map(|c| &c.path) {
+            self.follow = Some(Follow::Head);
+        }
     }
 
     /// Resize the graph column for the lanes the rows on screen draw.
@@ -1944,11 +2083,6 @@ impl GraphView {
         self.worktree_row_positions
             .iter()
             .find(|position| position.list_index == list_index)
-    }
-
-    /// Whether `list_index` is a virtual worktree row rather than a commit.
-    fn is_worktree_row(&self, list_index: usize) -> bool {
-        self.worktree_rows.binary_search(&list_index).is_ok()
     }
 
     fn commit_index_for_list_index(&self, list_index: usize) -> Option<usize> {
@@ -2202,6 +2336,7 @@ impl GraphView {
         if list_index >= total {
             return;
         }
+        self.follow = None;
         self.selected_index = Some(list_index);
         match self.commit_index_for_list_index(list_index) {
             Some(commit_index) => self.selection.replace(commit_index),
@@ -2248,6 +2383,7 @@ impl GraphView {
         if commit_index >= self.commits.len() {
             return;
         }
+        self.follow = None;
         self.selection.toggle(commit_index);
         if self.selection.contains(commit_index) {
             // Move the cursor onto the row that was just added, so a following
@@ -2328,6 +2464,7 @@ impl GraphView {
             let anchor = self.cursor_commit_index().unwrap_or(commit_index);
             self.selection.replace(anchor);
         }
+        self.follow = None;
         self.selection.extend_to(commit_index);
         self.selected_index = Some(list_index);
         self.selected_oid = self.commits.get(commit_index).map(|commit| commit.oid);
@@ -5246,6 +5383,7 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
     use rgitui_git::{CommitInfo, FileChangeKind, FileStatus, RefLabel, Signature};
+    use rgitui_test_support::ViewTest;
     use std::path::PathBuf;
 
     fn make_oid(byte: u8) -> git2::Oid {
@@ -5377,6 +5515,100 @@ mod tests {
             refs,
             is_signed: false,
         }
+    }
+
+    fn checkout(path: &str, head: u8) -> Checkout {
+        Checkout {
+            path: PathBuf::from(path),
+            head: Some(make_oid(head)),
+        }
+    }
+
+    #[test]
+    fn the_first_look_at_a_checkout_selects_something_unless_the_user_has() {
+        let now = checkout("repo", 1);
+        assert_eq!(
+            follow_step(None, &now, None, true),
+            Some(Follow::PendingOrHead)
+        );
+        assert_eq!(follow_step(None, &now, Some(make_oid(9)), false), None);
+    }
+
+    #[test]
+    fn the_selection_follows_head_only_from_head() {
+        let (before, after) = (checkout("repo", 1), checkout("repo", 2));
+        let step = |selected: Option<u8>, idle| {
+            follow_step(Some(&before), &after, selected.map(make_oid), idle)
+        };
+        assert_eq!(step(Some(1), false), Some(Follow::Head));
+        assert_eq!(step(None, true), Some(Follow::Head));
+        assert_eq!(step(Some(9), false), None, "another commit stays selected");
+        assert_eq!(step(None, false), None, "and so do the pending changes");
+        // Neither a refresh nor a look at another worktree moves it.
+        assert_eq!(follow_step(Some(&before), &before, None, true), None);
+        let elsewhere = checkout("worktree", 2);
+        assert_eq!(
+            follow_step(Some(&before), &elsewhere, Some(make_oid(1)), false),
+            None
+        );
+    }
+
+    fn open_graph() -> ViewTest<GraphView> {
+        ViewTest::open(|_, cx: &mut Context<GraphView>| {
+            rgitui_settings::init_test(cx);
+            GraphView::new(cx)
+        })
+    }
+
+    /// Lays `commits` out and tells the graph what the checkout is.
+    fn refresh(
+        view: &mut ViewTest<GraphView>,
+        commits: &[CommitInfo],
+        dirty: bool,
+        head: git2::Oid,
+    ) {
+        let mut info = dirty_worktree("repo", Some(head), true);
+        info.unstaged_count = usize::from(dirty);
+        view.update(|graph, _, cx| {
+            graph.set_commits(Arc::new(commits.to_vec()), cx);
+            graph.set_worktree_statuses(vec![info], cx);
+            graph.follow_checkout(Path::new("repo"), Some(head), cx);
+        });
+        view.app().run_until_parked();
+    }
+
+    fn cursor(view: &ViewTest<GraphView>) -> (Option<PathBuf>, Option<git2::Oid>) {
+        view.read(|graph, _| (graph.selected_worktree(), graph.selected_oid))
+    }
+
+    #[test]
+    fn the_cursor_goes_from_the_pending_changes_to_the_commit_made_of_them() {
+        let mut view = open_graph();
+        let old = make_commit(1, &[], vec![]);
+        refresh(&mut view, std::slice::from_ref(&old), true, old.oid);
+        assert_eq!(cursor(&view), (Some(PathBuf::from("repo")), None));
+
+        let new = make_commit(2, &[1], vec![]);
+        refresh(&mut view, &[new.clone(), old.clone()], false, new.oid);
+        assert_eq!(cursor(&view), (None, Some(new.oid)));
+
+        // Amended: the commit selected is gone, and its successor takes over.
+        let amended = make_commit(3, &[1], vec![]);
+        refresh(
+            &mut view,
+            &[amended.clone(), old.clone()],
+            false,
+            amended.oid,
+        );
+        assert_eq!(cursor(&view), (None, Some(amended.oid)));
+
+        // A row appearing above it moves the row, not the selection.
+        refresh(&mut view, &[amended.clone(), old], true, amended.oid);
+        assert_eq!(cursor(&view), (None, Some(amended.oid)));
+        view.read(|graph, _| assert_eq!(graph.selected_index(), Some(1)));
+
+        view.update(|graph, _, cx| graph.mark_worktree_selected(Path::new("repo"), cx));
+        assert_eq!(cursor(&view), (Some(PathBuf::from("repo")), None));
     }
 
     fn pending(oid: u8, load_until_found: bool) -> PendingScroll {

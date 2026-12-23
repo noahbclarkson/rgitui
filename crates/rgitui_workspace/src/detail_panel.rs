@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,8 @@ use gpui::{
 };
 use rgitui_diff::DiffSource;
 use rgitui_git::{
-    BranchInfo, CommitDiff, CommitInfo, FileChangeKind, FileDiff, RefLabel, Signature,
+    BranchInfo, ChangeSummary, CommitDiff, CommitInfo, FileChangeKind, FileDiff, FileStatus,
+    RefLabel, Signature, WorkingTreeStatus,
 };
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
@@ -23,7 +25,8 @@ use rgitui_ui::{
 
 use crate::keymap;
 use crate::markdown_view::{
-    render_markdown_with, render_plain_text, MarkdownOptions, MarkdownSelection,
+    render_markdown_with, render_plain_text, GithubRepoRef, MarkdownFlavor, MarkdownOptions,
+    MarkdownSelection,
 };
 use crate::CommandId;
 
@@ -208,17 +211,108 @@ fn file_view_mode_after_toggle_request(
     }
 }
 
-/// A file's added and removed line counts in a right-aligned slot wide enough
-/// for four-digit counts, so the change letters before it line up down the
-/// list whatever the numbers are. The proportion bar is drawn once, in the
-/// list's header, rather than on every row.
-fn diff_stat_slot(additions: usize, deletions: usize) -> gpui::Div {
+/// Refs shown on a commit before the rest are folded into a "+N more": about
+/// two lines of chips, so a much-tagged commit still shows its message.
+const MAX_REF_CHIPS: usize = 6;
+
+/// How a row of a changed-files list looks: its size and its state colours,
+/// copied into the closure that draws the rows in view.
+#[derive(Clone, Copy)]
+struct FileRowLook {
+    height: gpui::Pixels,
+    /// Between the panel's edge and what the row shows.
+    inset: gpui::Pixels,
+    selected: gpui::Hsla,
+    hover: gpui::Hsla,
+    active: gpui::Hsla,
+    /// Zed's list model: a fill marks the selection, the focus ring says the
+    /// keys go here, and a pressed row darkens — no accent bar.
+    focus_ring: gpui::Hsla,
+}
+
+impl FileRowLook {
+    /// The row itself, filled when `selected`.
+    fn row(self, id: ElementId, selected: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .h_flex()
+            .w_full()
+            .h(self.height)
+            .px(self.inset)
+            .gap_1p5()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(selected, |el| {
+                el.bg(self.selected).border_color(self.focus_ring)
+            })
+            .when(!selected, |el| el.hover(move |s| s.bg(self.hover)))
+            .active(move |s| s.bg(self.active))
+            .cursor_pointer()
+    }
+
+    /// A changed file: its icon, `label`, the directory it is in where the
+    /// list does not say it otherwise, and its line counts.
+    fn file(
+        self,
+        id: ElementId,
+        file: &CachedFlatRow,
+        label: SharedString,
+        dir: Option<SharedString>,
+        selected: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.row(id, selected)
+            .tooltip(Tooltip::text(file.full_path.clone()))
+            .child(
+                Icon::new(file.icon_name)
+                    .size(IconSize::XSmall)
+                    .color(file.icon_color),
+            )
+            // The name comes first and is cut only once it alone is too long,
+            // in the middle, since names that start alike differ at the end.
+            .child(
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .text_xs()
+                            .child(label),
+                    )
+                    .when_some(dir.filter(|dir| !dir.is_empty()), |el, dir| {
+                        el.child(
+                            div().flex_1().min_w_0().child(
+                                Label::new(dir)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                        )
+                    }),
+            )
+            // None are known for a pending change unless the setting asks for
+            // them, and a binary file has none.
+            .when(file.additions + file.deletions > 0, |el| {
+                el.child(line_counts(file.additions, file.deletions))
+            })
+    }
+}
+
+/// A file's added and removed line counts. The proportion bar is drawn once,
+/// in the list's header, rather than on every row.
+fn line_counts(additions: usize, deletions: usize) -> gpui::Div {
     div()
         .h_flex()
         .flex_none()
-        .justify_end()
         .gap_1()
-        .min_w(px(76.))
         .child(
             Label::new(SharedString::from(format!("+{additions}")))
                 .size(LabelSize::XSmall)
@@ -259,9 +353,18 @@ fn format_absolute_date(timestamp: i64) -> Option<String> {
 pub enum DetailPanelEvent {
     /// A file in the changed-files list was picked. Carries the provenance of
     /// the content so the diff viewer never has to infer it — the panel only
-    /// ever lists files from a commit or a stash, never from the working tree.
+    /// lists a commit's or a stash's files here; those of the working tree go
+    /// through [`Self::WorkingFileSelected`].
     FileSelected(Arc<FileDiff>, String, DiffSource),
     CherryPick(String),
+    /// A changed file of the checkout whose pending changes are shown was
+    /// picked.
+    WorkingFileSelected {
+        path: String,
+        staged: bool,
+    },
+    /// Go to another commit: a parent of the one shown.
+    ShowCommit(git2::Oid),
     NavigatePrevCommit,
     NavigateNextCommit,
     /// Loading this commit's changed files failed and the user asked to try
@@ -315,26 +418,56 @@ struct CachedFlatRow {
     file_index: usize,
     file_name: SharedString,
     dir_path: SharedString,
+    /// The whole path, for the row's tooltip.
+    full_path: SharedString,
     additions: usize,
     deletions: usize,
     icon_name: IconName,
     icon_color: Color,
-    change_code: SharedString,
-    change_color: Color,
 }
 
-/// A file leaf in the tree view. Carries only what a file row renders — the
-/// basename lives on the enclosing [`CachedTreeRow::label`], and the directory
-/// path is intentionally absent (the tree shows hierarchy, not full paths).
-#[derive(Clone)]
-struct CachedTreeFile {
-    file_index: usize,
-    additions: usize,
-    deletions: usize,
-    icon_name: IconName,
-    icon_color: Color,
-    change_code: SharedString,
-    change_color: Color,
+impl CachedFlatRow {
+    /// The row for the file at `path`, moved there from `old_path` if it was
+    /// renamed or copied: it then reads "old → new" in whichever part of its
+    /// path changed.
+    fn new(
+        file_index: usize,
+        path: &Path,
+        old_path: Option<&Path>,
+        kind: FileChangeKind,
+        (additions, deletions): (usize, usize),
+    ) -> Self {
+        let name = |path: &Path| match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => path.display().to_string(),
+        };
+        let dir = |path: &Path| {
+            path.parent()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default()
+        };
+        let moved = |part: &dyn Fn(&Path) -> String| -> SharedString {
+            let new = part(path);
+            match old_path.map(part) {
+                Some(old) if old != new => {
+                    // The repository root reads as `.`.
+                    let shown = |part: String| if part.is_empty() { ".".into() } else { part };
+                    format!("{} → {}", shown(old), shown(new)).into()
+                }
+                _ => new.into(),
+            }
+        };
+        Self {
+            file_index,
+            file_name: moved(&name),
+            dir_path: moved(&dir),
+            full_path: moved(&|path| path.display().to_string()),
+            additions,
+            deletions,
+            icon_name: file_change_icon(kind),
+            icon_color: file_change_color(kind),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -343,7 +476,7 @@ enum CachedTreeRowKind {
     Dir {
         key: SharedString,
     },
-    File(CachedTreeFile),
+    File(CachedFlatRow),
 }
 
 #[derive(Clone)]
@@ -408,15 +541,7 @@ fn flatten_tree(
         out.push(CachedTreeRow {
             depth,
             label: fr.file_name.clone(),
-            kind: CachedTreeRowKind::File(CachedTreeFile {
-                file_index: fr.file_index,
-                additions: fr.additions,
-                deletions: fr.deletions,
-                icon_name: fr.icon_name,
-                icon_color: fr.icon_color,
-                change_code: fr.change_code.clone(),
-                change_color: fr.change_color,
-            }),
+            kind: CachedTreeRowKind::File(fr.clone()),
         });
     }
 }
@@ -479,57 +604,13 @@ fn build_cached_file_tree(files: &[Arc<FileDiff>]) -> CachedFileDiffTree {
         .iter()
         .enumerate()
         .map(|(i, file)| {
-            let path_str = file.path.display().to_string();
-            let file_name: SharedString = file
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path_str)
-                .to_string()
-                .into();
-            let dir_path: SharedString = file
-                .path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-                .into();
-            // A renamed or copied file reads "old → new" in whichever part
-            // of its path changed.
-            let (file_name, dir_path) = match &file.old_path {
-                Some(old) => {
-                    let old_name = old
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let old_dir = old
-                        .parent()
-                        .map(|dir| dir.display().to_string())
-                        .unwrap_or_default();
-                    let moved = |old: &str, new: &SharedString| -> SharedString {
-                        // The repository root reads as `.`.
-                        let shown =
-                            |part: &str| if part.is_empty() { "." } else { part }.to_string();
-                        if old == new.as_ref() {
-                            new.clone()
-                        } else {
-                            format!("{} → {}", shown(old), shown(new)).into()
-                        }
-                    };
-                    (moved(&old_name, &file_name), moved(&old_dir, &dir_path))
-                }
-                None => (file_name, dir_path),
-            };
-            CachedFlatRow {
-                file_index: i,
-                file_name,
-                dir_path,
-                additions: file.additions,
-                deletions: file.deletions,
-                icon_name: file_change_icon(file.kind),
-                icon_color: file_change_color(file.kind),
-                change_code: file.kind.short_code().into(),
-                change_color: file_change_color(file.kind),
-            }
+            CachedFlatRow::new(
+                i,
+                &file.path,
+                file.old_path.as_deref(),
+                file.kind,
+                (file.additions, file.deletions),
+            )
         })
         .collect();
 
@@ -590,39 +671,122 @@ impl FilteredFiles {
     }
 }
 
-/// What the panel shows while a worktree's pending-changes row is selected in
-/// the graph: a commit's details would be untrue, and "no commit selected"
-/// reads as though the click did nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkingTreeSummary {
-    path: std::path::PathBuf,
-    staged: usize,
-    unstaged: usize,
+/// The groups a checkout's changed files are listed in, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeGroup {
+    Conflicts,
+    Staged,
+    Unstaged,
 }
 
-impl WorkingTreeSummary {
-    /// The summary for `path` from a refreshed worktree list, or `None` when
-    /// its status is not known.
-    fn from_worktrees(
-        path: &std::path::Path,
-        worktrees: &[rgitui_git::WorktreeInfo],
-    ) -> Option<Self> {
-        let status = worktrees
-            .iter()
-            .find(|worktree| worktree.path == path)?
-            .status
-            .as_ref()?;
-        Some(Self {
+impl ChangeGroup {
+    fn label(self) -> SharedString {
+        match self {
+            Self::Conflicts => t!("detail.working_tree.conflicts"),
+            Self::Staged => t!("sidebar.staged"),
+            Self::Unstaged => t!("sidebar.unstaged"),
+        }
+    }
+}
+
+/// A row of the pending changes: the name of a group, or a file in it.
+#[derive(Clone)]
+enum WorkingRow {
+    Group(ChangeGroup, usize),
+    File {
+        path: String,
+        staged: bool,
+        file: CachedFlatRow,
+    },
+}
+
+/// The pending changes of a checkout, which the panel shows while its row is
+/// selected in the graph or the diff shows one of its files.
+struct WorkingTree {
+    path: PathBuf,
+    /// What `rows` was built from.
+    status: Arc<WorkingTreeStatus>,
+    rows: Arc<Vec<WorkingRow>>,
+    summary: ChangeSummary,
+    /// The file the diff shows, by path and side.
+    selected: Option<(String, bool)>,
+}
+
+impl WorkingTree {
+    fn new(path: &Path, status: Arc<WorkingTreeStatus>, selected: Option<(String, bool)>) -> Self {
+        Self {
             path: path.to_path_buf(),
-            staged: status.staged.len(),
-            unstaged: status.unstaged.len(),
+            rows: Arc::new(working_rows(&status)),
+            summary: status.summary(),
+            status,
+            selected,
+        }
+    }
+
+    /// The row of the file the diff shows.
+    fn selected_row(&self) -> Option<usize> {
+        self.rows.iter().position(|row| match row {
+            WorkingRow::File { path, staged, .. } => self.is_selected(path, *staged),
+            WorkingRow::Group(..) => false,
         })
     }
+
+    /// The files in display order.
+    fn files(&self) -> impl Iterator<Item = (&String, bool)> {
+        self.rows.iter().filter_map(|row| match row {
+            WorkingRow::File { path, staged, .. } => Some((path, *staged)),
+            WorkingRow::Group(..) => None,
+        })
+    }
+
+    fn is_selected(&self, path: &str, staged: bool) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.0 == path && selected.1 == staged)
+    }
+}
+
+/// The rows for `status`: conflicts first, since nothing can be committed
+/// until they are gone.
+fn working_rows(status: &WorkingTreeStatus) -> Vec<WorkingRow> {
+    let (conflicts, unstaged): (Vec<&FileStatus>, Vec<&FileStatus>) = status
+        .unstaged
+        .iter()
+        .partition(|file| file.kind == FileChangeKind::Conflicted);
+    let mut rows = Vec::new();
+    for (group, files) in [
+        (ChangeGroup::Conflicts, conflicts),
+        (ChangeGroup::Staged, status.staged.iter().collect()),
+        (ChangeGroup::Unstaged, unstaged),
+    ] {
+        if files.is_empty() {
+            continue;
+        }
+        rows.push(WorkingRow::Group(group, files.len()));
+        rows.extend(files.into_iter().map(|file| WorkingRow::File {
+            path: file.path.display().to_string(),
+            staged: group == ChangeGroup::Staged,
+            file: CachedFlatRow::new(
+                0,
+                &file.path,
+                file.old_path.as_deref(),
+                file.kind,
+                (file.additions, file.deletions),
+            ),
+        }));
+    }
+    rows
 }
 
 pub struct DetailPanel {
     commit: Option<CommitInfo>,
-    working_tree: Option<WorkingTreeSummary>,
+    working_tree: Option<WorkingTree>,
+    working_scroll: UniformListScrollHandle,
+    /// The GitHub repository `#123` in a message belongs to.
+    github: Option<GithubRepoRef>,
+    /// The lists of refs, by the id of their chips, whose chips past
+    /// [`MAX_REF_CHIPS`] are shown too.
+    unfolded_refs: HashSet<&'static str>,
     commit_diff: Option<Arc<CommitDiff>>,
     files_state: FilesState,
     /// Provenance of `commit_diff`'s files — a commit or a stash. Set alongside
@@ -685,6 +849,9 @@ impl DetailPanel {
         Self {
             commit: None,
             working_tree: None,
+            working_scroll: UniformListScrollHandle::new(),
+            github: None,
+            unfolded_refs: HashSet::new(),
             commit_diff: None,
             files_state: FilesState::Ready,
             diff_source: None,
@@ -802,6 +969,14 @@ impl DetailPanel {
                 cx.notify();
             }
             CommandId::Cancel => self.clear_file_search(cx),
+            CommandId::SelectNext
+            | CommandId::SelectPrev
+            | CommandId::SelectFirst
+            | CommandId::SelectLast
+                if self.working_tree.is_some() =>
+            {
+                self.select_working_file(cmd, cx)
+            }
             _ if file_count == 0 => {}
             CommandId::SelectNext => self.select_file(
                 match self.selected_file_index {
@@ -826,6 +1001,31 @@ impl DetailPanel {
             // out, and finally to the focused text field.
             _ => cx.propagate(),
         }
+    }
+
+    /// Moves the selection through the pending changes.
+    fn select_working_file(&mut self, cmd: CommandId, cx: &mut Context<Self>) {
+        let Some(tree) = &self.working_tree else {
+            return;
+        };
+        let files: Vec<(&String, bool)> = tree.files().collect();
+        let Some(last) = files.len().checked_sub(1) else {
+            return;
+        };
+        let current = files
+            .iter()
+            .position(|(path, staged)| tree.is_selected(path, *staged));
+        let next = match (cmd, current) {
+            (CommandId::SelectLast, _) => last,
+            (CommandId::SelectNext, Some(current)) => (current + 1).min(last),
+            (CommandId::SelectPrev, Some(current)) => current.saturating_sub(1),
+            _ => 0,
+        };
+        if current == Some(next) {
+            return;
+        }
+        let (path, staged) = (files[next].0.clone(), files[next].1);
+        cx.emit(DetailPanelEvent::WorkingFileSelected { path, staged });
     }
 
     /// Moves the changed-files selection, emitting only on an actual change.
@@ -1003,13 +1203,15 @@ impl DetailPanel {
         self.cached_file_tree = Some(cached_file_tree);
         if self.commit.as_ref().map(|current| current.oid) != Some(commit.oid) {
             self.message_selection.clear();
+            self.unfolded_refs.clear();
         }
         self.commit = Some(commit);
         self.working_tree = None;
+        // The diff opens on the first file.
+        self.selected_file_index = (!diff.files.is_empty()).then_some(0);
         self.commit_diff = Some(diff);
         self.files_state = FilesState::Ready;
         self.diff_source = Some(source);
-        self.selected_file_index = None;
         self.file_search_query = None;
         self.file_search_active = false;
         self.collapsed_dirs.clear();
@@ -1026,6 +1228,7 @@ impl DetailPanel {
     pub(crate) fn show_commit_loading(&mut self, commit: CommitInfo, cx: &mut Context<Self>) {
         if self.commit.as_ref().map(|current| current.oid) != Some(commit.oid) {
             self.message_selection.clear();
+            self.unfolded_refs.clear();
         }
         self.diff_source = Some(DiffSource::Commit(commit.oid.to_string()));
         self.commit = Some(commit);
@@ -1093,38 +1296,101 @@ impl DetailPanel {
         cx.notify();
     }
 
-    /// Shows the pending changes of the worktree at `path` in place of a
-    /// commit, if its status is known. Called after the graph's working-tree
-    /// row was selected, which clears the panel first.
+    /// Shows the pending changes of the worktree at `path`, marking the file
+    /// the diff shows (`selected`, by path and whether its staged side). An
+    /// unknown status leaves the panel empty.
     pub fn show_working_tree(
         &mut self,
-        path: &std::path::Path,
+        path: &Path,
         worktrees: &[rgitui_git::WorktreeInfo],
+        selected: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) {
-        if self.commit.is_some() {
-            return;
+        let status = worktrees
+            .iter()
+            .find(|worktree| worktree.path == path)
+            .and_then(|worktree| worktree.status.as_ref());
+        let (same_tree, same_file) = match &self.working_tree {
+            Some(tree) if tree.path == path => (true, tree.selected == selected),
+            _ => (false, false),
+        };
+        match (&mut self.working_tree, status) {
+            // The rows of a large change set are not built again per file
+            // looked at.
+            (Some(tree), Some(status)) if same_tree && Arc::ptr_eq(status, &tree.status) => {
+                tree.selected = selected;
+            }
+            _ => {
+                self.clear(cx);
+                self.working_tree =
+                    status.map(|status| WorkingTree::new(path, status.clone(), selected));
+            }
         }
-        let summary = WorkingTreeSummary::from_worktrees(path, worktrees);
-        if self.working_tree != summary {
-            self.working_tree = summary;
-            cx.notify();
+        if !same_tree {
+            self.working_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
+        if !same_file {
+            if let Some(row) = self
+                .working_tree
+                .as_ref()
+                .and_then(WorkingTree::selected_row)
+            {
+                self.working_scroll
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
     }
 
-    /// Keeps a shown working-tree summary in step with a refresh, so staging
-    /// a file does not leave the counts behind.
+    /// Keeps the pending changes shown in step with a refresh.
     pub fn refresh_working_tree(
         &mut self,
         worktrees: &[rgitui_git::WorktreeInfo],
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self
-            .working_tree
-            .as_ref()
-            .map(|summary| summary.path.clone())
-        {
-            self.show_working_tree(&path, worktrees, cx);
+        if let Some(tree) = &self.working_tree {
+            let (path, selected) = (tree.path.clone(), tree.selected.clone());
+            self.show_working_tree(&path, worktrees, selected, cx);
+        }
+    }
+
+    /// Unmarks the file of the pending changes the diff no longer shows.
+    pub fn clear_working_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.working_tree {
+            tree.selected = None;
+            cx.notify();
+        }
+    }
+
+    /// The first file of the pending changes shown, by path and whether it is
+    /// its staged side.
+    pub fn first_working_file(&self) -> Option<(String, bool)> {
+        let (path, staged) = self.working_tree.as_ref()?.files().next()?;
+        Some((path.clone(), staged))
+    }
+
+    /// Takes the refs of the commit shown from a refreshed history: a
+    /// checkout, a commit or a fetch moves them.
+    pub fn refresh_refs(&mut self, commits: &[CommitInfo], cx: &mut Context<Self>) {
+        // A review is headed by the commit it ends at, not about it.
+        if !matches!(self.diff_source, Some(DiffSource::Commit(_))) {
+            return;
+        }
+        let Some(shown) = &mut self.commit else {
+            return;
+        };
+        let current = commits.iter().find(|commit| commit.oid == shown.oid);
+        if let Some(current) = current.filter(|current| current.refs != shown.refs) {
+            shown.refs = current.refs.clone();
+            cx.notify();
+        }
+    }
+
+    /// Names the GitHub repository that `#123` in a commit message links to.
+    pub fn set_github_repo(&mut self, github: Option<GithubRepoRef>, cx: &mut Context<Self>) {
+        if self.github != github {
+            self.github = github;
+            cx.notify();
         }
     }
 
@@ -1298,14 +1564,11 @@ impl DetailPanel {
         &self,
         oid: git2::Oid,
         pad_h: gpui::Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = cx.colors().clone();
-        let row_h = cx
-            .global::<SettingsState>()
-            .settings()
-            .compactness
-            .spacing(26.0);
+        let row_h = self.row_look(window, cx).height;
         let header = |label: SharedString| {
             div()
                 .h_flex()
@@ -1369,8 +1632,8 @@ impl DetailPanel {
                     div()
                         .h_flex()
                         .w_full()
-                        .h(px(row_h))
-                        .px(px(8.))
+                        .h(row_h)
+                        .px(pad_h)
                         .gap(px(6.))
                         .child(
                             div()
@@ -1390,18 +1653,248 @@ impl DetailPanel {
         }
     }
 
+    fn row_look(&self, window: &Window, cx: &App) -> FileRowLook {
+        let colors = cx.colors();
+        let compactness = cx.global::<SettingsState>().settings().compactness;
+        FileRowLook {
+            height: rgitui_theme::scaled_px(compactness.spacing(26.0), window.rem_size()),
+            inset: px(compactness.spacing(12.0)),
+            selected: colors.ghost_element_selected,
+            hover: colors.ghost_element_hover,
+            active: colors.ghost_element_active,
+            focus_ring: if self.list_focused {
+                colors.border_focused
+            } else {
+                gpui::transparent_black()
+            },
+        }
+    }
+
+    /// A checkout's pending changes: what they add up to, then its files
+    /// under Conflicts, Staged and Unstaged.
+    fn render_working_tree(
+        &self,
+        tree: &WorkingTree,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let look = self.row_look(window, cx);
+        let summary = tree.summary;
+        let header = div()
+            .h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(look.inset)
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.colors().border_variant)
+            .child(Label::new(t!("detail.working_tree.title")).title())
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(tp!("detail.files_changed", summary.files))
+                        .caption()
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            // Zero unless line counts are being worked out.
+            .when(summary.additions + summary.deletions > 0, |el| {
+                el.child(DiffStat::new(summary.additions, summary.deletions))
+            });
+
+        let rows = tree.rows.clone();
+        let selected = tree.selected.clone();
+        let weak = cx.weak_entity();
+        let list = uniform_list(
+            "detail-working-files",
+            rows.len(),
+            move |range: std::ops::Range<usize>, _: &mut Window, _: &mut App| {
+                range
+                    .map(|ix| match &rows[ix] {
+                        WorkingRow::Group(group, count) => div()
+                            .h_flex()
+                            .w_full()
+                            .h(look.height)
+                            .px(look.inset)
+                            .gap_1p5()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .child(
+                                Label::new(group.label())
+                                    .caption()
+                                    .weight(gpui::FontWeight::SEMIBOLD)
+                                    .color(match group {
+                                        ChangeGroup::Conflicts => Color::Conflict,
+                                        _ => Color::Muted,
+                                    }),
+                            )
+                            .child(
+                                Label::new(SharedString::from(count.to_string()))
+                                    .caption()
+                                    .color(Color::Muted),
+                            )
+                            .into_any_element(),
+                        WorkingRow::File { path, staged, file } => {
+                            let is_selected = selected
+                                .as_ref()
+                                .is_some_and(|(p, s)| p == path && s == staged);
+                            let (path, staged) = (path.clone(), *staged);
+                            let weak = weak.clone();
+                            look.file(
+                                ElementId::NamedInteger("detail-working-file".into(), ix as u64),
+                                file,
+                                file.file_name.clone(),
+                                Some(file.dir_path.clone()),
+                                is_selected,
+                            )
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                weak.update(cx, |_, cx| {
+                                    cx.emit(DetailPanelEvent::WorkingFileSelected {
+                                        path: path.clone(),
+                                        staged,
+                                    });
+                                })
+                                .ok();
+                            })
+                            .into_any_element()
+                        }
+                    })
+                    .collect()
+            },
+        )
+        .pt_1()
+        .pb_2()
+        .size_full()
+        .track_scroll(&self.working_scroll);
+
+        div()
+            .v_flex()
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list)
+                    .child(
+                        Scrollbar::vertical(
+                            "detail-working-files-scrollbar",
+                            self.working_scroll.clone(),
+                        )
+                        .overlay(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The chips for `refs`, at most [`MAX_REF_CHIPS`] of them until the rest
+    /// are asked for.
+    fn render_refs(
+        &self,
+        id: &'static str,
+        lane: gpui::Hsla,
+        refs: &[RefLabel],
+        head_detached: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut chips = rgitui_graph::ref_chips(
+            id,
+            refs,
+            None,
+            head_detached,
+            lane,
+            cx.status().warning,
+            t!("graph.head_detached"),
+        );
+        // One more takes no more room than the button to show it.
+        let hidden = chips.len().saturating_sub(MAX_REF_CHIPS);
+        let folds = hidden > 1;
+        let unfolded = self.unfolded_refs.contains(id);
+        if folds && !unfolded {
+            chips.truncate(MAX_REF_CHIPS);
+        }
+        div()
+            .h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(chips)
+            .when(folds, |el| {
+                let label = if unfolded {
+                    t!("detail.refs.fewer")
+                } else {
+                    t!("detail.refs.more", count = hidden)
+                };
+                el.child(
+                    Button::new(SharedString::from(format!("{id}-fold")), label)
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .color(Color::Muted)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.unfolded_refs.remove(id) {
+                                this.unfolded_refs.insert(id);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    /// The commits this one was made from, each a way to go there.
+    fn render_parents(&self, parents: &[git2::Oid], cx: &mut Context<Self>) -> gpui::Div {
+        let colors = cx.colors();
+        let (accent, hover, active, focus) = (
+            colors.text_accent,
+            colors.ghost_element_hover,
+            colors.ghost_element_active,
+            colors.border_focused,
+        );
+        let mut row = div()
+            .h_flex()
+            .flex_wrap()
+            .gap_1()
+            .child(self.render_section_header(tp!("detail.parents", parents.len())));
+        for (index, parent) in parents.iter().copied().enumerate() {
+            row = row.child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "detail-parent".into(),
+                        index as u64,
+                    ))
+                    .px_1()
+                    .rounded_small()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(active))
+                    .focus_visible(move |s| s.border_color(focus))
+                    .tooltip(Tooltip::text(t!("detail.parent.tooltip")))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(DetailPanelEvent::ShowCommit(parent));
+                    }))
+                    .child(
+                        div()
+                            .code_font_family(cx)
+                            .text_xs()
+                            .text_color(accent)
+                            .child(format!("{parent:.7}")),
+                    ),
+            );
+        }
+        row
+    }
+
     fn render_flat_file_list_filtered(
         &self,
         cached: &CachedFileDiffTree,
         filtered: &FilteredFiles,
+        look: FileRowLook,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let colors = cx.colors().clone();
-        let row_h = cx
-            .global::<SettingsState>()
-            .settings()
-            .compactness
-            .spacing(26.0);
         let selected_file_index = self.selected_file_index;
         let weak = cx.weak_entity();
         let row_count = filtered.len();
@@ -1414,18 +1907,6 @@ impl DetailPanel {
             FilteredFiles::All { .. } => None,
             FilteredFiles::Matched(indices) => Some(Arc::new(indices.clone())),
         };
-
-        let ghost_element_selected = colors.ghost_element_selected;
-        let border_transparent = colors.border_transparent;
-        // Zed's list model: a fill marks the selection, the focus ring says the
-        // keys go here, and a pressed row darkens — no accent bar.
-        let focus_ring = if self.list_focused {
-            colors.border_focused
-        } else {
-            border_transparent
-        };
-        let ghost_element_active = colors.ghost_element_active;
-        let ghost_element_hover = colors.ghost_element_hover;
 
         let list = uniform_list(
             self.file_view_mode.list_element_id(),
@@ -1441,85 +1922,22 @@ impl DetailPanel {
                         let actual_file_index = row.file_index;
                         let selected = selected_file_index == Some(actual_file_index);
                         let weak = weak.clone();
-                        let dir_path = row.dir_path.clone();
-
-                        div()
-                            .id(ElementId::NamedInteger("detail-file".into(), ix as u64))
-                            .h_flex()
-                            .w_full()
-                            .h(px(row_h))
-                            .pl(px(8.))
-                            .pr(px(8.))
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .border_1()
-                            .when(selected, |el| {
-                                el.bg(ghost_element_selected).border_color(focus_ring)
+                        look.file(
+                            ElementId::NamedInteger("detail-file".into(), ix as u64),
+                            row,
+                            row.file_name.clone(),
+                            Some(row.dir_path.clone()),
+                            selected,
+                        )
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            weak.update(cx, |this, cx| {
+                                this.selected_file_index = Some(actual_file_index);
+                                this.emit_file_selected(cx);
+                                cx.notify();
                             })
-                            .when(!selected, |el| {
-                                el.border_color(border_transparent)
-                                    .hover(move |s| s.bg(ghost_element_hover))
-                            })
-                            .active(move |s| s.bg(ghost_element_active))
-                            .cursor_pointer()
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                weak.update(cx, |this, cx| {
-                                    this.selected_file_index = Some(actual_file_index);
-                                    this.emit_file_selected(cx);
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                            .child(
-                                Icon::new(row.icon_name)
-                                    .size(IconSize::XSmall)
-                                    .color(row.icon_color),
-                            )
-                            // The file name leads and keeps its width; the
-                            // directory follows, muted, and is what truncates.
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1p5()
-                                    .overflow_hidden()
-                                    .child(
-                                        div().flex_none().max_w(gpui::relative(0.8)).child(
-                                            Label::new(row.file_name.clone())
-                                                .size(LabelSize::XSmall)
-                                                .truncate(),
-                                        ),
-                                    )
-                                    .when(!dir_path.is_empty(), |el| {
-                                        el.child(
-                                            div().flex_1().min_w_0().child(
-                                                Label::new(dir_path)
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .truncate(),
-                                            ),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .w(px(16.))
-                                    .h(px(16.))
-                                    .rounded_small()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Label::new(row.change_code.clone())
-                                            .size(LabelSize::XSmall)
-                                            .color(row.change_color)
-                                            .weight(gpui::FontWeight::BOLD),
-                                    ),
-                            )
-                            .child(diff_stat_slot(row.additions, row.deletions))
-                            .into_any_element()
+                            .ok();
+                        })
+                        .into_any_element()
                     })
                     .collect()
             },
@@ -1529,7 +1947,7 @@ impl DetailPanel {
         .with_sizing_behavior(ListSizingBehavior::Auto)
         .track_scroll(&self.file_scroll);
 
-        file_list_frame(row_count, row_h)
+        file_list_frame(row_count, f32::from(look.height))
             .child(div().flex_1().min_w_0().h_full().child(list))
             .when(row_count > FILE_LIST_SCROLLBAR_THRESHOLD, |el| {
                 el.child(Scrollbar::vertical(
@@ -1549,31 +1967,14 @@ impl DetailPanel {
         &self,
         tree_rows: &Arc<Vec<CachedTreeRow>>,
         visible: Arc<Vec<usize>>,
+        look: FileRowLook,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let colors = cx.colors().clone();
-        let row_h = cx
-            .global::<SettingsState>()
-            .settings()
-            .compactness
-            .spacing(26.0);
         let selected_file_index = self.selected_file_index;
         let collapsed = self.collapsed_dirs.clone();
         let weak = cx.weak_entity();
         let row_count = visible.len();
         let tree_rows = tree_rows.clone();
-
-        let ghost_element_selected = colors.ghost_element_selected;
-        let border_transparent = colors.border_transparent;
-        // Zed's list model: a fill marks the selection, the focus ring says the
-        // keys go here, and a pressed row darkens — no accent bar.
-        let focus_ring = if self.list_focused {
-            colors.border_focused
-        } else {
-            border_transparent
-        };
-        let ghost_element_active = colors.ghost_element_active;
-        let ghost_element_hover = colors.ghost_element_hover;
 
         let list = uniform_list(
             self.file_view_mode.list_element_id(),
@@ -1582,128 +1983,69 @@ impl DetailPanel {
                 range
                     .map(|ix| {
                         let row = &tree_rows[visible[ix]];
-                        // 8px base + 14px per depth level. Directory rows lead with
-                        // a chevron; file rows lead with a chevron-width spacer so
-                        // their icon aligns under the folder icon rather than just
-                        // shifting right.
-                        let indent = px(8.0 + row.depth as f32 * 14.0);
+                        // Directory rows lead with a chevron; file rows with
+                        // room for one, so their icon sits under the folder's.
+                        let indent = look.inset + px(row.depth as f32 * 14.0);
                         let weak = weak.clone();
                         match &row.kind {
                             CachedTreeRowKind::Dir { key } => {
                                 let is_collapsed = collapsed.contains(key.as_ref());
                                 let key_str = key.to_string();
-                                div()
-                                    .id(ElementId::NamedInteger(
-                                        "detail-tree-dir".into(),
-                                        ix as u64,
-                                    ))
-                                    .h_flex()
-                                    .w_full()
-                                    .h(px(row_h))
-                                    .pl(indent)
-                                    .pr(px(8.))
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .border_1()
-                                    .border_color(border_transparent)
-                                    .hover(move |s| s.bg(ghost_element_hover))
-                                    .active(move |s| s.bg(ghost_element_active))
-                                    .cursor_pointer()
-                                    .on_click(
-                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                            let key_str = key_str.clone();
-                                            weak.update(cx, |this, cx| {
-                                                this.toggle_dir_collapsed(key_str, cx);
-                                            })
-                                            .ok();
-                                        },
-                                    )
-                                    .child(
-                                        Icon::new(if is_collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
+                                look.row(
+                                    ElementId::NamedInteger("detail-tree-dir".into(), ix as u64),
+                                    false,
+                                )
+                                .pl(indent)
+                                .gap_1()
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    let key_str = key_str.clone();
+                                    weak.update(cx, |this, cx| {
+                                        this.toggle_dir_collapsed(key_str, cx);
+                                    })
+                                    .ok();
+                                })
+                                .child(
+                                    Icon::new(if is_collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                                )
+                                .child(
+                                    Icon::new(IconName::Folder)
                                         .size(IconSize::XSmall)
                                         .color(Color::Muted),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::Folder)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(
-                                        Label::new(row.label.clone())
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted)
-                                            .truncate(),
-                                    )
-                                    .into_any_element()
+                                )
+                                .child(
+                                    Label::new(row.label.clone())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                                .into_any_element()
                             }
                             CachedTreeRowKind::File(file) => {
                                 let actual_file_index = file.file_index;
                                 let selected = selected_file_index == Some(actual_file_index);
-                                div()
-                                    .id(ElementId::NamedInteger("detail-file".into(), ix as u64))
-                                    .h_flex()
-                                    .w_full()
-                                    .h(px(row_h))
-                                    .pl(indent)
-                                    .pr(px(8.))
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .border_1()
-                                    .when(selected, |el| {
-                                        el.bg(ghost_element_selected).border_color(focus_ring)
+                                look.file(
+                                    ElementId::NamedInteger("detail-file".into(), ix as u64),
+                                    file,
+                                    row.label.clone(),
+                                    None,
+                                    selected,
+                                )
+                                .pl(indent + px(16.))
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    weak.update(cx, |this, cx| {
+                                        this.selected_file_index = Some(actual_file_index);
+                                        this.emit_file_selected(cx);
+                                        cx.notify();
                                     })
-                                    .when(!selected, |el| {
-                                        el.border_color(border_transparent)
-                                            .hover(move |s| s.bg(ghost_element_hover))
-                                    })
-                                    .active(move |s| s.bg(ghost_element_active))
-                                    .cursor_pointer()
-                                    .on_click(
-                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                            weak.update(cx, |this, cx| {
-                                                this.selected_file_index = Some(actual_file_index);
-                                                this.emit_file_selected(cx);
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                        },
-                                    )
-                                    .child(div().w(px(14.)).flex_shrink_0())
-                                    .child(
-                                        Icon::new(file.icon_name)
-                                            .size(IconSize::XSmall)
-                                            .color(file.icon_color),
-                                    )
-                                    .child(
-                                        div().h_flex().flex_1().min_w_0().overflow_hidden().child(
-                                            Label::new(row.label.clone())
-                                                .size(LabelSize::XSmall)
-                                                .truncate(),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .w(px(16.))
-                                            .h(px(16.))
-                                            .rounded_small()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Label::new(file.change_code.clone())
-                                                    .size(LabelSize::XSmall)
-                                                    .color(file.change_color)
-                                                    .weight(gpui::FontWeight::BOLD),
-                                            ),
-                                    )
-                                    .child(diff_stat_slot(file.additions, file.deletions))
-                                    .into_any_element()
+                                    .ok();
+                                })
+                                .into_any_element()
                             }
                         }
                     })
@@ -1715,7 +2057,7 @@ impl DetailPanel {
         .with_sizing_behavior(ListSizingBehavior::Auto)
         .track_scroll(&self.file_scroll);
 
-        file_list_frame(row_count, row_h)
+        file_list_frame(row_count, f32::from(look.height))
             .child(div().flex_1().min_w_0().h_full().child(list))
             .when(row_count > FILE_LIST_SCROLLBAR_THRESHOLD, |el| {
                 el.child(Scrollbar::vertical(
@@ -1735,61 +2077,9 @@ impl Render for DetailPanel {
 
         // Compactness-scaled spacing for the metadata block.
         let section_pad_h = px(compact.spacing(12.0));
-        let section_pad_v = px(compact.spacing(12.0));
-        let section_gap = px(compact.spacing(10.0));
-        let avatar_size = px(compact.spacing(24.0));
-
-        // The tab above this panel already says "Details", so the empty state
-        // is a single quiet line where the content would start, not a header
-        // plus a card.
-        let Some(commit) = &self.commit else {
-            return div()
-                .id("detail-panel")
-                .v_flex()
-                .size_full()
-                .bg(colors.panel_background)
-                .child(match &self.working_tree {
-                    Some(summary) => {
-                        EmptyState::new(t!("detail.working_tree.title")).description(t!(
-                            "detail.working_tree.summary",
-                            staged = summary.staged,
-                            unstaged = summary.unstaged
-                        ))
-                    }
-                    None => EmptyState::new(t!("detail.empty.title"))
-                        .description(t!("detail.empty.description")),
-                })
-                .into_any_element();
-        };
-
-        let full_sha: SharedString = format!("{}", commit.oid).into();
-        let short_sha: SharedString = format!("{:.7}", commit.oid).into();
-        let sha_for_copy = full_sha.clone();
-        let sha_for_cherry = full_sha.clone();
-        let author_name: SharedString = commit.author.name.clone().into();
-        let author_email: SharedString = commit.author.email.clone().into();
-        let relative_time = crate::time::format_relative_time_full(commit.time.timestamp());
-        let date: SharedString = match format_absolute_date(commit.time.timestamp()) {
-            Some(absolute) => t!(
-                "detail.date_with_relative",
-                date = absolute,
-                relative = relative_time
-            ),
-            None => relative_time,
-        };
-
-        let (summary, description) = crate::commit_panel::split_message(&commit.message);
-        let summary: SharedString = summary.into();
-
-        let initials: SharedString = commit
-            .author
-            .name
-            .split_whitespace()
-            .take(2)
-            .filter_map(|w| w.chars().next())
-            .collect::<String>()
-            .to_uppercase()
-            .into();
+        let section_pad_v = px(compact.spacing(10.0));
+        let section_gap = px(compact.spacing(8.0));
+        let look = self.row_look(window, cx);
 
         let mut panel = div()
             .id("detail-panel")
@@ -1806,6 +2096,46 @@ impl Render for DetailPanel {
             .v_flex()
             .size_full()
             .bg(colors.panel_background);
+
+        // The tab above this panel already says "Details", so the empty state
+        // is a single quiet line where the content would start, not a header
+        // plus a card.
+        let Some(commit) = &self.commit else {
+            return panel
+                .child(match &self.working_tree {
+                    Some(tree) if tree.rows.is_empty() => {
+                        EmptyState::new(t!("detail.working_tree.clean")).into_any_element()
+                    }
+                    Some(tree) => self.render_working_tree(tree, window, cx),
+                    None => EmptyState::new(t!("detail.empty.title"))
+                        .description(t!("detail.empty.description"))
+                        .into_any_element(),
+                })
+                .into_any_element();
+        };
+
+        let full_sha: SharedString = format!("{}", commit.oid).into();
+        let short_sha: SharedString = format!("{:.7}", commit.oid).into();
+        let sha_for_copy = full_sha.clone();
+        let sha_for_cherry = full_sha.clone();
+        let author_name: SharedString = commit.author.name.clone().into();
+        let author_identity: SharedString =
+            format!("{} <{}>", commit.author.name, commit.author.email).into();
+        let relative_time = crate::time::format_relative_time_full(commit.time.timestamp());
+        let absolute_time = format_absolute_date(commit.time.timestamp());
+
+        let (summary, description) = crate::commit_panel::split_message(&commit.message);
+        let summary: SharedString = summary.into();
+
+        let initials: SharedString = commit
+            .author
+            .name
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect::<String>()
+            .to_uppercase()
+            .into();
 
         let mut content = div()
             .id("detail-content")
@@ -1834,15 +2164,88 @@ impl Render for DetailPanel {
         // and the file list takes what is left. Only when that would leave
         // the list fewer rows than it keeps does the metadata give way, down
         // to a floor, so a short panel still shows who wrote the commit.
-        // One flat surface with a divider before the message — no cards: the
-        // panel is already a surface.
-        let mut metadata = metadata_frame(self.file_count(), self.metadata_height.map(px))
-            .id("detail-metadata")
+        // What the commit is comes first, then who and when, then the rest of
+        // the message; the subject and body are selectable text.
+        let mut metadata = self
+            .message_selection
+            .container("commit-message")
+            .v_flex()
+            .w_full()
+            .flex_none()
             .px(section_pad_h)
             .py(section_pad_v)
             .gap(section_gap);
 
-        // -- Author, SHA and date --
+        // The subject wraps rather than truncating: it is what this panel is
+        // for. The copy button takes the whole message.
+        let full_message: SharedString = if description.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}\n\n{description}").into()
+        };
+        let message_copied = self.is_copied("message");
+        let subject_options = MarkdownOptions {
+            github: self.github.clone(),
+            selection: Some(self.message_selection.scope(0)),
+            ..MarkdownOptions::default()
+        };
+        metadata = metadata.child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .items_start()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(rgitui_ui::LabelRole::Title.size())
+                        .font_weight(rgitui_ui::LabelRole::Title.weight())
+                        .child(render_plain_text(&summary, &subject_options, cx)),
+                )
+                .child(
+                    IconButton::new(
+                        "copy-message-btn",
+                        if message_copied {
+                            IconName::Check
+                        } else {
+                            IconName::Copy
+                        },
+                    )
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Transparent)
+                    .color(if message_copied {
+                        Color::Success
+                    } else {
+                        Color::Muted
+                    })
+                    .tooltip_fn(keymap::command_tooltip(
+                        t!("detail.copy_message.tooltip"),
+                        CommandId::CopyCommitMessage,
+                    ))
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                full_message.to_string(),
+                            ));
+                            this.mark_copied("message", cx);
+                        },
+                    )),
+                )
+                .child(
+                    IconButton::new("cherry-pick-btn", IconName::CherryPick)
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Transparent)
+                        .color(Color::Muted)
+                        .tooltip(t!("detail.cherry_pick.tooltip"))
+                        .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                            cx.emit(DetailPanelEvent::CherryPick(sha_for_cherry.to_string()));
+                        })),
+                ),
+        );
+
+        // -- Who, when and which --
         let avatar_url = cx
             .try_global::<AvatarCache>()
             .and_then(|cache| cache.avatar_url(&commit.author.email))
@@ -1852,7 +2255,7 @@ impl Render for DetailPanel {
             initials,
             colors.element_background,
             colors.text_muted,
-            avatar_size,
+            rgitui_theme::scaled_px(20., window.rem_size()),
         );
 
         // The short SHA is itself the copy button: one target, the icon
@@ -1902,58 +2305,43 @@ impl Render for DetailPanel {
 
         metadata = metadata.child(
             div()
-                .flex()
-                .flex_row()
+                .h_flex()
                 .w_full()
-                .gap(px(10.))
-                .items_start()
+                .gap_1p5()
                 .child(avatar_circle)
                 .child(
                     div()
-                        .v_flex()
-                        .flex_1()
+                        .id("commit-author")
                         .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(div().min_w_0().child(
-                                    Label::new(author_name).size(LabelSize::Small).truncate(),
-                                ))
-                                .when(commit.is_signed, |el| {
-                                    el.child(
-                                        div()
-                                            .id("signed-commit")
-                                            .flex_none()
-                                            .tooltip(Tooltip::text(t!("detail.gpg.tooltip")))
-                                            .child(
-                                                Icon::new(IconName::Lock)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Muted),
-                                            ),
-                                    )
-                                })
-                                .child(div().flex_1())
-                                .child(sha_button),
-                        )
-                        .child(
-                            Label::new(author_email)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        )
-                        .child(
-                            Label::new(date)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                ),
+                        .tooltip(Tooltip::text(author_identity))
+                        .child(Label::new(author_name).size(LabelSize::Small).truncate()),
+                )
+                .child(
+                    div()
+                        .id("commit-date")
+                        .flex_none()
+                        .when_some(absolute_time, |el, time| el.tooltip(Tooltip::text(time)))
+                        .child(Label::new(relative_time).caption().color(Color::Muted)),
+                )
+                .when(commit.is_signed, |el| {
+                    el.child(
+                        div()
+                            .id("signed-commit")
+                            .flex_none()
+                            .tooltip(Tooltip::text(t!("detail.gpg.tooltip")))
+                            .child(
+                                Icon::new(IconName::Lock)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                })
+                .child(div().flex_1())
+                // The icon lines up with the edge of the sections below.
+                .child(div().flex_none().mr(px(-6.)).child(sha_button)),
         );
 
-        // -- Refs: the graph's chips, every one of them --
+        // -- Refs: the graph's chips --
         if !commit.refs.is_empty() {
             // An attached HEAD always shares its commit with the branch it is
             // on, so HEAD with no local branch beside it is a detached HEAD.
@@ -1962,17 +2350,32 @@ impl Render for DetailPanel {
                     .refs
                     .iter()
                     .any(|r| matches!(r, RefLabel::LocalBranch(_)));
-            metadata = metadata.child(div().h_flex().flex_wrap().gap_1().children(
-                rgitui_graph::ref_chips(
-                    "detail-ref",
-                    &commit.refs,
-                    None,
-                    head_detached,
-                    colors.text_accent,
-                    cx.status().warning,
-                    t!("graph.head_detached"),
-                ),
+            metadata = metadata.child(self.render_refs(
+                "detail-ref",
+                colors.text_accent,
+                &commit.refs,
+                head_detached,
+                cx,
             ));
+        }
+
+        // -- The rest of the message --
+        if !description.is_empty() {
+            let body_options = MarkdownOptions {
+                flavor: MarkdownFlavor::CommitMessage,
+                github: self.github.clone(),
+                selection: Some(self.message_selection.scope(1)),
+                ..MarkdownOptions::default()
+            };
+            metadata = metadata.child(div().w_full().min_w_0().child(render_markdown_with(
+                &description,
+                &body_options,
+                cx,
+            )));
+        }
+
+        if !commit.parent_oids.is_empty() {
+            metadata = metadata.child(self.render_parents(&commit.parent_oids, cx));
         }
 
         // Co-authors
@@ -2004,118 +2407,28 @@ impl Render for DetailPanel {
                     .color(Color::Muted),
             );
         } else if !contained_labels.is_empty() {
-            metadata =
-                metadata.child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(self.render_section_header(t!("detail.contained_in")))
-                        .child(div().h_flex().flex_wrap().gap_1().children(
-                            rgitui_graph::ref_chips(
-                                "detail-contained-in",
-                                &contained_labels,
-                                None,
-                                false,
-                                colors.text_muted,
-                                cx.status().warning,
-                                t!("graph.head_detached"),
-                            ),
-                        )),
-                );
-        }
-
-        // -- Message: the subject wraps rather than truncating, since it is
-        // what this panel is for, and the body shows in full below it. Both
-        // are selectable text; the copy button takes the whole message. --
-        let full_message: SharedString = if description.is_empty() {
-            summary.clone()
-        } else {
-            format!("{summary}\n\n{description}").into()
-        };
-        let message_copied = self.is_copied("message");
-        let subject_options = MarkdownOptions {
-            selection: Some(self.message_selection.scope(0)),
-            ..MarkdownOptions::default()
-        };
-        let mut message = self
-            .message_selection
-            .container("commit-message")
-            .v_flex()
-            .w_full()
-            .gap_2()
-            .pt(section_gap)
-            .border_t_1()
-            .border_color(colors.border_variant)
-            .child(
+            metadata = metadata.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .items_start()
+                    .v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(rgitui_ui::LabelRole::Title.size())
-                            .font_weight(rgitui_ui::LabelRole::Title.weight())
-                            .child(render_plain_text(&summary, &subject_options, cx)),
-                    )
-                    .child(
-                        IconButton::new(
-                            "copy-message-btn",
-                            if message_copied {
-                                IconName::Check
-                            } else {
-                                IconName::Copy
-                            },
-                        )
-                        .size(ButtonSize::Compact)
-                        .style(ButtonStyle::Transparent)
-                        .color(if message_copied {
-                            Color::Success
-                        } else {
-                            Color::Muted
-                        })
-                        .tooltip_fn(keymap::command_tooltip(
-                            t!("detail.copy_message.tooltip"),
-                            CommandId::CopyCommitMessage,
-                        ))
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    full_message.to_string(),
-                                ));
-                                this.mark_copied("message", cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        IconButton::new("cherry-pick-btn", IconName::CherryPick)
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Transparent)
-                            .color(Color::Muted)
-                            .tooltip(t!("detail.cherry_pick.tooltip"))
-                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
-                                cx.emit(DetailPanelEvent::CherryPick(sha_for_cherry.to_string()));
-                            })),
-                    ),
+                    .child(self.render_section_header(t!("detail.contained_in")))
+                    .child(self.render_refs(
+                        "detail-contained-in",
+                        colors.text_muted,
+                        &contained_labels,
+                        false,
+                        cx,
+                    )),
             );
-
-        if !description.is_empty() {
-            let body_options = MarkdownOptions {
-                selection: Some(self.message_selection.scope(1)),
-                ..MarkdownOptions::default()
-            };
-            message = message.child(div().w_full().min_w_0().child(render_markdown_with(
-                &description,
-                &body_options,
-                cx,
-            )));
         }
 
-        metadata = metadata.child(message);
-        content = content.child(scrollable("detail-metadata-scroll", metadata));
+        // Named after the commit, so the next one opens at its top.
+        content = content.child(scrollable(
+            SharedString::from(format!("detail-metadata-{full_sha}")),
+            metadata_frame(self.file_count(), self.metadata_height.map(px))
+                .id("detail-metadata")
+                .child(metadata),
+        ));
 
         // -- Changed Files Section --
         if let (Some(diff), Some(cached)) = (&self.commit_diff, &self.cached_file_tree) {
@@ -2157,7 +2470,8 @@ impl Render for DetailPanel {
                 // edge off.
                 .min_h_8()
                 .pl(section_pad_h)
-                .pr_1()
+                // The last icon, inside its button, ends where the counts do.
+                .pr(section_pad_h - px(6.))
                 .gap_1()
                 .border_y_1()
                 .border_color(colors.border_variant);
@@ -2199,7 +2513,9 @@ impl Render for DetailPanel {
                                 .truncate(),
                         ),
                     )
-                    .child(DiffStat::new(diff.total_additions, diff.total_deletions))
+                    .when(diff.total_additions + diff.total_deletions > 0, |el| {
+                        el.child(DiffStat::new(diff.total_additions, diff.total_deletions))
+                    })
                     .child(div().w_1())
                     .child(
                         IconButton::new("filter-files", IconName::Search)
@@ -2217,11 +2533,7 @@ impl Render for DetailPanel {
             }
             // Room the drag leaves under the details: this header and the
             // rows the list keeps however short the panel gets.
-            let row_h = cx
-                .global::<SettingsState>()
-                .settings()
-                .compactness
-                .spacing(26.0);
+            let row_h = f32::from(look.height);
             self.split_reserve_below =
                 f32::from(gpui::rems(FILES_HEADER_HEIGHT_REMS).to_pixels(window.rem_size()))
                     + file_list_min_height(filtered.len(), row_h);
@@ -2268,12 +2580,27 @@ impl Render for DetailPanel {
                 );
             }
 
+            if total_file_count == 0 {
+                // A merge is compared with the branch it was merged into.
+                let note = if commit.parent_oids.len() > 1 {
+                    t!("detail.no_changes_first_parent")
+                } else {
+                    t!("detail.no_changes")
+                };
+                content = content.child(
+                    div()
+                        .px(section_pad_h)
+                        .py_3()
+                        .child(Label::new(note).caption().color(Color::Muted)),
+                );
+            }
+
             // Render file list with search filter applied
             if !filtered.is_empty() {
                 let searching = is_searching && !query_str.is_empty();
                 let file_list: gpui::AnyElement = match self.file_view_mode {
                     FileViewMode::Flat => {
-                        self.render_flat_file_list_filtered(cached, &filtered, cx)
+                        self.render_flat_file_list_filtered(cached, &filtered, look, cx)
                     }
                     FileViewMode::Tree => {
                         // While searching, show a match-filtered tree (matching files
@@ -2285,13 +2612,14 @@ impl Render for DetailPanel {
                         } else {
                             self.visible_tree_rows.clone()
                         };
-                        self.render_tree_file_list(&cached.tree_rows, visible, cx)
+                        self.render_tree_file_list(&cached.tree_rows, visible, look, cx)
                     }
                 };
                 content = content.child(file_list);
             }
         } else {
-            content = content.child(self.render_pending_files(commit.oid, section_pad_h, cx));
+            content =
+                content.child(self.render_pending_files(commit.oid, section_pad_h, window, cx));
         }
 
         panel = panel.child(content);
@@ -2310,10 +2638,7 @@ impl Render for DetailPanel {
 mod census {
     use rgitui_perf::{Census, HeapSize};
 
-    use super::{
-        CachedFileDiffTree, CachedFlatRow, CachedTreeFile, CachedTreeRow, CachedTreeRowKind,
-        DetailPanel,
-    };
+    use super::{CachedFileDiffTree, CachedFlatRow, CachedTreeRow, CachedTreeRowKind, DetailPanel};
 
     /// A flat row's numbers and colours are inline; its three shared strings
     /// are not, and a file path is exactly the length that stops being inline.
@@ -2321,13 +2646,7 @@ mod census {
         fn heap_size(&self, census: &mut Census) -> usize {
             self.file_name.heap_size(census)
                 + self.dir_path.heap_size(census)
-                + self.change_code.heap_size(census)
-        }
-    }
-
-    impl HeapSize for CachedTreeFile {
-        fn heap_size(&self, census: &mut Census) -> usize {
-            self.change_code.heap_size(census)
+                + self.full_path.heap_size(census)
         }
     }
 
@@ -2401,7 +2720,7 @@ mod tests {
 
     // ── how the details and the file list share the panel ───────────
 
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use gpui::canvas;
@@ -2609,6 +2928,158 @@ mod tests {
             let names: Vec<&str> = commit.co_authors.iter().map(|a| a.email.as_str()).collect();
             assert_eq!(names, [co_author.email.as_str()]);
         });
+    }
+
+    fn file(path: &str, kind: FileChangeKind) -> FileStatus {
+        FileStatus {
+            path: path.into(),
+            kind,
+            old_path: None,
+            additions: 1,
+            deletions: 0,
+        }
+    }
+
+    fn worktree(staged: Vec<FileStatus>, unstaged: Vec<FileStatus>) -> rgitui_git::WorktreeInfo {
+        rgitui_git::WorktreeInfo {
+            name: "repo".into(),
+            path: "/repo".into(),
+            is_locked: false,
+            is_current: true,
+            branch: Some("main".into()),
+            head_detached: false,
+            head_oid: None,
+            status: Some(Arc::new(WorkingTreeStatus {
+                staged,
+                unstaged,
+                last_modified: None,
+            })),
+            state: rgitui_git::RepoState::Clean,
+            last_modified: None,
+            is_missing: false,
+        }
+    }
+
+    #[test]
+    fn the_pending_changes_list_conflicts_first_and_mark_the_file_shown() {
+        let mut view = open_panel();
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let worktrees = [worktree(
+            vec![file("src/a.rs", FileChangeKind::Modified)],
+            vec![
+                file("src/a.rs", FileChangeKind::Modified),
+                file("both.rs", FileChangeKind::Conflicted),
+            ],
+        )];
+        view.update(|panel, window, cx| {
+            let picked = picked.clone();
+            cx.subscribe_self(move |panel: &mut DetailPanel, event, cx| {
+                if let DetailPanelEvent::WorkingFileSelected { path, staged } = event {
+                    picked.borrow_mut().push((path.clone(), *staged));
+                    // What the workspace does with it.
+                    let tree = panel.working_tree.as_mut().expect("shown");
+                    tree.selected = Some((path.clone(), *staged));
+                    cx.notify();
+                }
+            })
+            .detach();
+            panel.show_working_tree(Path::new("/repo"), &worktrees, None, cx);
+            panel.focus(window, cx);
+        });
+        view.app().update(|cx| {
+            let bindings = keymap::loader::load_from_content("", cx).bindings;
+            cx.bind_keys(bindings);
+        });
+        view.read(|panel, _| {
+            assert_eq!(panel.first_working_file(), Some(("both.rs".into(), false)));
+        });
+        view.draw();
+        for key in ["down", "down", "down", "down", "up"] {
+            view.simulate_keystroke(key);
+        }
+        assert_eq!(
+            *picked.borrow(),
+            [
+                ("both.rs".to_string(), false),
+                ("src/a.rs".to_string(), true),
+                ("src/a.rs".to_string(), false),
+                ("src/a.rs".to_string(), true),
+            ]
+        );
+
+        // The mark survives a refresh and goes when the file leaves the diff.
+        let staged = [worktree(
+            vec![file("src/a.rs", FileChangeKind::Modified)],
+            Vec::new(),
+        )];
+        view.update(|panel, _, cx| panel.refresh_working_tree(&staged, cx));
+        view.read(|panel, _| {
+            let tree = panel.working_tree.as_ref().expect("still shown");
+            assert_eq!(tree.files().count(), 1);
+            assert!(tree.is_selected("src/a.rs", true));
+        });
+        view.update(|panel, _, cx| panel.clear_working_file(cx));
+        view.read(|panel, _| {
+            let tree = panel.working_tree.as_ref().expect("still shown");
+            assert_eq!(tree.selected, None);
+        });
+    }
+
+    #[test]
+    fn a_refresh_moves_the_refs_of_the_commit_shown() {
+        let mut view = open_panel();
+        let mut shown = commit(5, "shown");
+        shown.refs = vec![RefLabel::Head, RefLabel::LocalBranch("main".into())];
+        view.update(|panel, _, cx| panel.set_commit_arc(shown.clone(), empty_diff(), cx));
+        shown.refs = vec![RefLabel::LocalBranch("main".into())];
+        view.update(|panel, _, cx| {
+            panel.refresh_refs(std::slice::from_ref(&shown), cx);
+        });
+        view.read(|panel, _| {
+            assert_eq!(
+                panel.commit().map(|c| c.refs.clone()),
+                Some(shown.refs.clone())
+            );
+        });
+
+        // A review of the branch is headed by its tip, but is not that commit.
+        let review = CommitInfo {
+            refs: Vec::new(),
+            ..shown.clone()
+        };
+        let source = DiffSource::Compare {
+            from: "a".into(),
+            to: "b".into(),
+        };
+        view.update(|panel, _, cx| {
+            panel.set_review(review, CommitDiff::clone(&empty_diff()), source, cx);
+            panel.refresh_refs(std::slice::from_ref(&shown), cx);
+        });
+        view.read(|panel, _| assert_eq!(panel.commit().map(|c| c.refs.len()), Some(0)));
+    }
+
+    #[test]
+    fn a_renamed_file_says_what_changed_in_its_path() {
+        let row = |old: &str, new: &str| {
+            let row = CachedFlatRow::new(
+                0,
+                Path::new(new),
+                Some(Path::new(old)),
+                FileChangeKind::Renamed,
+                (0, 0),
+            );
+            (row.file_name.to_string(), row.dir_path.to_string())
+        };
+        let dir = |parts: &[&str]| parts.iter().collect::<PathBuf>().display().to_string();
+        assert_eq!(
+            row("src/a.rs", "src/b.rs"),
+            ("a.rs → b.rs".into(), "src".into())
+        );
+        assert_eq!(row("a.rs", "src/a.rs"), ("a.rs".into(), ". → src".into()));
+        assert_eq!(
+            row("lib/x/a.rs", "src/a.rs"),
+            ("a.rs".into(), format!("{} → src", dir(&["lib", "x"])))
+        );
     }
 
     #[test]
@@ -3107,14 +3578,38 @@ mod tests {
         let cached = build_cached_file_tree(&files);
         assert_eq!(cached.flat_rows.len(), 8);
         // Verify each kind gets the correct short code
-        assert_eq!(cached.flat_rows[0].change_code.as_str(), "A");
-        assert_eq!(cached.flat_rows[1].change_code.as_str(), "M");
-        assert_eq!(cached.flat_rows[2].change_code.as_str(), "D");
-        assert_eq!(cached.flat_rows[3].change_code.as_str(), "R");
-        assert_eq!(cached.flat_rows[4].change_code.as_str(), "C");
-        assert_eq!(cached.flat_rows[5].change_code.as_str(), "T");
-        assert_eq!(cached.flat_rows[6].change_code.as_str(), "?");
-        assert_eq!(cached.flat_rows[7].change_code.as_str(), "!");
+        assert_eq!(
+            cached.flat_rows[0].icon_color,
+            file_change_color(FileChangeKind::Added)
+        );
+        assert_eq!(
+            cached.flat_rows[1].icon_color,
+            file_change_color(FileChangeKind::Modified)
+        );
+        assert_eq!(
+            cached.flat_rows[2].icon_color,
+            file_change_color(FileChangeKind::Deleted)
+        );
+        assert_eq!(
+            cached.flat_rows[3].icon_color,
+            file_change_color(FileChangeKind::Renamed)
+        );
+        assert_eq!(
+            cached.flat_rows[4].icon_color,
+            file_change_color(FileChangeKind::Copied)
+        );
+        assert_eq!(
+            cached.flat_rows[5].icon_color,
+            file_change_color(FileChangeKind::TypeChange)
+        );
+        assert_eq!(
+            cached.flat_rows[6].icon_color,
+            file_change_color(FileChangeKind::Untracked)
+        );
+        assert_eq!(
+            cached.flat_rows[7].icon_color,
+            file_change_color(FileChangeKind::Conflicted)
+        );
     }
 
     #[test]
