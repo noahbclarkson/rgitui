@@ -54,7 +54,7 @@ Notes:
   expect one slow build the first time; cargo then caches both variants.
 - SVG icons resolve against the embedded assets of the `rgitui` binary and are
   absent in workspace tests; gpui logs and skips them (no panic).
-- At the pinned Zed rev, `VisualTestContext` is macOS-only — use `TestApp` /
+- At the pinned gpui release, `VisualTestContext` is macOS-only — use `TestApp` /
   `TestAppWindow` (cross-platform) instead.
 
 ## Taking a screenshot for visual testing
