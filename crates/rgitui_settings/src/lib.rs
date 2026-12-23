@@ -610,6 +610,10 @@ pub struct AppSettings {
     pub confirm_destructive_operations: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    /// Look up commit author avatars over the network. Off by default so
+    /// opening a repository makes no avatar requests until the user opts in.
+    #[serde(default = "default_fetch_avatars")]
+    pub fetch_avatars: bool,
     /// Timestamp of the most recent successful GitHub release check. Used to
     /// throttle background update polling so restarts don't spam the API.
     #[serde(default)]
@@ -721,6 +725,10 @@ fn default_graph_column_max_width() -> f32 {
 
 fn default_confirm_destructive() -> bool {
     true
+}
+
+fn default_fetch_avatars() -> bool {
+    false
 }
 
 fn default_auto_check_updates() -> bool {
@@ -1561,6 +1569,7 @@ impl Default for AppSettings {
             pull_diverged: PullDiverged::default(),
             confirm_destructive_operations: default_confirm_destructive(),
             auto_check_updates: default_auto_check_updates(),
+            fetch_avatars: default_fetch_avatars(),
             last_update_check_at: None,
             commit_limit: default_commit_limit(),
             watch_all_worktrees: false,
@@ -3365,6 +3374,15 @@ mod tests {
         let json = serde_json::to_string(&layout).expect("layout serializes");
         let restored: LayoutSettings = serde_json::from_str(&json).expect("layout parses");
         assert_eq!(restored, layout);
+    }
+
+    #[test]
+    fn avatar_fetching_is_off_by_default_and_in_old_settings_files() {
+        assert!(!AppSettings::default().fetch_avatars);
+        let settings: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert!(!settings.fetch_avatars);
+        let json = serde_json::to_value(AppSettings::default()).expect("settings serialize");
+        assert_eq!(json["fetch_avatars"], serde_json::json!(false));
     }
 
     // ── Pull with uncommitted changes ─────────────────────────────

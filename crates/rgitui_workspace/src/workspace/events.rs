@@ -1280,23 +1280,26 @@ pub(super) fn subscribe_project(
                     // and only for a commit list not already looked at.
                     let fresh_list =
                         !std::sync::Weak::ptr_eq(&authors_resolved_for, &Arc::downgrade(&commits));
-                    let authors: Vec<String> = if fresh_list {
-                        authors_resolved_for = Arc::downgrade(&commits);
-                        let mut seen: std::collections::HashSet<&str> =
-                            std::collections::HashSet::new();
-                        commits
-                            .iter()
-                            .filter(|c| seen.insert(c.author.email.as_str()))
-                            .map(|c| c.author.email.clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let authors: Vec<String> =
+                        if fresh_list && crate::avatar_resolver::avatars_enabled_in(cx) {
+                            authors_resolved_for = Arc::downgrade(&commits);
+                            let mut seen: std::collections::HashSet<&str> =
+                                std::collections::HashSet::new();
+                            commits
+                                .iter()
+                                .filter(|c| seen.insert(c.author.email.as_str()))
+                                .map(|c| c.author.email.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     (
                         commits, has_more, branches, tags, remotes, stashes, worktrees, authors,
                     )
                 };
-                crate::avatar_resolver::resolve_avatars(authors, cx);
+                if crate::avatar_resolver::avatars_enabled_in(cx) {
+                    crate::avatar_resolver::resolve_avatars(authors, cx);
+                }
 
                 let worktree_graph_infos = build_worktree_graph_infos(&worktrees);
                 let worktrees_for_sidebar = worktrees.clone();
