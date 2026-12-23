@@ -1,6 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
 use std::path::Path;
+use std::sync::Arc;
 
 /// A single blame annotation for a line or range of lines.
 #[derive(Debug, Clone)]
@@ -10,8 +11,20 @@ pub struct BlameEntry {
     pub author: String,
     pub email: String,
     pub time: DateTime<Utc>,
+    /// The commit's subject line, shared by all of its lines.
+    pub summary: Arc<str>,
+    /// Where the file was in that commit, shared likewise. It differs from
+    /// the blamed path for lines written before a rename.
+    pub path: Arc<str>,
     pub start_line: usize,
     pub line_count: usize,
+}
+
+impl BlameEntry {
+    /// Whether the line is an edit in the working tree, not in any commit yet.
+    pub fn is_uncommitted(&self) -> bool {
+        self.oid.is_zero()
+    }
 }
 
 /// A single line with its blame annotation.
@@ -52,7 +65,7 @@ pub fn compute_blame(
         anyhow::bail!("git blame failed: {}", stderr.trim());
     }
 
-    let result = parse_porcelain_blame(&String::from_utf8_lossy(&output.stdout));
+    let result = parse_porcelain_blame(&String::from_utf8_lossy(&output.stdout), &file_str);
     if let Ok(ref lines) = result {
         log::debug!(
             "compute_blame complete in {:?}: {} lines",
@@ -64,7 +77,8 @@ pub fn compute_blame(
 }
 
 /// Parse `git blame --porcelain` output into BlameLine entries.
-fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
+/// `file_path` stands in for a path the output does not give plainly.
+fn parse_porcelain_blame(output: &str, file_path: &str) -> Result<Vec<BlameLine>> {
     use std::collections::HashMap;
 
     // Cache commit metadata keyed by OID string.
@@ -72,7 +86,10 @@ fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
         author: String,
         email: String,
         time: DateTime<Utc>,
+        summary: Arc<str>,
+        path: Arc<str>,
     }
+    let blamed_path: Arc<str> = file_path.into();
     let mut meta_cache: HashMap<String, CommitMeta> = HashMap::new();
 
     let mut result = Vec::new();
@@ -91,6 +108,8 @@ fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
         let mut author = String::new();
         let mut email = String::new();
         let mut timestamp: i64 = 0;
+        let mut summary = "";
+        let mut path: Option<&str> = None;
         let mut content_line = String::new();
 
         for line in lines.by_ref() {
@@ -104,6 +123,11 @@ fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
                 email = val.trim_end_matches('>').to_string();
             } else if let Some(val) = line.strip_prefix("author-time ") {
                 timestamp = val.parse().unwrap_or(0);
+            } else if let Some(val) = line.strip_prefix("summary ") {
+                summary = val;
+            } else if let Some(val) = line.strip_prefix("filename ") {
+                // A name with unusual characters comes quoted.
+                path = Some(val).filter(|name| !name.starts_with('"'));
             }
         }
 
@@ -116,14 +140,31 @@ fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
                     author: author.clone(),
                     email: email.clone(),
                     time: Utc.timestamp_opt(timestamp, 0).single().unwrap_or_default(),
+                    summary: summary.into(),
+                    path: match path {
+                        Some(path) if path != file_path => path.into(),
+                        _ => blamed_path.clone(),
+                    },
                 },
             );
         }
 
         let meta = meta_cache.get(oid_str);
-        let (a, e, t) = match meta {
-            Some(m) => (m.author.clone(), m.email.clone(), m.time),
-            None => (String::new(), String::new(), Utc::now()),
+        let (a, e, t, summary, path) = match meta {
+            Some(m) => (
+                m.author.clone(),
+                m.email.clone(),
+                m.time,
+                m.summary.clone(),
+                m.path.clone(),
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                Utc::now(),
+                "".into(),
+                blamed_path.clone(),
+            ),
         };
 
         let oid = git2::Oid::from_str(oid_str).unwrap_or(git2::Oid::ZERO_SHA1);
@@ -138,6 +179,8 @@ fn parse_porcelain_blame(output: &str) -> Result<Vec<BlameLine>> {
                 author: a,
                 email: e,
                 time: t,
+                summary,
+                path,
                 start_line: final_line,
                 line_count: 1,
             },
@@ -217,6 +260,45 @@ mod tests {
             "expected 3 blame lines, got {}",
             lines.len()
         );
+    }
+
+    #[test]
+    fn a_line_carries_its_commits_subject() {
+        let (repo, _a, _b) = make_blame_repo();
+        let lines = compute_blame(repo.path(), Path::new("code.txt"), None).unwrap();
+        assert_eq!(&*lines[0].entry.summary, "initial commit");
+        assert_eq!(&*lines[1].entry.summary, "initial commit");
+        assert_eq!(&*lines[2].entry.summary, "add line3");
+    }
+
+    #[test]
+    fn an_edit_not_committed_yet_is_told_apart() {
+        let (repo, _a, _b) = make_blame_repo();
+        repo.write_file("code.txt", "line1\nedited\nline3\n");
+        let lines = compute_blame(repo.path(), Path::new("code.txt"), None).unwrap();
+        let uncommitted: Vec<bool> = lines
+            .iter()
+            .map(|line| line.entry.is_uncommitted())
+            .collect();
+        assert_eq!(uncommitted, [false, true, false]);
+    }
+
+    /// A line written before the file was renamed is found in its commit
+    /// under the name it had then.
+    #[test]
+    fn a_line_from_before_a_rename_keeps_the_old_path() {
+        let repo = TempRepo::init();
+        repo.commit_file("old.txt", "one\ntwo\nthree\nfour\n", "add");
+        std::fs::rename(repo.path().join("old.txt"), repo.path().join("new.txt")).unwrap();
+        let mut index = repo.repo().index().unwrap();
+        index.remove_path(Path::new("old.txt")).unwrap();
+        index.add_path(Path::new("new.txt")).unwrap();
+        index.write().unwrap();
+        repo.commit("rename");
+        repo.commit_file("new.txt", "one\ntwo\nthree\nfour\nfive\n", "add five");
+        let lines = compute_blame(repo.path(), Path::new("new.txt"), None).unwrap();
+        assert_eq!(&*lines[0].entry.path, "old.txt");
+        assert_eq!(&*lines[4].entry.path, "new.txt");
     }
 
     #[test]

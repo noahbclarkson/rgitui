@@ -193,6 +193,13 @@ impl SettingsView {
                 |diff| diff.wrap_lines = !diff.wrap_lines,
             ))
             .child(Self::diff_toggle_row(
+                "diff-wrap-lines-split-toggle",
+                t!("settings.wrap_lines_in_split.title"),
+                t!("settings.wrap_lines_in_split.description"),
+                diff.wrap_lines_in_split,
+                |diff| diff.wrap_lines_in_split = !diff.wrap_lines_in_split,
+            ))
+            .child(Self::diff_toggle_row(
                 "show-line-numbers-toggle",
                 t!("settings.show_line_numbers.title"),
                 t!("settings.show_line_numbers.description"),

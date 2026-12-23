@@ -9,6 +9,7 @@
 //! the file metadata for the working tree — so a version over the caller's
 //! limit costs a lookup, never an allocation.
 
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result};
@@ -74,6 +75,27 @@ impl FileVersion {
     }
 }
 
+/// Something that changes when the content of `path` does, to tell without
+/// reading it whether an image or a binary file has to be read again: the
+/// blob staged for it, and unless `staged`, the size and time of the file on
+/// disk.
+pub fn content_stamp(repo_path: &Path, path: &Path, staged: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let blob = Repository::open(repo_path)
+        .and_then(|repo| repo.index())
+        .ok()
+        .and_then(|index| index.get_path(path, 0))
+        .map(|entry| entry.id);
+    blob.hash(&mut hasher);
+    if !staged {
+        let on_disk = std::fs::symlink_metadata(repo_path.join(path))
+            .ok()
+            .map(|metadata| (metadata.len(), metadata.modified().ok()));
+        on_disk.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Both sides of a change to one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileVersions {
@@ -82,6 +104,8 @@ pub struct FileVersions {
     pub old: FileVersion,
     /// The content the change produced.
     pub new: FileVersion,
+    /// The file's mode before and after, when both are known and differ.
+    pub mode_change: Option<(u32, u32)>,
 }
 
 /// Whether `bytes` look like binary content to git.
@@ -111,10 +135,52 @@ pub fn read_file_versions(
         Some(revision) => read_version(&repo, file_path, revision, max_bytes),
         None => Ok(FileVersion::Missing),
     };
+    let mode = |revision: Option<&FileRevision>| read_mode(&repo, file_path, revision?);
+    let mode_change = mode(old)
+        .zip(mode(new))
+        .filter(|(old_mode, new_mode)| old_mode != new_mode);
     Ok(FileVersions {
         old: read(old)?,
         new: read(new)?,
+        mode_change,
     })
+}
+
+/// The mode git records for `file_path` at `revision`. `None` where there is
+/// no file, or, on a system without an executable bit, for one on disk.
+fn read_mode(repo: &Repository, file_path: &Path, revision: &FileRevision) -> Option<u32> {
+    let in_tree = |tree: git2::Tree| {
+        tree.get_path(file_path)
+            .ok()
+            .map(|entry| entry.filemode() as u32)
+    };
+    match revision {
+        FileRevision::Worktree => worktree_mode(&repo.workdir()?.join(file_path)),
+        FileRevision::Index => Some(repo.index().ok()?.get_path(file_path, 0)?.mode),
+        FileRevision::Head => in_tree(repo.head().ok()?.peel_to_tree().ok()?),
+        FileRevision::Commit(oid) => in_tree(repo.find_commit(*oid).ok()?.tree().ok()?),
+        FileRevision::FirstParentOf(oid) => {
+            in_tree(repo.find_commit(*oid).ok()?.parent(0).ok()?.tree().ok()?)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn worktree_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some(if metadata.file_type().is_symlink() {
+        0o120000
+    } else if metadata.permissions().mode() & 0o100 != 0 {
+        0o100755
+    } else {
+        0o100644
+    })
+}
+
+#[cfg(not(unix))]
+fn worktree_mode(_path: &Path) -> Option<u32> {
+    None
 }
 
 /// Whether `path` stays inside the directory it is joined to: relative, and
@@ -232,6 +298,32 @@ mod tests {
         read_file_versions(repo.path(), Path::new(path), None, Some(&revision), LIMIT)
             .expect("read")
             .new
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_change_is_reported_with_the_content() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = TempRepo::init();
+        repo.commit_file("run.sh", "echo\n", "add");
+        let change = || {
+            read_file_versions(
+                repo.path(),
+                Path::new("run.sh"),
+                Some(&FileRevision::Index),
+                Some(&FileRevision::Worktree),
+                LIMIT,
+            )
+            .expect("read")
+            .mode_change
+        };
+        assert_eq!(change(), None);
+        std::fs::set_permissions(
+            repo.path().join("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(change(), Some((0o100644, 0o100755)));
     }
 
     fn text(version: &FileVersion) -> &str {

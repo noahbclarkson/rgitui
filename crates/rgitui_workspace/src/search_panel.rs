@@ -9,18 +9,25 @@ use gpui::{
     HighlightStyle, ListSizingBehavior, Render, ScrollStrategy, SharedString, StyledText,
     UniformListScrollHandle, Window,
 };
-use rgitui_git::{SearchResult, SearchResults};
+use regex::{Regex, RegexBuilder};
+use rgitui_git::{SearchOptions, SearchResult, SearchResults};
 use rgitui_i18n::{key, t, tp};
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    EmptyState, Icon, IconName, IconSize, Label, LabelSize, Scrollbar, Spinner, TextInput,
-    TextInputEvent, Tooltip,
+    Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconName, IconSize, Label, LabelSize,
+    Scrollbar, Spinner, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
 use crate::CommandId;
 
 const SEARCH_ROW_HEIGHT: f32 = 24.0;
+/// How long typing has to pause before the query is searched for. Each search
+/// is a `git grep` over the whole checkout.
+const SEARCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// The shortest query searched for without Enter: one letter matches nearly
+/// every line there is.
+const MIN_TYPED_QUERY: usize = 2;
 /// The most of a matching line shown in a result row. A minified file can put
 /// tens of kilobytes on one line, and shaping all of it for a row that shows a
 /// few hundred characters is wasted work.
@@ -32,9 +39,10 @@ const EXCERPT_LEAD_BYTES: usize = 32;
 /// Events emitted by the global search view.
 #[derive(Debug, Clone)]
 pub enum GlobalSearchViewEvent {
-    /// User pressed Enter in the search input — contains the query to search.
+    /// Search for this query.
     SearchSubmit {
         query: String,
+        options: SearchOptions,
         generation: u64,
     },
     /// User opened a search result.
@@ -90,44 +98,48 @@ fn group_results(results: &[SearchResult]) -> (Vec<SearchRow>, Vec<usize>) {
     (rows, result_rows)
 }
 
-/// Whether `query` means the same thing as a literal string to `git grep`'s
-/// default basic regular expressions, so its occurrences can be highlighted by
-/// plain substring search.
-fn query_is_literal(query: &str) -> bool {
-    !query.is_empty()
-        && !query
-            .chars()
-            .any(|ch| matches!(ch, '.' | '*' | '[' | ']' | '^' | '$' | '\\'))
+/// A matcher for the occurrences `git grep` finds with `query`, for marking
+/// them in the results. `None` for an expression git reads and this does not;
+/// the results are then listed without marks.
+fn occurrences(query: &str, options: SearchOptions) -> Option<Regex> {
+    let mut pattern = if options.regex {
+        format!("(?:{query})")
+    } else {
+        regex::escape(query)
+    };
+    if options.whole_word {
+        // Not `\b`, which asks for a word character on its inner side: git
+        // finds `(x)` as a word too.
+        pattern = format!(r"\b{{start-half}}{pattern}\b{{end-half}}");
+    }
+    RegexBuilder::new(&pattern)
+        .case_insensitive(options.ignores_case(query))
+        .build()
+        .ok()
 }
 
-/// The part of `content` to show for a match and the byte ranges of `query`
-/// within it. Leading indentation is dropped, and a long line is cut so the
-/// first match stays in view.
-fn match_excerpt(content: &str, query: Option<&str>) -> (String, Vec<Range<usize>>) {
+/// The part of `content` to show for a match and the byte ranges of the
+/// matches within it. Leading indentation is dropped, and a line too long to
+/// show is cut so the first match stays in view.
+fn match_excerpt(content: &str, matcher: Option<&Regex>) -> (String, Vec<Range<usize>>) {
     let trimmed = content.trim_start();
-    let first_match = query.and_then(|query| trimmed.find(query));
-    let mut start = match first_match {
-        Some(at) if at > EXCERPT_LEAD_BYTES => at - EXCERPT_LEAD_BYTES,
-        _ => 0,
-    };
-    while !trimmed.is_char_boundary(start) {
-        start -= 1;
+    let mut start = 0;
+    if trimmed.len() > EXCERPT_MAX_BYTES {
+        if let Some(found) = matcher.and_then(|matcher| matcher.find(trimmed)) {
+            start = trimmed.floor_char_boundary(found.start().saturating_sub(EXCERPT_LEAD_BYTES));
+        }
     }
-    let mut end = (start + EXCERPT_MAX_BYTES).min(trimmed.len());
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = trimmed.floor_char_boundary(start + EXCERPT_MAX_BYTES);
     let prefix = if start > 0 { "…" } else { "" };
     let suffix = if end < trimmed.len() { "…" } else { "" };
-    let text = format!("{prefix}{}{suffix}", &trimmed[start..end]);
-    let ranges = match query {
-        Some(query) => text
-            .match_indices(query)
-            .map(|(at, found)| at..at + found.len())
-            .collect(),
-        None => Vec::new(),
-    };
-    (text, ranges)
+    let shown = &trimmed[start..end];
+    let ranges = matcher
+        .into_iter()
+        .flat_map(|matcher| matcher.find_iter(shown))
+        .filter(|found| !found.is_empty())
+        .map(|found| found.start() + prefix.len()..found.end() + prefix.len())
+        .collect();
+    (format!("{prefix}{shown}{suffix}"), ranges)
 }
 
 /// Global content search panel.
@@ -137,6 +149,11 @@ pub struct GlobalSearchView {
     /// The query the results on screen answer, kept apart from `query` so
     /// highlighting never uses text typed after the search ran.
     searched_query: String,
+    options: SearchOptions,
+    /// Finds the matches within the results on screen.
+    matcher: Option<Regex>,
+    /// The search waiting for typing to pause.
+    pending_search: Option<gpui::Task<()>>,
     /// All results from the last search.
     results: Arc<Vec<SearchResult>>,
     /// The results grouped by file for display.
@@ -179,8 +196,11 @@ enum SearchContentState {
     Results,
 }
 
+/// `answered` says that the results on hand, or their absence, are those of
+/// `query`.
 fn search_content_state(
     query: &str,
+    answered: bool,
     loading: bool,
     has_error: bool,
     result_count: usize,
@@ -191,7 +211,7 @@ fn search_content_state(
         SearchContentState::Results
     } else if loading {
         SearchContentState::Searching
-    } else if query.is_empty() {
+    } else if query.is_empty() || !answered {
         SearchContentState::Prompt
     } else {
         SearchContentState::NoResults
@@ -219,11 +239,7 @@ impl GlobalSearchView {
             |this: &mut Self, _, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Changed(text) => {
                     this.query = text.clone();
-                    this.search_generation = this.search_generation.wrapping_add(1);
-                    this.reset_results();
-                    this.loading = false;
-                    this.error = None;
-                    cx.notify();
+                    this.query_changed(cx);
                 }
                 TextInputEvent::Submit => {
                     this.search(cx);
@@ -237,6 +253,9 @@ impl GlobalSearchView {
         Self {
             query: String::new(),
             searched_query: String::new(),
+            options: SearchOptions::default(),
+            matcher: None,
+            pending_search: None,
             results: Arc::new(Vec::new()),
             rows: Arc::new(Vec::new()),
             result_rows: Vec::new(),
@@ -254,19 +273,49 @@ impl GlobalSearchView {
         }
     }
 
+    /// Search for the query once typing pauses. The results of the last search
+    /// stay up until those of the next arrive, so the list does not blink with
+    /// every key.
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.loading = false;
+        self.error = None;
+        // Enter now means this query, not a row found for the last one.
+        self.highlighted_result = None;
+        let length = self.query.trim().chars().count();
+        if length == 0 {
+            self.reset_results();
+            self.searched_query.clear();
+        }
+        self.pending_search = (length >= MIN_TYPED_QUERY).then(|| {
+            cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(SEARCH_SETTLE).await;
+                this.update(cx, |this, cx| this.search(cx)).ok();
+            })
+        });
+        cx.notify();
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.pending_search = None;
         if self.query.trim().is_empty() {
             return;
         }
         self.search_generation = self.search_generation.wrapping_add(1);
         self.loading = true;
-        self.reset_results();
         self.error = None;
-        self.searched_query = self.query.clone();
         cx.emit(GlobalSearchViewEvent::SearchSubmit {
             query: self.query.clone(),
+            options: self.options,
             generation: self.search_generation,
         });
+        cx.notify();
+    }
+
+    /// Change how the query is matched, and search again.
+    fn set_options(&mut self, options: SearchOptions, cx: &mut Context<Self>) {
+        self.options = options;
+        self.search(cx);
         cx.notify();
     }
 
@@ -285,6 +334,7 @@ impl GlobalSearchView {
         self.truncated = false;
         self.capped_files = 0;
         self.highlighted_result = None;
+        self.matcher = None;
     }
 
     /// Show the search panel and focus the input.
@@ -310,6 +360,7 @@ impl GlobalSearchView {
     /// Hide the search panel.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        self.pending_search = None;
         if self.loading {
             // The search still running is abandoned; its results would arrive
             // for a panel that no longer shows a search in progress.
@@ -350,6 +401,8 @@ impl GlobalSearchView {
             truncated,
             capped_files,
         } = found;
+        self.searched_query = self.query.clone();
+        self.matcher = occurrences(&self.query, self.options);
         self.truncated = truncated;
         self.capped_files = capped_files;
         let (rows, result_rows) = group_results(&results);
@@ -364,17 +417,13 @@ impl GlobalSearchView {
         cx.notify();
     }
 
-    /// Mark search as loading.
-    pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
-        self.loading = loading;
-        cx.notify();
-    }
-
     /// Set an error from a failed search.
     pub fn set_error(&mut self, generation: u64, error: String, cx: &mut Context<Self>) {
         if !request_is_current(self.search_generation, generation) {
             return;
         }
+        self.reset_results();
+        self.searched_query = self.query.clone();
         self.error = Some(error);
         self.loading = false;
         cx.notify();
@@ -384,6 +433,7 @@ impl GlobalSearchView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.search_generation = self.search_generation.wrapping_add(1);
         self.reset_results();
+        self.pending_search = None;
         self.query.clear();
         self.searched_query.clear();
         self.query_input.update(cx, |input, cx| input.clear(cx));
@@ -395,6 +445,11 @@ impl GlobalSearchView {
     /// Returns true if this view has keyboard focus.
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn result_count(&self) -> usize {
+        self.results.len()
     }
 
     /// Highlight result `index` and open it.
@@ -465,7 +520,8 @@ impl Render for GlobalSearchView {
         let colors = cx.colors();
         let content_state = search_content_state(
             &self.query,
-            self.loading,
+            self.searched_query == self.query,
+            self.loading || self.pending_search.is_some(),
             self.error.is_some(),
             self.results.len(),
         );
@@ -537,6 +593,59 @@ impl GlobalSearchView {
                 }),
             _ => div(),
         };
+        let options = self.options;
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      tooltip: SharedString,
+                      on: bool,
+                      changed: SearchOptions| {
+            Button::new(id, label)
+                .size(ButtonSize::Compact)
+                .style(ButtonStyle::Subtle)
+                .selected(on)
+                .color(if on { Color::Accent } else { Color::Muted })
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_options(changed, cx);
+                }))
+        };
+        let toggles = div()
+            .h_flex()
+            .flex_shrink_0()
+            .gap_px()
+            .child(toggle(
+                "search-match-case",
+                "Aa",
+                t!("search.match_case"),
+                options.match_case,
+                SearchOptions {
+                    match_case: !options.match_case,
+                    ..options
+                },
+            ))
+            .child(toggle(
+                "search-whole-word",
+                "“ab”",
+                t!("search.whole_word"),
+                options.whole_word,
+                SearchOptions {
+                    whole_word: !options.whole_word,
+                    ..options
+                },
+            ))
+            .child(toggle(
+                "search-regex",
+                ".*",
+                t!("search.regex"),
+                options.regex,
+                SearchOptions {
+                    regex: !options.regex,
+                    ..options
+                },
+            ));
+        // Beside results that are still those of the last query; with none
+        // the body says it.
+        let working = self.loading && content_state == SearchContentState::Results;
 
         div()
             .id("global-search-toolbar")
@@ -554,26 +663,26 @@ impl GlobalSearchView {
                     .color(Color::Muted),
             )
             .child(div().flex_1().min_w_0().child(self.query_input.clone()))
+            .child(toggles)
+            .when(working, |bar| bar.child(Spinner::new()))
             .child(summary)
+    }
+
+    /// Why the search failed, with what the reader can do about it.
+    fn render_error(&self) -> impl IntoElement {
+        let error = self.error.clone().unwrap_or_default();
+        EmptyState::new(if self.options.regex {
+            t!("search.failed.regex")
+        } else {
+            t!("search.failed")
+        })
+        .icon(IconName::XCircle)
+        .description(error)
     }
 
     fn render_status_content(&self, content_state: SearchContentState) -> impl IntoElement {
         let content = match content_state {
-            SearchContentState::Error => div()
-                .v_flex()
-                .gap_1()
-                .items_center()
-                .child(
-                    Icon::new(IconName::XCircle)
-                        .size(IconSize::Medium)
-                        .color(Color::Error),
-                )
-                .child(
-                    Label::new(self.error.clone().unwrap_or_default())
-                        .size(LabelSize::Small)
-                        .color(Color::Error),
-                )
-                .into_any_element(),
+            SearchContentState::Error => self.render_error().into_any_element(),
             SearchContentState::Searching => Spinner::new()
                 .label(t!("search.searching"))
                 .into_any_element(),
@@ -613,8 +722,7 @@ impl GlobalSearchView {
             a: 0.25,
             ..colors.text_accent
         };
-        let literal_query =
-            query_is_literal(&self.searched_query).then(|| self.searched_query.clone());
+        let matcher = self.matcher.clone();
         let line_number_width = results
             .iter()
             .map(|result| result.line_number)
@@ -642,7 +750,9 @@ impl GlobalSearchView {
                             .h_flex()
                             .w_full()
                             .h(row_height)
-                            .px_2()
+                            .pl_2()
+                            // Clear of the scrollbar over the rows' edge.
+                            .pr_4()
                             .gap_1p5()
                             .tooltip(Tooltip::text(if directory.is_empty() {
                                 name.clone()
@@ -678,7 +788,7 @@ impl GlobalSearchView {
                             let result_ix = *result_ix;
                             let result = &results[result_ix];
                             let (excerpt, ranges) =
-                                match_excerpt(&result.content, literal_query.as_deref());
+                                match_excerpt(&result.content, matcher.as_ref());
                             let highlights = ranges.into_iter().map(|range| {
                                 (
                                     range,
@@ -790,7 +900,7 @@ mod tests {
     #[test]
     fn non_empty_results_select_the_list_content_state() {
         assert_eq!(
-            search_content_state("rgitui", false, false, 28),
+            search_content_state("rgitui", true, false, false, 28),
             SearchContentState::Results
         );
     }
@@ -798,19 +908,24 @@ mod tests {
     #[test]
     fn a_search_in_flight_says_so_until_results_arrive() {
         assert_eq!(
-            search_content_state("rgitui", true, false, 0),
+            search_content_state("rgitui", false, true, false, 0),
             SearchContentState::Searching
         );
         assert_eq!(
-            search_content_state("rgitui", false, false, 0),
+            search_content_state("rgitui", true, false, false, 0),
             SearchContentState::NoResults
         );
+        // Typed, but not searched for yet.
         assert_eq!(
-            search_content_state("", false, false, 0),
+            search_content_state("r", false, false, false, 0),
             SearchContentState::Prompt
         );
         assert_eq!(
-            search_content_state("rgitui", true, true, 0),
+            search_content_state("", true, false, false, 0),
+            SearchContentState::Prompt
+        );
+        assert_eq!(
+            search_content_state("rgitui", true, true, true, 0),
             SearchContentState::Error
         );
     }
@@ -844,26 +959,65 @@ mod tests {
         assert_eq!(result_rows, vec![1, 2, 4]);
     }
 
+    fn marked(content: &str, query: &str, options: SearchOptions) -> Vec<String> {
+        let matcher = occurrences(query, options);
+        let (text, ranges) = match_excerpt(content, matcher.as_ref());
+        ranges
+            .into_iter()
+            .map(|range| text[range].to_string())
+            .collect()
+    }
+
     #[test]
-    fn regex_queries_are_not_highlighted_as_literals() {
-        assert!(query_is_literal("set_diff"));
-        assert!(query_is_literal("fn main("));
-        assert!(!query_is_literal("foo.*bar"));
-        assert!(!query_is_literal("^use"));
-        assert!(!query_is_literal(""));
+    fn the_matches_marked_are_the_ones_searched_for() {
+        let plain = SearchOptions::default();
+        assert_eq!(marked("Set a.b, SET axb", "a.b", plain), ["a.b"]);
+        assert_eq!(marked("Set SET set", "set", plain), ["Set", "SET", "set"]);
+        assert_eq!(marked("Set SET set", "Set", plain), ["Set"]);
+        let case = SearchOptions {
+            match_case: true,
+            ..plain
+        };
+        assert_eq!(marked("Set SET set", "set", case), ["set"]);
+        let word = SearchOptions {
+            whole_word: true,
+            ..plain
+        };
+        assert_eq!(marked("reset set set_all", "set", word), ["set"]);
+        assert_eq!(marked("f(x) x", "(x)", word), Vec::<String>::new());
+        assert_eq!(marked("f (x) x", "(x)", word), ["(x)"]);
+        let regex = SearchOptions {
+            regex: true,
+            ..plain
+        };
+        assert_eq!(
+            marked("foo1 bar foo22", "foo[0-9]+", regex),
+            ["foo1", "foo22"]
+        );
+        // Not an expression: listed without marks rather than not at all.
+        assert_eq!(marked("a(b", "a(", regex), Vec::<String>::new());
     }
 
     #[test]
     fn excerpt_drops_indentation_and_marks_every_occurrence() {
-        let (text, ranges) = match_excerpt("    let diff = diff + 1;", Some("diff"));
+        let matcher = occurrences("diff", SearchOptions::default());
+        let (text, ranges) = match_excerpt("    let diff = diff + 1;", matcher.as_ref());
         assert_eq!(text, "let diff = diff + 1;");
         assert_eq!(ranges, vec![4..8, 11..15]);
     }
 
     #[test]
+    fn a_line_that_fits_is_never_cut() {
+        let matcher = occurrences("needle", SearchOptions::default());
+        let line = format!("{} needle", "x".repeat(200));
+        assert_eq!(match_excerpt(&line, matcher.as_ref()).0, line);
+    }
+
+    #[test]
     fn excerpt_of_a_long_line_keeps_the_match_in_view() {
         let line = format!("{}needle{}", "x".repeat(1000), "y".repeat(1000));
-        let (text, ranges) = match_excerpt(&line, Some("needle"));
+        let matcher = occurrences("needle", SearchOptions::default());
+        let (text, ranges) = match_excerpt(&line, matcher.as_ref());
         assert!(text.starts_with('…'));
         assert!(text.ends_with('…'));
         assert_eq!(ranges.len(), 1);

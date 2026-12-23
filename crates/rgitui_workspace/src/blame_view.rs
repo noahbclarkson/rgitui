@@ -1,12 +1,14 @@
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
-    ListSizingBehavior, Render, ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity,
-    Window,
+    ListHorizontalSizingBehavior, ListSizingBehavior, Render, ScrollStrategy, SharedString,
+    StyledText, UniformListScrollHandle, WeakEntity, Window,
 };
+use rgitui_diff::{CodeColors, LineHighlights};
 use rgitui_git::BlameLine;
 use rgitui_i18n::{t, tp};
 use rgitui_settings::SettingsState;
@@ -19,22 +21,38 @@ use crate::CommandId;
 /// Events emitted by the blame view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlameViewEvent {
-    CommitSelected(String),
+    /// Show this commit, with the file as it was called then.
+    CommitSelected {
+        oid: git2::Oid,
+        path: PathBuf,
+    },
     Dismissed,
     SwitchToHistory,
     SwitchToDiff,
 }
 
 /// How one blame row is drawn, worked out once when the blame arrives rather
-/// than per row per frame: `(starts_block, shaded)`.
+/// than per row per frame.
 ///
 /// A block is a run of consecutive lines from one commit. Only its first row
-/// carries the author, age and hash, and blocks alternate shading so the eye
-/// can find where one ends.
-type BlameRowStyle = (bool, bool);
+/// carries the commit's details, and blocks alternate shading so the eye can
+/// find where one ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlameRowStyle {
+    starts_block: bool,
+    shaded: bool,
+    /// How recent the line's commit is among those of the file, from 0 for
+    /// the oldest to 1 for the newest.
+    recency: f32,
+}
 
 /// The row styles for `lines`, one per line.
 fn blame_row_styles(lines: &[BlameLine]) -> Vec<BlameRowStyle> {
+    let mut times: Vec<_> = lines.iter().map(|line| line.entry.time).collect();
+    times.sort_unstable();
+    times.dedup();
+    let newest = times.len().saturating_sub(1).max(1) as f32;
+
     let mut styles = Vec::with_capacity(lines.len());
     let mut shaded = true;
     for (ix, line) in lines.iter().enumerate() {
@@ -42,15 +60,43 @@ fn blame_row_styles(lines: &[BlameLine]) -> Vec<BlameRowStyle> {
         if starts_block {
             shaded = !shaded;
         }
-        styles.push((starts_block, shaded));
+        let rank = times.binary_search(&line.entry.time).unwrap_or(0);
+        styles.push(BlameRowStyle {
+            starts_block,
+            shaded,
+            recency: rank as f32 / newest,
+        });
     }
     styles
+}
+
+/// The most of a line that is drawn. The blame of a minified file is still
+/// worth having; shaping tens of kilobytes for each of its rows is not.
+const MAX_DRAWN_BYTES: usize = 2_000;
+
+fn drawn_part(line: &str) -> &str {
+    &line[..line.floor_char_boundary(MAX_DRAWN_BYTES)]
+}
+
+/// The row whose text is likely the widest, for the list's scroll range.
+fn widest_row(lines: &[BlameLine]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, line)| line.content.len().min(MAX_DRAWN_BYTES))
+        .map(|(ix, _)| ix)
 }
 
 /// A blame viewer panel that shows per-line annotations for a file.
 pub struct BlameView {
     lines: Arc<Vec<BlameLine>>,
     row_styles: Arc<Vec<BlameRowStyle>>,
+    widest_row: Option<usize>,
+    /// The code's colours, one entry per line once they are worked out.
+    highlights: Arc<Vec<LineHighlights>>,
+    /// The colours `highlights` is in, or is being worked out in.
+    colors: Option<CodeColors>,
+    highlighting: Option<gpui::Task<()>>,
     file_path: Option<String>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -65,6 +111,10 @@ impl BlameView {
         Self {
             lines: Arc::new(Vec::new()),
             row_styles: Arc::new(Vec::new()),
+            widest_row: None,
+            highlights: Arc::default(),
+            colors: None,
+            highlighting: None,
             file_path: None,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -79,7 +129,10 @@ impl BlameView {
     pub fn set_blame(&mut self, lines: Vec<BlameLine>, file_path: String, cx: &mut Context<Self>) {
         let same_file = self.file_path.as_deref() == Some(file_path.as_str());
         self.row_styles = Arc::new(blame_row_styles(&lines));
+        self.widest_row = widest_row(&lines);
         self.lines = Arc::new(lines);
+        self.highlights = Arc::default();
+        self.colors = None;
         self.file_path = Some(file_path);
         if same_file {
             let last = self.lines.len().checked_sub(1);
@@ -102,6 +155,10 @@ impl BlameView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.lines = Arc::new(Vec::new());
         self.row_styles = Arc::new(Vec::new());
+        self.widest_row = None;
+        self.highlights = Arc::default();
+        self.colors = None;
+        self.highlighting = None;
         self.file_path = None;
         self.highlighted_row = None;
         self.selected_line = None;
@@ -167,11 +224,41 @@ impl BlameView {
         cx.notify();
     }
 
-    /// Show the commit that last changed line `row` in the graph.
+    /// Show the commit that last changed line `row`, if one did.
     fn open_commit(&mut self, row: usize, cx: &mut Context<Self>) {
         if let Some(line) = self.lines.get(row) {
-            cx.emit(BlameViewEvent::CommitSelected(line.entry.oid.to_string()));
+            if !line.entry.is_uncommitted() {
+                cx.emit(BlameViewEvent::CommitSelected {
+                    oid: line.entry.oid,
+                    path: PathBuf::from(&*line.entry.path),
+                });
+            }
         }
+    }
+
+    /// Colour the code in the colours in force, unless it is already in them.
+    fn ensure_highlights(&mut self, cx: &mut Context<Self>) {
+        let colors = CodeColors::active(cx.theme().appearance);
+        if self.colors.as_ref() == Some(&colors) {
+            return;
+        }
+        self.colors = Some(colors.clone());
+        let lines = self.lines.clone();
+        let path = self.file_path.clone().unwrap_or_default();
+        // Replacing the task drops the one for the previous file.
+        self.highlighting = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let highlights = cx
+                .background_executor()
+                .spawn(async move {
+                    colors.highlight_lines(lines.iter().map(|line| line.content.as_str()), &path)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.highlights = Arc::new(highlights);
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -252,9 +339,12 @@ impl Render for BlameView {
             return self.render_empty_state(cx);
         }
 
+        self.ensure_highlights(cx);
+
         let colors = cx.colors();
         let lines = self.lines.clone();
         let row_styles = self.row_styles.clone();
+        let highlights = self.highlights.clone();
         let line_count = lines.len();
         let view: WeakEntity<BlameView> = cx.weak_entity();
 
@@ -263,39 +353,65 @@ impl Render for BlameView {
         let text_muted = colors.text_muted;
         let text_placeholder = colors.text_placeholder;
         let border_variant = colors.border_variant;
+        let accent = colors.accent;
+        let uncommitted = Color::Modified.color(cx);
         // Alternate blocks are told apart by a faint wash of the text colour
         // rather than by a second surface colour, which some themes make
         // almost identical to the editor background.
-        let shaded_bg = editor_bg.blend(gpui::Hsla {
-            a: 0.05,
-            ..text_color
-        });
-        let ghost_hover = colors.ghost_element_hover;
-        let selected_bg = colors.ghost_element_selected;
-        let highlight_bg = colors.ghost_element_active;
+        let shaded_bg = editor_bg.blend(text_color.opacity(0.035));
+        // Blended rather than laid over: the annotations stay put while the
+        // code scrolls under them, so their background has to be opaque.
+        let hover_bg = editor_bg.blend(colors.ghost_element_hover);
+        let selected_bg = editor_bg.blend(colors.ghost_element_selected);
+        let highlight_bg = editor_bg.blend(colors.ghost_element_active);
 
         let compactness = cx.global::<SettingsState>().settings().compactness;
         let code_scale = cx.typography().code_scale();
-        let row_height = crate::row_height::code_row_height(
-            compactness.spacing(20.0),
-            window.rem_size(),
-            code_scale,
-        );
-        let annotation_width = scaled_px(240., window.rem_size());
+        let rem_size = window.rem_size();
+        let row_height =
+            crate::row_height::code_row_height(compactness.spacing(20.0), rem_size, code_scale);
+        let scroll = self.scroll_handle.0.borrow().base_handle.clone();
+        // A share of the pane as it was last laid out, or of the window before
+        // that, and without the commit's subject where that leaves no room to
+        // read one.
+        let pane_width = match scroll.bounds().size.width {
+            width if width > px(0.) => width,
+            _ => window.viewport_size().width * 0.6,
+        };
+        let annotation_width =
+            (pane_width * 0.42).clamp(scaled_px(210., rem_size), scaled_px(400., rem_size));
+        let show_summary = annotation_width >= scaled_px(300., rem_size);
+        let author_width = scaled_px(92., rem_size);
         let highlighted_row = self.highlighted_row;
         let selected_line = self.selected_line;
         // Wide enough for the file's largest line number, so the column does
         // not waste space on short files or clip long ones.
         let line_number_width = px(line_count.to_string().len() as f32 * 8.0 * code_scale + 16.0);
+        let gutter_width = annotation_width + line_number_width;
 
         let list = uniform_list(
             "blame-lines",
             line_count,
-            move |range: Range<usize>, _window: &mut Window, cx: &mut App| {
+            move |range: Range<usize>, window: &mut Window, cx: &mut App| {
+                let mut code_style = window.text_style();
+                code_style.color = text_color;
+                let code_font = cx.typography().code_font();
+                code_style.font_family = code_font.family.clone();
+                code_style.font_features = code_font.features.clone();
+                code_style.font_fallbacks = code_font.fallbacks.clone();
+                // How far the code has been scrolled sideways: the gutter is
+                // drawn that much further right, so it stays where it is.
+                let scrolled = -scroll.offset().x;
                 range
                     .map(|i| {
                         let line = &lines[i];
-                        let (starts_block, shaded) = row_styles[i];
+                        let entry = &line.entry;
+                        let BlameRowStyle {
+                            starts_block,
+                            shaded,
+                            recency,
+                        } = row_styles[i];
+                        let is_uncommitted = entry.is_uncommitted();
 
                         let effective_bg = if selected_line == Some(i) {
                             selected_bg
@@ -307,18 +423,37 @@ impl Render for BlameView {
                             editor_bg
                         };
 
+                        // The newer the commit, the stronger the bar.
+                        let age_bar =
+                            div()
+                                .w(px(3.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(if is_uncommitted {
+                                    uncommitted
+                                } else {
+                                    accent.opacity(0.12 + 0.88 * recency * recency)
+                                });
                         let annotation = div()
                             .w(annotation_width)
                             .flex_shrink_0()
                             .h_full()
                             .h_flex()
                             .gap_2()
-                            .pl_2()
-                            .pr_1()
-                            .border_r_1()
-                            .border_color(border_variant)
+                            .pr_2()
                             .text_xs()
-                            .when(starts_block, |el| {
+                            .child(age_bar)
+                            .when(starts_block && is_uncommitted, |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(uncommitted)
+                                        .child(t!("blame.uncommitted")),
+                                )
+                            })
+                            .when(starts_block && !is_uncommitted, |el| {
                                 let view_commit = view.clone();
                                 el.child(
                                     div()
@@ -336,65 +471,78 @@ impl Render for BlameView {
                                                     .ok();
                                             },
                                         )
-                                        .child(SharedString::from(line.entry.short_id.clone())),
+                                        .child(SharedString::from(entry.short_id.clone())),
+                                )
+                                .when(show_summary, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(text_color.opacity(0.85))
+                                            .child(SharedString::from(entry.summary.clone())),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .map(|el| {
+                                            if show_summary {
+                                                el.w(author_width).flex_shrink_0()
+                                            } else {
+                                                el.flex_1().min_w_0()
+                                            }
+                                        })
+                                        .truncate()
+                                        .text_color(text_muted)
+                                        .child(SharedString::from(entry.author.clone())),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_color(text_muted)
-                                        .child(SharedString::from(line.entry.author.clone())),
-                                )
-                                .child(
-                                    div().flex_shrink_0().text_color(text_placeholder).child(
-                                        crate::time::format_relative_time_abbreviated(
-                                            line.entry.time.timestamp(),
-                                        ),
-                                    ),
+                                        .w(rems_from_px(30.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .text_color(text_placeholder)
+                                        .child(crate::time::format_relative_time_abbreviated(
+                                            entry.time.timestamp(),
+                                        )),
                                 )
                             });
-
-                        let view_row = view.clone();
-                        div()
-                            .id(ElementId::NamedInteger("blame-line".into(), i as u64))
-                            .h_flex()
-                            .h(row_height)
-                            .w_full()
-                            .bg(effective_bg)
-                            .when(starts_block && i > 0, |el| {
-                                el.border_t_1().border_color(border_variant)
-                            })
-                            .hover(move |s| s.bg(ghost_hover))
+                        let gutter = div()
+                            .id(ElementId::NamedInteger("blame-gutter".into(), i as u64))
                             .tooltip({
-                                let sha = line.entry.short_id.clone();
-                                let author = line.entry.author.clone();
-                                let email = line.entry.email.clone();
-                                let timestamp = line.entry.time.timestamp();
+                                let sha = entry.short_id.clone();
+                                let author = entry.author.clone();
+                                let email = entry.email.clone();
+                                let summary = entry.summary.clone();
+                                let timestamp = entry.time.timestamp();
                                 move |window, cx| {
-                                    Tooltip::text(t!(
-                                        "blame.tooltip",
-                                        sha = sha.clone(),
-                                        author = author.clone(),
-                                        email = email.clone(),
-                                        when = crate::time::format_relative_time_full(timestamp)
-                                    ))(window, cx)
+                                    let text = if is_uncommitted {
+                                        t!("blame.uncommitted.tooltip")
+                                    } else {
+                                        t!(
+                                            "blame.tooltip",
+                                            summary = summary.to_string(),
+                                            sha = sha.clone(),
+                                            author = author.clone(),
+                                            email = email.clone(),
+                                            when =
+                                                crate::time::format_relative_time_full(timestamp)
+                                        )
+                                    };
+                                    Tooltip::text(text)(window, cx)
                                 }
                             })
-                            .on_click(move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                view_row
-                                    .update(cx, |this, cx| {
-                                        this.highlighted_row = Some(i);
-                                        this.selected_line = Some(i);
-                                        if event.click_count() >= 2 {
-                                            this.open_commit(i, cx);
-                                        }
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            })
+                            .absolute()
+                            .left(scrolled)
+                            .top_0()
+                            .bottom_0()
+                            .w(gutter_width)
+                            .h_flex()
+                            .bg(effective_bg)
+                            .group_hover("blame-row", move |s| s.bg(hover_bg))
+                            .border_r_1()
+                            .border_color(border_variant)
                             .child(annotation)
                             .child(
                                 div()
@@ -408,26 +556,59 @@ impl Render for BlameView {
                                     .code_text(cx)
                                     .text_color(text_placeholder)
                                     .child(SharedString::from(line.line_no.to_string())),
-                            )
+                            );
+
+                        let content = drawn_part(&line.content);
+                        let colours = highlights
+                            .get(i)
+                            .into_iter()
+                            .flat_map(|line| line.iter())
+                            .filter(|(range, _)| range.end <= content.len())
+                            .cloned();
+                        let code = StyledText::new(content.to_string())
+                            .with_default_highlights(&code_style, colours);
+
+                        let view_row = view.clone();
+                        div()
+                            .id(ElementId::NamedInteger("blame-line".into(), i as u64))
+                            .group("blame-row")
+                            .relative()
+                            .h_flex()
+                            .h(row_height)
+                            .w_full()
+                            .bg(effective_bg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .pl(gutter_width + px(8.))
+                            .pr(px(14.))
+                            .on_click(move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                view_row
+                                    .update(cx, |this, cx| {
+                                        this.highlighted_row = Some(i);
+                                        this.selected_line = Some(i);
+                                        if event.click_count() >= 2 {
+                                            this.open_commit(i, cx);
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .code_text(cx)
                                     .text_color(text_color)
-                                    .whitespace_nowrap()
-                                    .child(SharedString::from(line.content.clone())),
+                                    .child(code),
                             )
+                            .child(gutter)
                             .into_any_element()
                     })
                     .collect()
             },
         )
         .with_sizing_behavior(ListSizingBehavior::Auto)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(self.widest_row)
         .flex_grow(1.0)
         .track_scroll(&self.scroll_handle);
 
@@ -453,6 +634,10 @@ impl Render for BlameView {
             ))
             .child(list)
             .child(Scrollbar::vertical("blame-scrollbar", self.scroll_handle.clone()).overlay())
+            .child(
+                Scrollbar::horizontal("blame-horizontal-scrollbar", self.scroll_handle.clone())
+                    .overlay(),
+            )
             .into_any_element()
     }
 }
@@ -489,6 +674,8 @@ mod tests {
                 author: "Test Author".to_string(),
                 email: "test@example.com".to_string(),
                 time: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+                summary: "Change it".into(),
+                path: "src/main.rs".into(),
                 start_line: line_no,
                 line_count: 1,
             },
@@ -511,7 +698,10 @@ mod tests {
             make_blame_line(A, 2, "two"),
             make_blame_line(B, 3, "three"),
         ];
-        let starts: Vec<bool> = blame_row_styles(&lines).iter().map(|s| s.0).collect();
+        let starts: Vec<bool> = blame_row_styles(&lines)
+            .iter()
+            .map(|style| style.starts_block)
+            .collect();
         assert_eq!(starts, vec![true, false, true]);
     }
 
@@ -529,12 +719,10 @@ mod tests {
         ];
         let styles = blame_row_styles(&lines);
         for pair in styles.windows(2) {
-            let (_, first_shaded) = pair[0];
-            let (starts_block, second_shaded) = pair[1];
-            if starts_block {
-                assert_ne!(first_shaded, second_shaded);
+            if pair[1].starts_block {
+                assert_ne!(pair[0].shaded, pair[1].shaded);
             } else {
-                assert_eq!(first_shaded, second_shaded);
+                assert_eq!(pair[0].shaded, pair[1].shaded);
             }
         }
     }
@@ -542,6 +730,31 @@ mod tests {
     #[test]
     fn the_first_block_is_unshaded() {
         let lines = vec![make_blame_line(A, 1, "one")];
-        assert_eq!(blame_row_styles(&lines), vec![(true, false)]);
+        let first = blame_row_styles(&lines)[0];
+        assert!(first.starts_block && !first.shaded);
+    }
+
+    #[test]
+    fn recency_runs_from_the_oldest_commit_to_the_newest() {
+        let mut lines = vec![
+            make_blame_line(A, 1, "one"),
+            make_blame_line(B, 2, "two"),
+            make_blame_line(C, 3, "three"),
+        ];
+        lines[0].entry.time = Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0).unwrap();
+        lines[1].entry.time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        lines[2].entry.time = Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap();
+        let recency: Vec<f32> = blame_row_styles(&lines)
+            .iter()
+            .map(|style| style.recency)
+            .collect();
+        assert_eq!(recency, [1.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn a_very_long_line_is_drawn_in_part() {
+        assert_eq!(drawn_part("short"), "short");
+        let long = "é".repeat(MAX_DRAWN_BYTES);
+        assert!(drawn_part(&long).len() <= MAX_DRAWN_BYTES);
     }
 }

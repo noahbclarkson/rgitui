@@ -5765,6 +5765,7 @@ dependencies = [
  "md5",
  "notify",
  "pulldown-cmark",
+ "regex",
  "rfd",
  "rgitui_ai",
  "rgitui_diff",

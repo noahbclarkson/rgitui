@@ -9,7 +9,9 @@ use rgitui_diff::DiffSource;
 use rgitui_git::GitProject;
 use rgitui_i18n::t;
 
+use super::shown_file::load_failed;
 use super::{BottomPanelMode, ViewCacheEntry, ViewCacheKey, Workspace};
+use crate::sidebar::ChangeList;
 use crate::{BranchHealthEvent, Sidebar, SidebarEvent, ToastKind};
 
 impl Workspace {
@@ -127,6 +129,7 @@ impl Workspace {
         let request_generation = viewer.update(cx, |viewer, cx| {
             viewer.set_diff_loading(path.clone(), source.clone(), cx)
         });
+        self.note_shown_change(&viewer, &file, ChangeList::working_tree(staged), cx);
         super::events::show_file_in_details(self, sidebar, &path, staged, cx);
         let options = super::events::diff_content_options(cx);
         let sidebar = sidebar.downgrade();
@@ -151,14 +154,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         log::error!("Failed to get diff: {}", error);
-                        viewer.set_error(
-                            rgitui_i18n::t!(
-                                "diff.error.file",
-                                path = path,
-                                error = rgitui_git::error_text(&error)
-                            ),
-                            cx,
-                        );
+                        viewer.set_error(load_failed(&path, &error), cx);
                         false
                     }
                 }
@@ -268,7 +264,7 @@ pub(super) enum FileView {
 
 enum Loaded {
     Blame(Vec<rgitui_git::BlameLine>),
-    History(Vec<rgitui_git::CommitInfo>),
+    History(Vec<rgitui_git::FileHistoryEntry>),
 }
 
 /// The folder a file manager is opened on for `path`: the one it is in, or

@@ -336,9 +336,10 @@ enum BranchFilterTarget {
     Remote,
 }
 
-/// Which file-change list a control belongs to.
+/// A list of changed files: the one a control belongs to, or the one a file on
+/// screen was opened from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChangeList {
+pub(crate) enum ChangeList {
     Conflicts,
     Staged,
     Unstaged,
@@ -1811,6 +1812,19 @@ impl Sidebar {
             FileChangeKind::Untracked => Color::Untracked,
             FileChangeKind::Conflicted => Color::Conflict,
         }
+    }
+
+    /// The files of `list` in the order their rows are shown.
+    pub(crate) fn changes_in_order(&self, list: ChangeList) -> Vec<PathBuf> {
+        let files = self.change_files(list);
+        self.change_rows(list)
+            .iter()
+            .filter_map(|row| match row {
+                FlatFileItem::File { file_idx, .. } => files.get(*file_idx),
+                FlatFileItem::Dir { .. } => None,
+            })
+            .map(|file| file.path.clone())
+            .collect()
     }
 
     /// Selects a changed file and shows it, as clicking its row does.

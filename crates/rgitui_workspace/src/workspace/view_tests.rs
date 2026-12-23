@@ -355,3 +355,158 @@ fn discarding_a_folder_asks_first_and_then_discards_all_of_it() {
     assert_eq!(kept.trim_end(), "one");
     assert!(!repo.path().join("src/new.txt").exists());
 }
+
+/// The file in the diff pane and where it is from.
+fn shown_file(workspace: &ViewTest<Workspace>) -> Option<(String, rgitui_diff::DiffSource)> {
+    workspace.read(|workspace, cx| {
+        let viewer = workspace.tabs[0].diff_viewer.read(cx);
+        let path = viewer.file_path()?.to_string();
+        Some((path, viewer.source().clone()))
+    })
+}
+
+/// `repo` in a tab with everything read, as the app opens one.
+fn open_loaded(repo: &TempRepo) -> ViewTest<Workspace> {
+    let mut workspace = open(&[repo]);
+    refresh(&mut workspace);
+    workspace
+}
+
+fn refresh(workspace: &mut ViewTest<Workspace>) {
+    let project = project(workspace);
+    workspace.update(|_, _, cx| {
+        project.update(cx, |project, cx| project.refresh(cx).detach());
+    });
+    settle(workspace);
+}
+
+fn open_change(workspace: &mut ViewTest<Workspace>, path: &str) {
+    workspace.update(|workspace, _, cx| {
+        workspace.tabs[0]
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.select_file(path, false, cx));
+    });
+    settle(workspace);
+}
+
+/// Every refresh used to close an image, a binary file and a file opened from
+/// a search, since none of them has lines that differ.
+#[test]
+fn a_refresh_keeps_a_file_without_changed_lines_open() {
+    let repo = TempRepo::init();
+    repo.write_file_bytes("logo.png", b"\x89PNG\0one");
+    repo.stage("logo.png");
+    repo.commit_file("plain.txt", "one\n", "one");
+    repo.write_file_bytes("logo.png", b"\x89PNG\0two");
+    let mut workspace = open_loaded(&repo);
+
+    open_change(&mut workspace, "logo.png");
+    repo.write_file("other.txt", "new\n");
+    refresh(&mut workspace);
+    let worktree = rgitui_diff::DiffSource::Worktree;
+    assert_eq!(
+        shown_file(&workspace),
+        Some(("logo.png".into(), worktree.clone()))
+    );
+
+    let search = workspace.read(|workspace, _| workspace.tabs[0].global_search_view.clone());
+    workspace.update(|_, _, cx| {
+        search.update(cx, |_, cx| {
+            cx.emit(crate::GlobalSearchViewEvent::ResultSelected {
+                path: "plain.txt".into(),
+                line_number: 1,
+            })
+        });
+    });
+    settle(&mut workspace);
+    repo.write_file("other.txt", "newer\n");
+    refresh(&mut workspace);
+    assert_eq!(shown_file(&workspace), Some(("plain.txt".into(), worktree)));
+}
+
+/// Staging the file on screen used to leave an empty pane and the reader to
+/// find the next file.
+#[test]
+fn staging_the_file_on_screen_opens_the_next_one() {
+    let repo = TempRepo::init();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        repo.commit_file(name, "one\n", name);
+        repo.write_file(name, "two\n");
+    }
+    let mut workspace = open_loaded(&repo);
+    open_change(&mut workspace, "b.txt");
+    for (stage, then) in [
+        ("b.txt", Some("c.txt")),
+        ("c.txt", Some("a.txt")),
+        ("a.txt", None),
+    ] {
+        repo.stage(stage);
+        refresh(&mut workspace);
+        assert_eq!(
+            shown_file(&workspace).map(|(path, _)| path).as_deref(),
+            then,
+            "after staging {stage}"
+        );
+    }
+}
+
+/// Opening a commit from a file's history or blame used to show whichever file
+/// came first in it.
+#[test]
+fn a_commit_opened_from_a_files_history_shows_that_file() {
+    let repo = TempRepo::init();
+    repo.write_file("a.txt", "one\n");
+    repo.stage("a.txt");
+    let first = repo.commit_file("z.txt", "one\n", "both");
+    repo.commit_file("z.txt", "two\n", "z only");
+    let mut workspace = open_loaded(&repo);
+
+    let history = workspace.read(|workspace, _| workspace.tabs[0].file_history_view.clone());
+    workspace.update(|_, _, cx| {
+        history.update(cx, |_, cx| {
+            cx.emit(crate::FileHistoryViewEvent::CommitSelected {
+                oid: first,
+                path: "z.txt".into(),
+            })
+        });
+    });
+    settle(&mut workspace);
+    let source = rgitui_diff::DiffSource::Commit(first.to_string());
+    assert_eq!(shown_file(&workspace), Some(("z.txt".into(), source)));
+
+    // The next commit picked in the graph opens on its first file again.
+    workspace.update(|workspace, _, cx| {
+        workspace.tabs[0]
+            .graph
+            .update(cx, |graph, cx| graph.scroll_to_commit(first, cx));
+    });
+    settle(&mut workspace);
+    assert_eq!(
+        shown_file(&workspace).map(|(path, _)| path).as_deref(),
+        Some("a.txt")
+    );
+}
+
+/// "No matches" used to show while the query was still being typed, for the
+/// query before it.
+#[test]
+fn a_search_runs_once_typing_stops() {
+    let repo = TempRepo::init();
+    repo.commit_file("a.txt", "Needle\nhay\n", "one");
+    repo.write_file("new.txt", "needle in a new file\n");
+    let mut workspace = open_loaded(&repo);
+    let search = workspace.read(|workspace, _| workspace.tabs[0].global_search_view.clone());
+    workspace.update(|workspace, window, cx| {
+        workspace.tabs[0].bottom_panel_mode = BottomPanelMode::GlobalSearch;
+        search.update(cx, |search, cx| search.show(window, cx));
+    });
+    settle(&mut workspace);
+    workspace.simulate_input("needle");
+    settle(&mut workspace);
+    workspace.update(|_, _, cx| assert_eq!(search.read(cx).result_count(), 0));
+    workspace
+        .app()
+        .advance_clock(std::time::Duration::from_millis(300));
+    settle(&mut workspace);
+    workspace.update(|_, _, cx| assert_eq!(search.read(cx).result_count(), 2));
+}

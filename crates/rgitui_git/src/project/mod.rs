@@ -6,6 +6,7 @@ mod blame;
 #[cfg(feature = "perf")]
 mod census;
 mod checkout;
+mod conflict_sides;
 mod content;
 mod diff;
 mod failure;
@@ -151,12 +152,14 @@ fn english_messages_env(
 pub use auth::url_without_credentials;
 pub use bisect::{compute_bisect_log, BisectDecision, BisectLogEntry, BisectMark};
 pub use blame::{compute_blame, BlameEntry, BlameLine};
-pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
+pub use content::{
+    content_stamp, is_binary, read_file_versions, FileRevision, FileVersion, FileVersions,
+};
 pub use diff::{
     compute_commit_diff, compute_file_diff, compute_stash_diff, compute_three_way_conflict_diff,
 };
 pub use failure::{AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
-pub use file_history::{compute_file_history, compute_file_history_at};
+pub use file_history::{compute_file_history, compute_file_history_at, FileHistoryEntry};
 pub use identity::{
     credential_helpers, default_ssh_dir, default_ssh_identity, github_noreply_email,
     list_ssh_public_keys, read_identity, write_global_identity, write_repository_identity,
@@ -180,7 +183,7 @@ pub use review::{
     compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
     ReviewSummary,
 };
-pub use search::git_grep;
+pub use search::{git_grep, SearchOptions};
 pub use sequencer::{head_commit_message, prepared_commit_message};
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,

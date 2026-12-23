@@ -257,6 +257,61 @@ fn derived_theme(colors: &SyntaxColors) -> Theme {
     }
 }
 
+/// One line's colours, as byte ranges into it.
+pub type LineHighlights = Box<[(Range<usize>, HighlightStyle)]>;
+
+/// The colours code is drawn in now, to colour a whole file in with
+/// [`Self::highlight_lines`] on a background thread.
+#[derive(Debug, Clone)]
+pub struct CodeColors(Arc<SyntaxStyle>);
+
+impl PartialEq for CodeColors {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key == other.0.key
+    }
+}
+
+impl CodeColors {
+    pub fn active(appearance: Appearance) -> Self {
+        Self(active_style(appearance))
+    }
+
+    /// The colours of `lines`, the lines of the file at `path` in order, each
+    /// without its line ending. Empty when there is no grammar for the file or
+    /// it is too large to colour. For a background thread.
+    pub fn highlight_lines<'a>(
+        &self,
+        lines: impl Iterator<Item = &'a str> + Clone,
+        path: &str,
+    ) -> Vec<LineHighlights> {
+        if lines.clone().map(str::len).sum::<usize>() > crate::file_view::MAX_HIGHLIGHT_BYTES {
+            return Vec::new();
+        }
+        let highlighter = self.0.highlighter();
+        let Some(mut document) = DocumentHighlighter::for_path(path, &highlighter) else {
+            return Vec::new();
+        };
+        lines
+            .map(|line| {
+                if line.len() > crate::styled::MAX_LINE_BYTES {
+                    document.skip_line(&highlighter);
+                    LineHighlights::default()
+                } else {
+                    document.line(line, &highlighter).into()
+                }
+            })
+            .collect()
+    }
+}
+
+fn active_style(appearance: Appearance) -> Arc<SyntaxStyle> {
+    ACTIVE_STYLE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| SyntaxStyle::fallback(appearance))
+}
+
 /// The most source [`highlight_code_block`] will colour. Past it the cost has
 /// no bound but the block's length, and the caller draws on the UI thread.
 const MAX_CODE_BLOCK_BYTES: usize = 64 * 1024;
@@ -424,12 +479,7 @@ impl DocumentHighlighter {
 /// first diff viewer is made — blocks come back plain; the windows are
 /// redrawn when the load finishes, and asked again then.
 pub fn highlight_code_block(code: &str, language: &str, appearance: Appearance) -> BlockHighlights {
-    let style = ACTIVE_STYLE
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| SyntaxStyle::fallback(appearance));
-    highlight_block_in(code, language, &style)
+    highlight_block_in(code, language, &active_style(appearance))
 }
 
 /// [`highlight_code_block`] in the colours of `style`.

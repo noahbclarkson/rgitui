@@ -1038,6 +1038,13 @@ impl DetailPanel {
         cx.notify();
     }
 
+    /// Mark file `index` as the one open in the diff pane, which shows it
+    /// already.
+    pub(crate) fn mark_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_file_index = Some(index);
+        cx.notify();
+    }
+
     /// Closes the changed-files filter and clears its query.
     fn clear_file_search(&mut self, cx: &mut Context<Self>) {
         if self.file_search_query.is_none() && !self.file_search_active {
