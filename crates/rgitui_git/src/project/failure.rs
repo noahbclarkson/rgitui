@@ -51,6 +51,12 @@ pub enum OperationFailure {
     /// `user.name` or `user.email` is not set, so there is no one to commit
     /// as.
     IdentityMissing,
+    /// The remote branch has commits the pushed one does not, so git would not
+    /// overwrite it. Pulling them first gets past it.
+    PushRejected,
+    /// Both sides of a pull have new commits and git was not told whether to
+    /// merge or rebase, or was told only to fast-forward.
+    PullDiverged,
     /// A git hook exited with an error and stopped the operation.
     HookRejected {
         hook: String,

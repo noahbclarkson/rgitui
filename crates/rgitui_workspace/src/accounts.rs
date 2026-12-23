@@ -64,6 +64,8 @@ pub(crate) fn banner_action(failure: &OperationFailure) -> Option<BannerAction> 
             },
         }),
         OperationFailure::IdentityMissing => Some(BannerAction::SetUpIdentity),
+        // Offered as pulls by `workspace::operations::recoveries`.
+        OperationFailure::PushRejected | OperationFailure::PullDiverged => None,
         OperationFailure::HookRejected { .. } => None,
         OperationFailure::LocalChangesInTheWay { checkout, .. } => {
             checkout.clone().map(BannerAction::StashAndSwitch)

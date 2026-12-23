@@ -22,7 +22,7 @@ use rgitui_ai::catalog::{CatalogSource, ModelInfo};
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{
     config_dir, AiProvider, AutoFetchInterval, Compactness, GraphNodeStyle, GraphStyle,
-    PullLocalChanges, SettingsState,
+    PullDiverged, PullLocalChanges, SettingsState,
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -449,6 +449,7 @@ pub struct SettingsView {
     pub(super) show_subject_column: bool,
     auto_fetch_interval: AutoFetchInterval,
     pull_local_changes: PullLocalChanges,
+    pull_diverged: PullDiverged,
     confirm_destructive_operations: bool,
     auto_check_updates: bool,
     watch_all_worktrees: bool,
@@ -788,6 +789,7 @@ impl SettingsView {
             auto_fetch_interval: settings.auto_fetch_interval,
             auto_fetch_select,
             pull_local_changes: settings.pull_local_changes,
+            pull_diverged: settings.pull_diverged,
             confirm_destructive_operations: settings.confirm_destructive_operations,
             auto_check_updates: settings.auto_check_updates,
             watch_all_worktrees: settings.watch_all_worktrees,
@@ -833,6 +835,7 @@ impl SettingsView {
             self.show_subject_column = s.show_subject_column;
             self.auto_fetch_interval = s.auto_fetch_interval;
             self.pull_local_changes = s.pull_local_changes;
+            self.pull_diverged = s.pull_diverged;
             self.confirm_destructive_operations = s.confirm_destructive_operations;
             self.auto_check_updates = s.auto_check_updates;
             self.watch_all_worktrees = s.watch_all_worktrees;
@@ -1035,6 +1038,7 @@ impl SettingsView {
             state.settings_mut().show_subject_column = self.show_subject_column;
             state.settings_mut().auto_fetch_interval = self.auto_fetch_interval;
             state.settings_mut().pull_local_changes = self.pull_local_changes;
+            state.settings_mut().pull_diverged = self.pull_diverged;
             state.settings_mut().confirm_destructive_operations =
                 self.confirm_destructive_operations;
             state.settings_mut().auto_check_updates = self.auto_check_updates;
@@ -1671,6 +1675,36 @@ impl SettingsView {
                 )),
         );
         section = section.child(pull_card);
+
+        // Pull into diverged history card
+        let mut diverged_card = Self::setting_card(cx);
+        diverged_card = diverged_card.child(
+            div()
+                .v_flex()
+                .gap(px(8.))
+                .child(Self::setting_label(
+                    t!("settings.pull_diverged.title"),
+                    t!("settings.pull_diverged.description"),
+                ))
+                .child(self.pill_group(
+                    "pull-diverged",
+                    &[
+                        (
+                            PullDiverged::GitConfig,
+                            t!("settings.pull_diverged.git_config"),
+                        ),
+                        (PullDiverged::Merge, t!("settings.pull_diverged.merge")),
+                        (PullDiverged::Rebase, t!("settings.pull_diverged.rebase")),
+                    ],
+                    self.pull_diverged,
+                    |this, value, cx| {
+                        this.pull_diverged = value;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                )),
+        );
+        section = section.child(diverged_card);
 
         // Confirm destructive operations card
         let confirm_destructive = self.confirm_destructive_operations;

@@ -462,6 +462,7 @@ struct RefsSnapshot {
     /// it has not seen.
     peeled_tags: HashMap<git2::Oid, git2::Oid>,
     remotes: Vec<RemoteInfo>,
+    push_targets: HashMap<String, PushTarget>,
     stashes: Vec<StashEntry>,
     /// Without status; each refresh attaches the statuses it has.
     worktrees: Vec<WorktreeInfo>,
@@ -1394,6 +1395,7 @@ impl RefreshRequest {
             branches: refs.branches.clone(),
             tags: refs.tags.clone(),
             remotes: refs.remotes.clone(),
+            push_targets: refs.push_targets.clone(),
             stashes: refs.stashes.clone(),
             worktrees,
             status,
@@ -1538,6 +1540,17 @@ fn read_refs(
         }
     }
 
+    let push_targets = super::tracking::Tracking::of(repo)
+        .map(|tracking| {
+            tracking.push_targets(
+                branches
+                    .iter()
+                    .filter(|branch| !branch.is_remote)
+                    .map(|branch| branch.name.as_str()),
+            )
+        })
+        .unwrap_or_default();
+
     // `stash_foreach` needs a mutable handle.
     let mut stashes = Vec::new();
     if let Ok(mut stash_repo) = Repository::open(repo_path) {
@@ -1579,6 +1592,7 @@ fn read_refs(
         tags,
         peeled_tags,
         remotes,
+        push_targets,
         stashes,
         worktrees,
         default_branch,

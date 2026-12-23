@@ -2,7 +2,7 @@
 //! interactive rebase rewrites ([`plan_rebase`]), and the plan that squashes a
 //! multi-selection together ([`plan_squash`]).
 //!
-//! [`GitProject::rebase_interactive`](rgitui_git::GitProject::rebase_interactive)
+//! [`GitProject::rebase_interactive_at`](rgitui_git::GitProject::rebase_interactive_at)
 //! accepts a plan only when its commit set is *exactly* HEAD's contiguous
 //! first-parent range `base..HEAD`, and hard-fails otherwise — it derives the
 //! range from HEAD itself rather than from the plan, so a cross-branch or stale

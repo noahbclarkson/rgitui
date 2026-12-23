@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use rgitui_i18n::{msg, Message};
-pub use rgitui_settings::PullLocalChanges;
+pub use rgitui_settings::{PullDiverged, PullLocalChanges};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -248,6 +248,17 @@ pub struct RemoteInfo {
     pub name: String,
     pub url: Option<String>,
     pub push_url: Option<String>,
+}
+
+/// Where a push sends a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    pub remote: String,
+    /// The branch on the remote.
+    pub branch: String,
+    /// The push also makes the branch track its target: it has no upstream
+    /// yet, or one with a different name.
+    pub set_upstream: bool,
 }
 
 /// Information about a worktree attached to this repository.
@@ -690,6 +701,17 @@ impl RepoState {
         }
     }
 
+    /// The `git` subcommand whose `--skip` leaves out the commit this state is
+    /// stopped at and carries on with the rest, or `None` where there is no
+    /// rest: a merge, or a single cherry-pick or revert, which is skipped by
+    /// aborting it.
+    pub fn skip_subcommand(&self) -> Option<&'static str> {
+        match self {
+            RepoState::Merge | RepoState::Revert | RepoState::CherryPick => None,
+            _ => self.continue_subcommand(),
+        }
+    }
+
     /// The operation kind this state belongs to, so continuing or aborting it
     /// is reported under the same kind that started it.
     pub fn operation_kind(&self) -> GitOperationKind {
@@ -748,6 +770,7 @@ impl RepoState {
 #[derive(Debug, Clone)]
 pub enum RebaseEntryAction {
     Pick,
+    /// Give the commit this subject, keeping the rest of its message.
     Reword(String),
     Squash,
     Fixup,
@@ -897,13 +920,22 @@ pub struct GitOperationUpdate {
     pub failure: Option<crate::OperationFailure>,
 }
 
-/// What a finished pull was asked to do about uncommitted changes, and whether
-/// they are what stopped it.
+/// How a pull treats the cases it cannot just fast-forward through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PullOptions {
+    /// What to do about uncommitted changes.
+    pub local_changes: PullLocalChanges,
+    /// What to do when both sides have new commits.
+    pub diverged: PullDiverged,
+}
+
+/// How a finished pull was asked to run, and whether uncommitted changes are
+/// what stopped it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullAttempt {
-    /// How the pull treated uncommitted changes, so that a pull the user ran
-    /// with autostash is not retried without.
-    pub local_changes: PullLocalChanges,
+    /// What the pull was run with, so that one the user ran with autostash or
+    /// chose to rebase is not retried without.
+    pub options: PullOptions,
     /// The pull was refused because of uncommitted changes to tracked files
     /// and for no other reason, so the same pull with autostash gets past it.
     pub blocked_by_local_changes: bool,
@@ -988,6 +1020,26 @@ mod tests {
             RepoState::ApplyMailboxOrRebase.continue_subcommand(),
             Some("am")
         );
+    }
+
+    #[test]
+    fn only_a_run_of_commits_can_skip_one() {
+        assert_eq!(
+            RepoState::RebaseInteractive.skip_subcommand(),
+            Some("rebase")
+        );
+        assert_eq!(
+            RepoState::CherryPickSequence.skip_subcommand(),
+            Some("cherry-pick")
+        );
+        for state in [
+            RepoState::Clean,
+            RepoState::Merge,
+            RepoState::CherryPick,
+            RepoState::Bisect,
+        ] {
+            assert_eq!(state.skip_subcommand(), None);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::failure::{failure_of, OperationFailure};
+use super::failure::{failure, failure_of, OperationFailure};
 use super::messages::{error, error_message};
 use anyhow::{Context as _, Result};
 use git2::Repository;
@@ -12,9 +12,9 @@ use super::argsafe::{validate_branch_name, validate_remote_name};
 use super::auth::run_git_network_command;
 use super::autostash::{pending_autostash, AutostashRestore};
 use super::local_ops::format_path_list;
+use super::tracking::{pull_target, push_target, LOCAL_REMOTE};
 use super::{
-    head_branch_name, pull_target, push_target, repo_has_worktree_changes, GitProject,
-    GitProjectEvent, RefreshData,
+    head_branch_name, repo_has_worktree_changes, GitProject, GitProjectEvent, RefreshData,
 };
 
 /// Open the repository handle for a specific working tree. Network operations
@@ -122,9 +122,66 @@ impl LocalChangesBlock {
     }
 }
 
+/// Recognise git declining to pull because both sides have new commits: it was
+/// not told how to combine them, or was told only to fast-forward.
+fn pull_diverged(output: &str) -> bool {
+    output.contains("Need to specify how to reconcile divergent branches")
+        || output.contains("Not possible to fast-forward")
+}
+
+/// Why a pull of `remote_name/branch_name` into diverged history stopped, with
+/// how far apart the two are. The pull has fetched by now, so `FETCH_HEAD` is
+/// the remote side.
+fn diverged_message(repo: &Repository, remote_name: &str, branch_name: &str) -> Result<Message> {
+    let local = repo.head()?.peel_to_commit()?.id();
+    let remote = repo.revparse_single("FETCH_HEAD")?.peel_to_commit()?.id();
+    let (ahead, behind) = repo.graph_ahead_behind(local, remote)?;
+    Ok(msg!(
+        "git.pull.diverged_detail",
+        branch = head_branch_name(repo)?,
+        upstream = remote_ref(remote_name, branch_name),
+        ahead = ahead,
+        behind = behind
+    ))
+}
+
+/// `branch` on `remote` as people write it: `origin/main`, and just the branch
+/// when it is one of this repository's own.
+fn remote_ref(remote: &str, branch: &str) -> String {
+    if remote == LOCAL_REMOTE {
+        branch.to_string()
+    } else {
+        format!("{remote}/{branch}")
+    }
+}
+
+/// `remote` as it reads in a message.
+fn remote_label(remote: &str) -> Message {
+    if remote == LOCAL_REMOTE {
+        msg!("git.remote.this_repository")
+    } else {
+        Message::verbatim(remote)
+    }
+}
+
+/// The arguments of a `git pull` of `branch_name` with `options`.
+fn pull_args<'a>(options: PullOptions, remote_name: &'a str, branch_name: &'a str) -> Vec<&'a str> {
+    let mut args = vec!["pull"];
+    match options.diverged {
+        PullDiverged::GitConfig => {}
+        PullDiverged::Merge => args.push("--no-rebase"),
+        PullDiverged::Rebase => args.push("--rebase"),
+    }
+    if options.local_changes == PullLocalChanges::Autostash {
+        args.push("--autostash");
+    }
+    args.extend([remote_name, branch_name]);
+    args
+}
+
 /// Run `git pull` in `worktree_path` and work out what it left behind.
 ///
-/// Whether uncommitted changes stop the pull is `local_changes`' call. Under
+/// Whether uncommitted changes stop the pull is up to `options`. Under
 /// [`PullLocalChanges::GitDecides`] nothing is checked up front: git refuses on
 /// its own, touching nothing, when an incoming commit would overwrite one, and
 /// that refusal comes back as a [`PullFailure`] marked as blocked.
@@ -132,14 +189,16 @@ fn run_pull(
     worktree_path: &Path,
     remote_name: &str,
     branch_name: &str,
-    local_changes: PullLocalChanges,
+    options: PullOptions,
 ) -> Result<PullReport, PullFailure> {
     validate_remote_name(remote_name)?;
     validate_branch_name(branch_name)?;
 
     let state_before = {
         let repo = Repository::open(worktree_path)?;
-        if local_changes == PullLocalChanges::RequireClean && repo_has_worktree_changes(&repo)? {
+        if options.local_changes == PullLocalChanges::RequireClean
+            && repo_has_worktree_changes(&repo)?
+        {
             return Err(PullFailure {
                 error: error(msg!(
                     "git.error.clean_worktree_required",
@@ -151,12 +210,7 @@ fn run_pull(
         repo.state()
     };
 
-    let mut args = vec!["pull"];
-    if local_changes == PullLocalChanges::Autostash {
-        args.push("--autostash");
-    }
-    args.push(remote_name);
-    args.push(branch_name);
+    let args = pull_args(options, remote_name, branch_name);
 
     match run_git_network_command(worktree_path, &args) {
         Ok(output) => {
@@ -198,11 +252,86 @@ fn run_pull(
                     error: error(block.message()),
                     blocked_by_local_changes: true,
                 })
+            } else if pull_diverged(&text) {
+                log::info!("pull stopped on diverged history: {text}");
+                let message = diverged_message(&repo, remote_name, branch_name)
+                    .unwrap_or_else(|_| Message::verbatim(text));
+                Err(failure(OperationFailure::PullDiverged, message).into())
             } else {
                 Err(e.into())
             }
         }
     }
+}
+
+/// Recognise git refusing to update a remote branch that has commits the
+/// pushed one lacks. A refusal by the remote itself (`[remote rejected]`: a
+/// protected branch, a server hook) is not one, and pulling would not help.
+fn push_rejected(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.contains("[rejected]")
+            && [
+                "(fetch first)",
+                "(non-fast-forward)",
+                "(stale info)",
+                "(remote ref updated since checkout)",
+            ]
+            .iter()
+            .any(|reason| line.contains(reason))
+    })
+}
+
+/// Push the branch checked out in `worktree_path` to `target`, returning what
+/// git printed.
+fn run_push(worktree_path: &Path, target: &PushTarget, force: bool) -> Result<Option<String>> {
+    validate_remote_name(&target.remote)?;
+    validate_branch_name(&target.branch)?;
+    let refspec = format!("HEAD:refs/heads/{}", target.branch);
+    let push = |force_args: &[&str]| {
+        let mut args = vec!["push"];
+        args.extend(force_args);
+        if target.set_upstream {
+            args.push("--set-upstream");
+        }
+        args.extend([target.remote.as_str(), refspec.as_str()]);
+        run_git_network_command(worktree_path, &args)
+    };
+
+    let result = if force {
+        // The lease refuses to overwrite commits on the remote that this
+        // checkout has not fetched, which a plain --force silently throws
+        // away. A background fetch satisfies it without anyone having seen
+        // those commits, so they must also have been part of this branch at
+        // some point.
+        match push(&["--force-with-lease", "--force-if-includes"]) {
+            // Git older than 2.30.
+            Err(e) if lacks_force_if_includes(&e.to_string()) => push(&["--force-with-lease"]),
+            result => result,
+        }
+    } else {
+        push(&[])
+    };
+
+    result.map_err(|e| {
+        let text = e.to_string();
+        if !push_rejected(&text) {
+            return e;
+        }
+        log::info!("push rejected: {text}");
+        let upstream = remote_ref(&target.remote, &target.branch);
+        failure(
+            OperationFailure::PushRejected,
+            if force {
+                msg!("git.force_push.rejected_detail", upstream = upstream)
+            } else {
+                msg!("git.push.rejected_detail", upstream = upstream)
+            },
+        )
+    })
+}
+
+fn lacks_force_if_includes(output: &str) -> bool {
+    output.contains("unknown option") && output.contains("force-if-includes")
 }
 
 impl GitProject {
@@ -229,16 +358,15 @@ impl GitProject {
     }
 
     /// Pull the branch `worktree_path` has checked out from its upstream.
-    /// `local_changes` says what to do about uncommitted changes.
     pub fn pull_default_at(
         &mut self,
-        local_changes: PullLocalChanges,
+        options: PullOptions,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!(
-            "pull_default: local_changes={:?} worktree={}",
-            local_changes,
+            "pull_default: options={:?} worktree={}",
+            options,
             worktree_path.display()
         );
         let (remote_name, branch_name) =
@@ -255,7 +383,7 @@ impl GitProject {
                     )
                 }
             };
-        self.pull_from_at(&remote_name, &branch_name, local_changes, worktree_path, cx)
+        self.pull_from_at(&remote_name, &branch_name, options, worktree_path, cx)
     }
 
     pub fn push_default_at(
@@ -269,7 +397,7 @@ impl GitProject {
             force,
             worktree_path.display()
         );
-        let (remote_name, branch_name, set_upstream) =
+        let target =
             match open_worktree_repo(worktree_path).and_then(|repo| push_target(&repo, None)) {
                 Ok(target) => target,
                 Err(error) => {
@@ -283,14 +411,7 @@ impl GitProject {
                     )
                 }
             };
-        self.push_to_at(
-            &remote_name,
-            &branch_name,
-            force,
-            set_upstream,
-            worktree_path,
-            cx,
-        )
+        self.push_to_at(target, force, worktree_path, cx)
     }
 
     /// Fetch from a remote, running git in the given worktree.
@@ -333,7 +454,7 @@ impl GitProject {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
+                    let outcome = match result {
                         Ok((details, data)) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
@@ -350,6 +471,7 @@ impl GitProject {
                                 cx,
                             );
                             cx.emit(GitProjectEvent::RefsChanged);
+                            Ok(())
                         }
                         Err(e) => {
                             log::error!("Fetch failed: {}", e);
@@ -361,10 +483,11 @@ impl GitProject {
                                 (Some(remote_name.clone()), this.head_branch.clone(), true),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -375,14 +498,14 @@ impl GitProject {
     pub fn pull_at(
         &mut self,
         remote_name: &str,
-        local_changes: PullLocalChanges,
+        options: PullOptions,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!(
-            "pull: remote={} local_changes={:?} worktree={}",
+            "pull: remote={} options={:?} worktree={}",
             remote_name,
-            local_changes,
+            options,
             worktree_path.display()
         );
         let branch_name = match open_worktree_repo(worktree_path)
@@ -400,43 +523,44 @@ impl GitProject {
                 )
             }
         };
-        self.pull_from_at(remote_name, &branch_name, local_changes, worktree_path, cx)
+        self.pull_from_at(remote_name, &branch_name, options, worktree_path, cx)
     }
 
     pub fn pull_from_at(
         &mut self,
         remote_name: &str,
         branch_name: &str,
-        local_changes: PullLocalChanges,
+        options: PullOptions,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!(
-            "pull_from: remote={} branch={} local_changes={:?} worktree={}",
+            "pull_from: remote={} branch={} options={:?} worktree={}",
             remote_name,
             branch_name,
-            local_changes,
+            options,
             worktree_path.display()
         );
         let remote_name = remote_name.to_string();
         let branch_name = branch_name.to_string();
+        let remote_text = remote_label(&remote_name);
         let task_remote_name = remote_name.clone();
         let task_branch_name = branch_name.clone();
         let task_worktree_path = worktree_path.to_path_buf();
         let refresh = self.operation_refresh(worktree_path);
         let operation_id = self.begin_operation(
             GitOperationKind::Pull,
-            if local_changes == PullLocalChanges::Autostash {
+            if options.local_changes == PullLocalChanges::Autostash {
                 msg!(
                     "git.pull.autostash_running",
                     branch = &branch_name,
-                    remote = &remote_name
+                    remote = &remote_text
                 )
             } else {
                 msg!(
                     "git.pull.running",
                     branch = &branch_name,
-                    remote = &remote_name
+                    remote = &remote_text
                 )
             },
             Some(remote_name.clone()),
@@ -452,7 +576,7 @@ impl GitProject {
                         &task_worktree_path,
                         &task_remote_name,
                         &task_branch_name,
-                        local_changes,
+                        options,
                     )?;
                     let data = refresh.gather()?;
                     Ok((report, data))
@@ -479,18 +603,18 @@ impl GitProject {
                             worktree_path: this.operation_worktree(operation_id),
                             retryable,
                             pull: Some(PullAttempt {
-                                local_changes,
+                                options,
                                 blocked_by_local_changes,
                             }),
                             failure,
                         }));
                     };
 
-                    match result {
+                    let outcome = match result {
                         Ok((report, data)) => {
                             this.apply_operation_refresh(data, cx);
                             let output = report.output.map(Message::verbatim);
-                            match report.outcome {
+                            let outcome = match report.outcome {
                                 PullOutcome::Conflicts {
                                     count,
                                     autostash_pending,
@@ -499,54 +623,62 @@ impl GitProject {
                                         msgp!(
                                             "git.pull.conflicts_autostash_detail",
                                             count,
-                                            remote = &remote_name,
+                                            remote = &remote_text,
                                             branch = &branch_name
                                         )
                                     } else {
                                         msgp!(
                                             "git.pull.conflicts_detail",
                                             count,
-                                            remote = &remote_name,
+                                            remote = &remote_text,
                                             branch = &branch_name
                                         )
                                     };
+                                    let summary = msg!("git.pull.conflict", remote = &remote_text);
                                     finish(
                                         this,
                                         GitOperationState::Failed,
-                                        msg!("git.pull.conflict", remote = &remote_name),
+                                        summary.clone(),
                                         details,
                                         (false, false),
                                         None,
                                         cx,
                                     );
+                                    Err(error(summary))
                                 }
-                                PullOutcome::UpToDate => finish(
-                                    this,
-                                    GitOperationState::Succeeded,
-                                    msg!(
-                                        "git.pull.up_to_date",
-                                        branch = &branch_name,
-                                        remote = &remote_name
-                                    ),
-                                    output.unwrap_or(msg!("git.pull.detail")),
-                                    (false, false),
-                                    None,
-                                    cx,
-                                ),
-                                PullOutcome::Updated => finish(
-                                    this,
-                                    GitOperationState::Succeeded,
-                                    msg!(
-                                        "git.pull.done",
-                                        branch = &branch_name,
-                                        remote = &remote_name
-                                    ),
-                                    output.unwrap_or(msg!("git.pull.detail")),
-                                    (false, false),
-                                    None,
-                                    cx,
-                                ),
-                            }
+                                PullOutcome::UpToDate => {
+                                    finish(
+                                        this,
+                                        GitOperationState::Succeeded,
+                                        msg!(
+                                            "git.pull.up_to_date",
+                                            branch = &branch_name,
+                                            remote = &remote_text
+                                        ),
+                                        output.unwrap_or(msg!("git.pull.detail")),
+                                        (false, false),
+                                        None,
+                                        cx,
+                                    );
+                                    Ok(())
+                                }
+                                PullOutcome::Updated => {
+                                    finish(
+                                        this,
+                                        GitOperationState::Succeeded,
+                                        msg!(
+                                            "git.pull.done",
+                                            branch = &branch_name,
+                                            remote = &remote_text
+                                        ),
+                                        output.unwrap_or(msg!("git.pull.detail")),
+                                        (false, false),
+                                        None,
+                                        cx,
+                                    );
+                                    Ok(())
+                                }
+                            };
                             if report.autostash_conflicted {
                                 this.report_autostash_restore(
                                     AutostashRestore::Conflicted,
@@ -555,26 +687,32 @@ impl GitProject {
                                 );
                             }
                             cx.emit(GitProjectEvent::RepositoryChanged);
+                            outcome
                         }
                         Err(failure) => {
                             log::error!("Pull failed: {}", failure.error);
+                            let cause = failure_of(&failure.error);
+                            // Repeating the pull as it was would stop the
+                            // same way; what gets past it is choosing one.
+                            let retryable = cause != Some(OperationFailure::PullDiverged);
                             finish(
                                 this,
                                 GitOperationState::Failed,
                                 if failure.blocked_by_local_changes {
-                                    msg!("git.pull.blocked", remote = &remote_name)
+                                    msg!("git.pull.blocked", remote = &remote_text)
                                 } else {
-                                    msg!("git.pull.failed", remote = &remote_name)
+                                    msg!("git.pull.failed", remote = &remote_text)
                                 },
                                 error_message(&failure.error),
-                                (true, failure.blocked_by_local_changes),
-                                failure_of(&failure.error),
+                                (retryable, failure.blocked_by_local_changes),
+                                cause,
                                 cx,
                             );
+                            Err(failure.error)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -594,9 +732,9 @@ impl GitProject {
             force,
             worktree_path.display()
         );
-        let (branch_name, set_upstream) = match open_worktree_repo(worktree_path).and_then(|repo| {
-            push_target(&repo, Some(remote_name)).map(|(_, branch, set)| (branch, set))
-        }) {
+        let target = match open_worktree_repo(worktree_path)
+            .and_then(|repo| push_target(&repo, Some(remote_name)))
+        {
             Ok(target) => target,
             Err(error) => {
                 return self.fail_to_start_task(
@@ -609,36 +747,25 @@ impl GitProject {
                 )
             }
         };
-        self.push_to_at(
-            remote_name,
-            &branch_name,
-            force,
-            set_upstream,
-            worktree_path,
-            cx,
-        )
+        self.push_to_at(target, force, worktree_path, cx)
     }
 
-    pub fn push_to_at(
+    fn push_to_at(
         &mut self,
-        remote_name: &str,
-        remote_branch_name: &str,
+        target: PushTarget,
         force: bool,
-        set_upstream: bool,
         worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!(
             "push_to: remote={} branch={} force={} worktree={}",
-            remote_name,
-            remote_branch_name,
+            target.remote,
+            target.branch,
             force,
             worktree_path.display()
         );
-        let remote_name = remote_name.to_string();
-        let remote_branch_name = remote_branch_name.to_string();
-        let task_remote_name = remote_name.clone();
-        let task_remote_branch_name = remote_branch_name.clone();
+        let remote_name = target.remote.clone();
+        let remote_branch_name = target.branch.clone();
         let task_worktree_path = worktree_path.to_path_buf();
         let refresh = self.operation_refresh(worktree_path);
         let kind = GitOperationKind::push(force);
@@ -666,51 +793,29 @@ impl GitProject {
             let result: anyhow::Result<(Message, Option<String>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    let (msg, details) = {
-                        let repo = Repository::open(&task_worktree_path)?;
-                        let branch_name = head_branch_name(&repo)?;
-                        drop(repo);
-
-                        validate_remote_name(&task_remote_name)?;
-                        validate_branch_name(&task_remote_branch_name)?;
-
-                        let mut args = vec!["push"];
-                        // The lease refuses to overwrite commits on the remote
-                        // that this checkout has not fetched, which a plain
-                        // --force silently throws away.
-                        if force {
-                            args.push("--force-with-lease");
-                        }
-                        if set_upstream {
-                            args.push("--set-upstream");
-                        }
-                        args.push(task_remote_name.as_str());
-                        let refspec = format!("HEAD:{}", task_remote_branch_name);
-                        args.push(refspec.as_str());
-                        let details = run_git_network_command(&task_worktree_path, &args)?;
-                        let msg = if force {
-                            msg!(
-                                "git.force_push.done",
-                                branch = &branch_name,
-                                remote = &task_remote_name,
-                                remote_branch = &task_remote_branch_name
-                            )
-                        } else if set_upstream {
-                            msg!(
-                                "git.push.done_set_upstream",
-                                branch = &branch_name,
-                                remote = &task_remote_name,
-                                remote_branch = &task_remote_branch_name
-                            )
-                        } else {
-                            msg!(
-                                "git.push.done",
-                                branch = &branch_name,
-                                remote = &task_remote_name,
-                                remote_branch = &task_remote_branch_name
-                            )
-                        };
-                        (msg, details)
+                    let branch_name = head_branch_name(&Repository::open(&task_worktree_path)?)?;
+                    let details = run_push(&task_worktree_path, &target, force)?;
+                    let msg = if force {
+                        msg!(
+                            "git.force_push.done",
+                            branch = &branch_name,
+                            remote = &target.remote,
+                            remote_branch = &target.branch
+                        )
+                    } else if target.set_upstream {
+                        msg!(
+                            "git.push.done_set_upstream",
+                            branch = &branch_name,
+                            remote = &target.remote,
+                            remote_branch = &target.branch
+                        )
+                    } else {
+                        msg!(
+                            "git.push.done",
+                            branch = &branch_name,
+                            remote = &target.remote,
+                            remote_branch = &target.branch
+                        )
                     };
                     let data = refresh.gather()?;
                     Ok((msg, details, data))
@@ -719,7 +824,7 @@ impl GitProject {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
+                    let outcome = match result {
                         Ok((msg, details, data)) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
@@ -736,6 +841,7 @@ impl GitProject {
                                 cx,
                             );
                             cx.emit(GitProjectEvent::RefsChanged);
+                            Ok(())
                         }
                         Err(e) => {
                             log::error!("Push failed: {}", e);
@@ -755,10 +861,11 @@ impl GitProject {
                                 ),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -826,7 +933,15 @@ mod tests {
         checkout: &TempRepo,
         local_changes: PullLocalChanges,
     ) -> Result<PullReport, PullFailure> {
-        run_pull(checkout.path(), "origin", "main", local_changes)
+        run_pull(
+            checkout.path(),
+            "origin",
+            "main",
+            PullOptions {
+                local_changes,
+                diverged: PullDiverged::GitConfig,
+            },
+        )
     }
 
     /// The remote and the checkout each commit a different first line of
@@ -1102,6 +1217,270 @@ mod tests {
         // conflict to resolve.
         let failure = pull(&checkout, PullLocalChanges::GitDecides).unwrap_err();
         assert!(!failure.blocked_by_local_changes);
+    }
+
+    /// Pull with `diverged`, from a checkout whose config chooses nothing, as
+    /// git's own defaults leave it.
+    fn pull_choosing(
+        checkout: &TempRepo,
+        diverged: PullDiverged,
+        local_changes: PullLocalChanges,
+    ) -> Result<PullReport, PullFailure> {
+        run_pull(
+            checkout.path(),
+            "origin",
+            "main",
+            PullOptions {
+                local_changes,
+                diverged,
+            },
+        )
+    }
+
+    /// The remote and the checkout each have a commit the other lacks, in
+    /// different files.
+    fn diverged_without_a_choice() -> (TempRepo, TempRepo) {
+        let (remote, checkout) = remote_and_checkout(false);
+        // `only` is what git treats like no choice at all here; unsetting the
+        // key would let the machine's own config decide.
+        git(&checkout, &["config", "--unset", "pull.rebase"]);
+        git(&checkout, &["config", "pull.ff", "only"]);
+        remote.commit_file("theirs.txt", "theirs\n", "their change");
+        checkout.commit_file("ours.txt", "ours\n", "our change");
+        (remote, checkout)
+    }
+
+    #[test]
+    fn a_pull_into_diverged_history_says_so_and_changes_nothing() {
+        let (_remote, checkout) = diverged_without_a_choice();
+        let head = checkout.head_oid();
+
+        let failure = pull_choosing(
+            &checkout,
+            PullDiverged::GitConfig,
+            PullLocalChanges::GitDecides,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            failure_of(&failure.error),
+            Some(OperationFailure::PullDiverged)
+        );
+        let message = error_message(&failure.error).english();
+        assert!(
+            message.contains("main and origin/main have diverged: 1 to push, 1 to pull"),
+            "got {message:?}"
+        );
+        assert!(!message.contains("hint:"), "got {message:?}");
+        assert_eq!(checkout.head_oid(), head);
+    }
+
+    #[test]
+    fn choosing_to_merge_gets_past_diverged_history() {
+        let (remote, checkout) = diverged_without_a_choice();
+        let ours = checkout.head_oid();
+
+        let report =
+            pull_choosing(&checkout, PullDiverged::Merge, PullLocalChanges::GitDecides).unwrap();
+
+        assert_eq!(report.outcome, PullOutcome::Updated);
+        let merge = checkout.repo().find_commit(checkout.head_oid()).unwrap();
+        assert_eq!(
+            merge.parent_ids().collect::<Vec<_>>(),
+            vec![ours, remote.head_oid()]
+        );
+    }
+
+    #[test]
+    fn choosing_to_rebase_gets_past_diverged_history_and_keeps_autostash() {
+        let (remote, checkout) = diverged_without_a_choice();
+        checkout.write_file("mine.txt", "mine\nuncommitted\n");
+
+        let report =
+            pull_choosing(&checkout, PullDiverged::Rebase, PullLocalChanges::Autostash).unwrap();
+
+        assert_eq!(report.outcome, PullOutcome::Updated);
+        let head = checkout.repo().find_commit(checkout.head_oid()).unwrap();
+        assert_eq!(
+            head.parent_ids().collect::<Vec<_>>(),
+            vec![remote.head_oid()]
+        );
+        assert_eq!(read(&checkout, "mine.txt"), "mine\nuncommitted\n");
+    }
+
+    #[test]
+    fn a_pull_runs_the_choice_it_was_given() {
+        let args = |local_changes, diverged| {
+            pull_args(
+                PullOptions {
+                    local_changes,
+                    diverged,
+                },
+                "origin",
+                "main",
+            )
+            .join(" ")
+        };
+        assert_eq!(
+            args(PullLocalChanges::GitDecides, PullDiverged::GitConfig),
+            "pull origin main"
+        );
+        assert_eq!(
+            args(PullLocalChanges::GitDecides, PullDiverged::Merge),
+            "pull --no-rebase origin main"
+        );
+        assert_eq!(
+            args(PullLocalChanges::Autostash, PullDiverged::Rebase),
+            "pull --rebase --autostash origin main"
+        );
+    }
+
+    #[test]
+    fn diverged_history_is_recognised_in_gits_output() {
+        assert!(pull_diverged(
+            "hint: You have divergent branches and need to specify how to reconcile them.\n\
+             fatal: Need to specify how to reconcile divergent branches."
+        ));
+        assert!(pull_diverged(
+            "fatal: Not possible to fast-forward, aborting."
+        ));
+        assert!(!pull_diverged(
+            "fatal: refusing to merge unrelated histories"
+        ));
+    }
+
+    /// A bare remote holding one commit on `main`, and two clones of it.
+    fn bare_remote_and_two_clones() -> (tempfile::TempDir, TempRepo, TempRepo) {
+        let bare = tempfile::tempdir().unwrap();
+        Repository::init_bare(bare.path()).unwrap();
+        let url = bare.path().to_string_lossy().to_string();
+        let first = TempRepo::init();
+        first.commit_file("shared.txt", BASE, "add shared");
+        let second = TempRepo::init();
+        for clone in [&first, &second] {
+            git(clone, &["remote", "add", "origin", &url]);
+            git(clone, &["config", "commit.gpgSign", "false"]);
+        }
+        git(&first, &["push", "-u", "origin", "HEAD:refs/heads/main"]);
+        git(&second, &["fetch", "origin"]);
+        git(&second, &["reset", "--hard", "origin/main"]);
+        (bare, first, second)
+    }
+
+    fn to_main() -> PushTarget {
+        PushTarget {
+            remote: "origin".into(),
+            branch: "main".into(),
+            set_upstream: false,
+        }
+    }
+
+    fn remote_main(bare: &tempfile::TempDir) -> git2::Oid {
+        Repository::open_bare(bare.path())
+            .unwrap()
+            .refname_to_id("refs/heads/main")
+            .unwrap()
+    }
+
+    #[test]
+    fn publishing_a_branch_creates_it_under_its_own_name() {
+        let (bare, first, _second) = bare_remote_and_two_clones();
+        let main = remote_main(&bare);
+        git(
+            &first,
+            &["checkout", "-b", "topic", "--track", "origin/main"],
+        );
+        first.commit_file("wip.txt", "wip\n", "work in progress");
+        git(&first, &["config", "push.default", "simple"]);
+
+        let target = push_target(first.repo(), None).unwrap();
+        run_push(first.path(), &target, false).unwrap();
+
+        assert_eq!(remote_main(&bare), main, "main must not move");
+        assert_eq!(
+            Repository::open_bare(bare.path())
+                .unwrap()
+                .refname_to_id("refs/heads/topic")
+                .unwrap(),
+            first.head_oid()
+        );
+        let after = push_target(first.repo(), None).unwrap();
+        assert_eq!(after.branch, "topic");
+        assert!(!after.set_upstream, "the branch tracks origin/topic now");
+    }
+
+    #[test]
+    fn a_push_the_remote_is_ahead_of_is_reported_as_rejected() {
+        let (_bare, first, second) = bare_remote_and_two_clones();
+        second.commit_file("theirs.txt", "theirs\n", "their change");
+        run_push(second.path(), &to_main(), false).unwrap();
+        first.commit_file("ours.txt", "ours\n", "our change");
+
+        let error = run_push(first.path(), &to_main(), false).unwrap_err();
+
+        assert_eq!(failure_of(&error), Some(OperationFailure::PushRejected));
+        assert_eq!(
+            error_message(&error).english(),
+            "origin/main has commits you do not have yet. Pull them, then push again."
+        );
+    }
+
+    /// A background fetch moves `origin/main` without anyone having looked at
+    /// what came in, which alone would satisfy the lease.
+    #[test]
+    fn a_force_push_does_not_drop_commits_that_were_only_fetched() {
+        let (bare, first, second) = bare_remote_and_two_clones();
+        let theirs = second.commit_file("theirs.txt", "theirs\n", "their change");
+        run_push(second.path(), &to_main(), false).unwrap();
+        first.commit_file("ours.txt", "ours\n", "our change");
+        git(&first, &["fetch", "origin"]);
+
+        let error = run_push(first.path(), &to_main(), true).unwrap_err();
+
+        assert_eq!(failure_of(&error), Some(OperationFailure::PushRejected));
+        assert_eq!(remote_main(&bare), theirs);
+    }
+
+    #[test]
+    fn a_force_push_replaces_the_branchs_own_rewritten_commit() {
+        let (bare, first, _second) = bare_remote_and_two_clones();
+        first.commit_file("ours.txt", "ours\n", "our change");
+        run_push(first.path(), &to_main(), false).unwrap();
+        git(&first, &["commit", "--amend", "-m", "our change, reworded"]);
+
+        run_push(first.path(), &to_main(), true).unwrap();
+
+        assert_eq!(remote_main(&bare), first.head_oid());
+    }
+
+    #[test]
+    fn only_gits_own_refusals_count_as_a_rejected_push() {
+        for reason in [
+            "fetch first",
+            "non-fast-forward",
+            "stale info",
+            "remote ref updated since checkout",
+        ] {
+            assert!(push_rejected(&format!(
+                "To origin\n ! [rejected]        HEAD -> main ({reason})\nerror: failed to push"
+            )));
+        }
+        assert!(!push_rejected(
+            " ! [remote rejected] HEAD -> main (pre-receive hook declined)"
+        ));
+        assert!(!push_rejected(
+            " ! [rejected]        v1 -> v1 (already exists)"
+        ));
+    }
+
+    #[test]
+    fn an_older_git_is_recognised_by_the_option_it_does_not_know() {
+        assert!(lacks_force_if_includes(
+            "error: unknown option `force-if-includes'\nusage: git push [<options>]"
+        ));
+        assert!(!lacks_force_if_includes(
+            " ! [rejected] HEAD -> main (stale info)"
+        ));
     }
 
     #[test]

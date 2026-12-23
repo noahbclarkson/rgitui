@@ -3,14 +3,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{App, BorrowAppContext, Context, Entity, Window};
-use rgitui_i18n::{msg, t, tp};
+use rgitui_i18n::{msg, t};
 
 use crate::ref_picker::{
     local_branch_for, PickedRef, RefKind, RefPicker, RefPickerEvent, RefPickerMode, RefSource,
 };
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
-use rgitui_git::{BranchInfo, FileChangeKind, GitProject, PullLocalChanges, WorkingTreeStatus};
+use rgitui_git::{
+    BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions, WorkingTreeStatus,
+};
 use rgitui_graph::GraphViewEvent;
 
 use super::{
@@ -168,22 +170,23 @@ impl Workspace {
         else {
             return;
         };
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_rebase(
                     proj.recent_commits(),
                     head_oid,
-                    proj.head_branch(),
+                    branch.as_deref(),
                     target,
                 )
             })
         };
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -218,18 +221,19 @@ impl Workspace {
         let project = tab.project.clone();
         let selected = graph.read(cx).selected_commit_oids();
 
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_squash(proj.recent_commits(), head_oid, &selected)
             })
         };
 
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -516,40 +520,10 @@ impl Workspace {
                 self.execute_undo(cx);
             }
             CommandId::PushAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.push_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.push_default_at(false, &worktree_path, cx).detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PushAll, cx);
             }
             CommandId::PullAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.pull_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                let local_changes = Self::pull_local_changes_setting(cx);
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.pull_default_at(local_changes, &worktree_path, cx)
-                            .detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PullAll, cx);
             }
             CommandId::OpenThemeEditor => {
                 self.overlays.theme_editor.update(cx, |te, cx| {
@@ -664,18 +638,20 @@ impl Workspace {
                     .update(cx, |diff, cx| diff.toggle_whitespace(cx));
             }
             CommandId::Pull => {
-                let local_changes = Self::pull_local_changes_setting(cx);
+                let options = Self::pull_options_setting(cx);
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(local_changes, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::PullAutostash => {
+                let options = PullOptions {
+                    local_changes: PullLocalChanges::Autostash,
+                    ..Self::pull_options_setting(cx)
+                };
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(PullLocalChanges::Autostash, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::Push => {
@@ -1846,25 +1822,11 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let project = tab.project.read(cx);
-        let upstream = project
-            .head_branch_at(&tab.effective_repo_path(cx))
-            .and_then(|head| {
-                project
-                    .branches()
-                    .iter()
-                    .find(|branch| !branch.is_remote && branch.name == head)?
-                    .upstream
-                    .clone()
-            });
-        let (remote, branch) = upstream
-            .and_then(|upstream| {
-                // A remote's name can hold a slash too.
-                project.remotes().iter().find_map(|remote| {
-                    let branch = upstream.strip_prefix(&remote.name)?.strip_prefix('/')?;
-                    Some((remote.name.clone(), branch.to_string()))
-                })
-            })
+        let (branch, remote) = tab
+            .project
+            .read(cx)
+            .push_target_at(&tab.effective_repo_path(cx))
+            .map(|target| (target.branch.clone(), target.remote.clone()))
             .unzip();
         self.dialogs.confirm_dialog.update(cx, |dialog, cx| {
             dialog.show_visible(ConfirmAction::ForcePush { branch, remote }, cx);

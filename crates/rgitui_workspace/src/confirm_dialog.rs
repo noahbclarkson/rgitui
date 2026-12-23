@@ -44,6 +44,10 @@ pub enum ConfirmAction {
         change: PartialChange,
         worktree: PathBuf,
     },
+    /// Push the branch of every open repository, given by name.
+    PushAll(Vec<String>),
+    /// Pull the branch of every open repository, given by name.
+    PullAll(Vec<String>),
     TagDelete(String),
     RemoveRemote(String),
     ResetHard(String),
@@ -155,11 +159,14 @@ impl ConfirmDialog {
     }
 
     /// Whether `action` loses something: every one but the resets that keep
-    /// the changes.
+    /// the changes, and an ordinary push or pull.
     fn is_destructive(action: &ConfirmAction) -> bool {
         !matches!(
             action,
-            ConfirmAction::ResetSoft(_) | ConfirmAction::ResetMixed(_)
+            ConfirmAction::ResetSoft(_)
+                | ConfirmAction::ResetMixed(_)
+                | ConfirmAction::PushAll(_)
+                | ConfirmAction::PullAll(_)
         )
     }
 
@@ -169,6 +176,8 @@ impl ConfirmDialog {
             | ConfirmAction::AbortOperation(_)
             | ConfirmAction::ResetHard(_) => IconName::AlertTriangle,
             ConfirmAction::ResetSoft(_) | ConfirmAction::ResetMixed(_) => IconName::Undo,
+            ConfirmAction::PushAll(_) => IconName::ArrowUp,
+            ConfirmAction::PullAll(_) => IconName::ArrowDown,
             _ => IconName::Trash,
         }
     }
@@ -194,6 +203,8 @@ impl ConfirmDialog {
             Some(ConfirmAction::ResetMixed(_)) => t!("confirm.reset"),
             Some(ConfirmAction::AbortOperation(_)) => t!("common.abort"),
             Some(ConfirmAction::ForcePush { .. }) => t!("confirm.force_push"),
+            Some(ConfirmAction::PushAll(_)) => t!("confirm.push_all"),
+            Some(ConfirmAction::PullAll(_)) => t!("confirm.pull_all"),
             Some(ConfirmAction::WorktreeRemove(_)) => t!("confirm.remove_worktree"),
             Some(ConfirmAction::WorktreeRemoveWithBranch { .. }) => {
                 t!("confirm.remove_worktree_branch")
@@ -212,6 +223,22 @@ impl ConfirmDialog {
             ConfirmAction::DeleteUntrackedFile(path) => (
                 t!("confirm.title.delete_untracked_file"),
                 t!("confirm.body.delete_untracked_file", path = path),
+            ),
+            ConfirmAction::PushAll(repositories) => (
+                t!("confirm.push_all"),
+                tp!(
+                    "confirm.body.push_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
+                ),
+            ),
+            ConfirmAction::PullAll(repositories) => (
+                t!("confirm.pull_all"),
+                tp!(
+                    "confirm.body.pull_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
+                ),
             ),
             ConfirmAction::DiscardPart { change, .. } => (
                 DiffOperation::Discard.selection_label(&change.selection),
@@ -486,6 +513,8 @@ mod tests {
         for action in [
             ConfirmAction::ResetSoft("HEAD".into()),
             ConfirmAction::ResetMixed("HEAD".into()),
+            ConfirmAction::PushAll(vec!["app".into()]),
+            ConfirmAction::PullAll(vec!["app".into()]),
         ] {
             assert!(!ConfirmDialog::is_destructive(&action), "{action:?}");
         }
@@ -524,6 +553,17 @@ mod tests {
         for (action, expected) in cases {
             assert_eq!(ConfirmDialog::confirm_label(&action).as_ref(), expected);
         }
+    }
+
+    #[test]
+    fn push_all_names_every_repository() {
+        let action = ConfirmAction::PushAll(vec!["app (main)".into(), "docs (draft)".into()]);
+        let (_, body) = ConfirmDialog::text(&action);
+        assert!(body.contains("app (main), docs (draft)"), "got {body}");
+        assert_eq!(
+            ConfirmDialog::confirm_label(&Some(action)).as_ref(),
+            "Push All"
+        );
     }
 
     // severity_icon

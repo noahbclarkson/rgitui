@@ -442,7 +442,7 @@ fn run_continue_subcommand(worktree_path: &Path, subcommand: &str) -> Result<Str
 /// Run `git <subcommand> --abort` in `worktree_path`. git undoes only what the
 /// operation did, keeping changes it had nothing to do with, and reapplies the
 /// stash it made before starting, if it made one.
-fn run_abort(worktree_path: &Path, subcommand: &str) -> Result<()> {
+pub(super) fn run_abort(worktree_path: &Path, subcommand: &str) -> Result<()> {
     let output = git_output(worktree_path, &[subcommand, "--abort"])?;
     if output.status.success() {
         return Ok(());

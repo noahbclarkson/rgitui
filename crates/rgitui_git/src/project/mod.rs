@@ -28,6 +28,7 @@ mod sequencer;
 mod signing;
 mod staging;
 mod submodule;
+mod tracking;
 mod watcher;
 mod worktree_patch;
 
@@ -44,7 +45,7 @@ use std::sync::Arc;
 
 use crate::types::*;
 
-use argsafe::{validate_branch_name, validate_remote_name};
+use tracking::default_remote_name;
 
 /// Normalize UNC paths (`\\server\share\…` → `//server/share/…`) for libgit2
 /// on Windows. No-op on other platforms.
@@ -146,6 +147,7 @@ fn english_messages_env(
     changes
 }
 
+pub use auth::url_without_credentials;
 pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, BisectLogEntry};
 pub use blame::{compute_blame, BlameEntry, BlameLine};
 pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
@@ -192,17 +194,6 @@ pub use worktree_patch::{
     WorktreePatchOutcome, WorktreePatchScope, WorktreePatchSource, MAX_UNDO_SNAPSHOT_BYTES,
 };
 
-fn parse_remote_tracking_ref(name: &str) -> Option<(String, String)> {
-    let trimmed = name.strip_prefix("refs/remotes/").unwrap_or(name);
-    let mut parts = trimmed.splitn(2, '/');
-    let remote = parts.next()?.trim();
-    let branch = parts.next()?.trim();
-    if remote.is_empty() || branch.is_empty() {
-        return None;
-    }
-    Some((remote.to_string(), branch.to_string()))
-}
-
 fn head_branch_name(repo: &Repository) -> Result<String> {
     let head = repo.head()?;
     if !head.is_branch() {
@@ -243,96 +234,6 @@ fn ensure_clean_worktree(repo: &Repository, operation: Message) -> Result<()> {
     Ok(())
 }
 
-fn default_remote_name(repo: &Repository) -> Result<String> {
-    if let Ok(branch_name) = head_branch_name(repo) {
-        if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-            if let Ok(upstream) = branch.upstream() {
-                if let Some(upstream_name) = upstream.name()?.and_then(parse_remote_tracking_ref) {
-                    validate_remote_name(&upstream_name.0)?;
-                    return Ok(upstream_name.0);
-                }
-            }
-        }
-    }
-
-    let remote_names = repo.remotes()?;
-    if remote_names.is_empty() {
-        return Err(error(msg!("git.error.no_remotes")));
-    }
-
-    if remote_names
-        .iter()
-        .filter_map(|name| name.ok().flatten())
-        .any(|name| name == "origin")
-    {
-        return Ok("origin".to_string());
-    }
-
-    let name = remote_names
-        .iter()
-        .find_map(|name| name.ok().flatten())
-        .map(str::to_string)
-        .ok_or_else(|| error(msg!("git.error.no_usable_remotes")))?;
-    // Read straight out of .git/config, which git does not validate.
-    validate_remote_name(&name)?;
-    Ok(name)
-}
-
-fn pull_target(repo: &Repository, preferred_remote: Option<&str>) -> Result<(String, String)> {
-    let branch_name = head_branch_name(repo)?;
-    if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-        if let Ok(upstream) = branch.upstream() {
-            if let Some(upstream_name) = upstream.name()?.and_then(parse_remote_tracking_ref) {
-                if preferred_remote
-                    .map(|remote| remote == upstream_name.0)
-                    .unwrap_or(true)
-                {
-                    validate_remote_name(&upstream_name.0)?;
-                    validate_branch_name(&upstream_name.1)?;
-                    return Ok(upstream_name);
-                }
-            }
-        }
-    }
-
-    let remote_name = preferred_remote
-        .map(str::to_string)
-        .unwrap_or(default_remote_name(repo)?);
-    validate_remote_name(&remote_name)?;
-    validate_branch_name(&branch_name)?;
-    Ok((remote_name, branch_name))
-}
-
-fn push_target(
-    repo: &Repository,
-    preferred_remote: Option<&str>,
-) -> Result<(String, String, bool)> {
-    let branch_name = head_branch_name(repo)?;
-    if let Ok(branch) = repo.find_branch(&branch_name, git2::BranchType::Local) {
-        if let Ok(upstream) = branch.upstream() {
-            if let Some((remote_name, remote_branch)) =
-                upstream.name()?.and_then(parse_remote_tracking_ref)
-            {
-                if preferred_remote
-                    .map(|remote| remote == remote_name)
-                    .unwrap_or(true)
-                {
-                    validate_remote_name(&remote_name)?;
-                    validate_branch_name(&remote_branch)?;
-                    return Ok((remote_name, remote_branch, false));
-                }
-            }
-        }
-    }
-
-    let remote_name = preferred_remote
-        .map(str::to_string)
-        .unwrap_or(default_remote_name(repo)?);
-    validate_remote_name(&remote_name)?;
-    validate_branch_name(&branch_name)?;
-    Ok((remote_name, branch_name, true))
-}
-
 /// All the data gathered during a refresh, designed to be Send so it can
 /// be computed on a background thread and then applied on the main thread.
 pub struct RefreshData {
@@ -345,6 +246,8 @@ pub struct RefreshData {
     pub branches: Vec<BranchInfo>,
     pub tags: Vec<TagInfo>,
     pub remotes: Vec<RemoteInfo>,
+    /// Where pushing each local branch goes, by branch name.
+    pub push_targets: std::collections::HashMap<String, PushTarget>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<WorktreeInfo>,
     /// The current checkout's status, the same `Arc` its entry in `worktrees`
@@ -405,6 +308,7 @@ pub struct GitProject {
     branches: Vec<BranchInfo>,
     tags: Vec<TagInfo>,
     remotes: Vec<RemoteInfo>,
+    push_targets: std::collections::HashMap<String, PushTarget>,
     stashes: Vec<StashEntry>,
     worktrees: Vec<WorktreeInfo>,
     status: Arc<WorkingTreeStatus>,
@@ -496,6 +400,7 @@ impl GitProject {
             branches: Vec::new(),
             tags: Vec::new(),
             remotes: Vec::new(),
+            push_targets: std::collections::HashMap::new(),
             stashes: Vec::new(),
             worktrees: Vec::new(),
             status: Arc::new(WorkingTreeStatus::default()),
@@ -940,6 +845,12 @@ impl GitProject {
         &self.remotes
     }
 
+    /// Where pushing the branch checked out in `worktree_path` goes, as of the
+    /// last refresh. `None` with HEAD detached, or with no remote to push to.
+    pub fn push_target_at(&self, worktree_path: &Path) -> Option<&PushTarget> {
+        self.push_targets.get(&self.head_branch_at(worktree_path)?)
+    }
+
     /// The remote a default fetch should use for `worktree_path`.
     ///
     /// Derived from that checkout's own HEAD and upstream. A linked worktree on
@@ -1091,6 +1002,7 @@ impl GitProject {
         self.branches = carry_forward_branch_graph_state(&self.branches, data.branches);
         self.tags = data.tags;
         self.remotes = data.remotes;
+        self.push_targets = data.push_targets;
         self.stashes = data.stashes;
         self.worktrees = data.worktrees;
         self.status = data.status;

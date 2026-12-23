@@ -242,7 +242,6 @@
     "git.error.no_rebase_entries": "未提供交互式变基条目",
     "git.error.no_remotes": "尚未配置远程仓库，请先添加：git remote add origin <url>",
     "git.error.no_staged_changes": "没有已暂存的更改可提交。",
-    "git.error.no_usable_remotes": "没有可用的 git 远程配置。",
     "git.error.not_a_commit": "'{revision}' 无法解析为提交",
     "git.error.not_merging": "仓库当前不在合并状态（缺少 MERGE_HEAD，无法继续）。",
     "git.error.nothing_to_continue": "当前没有可继续的{operation}。",
