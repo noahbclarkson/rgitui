@@ -135,15 +135,32 @@ pub fn fair_shares(lengths: &[usize], budget: usize) -> Vec<usize> {
 /// Split unified-diff output, as `git diff` or `git show` print it, into the
 /// text before the first file and one entry per file.
 ///
+/// A conflicted file or a merge is printed as a combined diff, headed
+/// `diff --cc` or `diff --combined`. Those start a file too: left in the
+/// preamble or in the file before, their content would skip the rules here.
+///
 /// Counts come from the `+`/`-` lines of each section; status and the
 /// generated flag are left for the caller.
 pub fn split_unified_diff(text: &str) -> (String, Vec<PromptFileDiff>) {
     let mut preamble = String::new();
     let mut files: Vec<PromptFileDiff> = Vec::new();
+    // A combined diff has one `+`/`-` column per parent, as many as its hunk
+    // header has `@` beyond the first. Zero until that header.
+    let mut combined_columns: Option<usize> = None;
     for line in text.split_inclusive('\n') {
-        if let Some(header) = line.strip_prefix("diff --git ") {
+        let combined_header = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "));
+        let path = match combined_header {
+            Some(header) => Some(header.trim_end().trim_matches('"').to_string()),
+            None => line
+                .strip_prefix("diff --git ")
+                .map(|header| path_from_header(header.trim_end())),
+        };
+        if let Some(path) = path {
+            combined_columns = combined_header.map(|_| 0);
             files.push(PromptFileDiff {
-                path: path_from_header(header.trim_end()),
+                path,
                 status: 'M',
                 patch: String::new(),
                 additions: 0,
@@ -156,7 +173,19 @@ pub fn split_unified_diff(text: &str) -> (String, Vec<PromptFileDiff>) {
             preamble.push_str(line);
             continue;
         };
-        if line.starts_with('+') && !line.starts_with("+++ ") {
+        if let Some(columns) = combined_columns.as_mut() {
+            if line.starts_with("@@@") {
+                *columns = line.bytes().take_while(|byte| *byte == b'@').count() - 1;
+            } else {
+                let marks = &line.as_bytes()[..line.len().min(*columns)];
+                if marks.contains(&b'+') {
+                    file.additions += 1;
+                } else if marks.contains(&b'-') {
+                    file.deletions += 1;
+                }
+            }
+            file.binary |= line.starts_with("Binary files ");
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
             file.additions += 1;
         } else if line.starts_with('-') && !line.starts_with("--- ") {
             file.deletions += 1;
@@ -338,6 +367,24 @@ mod tests {
         assert_eq!((files[0].additions, files[0].deletions), (1, 1));
         assert_eq!(files[1].path, "src/x.rs");
         assert!(files[1].patch.starts_with("diff --git"));
+    }
+
+    /// Git prints conflicted files as `diff --cc`, before or after the others.
+    #[test]
+    fn a_combined_diff_is_a_file_of_its_own() {
+        let env = "diff --cc app/.env\nindex 1,2..0\n--- a/app/.env\n+++ b/app/.env\n\
+                   @@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +A=hunter2\n++=======\n+ A=hunter3\n++>>>>>>> side\n";
+        let source =
+            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1 @@\n+fn x() {}\n";
+        for text in [format!("{env}{source}"), format!("{source}{env}")] {
+            let (preamble, files) = split_unified_diff(&text);
+            assert_eq!(preamble, "");
+            assert_eq!(files.len(), 2);
+            let out = render_files(&files, 40_000);
+            assert!(!out.contains("hunter"), "{out}");
+            assert!(out.contains("[app/.env: 5 lines changed, content withheld]"));
+            assert!(out.contains("+fn x() {}"));
+        }
     }
 
     #[test]
