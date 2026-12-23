@@ -8,8 +8,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use futures::AsyncReadExt;
 use gpui::{App, AsyncApp, Global, ImgResourceLoader, Resource, SharedUri};
 use http_client::HttpClient;
-use rgitui_settings::{AppSettings, SettingsState};
-use rgitui_ui::{redact_email, AvatarCache, PersistedAvatar};
+use rgitui_ui::{avatars_enabled, redact_email, AvatarCache, PersistedAvatar};
 
 use crate::avatar_image_cache::{avatar_image_dir, prune_avatar_images, AvatarImageCache};
 use crate::github_data_service::now_secs;
@@ -49,20 +48,6 @@ enum ImageCheck {
     Exists,
     Missing,
     Unknown,
-}
-
-/// Whether avatar network lookups are allowed by `settings`.
-///
-/// Pure so the default-off contract can be tested without a running app.
-pub fn avatars_enabled(settings: &AppSettings) -> bool {
-    settings.fetch_avatars
-}
-
-/// Whether the running app's settings allow avatar network lookups. Off when
-/// no settings global has been installed yet.
-pub fn avatars_enabled_in(cx: &App) -> bool {
-    cx.try_global::<SettingsState>()
-        .is_some_and(|state| avatars_enabled(state.settings()))
 }
 
 /// The lookups waiting to run, and how many are running.
@@ -130,10 +115,10 @@ fn ensure_cache_loaded(cx: &mut App) {
 /// An author is looked up by email address only. A name is not an identity:
 /// the first GitHub account that happens to share one belongs to a stranger.
 ///
-/// A no-op until the user enables [`AppSettings::fetch_avatars`]: with the
+/// A no-op until the user enables `AppSettings::fetch_avatars`: with the
 /// default settings no lookup is queued and no request is made.
 pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
-    if !avatars_enabled_in(cx) {
+    if !avatars_enabled(cx) {
         return;
     }
     ensure_cache_loaded(cx);
@@ -186,7 +171,18 @@ pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
 /// The next address to look up. Retires the worker when the queue is empty:
 /// both happen in one step, so an address queued meanwhile always finds a
 /// worker.
+///
+/// Turning avatars off drops what is still queued. Those addresses may be
+/// asked about again at once if avatars are turned back on.
 fn next_lookup(cx: &mut App) -> Option<String> {
+    if !avatars_enabled(cx) {
+        let dropped = std::mem::take(&mut resolver(cx).queue);
+        let now = now_secs();
+        let cache = cx.global_mut::<AvatarCache>();
+        for email in dropped {
+            cache.set_unavailable(email, now);
+        }
+    }
     let resolver = resolver(cx);
     let Some(email) = resolver.queue.pop_front() else {
         resolver.workers = resolver.workers.saturating_sub(1);
@@ -470,18 +466,57 @@ mod tests {
         assert_eq!(github_noreply_avatar("user@github.com"), None);
     }
 
+    fn set_fetch_avatars(on: bool, cx: &mut App) {
+        cx.global_mut::<rgitui_settings::SettingsState>()
+            .settings_mut()
+            .fetch_avatars = on;
+    }
+
+    /// A cache file written before the setting existed, or while it was on,
+    /// still holds URLs, and drawing one downloads it.
     #[test]
-    fn default_settings_queue_no_avatar_lookups() {
-        let settings = AppSettings::default();
-        assert!(!avatars_enabled(&settings));
-        assert!(AvatarResolver::default().queue.is_empty());
+    fn a_remembered_avatar_is_not_drawn_while_avatars_are_off() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            rgitui_settings::init_test(cx);
+            let mut cache = AvatarCache::new();
+            cache.set_resolved("ada@example.com".into(), "https://a.test/1".into());
+            cx.set_global(cache);
+
+            assert_eq!(rgitui_ui::shown_avatar_url("ada@example.com", cx), None);
+            set_fetch_avatars(true, cx);
+            assert_eq!(
+                rgitui_ui::shown_avatar_url("ada@example.com", cx).as_deref(),
+                Some("https://a.test/1")
+            );
+        });
     }
 
     #[test]
-    fn enabling_the_toggle_allows_direct_resolution_without_plaintext_search() {
-        let mut settings = AppSettings::default();
-        settings.fetch_avatars = true;
-        assert!(avatars_enabled(&settings));
+    fn lookups_are_not_queued_while_off_and_are_dropped_when_turned_off() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            rgitui_settings::init_test(cx);
+            cx.set_global(AvatarCache::new());
+            resolve_avatars(vec!["ada@example.com".into()], cx);
+            assert!(resolver(cx).queue.is_empty());
+            assert!(!resolver(cx).disk_load_started);
+
+            cx.global_mut::<AvatarCache>()
+                .mark_pending("ada@example.com");
+            resolver(cx).queue.push_back("ada@example.com".into());
+            resolver(cx).workers = 1;
+            assert_eq!(next_lookup(cx), None);
+            assert!(resolver(cx).queue.is_empty());
+            assert_eq!(resolver(cx).workers, 0);
+            assert!(cx
+                .global::<AvatarCache>()
+                .needs_fetch("ada@example.com", now_secs()));
+        });
+    }
+
+    #[test]
+    fn a_gravatar_url_never_holds_the_address() {
         let url = gravatar_url("author@example.com", AVATAR_SIZE);
         assert!(!url.contains("author@example.com"));
         assert!(!url.contains("author%40example.com"));

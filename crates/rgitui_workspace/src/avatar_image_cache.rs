@@ -117,11 +117,13 @@ fn write_atomically(path: &Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else {
         return;
     };
-    if std::fs::create_dir_all(dir).is_err() {
+    if rgitui_settings::create_private_dir_all(dir).is_err() {
         return;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    if rgitui_settings::write_private_file(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, path).is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
     }
 }

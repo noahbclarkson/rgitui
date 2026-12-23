@@ -409,8 +409,8 @@ impl DetailHeader<'_> {
     }
 }
 
-/// A 16px author picture, or the author's initial while it loads or when
-/// there is none.
+/// A 16px author picture, or the author's initial while it loads, when there
+/// is none, or while fetching avatars is off.
 pub(crate) fn avatar(url: Option<&str>, name: &str, size: gpui::Rems, cx: &App) -> AnyElement {
     let colors = cx.colors();
     let initial: SharedString = name
@@ -432,7 +432,7 @@ pub(crate) fn avatar(url: Option<&str>, name: &str, size: gpui::Rems, cx: &App) 
             .child(initial)
             .into_any_element()
     };
-    let content = match url {
+    let content = match url.filter(|_| rgitui_ui::avatars_enabled(cx)) {
         Some(url) => {
             let loading = initial.clone();
             let failed = initial.clone();

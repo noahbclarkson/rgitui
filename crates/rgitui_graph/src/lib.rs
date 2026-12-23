@@ -28,9 +28,9 @@ use rgitui_settings::{
 };
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, Button, ButtonSize, CheckState, Checkbox, ContextMenu, ContextMenuItem,
-    EmptyState, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionDuration,
-    MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
+    shown_avatar_url, Badge, Button, ButtonSize, CheckState, Checkbox, ContextMenu,
+    ContextMenuItem, EmptyState, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+    MotionDuration, MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
 };
 
 use crate::menu::MenuContext;
@@ -3950,10 +3950,7 @@ impl Render for GraphView {
                                     .size_full(),
                                 )
                                 .when(avatar_here, |cell| {
-                                    let avatar_url = cx
-                                        .try_global::<AvatarCache>()
-                                        .and_then(|cache| cache.avatar_url(&author_email))
-                                        .map(|url| url.to_string());
+                                    let avatar_url = shown_avatar_url(&author_email, cx);
                                     let (left, top, size) =
                                         graph_avatar_bounds(node_x, row_height, compact_mul);
                                     // Ringed in the lane's colour, which ties the
@@ -4145,10 +4142,7 @@ impl Render for GraphView {
                                     .overflow_x_hidden()
                                     .tooltip(Tooltip::text(author_tooltip))
                                     .when(avatar_by_author, |el| {
-                                        let avatar_url = cx
-                                            .try_global::<AvatarCache>()
-                                            .and_then(|cache| cache.avatar_url(&author_email))
-                                            .map(|url| url.to_string());
+                                        let avatar_url = shown_avatar_url(&author_email, cx);
                                         el.child(render_author_avatar(
                                             avatar_url,
                                             initials.clone(),

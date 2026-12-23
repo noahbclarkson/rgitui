@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use gpui::Global;
+use gpui::{App, Global};
+use rgitui_settings::SettingsState;
 
 static DISK_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -18,6 +19,26 @@ pub fn redact_email(email: &str) -> String {
         }
         _ => "***".to_string(),
     }
+}
+
+/// Whether the user lets rgitui fetch avatars. Off when no settings global has
+/// been installed yet.
+pub fn avatars_enabled(cx: &App) -> bool {
+    cx.try_global::<SettingsState>()
+        .is_some_and(|state| state.settings().fetch_avatars)
+}
+
+/// The picture to draw for `email`, or `None` while avatars are off.
+///
+/// Views ask here and not the cache itself: the cache file outlives the
+/// setting, and drawing a remembered URL downloads the image again.
+pub fn shown_avatar_url(email: &str, cx: &App) -> Option<String> {
+    if !avatars_enabled(cx) {
+        return None;
+    }
+    cx.try_global::<AvatarCache>()?
+        .avatar_url(email)
+        .map(str::to_string)
 }
 
 /// How long "this address has no picture anywhere" stands before the sources
