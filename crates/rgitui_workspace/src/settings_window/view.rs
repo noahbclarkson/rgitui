@@ -63,6 +63,19 @@ const QUICK_REFERENCE_COMMANDS: &[(CommandId, &str)] = &[
 pub(super) const SETTINGS_TAB_INDEX_BASE: isize = 100;
 
 const SETTINGS_SIDEBAR_WIDTH: f32 = 220.;
+
+fn auto_fetch_options() -> Vec<rgitui_ui::SelectOption> {
+    AutoFetchInterval::ALL
+        .iter()
+        .map(|interval| {
+            let label = match interval.minutes() {
+                0 => t!("settings.auto_fetch.off"),
+                minutes => tp!("settings.auto_fetch.minutes", minutes),
+            };
+            rgitui_ui::SelectOption::new(interval.to_string(), label)
+        })
+        .collect()
+}
 const SETTINGS_CONTENT_PADDING: f32 = 28.;
 
 /// Clean up a secret pasted from the clipboard, or say why it was refused.
@@ -70,16 +83,16 @@ const SETTINGS_CONTENT_PADDING: f32 = 28.;
 /// Pure and testable. The old code took `text.lines().next()`, so a key that
 /// arrived wrapped across lines was silently truncated while the UI reported a
 /// successful import — and then failed with a 401 at request time.
-pub(super) fn sanitize_pasted_secret(text: &str) -> Result<String, &'static str> {
+pub(super) fn sanitize_pasted_secret(text: &str) -> Result<String, SharedString> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("The clipboard did not contain any text.");
+        return Err(t!("settings.secret.empty"));
     }
     if trimmed.lines().count() > 1 {
-        return Err("That looks like more than one line. Copy just the key and try again.");
+        return Err(t!("settings.secret.lines"));
     }
     if trimmed.contains(char::is_whitespace) {
-        return Err("That contains spaces. Copy just the key and try again.");
+        return Err(t!("settings.secret.spaces"));
     }
     Ok(trimmed.to_string())
 }
@@ -559,15 +572,7 @@ impl SettingsView {
 
         let auto_fetch_select = cx.new(|cx| {
             let mut select = rgitui_ui::Select::new("auto-fetch-select", cx);
-            select.set_options(
-                AutoFetchInterval::ALL
-                    .iter()
-                    .map(|interval| {
-                        rgitui_ui::SelectOption::new(interval.to_string(), interval.to_string())
-                    })
-                    .collect(),
-                cx,
-            );
+            select.set_options(auto_fetch_options(), cx);
             select.set_selected(Some(settings.auto_fetch_interval.to_string().into()), cx);
             select
         });
@@ -739,6 +744,9 @@ impl SettingsView {
         cx.observe_global::<rgitui_i18n::ActiveLanguage>(|this, cx| {
             this.translate_placeholders(cx);
             this.sync_model_picker(cx);
+            this.auto_fetch_select.update(cx, |select, cx| {
+                select.set_options(auto_fetch_options(), cx)
+            });
         })
         .detach();
 
@@ -1100,12 +1108,12 @@ impl SettingsView {
 
     pub(super) fn import_from_clipboard(&mut self, field: MaskedField, cx: &mut Context<Self>) {
         let Some(clipboard) = cx.read_from_clipboard() else {
-            self.set_feedback("Clipboard did not contain text.", true, cx);
+            self.set_feedback(t!("settings.secret.empty"), true, cx);
             return;
         };
 
         let Some(text) = clipboard.text() else {
-            self.set_feedback("Clipboard did not contain text.", true, cx);
+            self.set_feedback(t!("settings.secret.empty"), true, cx);
             return;
         };
 
@@ -1128,7 +1136,7 @@ impl SettingsView {
         }
 
         self.feedback_generation = self.feedback_generation.wrapping_add(1);
-        self.feedback_message = Some("Imported secret from clipboard.".into());
+        self.feedback_message = Some(t!("settings.secret.imported").to_string());
         self.feedback_is_error = false;
         self.save_settings(cx);
     }
@@ -1897,9 +1905,9 @@ impl SettingsView {
 
         if self.detected_terminals.is_empty() {
             let msg = if self.detection_complete {
-                "No terminals detected on this system."
+                t!("settings.terminal.none")
             } else {
-                "Detecting available terminals..."
+                t!("settings.terminal.detecting")
             };
             terminal_section =
                 terminal_section.child(Label::new(msg).size(LabelSize::XSmall).color(Color::Muted));
@@ -1994,9 +2002,9 @@ impl SettingsView {
 
         if self.detected_editors.is_empty() {
             let msg = if self.detection_complete {
-                "No editors detected on this system."
+                t!("settings.editor.none")
             } else {
-                "Detecting available editors..."
+                t!("settings.editor.detecting")
             };
             editor_section =
                 editor_section.child(Label::new(msg).size(LabelSize::XSmall).color(Color::Muted));

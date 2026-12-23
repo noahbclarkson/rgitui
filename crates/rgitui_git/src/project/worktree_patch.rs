@@ -582,21 +582,17 @@ fn scoped_hunks(
         if old_blob.is_some() && !is_regular_blob_mode(delta.old_file().mode())
             || new_blob.is_some() && !is_regular_blob_mode(delta.new_file().mode())
         {
-            anyhow::bail!(
-                "Can't patch {} because one side is not a regular file. Symbolic links and submodules are not supported by working-tree content patches.",
-                file_path.display()
-            );
+            return Err(error(msg!(
+                "git.patch.not_regular",
+                path = file_path.display()
+            )));
         }
         // Validate both canonical sides before asking libgit2 for line hunks.
         // Binary/invalid text must never be silently replacement-decoded.
         blob_text(repo, old_blob, file_path)?;
         blob_text(repo, new_blob, file_path)?;
-        let patch = git2::Patch::from_diff(&diff, delta_index)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Can't patch {} because Git does not expose it as a textual diff.",
-                file_path.display()
-            )
-        })?;
+        let patch = git2::Patch::from_diff(&diff, delta_index)?
+            .ok_or_else(|| error(msg!("git.patch.not_text", path = file_path.display())))?;
 
         let mut hunks = Vec::with_capacity(patch.num_hunks());
         for hunk_index in 0..patch.num_hunks() {
@@ -615,11 +611,8 @@ fn scoped_hunks(
                     '+' => {
                         if let Some(new) = line.new_lineno() {
                             let text = std::str::from_utf8(line.content())
-                                .with_context(|| {
-                                    format!(
-                                        "Can't patch {} because its canonical Git content is not valid UTF-8.",
-                                        file_path.display()
-                                    )
+                                .map_err(|_| {
+                                    error(msg!("git.patch.not_text", path = file_path.display()))
                                 })?
                                 .as_bytes()
                                 .to_vec();
@@ -632,11 +625,8 @@ fn scoped_hunks(
                     '-' => {
                         if let Some(old) = line.old_lineno() {
                             let text = std::str::from_utf8(line.content())
-                                .with_context(|| {
-                                    format!(
-                                        "Can't patch {} because its canonical Git content is not valid UTF-8.",
-                                        file_path.display()
-                                    )
+                                .map_err(|_| {
+                                    error(msg!("git.patch.not_text", path = file_path.display()))
                                 })?
                                 .as_bytes()
                                 .to_vec();
@@ -665,12 +655,11 @@ fn scoped_hunks(
         });
     }
 
-    anyhow::bail!(
-        "{} is unchanged between {}, so there is nothing to apply or revert. Pick a file that \
-         differs between them.",
-        file_path.display(),
-        source.label()
-    )
+    Err(error(msg!(
+        "git.patch.unchanged",
+        path = file_path.display(),
+        source = source.label()
+    )))
 }
 
 fn blob_text(repo: &Repository, blob: Option<Oid>, file_path: &Path) -> Result<String> {
@@ -680,12 +669,7 @@ fn blob_text(repo: &Repository, blob: Option<Oid>, file_path: &Path) -> Result<S
             let blob = repo.find_blob(oid)?;
             std::str::from_utf8(blob.content())
                 .map(str::to_owned)
-                .with_context(|| {
-                    format!(
-                        "Can't patch {} because its canonical Git content is not valid UTF-8.",
-                        file_path.display()
-                    )
-                })
+                .map_err(|_| error(msg!("git.patch.not_text", path = file_path.display())))
         }
     }
 }
@@ -1149,11 +1133,11 @@ pub fn apply_worktree_patch(
         WorktreePatchScope::File | WorktreePatchScope::Lines(_) => None,
         WorktreePatchScope::Hunk(index) => {
             if *index >= hunks.len() {
-                anyhow::bail!(
-                    "Hunk {} is no longer part of {}'s diff — reselect the hunk and try again.",
-                    index + 1,
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.patch.hunk_gone",
+                    hunk = index + 1,
+                    path = file_path.display()
+                )));
             }
             Some(HashSet::from([*index]))
         }
@@ -1163,11 +1147,7 @@ pub fn apply_worktree_patch(
         WorktreePatchScope::Lines(pairs) => {
             let selected = SelectedLines::from_pairs(pairs);
             if selected.is_empty() {
-                anyhow::bail!(
-                    "No added or removed lines are selected, so there is nothing to {}. Select \
-                     the lines you want first.",
-                    direction.verb()
-                );
+                return Err(error(msg!("git.patch.no_lines")));
             }
             Some(selected)
         }
@@ -1189,12 +1169,11 @@ pub fn apply_worktree_patch(
     .context("Lines of valid UTF-8 made up a text that is not")?;
 
     if target_text == base_text {
-        anyhow::bail!(
-            "None of the selected lines are part of {}'s diff against {} — reselect them and \
-             try again.",
-            file_path.display(),
-            source.label()
-        );
+        return Err(error(msg!(
+            "git.patch.lines_gone",
+            path = file_path.display(),
+            source = source.label()
+        )));
     }
 
     // The whole file moving to a side that does not have it is a deletion, not
@@ -1212,31 +1191,24 @@ pub fn apply_worktree_patch(
     let existing_text = existing_canonical
         .as_deref()
         .map(|bytes| {
-            std::str::from_utf8(bytes).map(str::to_owned).with_context(|| {
-                format!(
-                    "Can't {} {} because its canonical working-tree content is not valid UTF-8. No file was changed.",
-                    direction.verb(),
-                    file_path.display()
-                )
-            })
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| error(msg!("git.patch.not_text", path = file_path.display())))
         })
         .transpose()?;
 
     if deletes_file {
         let Some(existing_text) = existing_text.as_deref() else {
-            anyhow::bail!(
-                "{} is already absent from the working tree, so there is nothing to {}.",
-                file_path.display(),
-                direction.verb()
-            );
+            return Err(error(msg!(
+                "git.patch.file_absent",
+                path = file_path.display()
+            )));
         };
         if existing_text != base_text {
-            anyhow::bail!(
-                "Can't {} the deletion of {}: the file has uncommitted edits that would be lost. \
-                 Commit or stash them, then try again.",
-                direction.verb(),
-                file_path.display()
-            );
+            return Err(error(msg!(
+                "git.patch.deletion_dirty",
+                path = file_path.display()
+            )));
         }
         replace_file_if_unchanged(&workdir, file_path, &existing, &None, direction.verb())?;
         return Ok(WorktreePatchOutcome {
@@ -1323,10 +1295,10 @@ pub fn restore_worktree_files(
     for snapshot in snapshots {
         validate_relative_file_path(&snapshot.path)?;
         if read_worktree_file_state(&workdir, &snapshot.path)? != snapshot.expected_after {
-            anyhow::bail!(
-                "Can't undo the change to '{}': the file was edited after the operation. Those later edits were left untouched.",
-                snapshot.path.display()
-            );
+            return Err(error(msg!(
+                "git.patch.undo_edited",
+                path = snapshot.path.display()
+            )));
         }
     }
 

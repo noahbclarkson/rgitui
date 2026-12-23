@@ -175,7 +175,7 @@ impl Workspace {
                     this.home.update(cx, |home, _| home.forget_glance(&workdir));
                     this.open_repo_from_ui(workdir, cx);
                 }
-                Err(error) => this.show_toast(error.to_string(), ToastKind::Error, cx),
+                Err(error) => this.show_toast(rgitui_git::error_text(&error), ToastKind::Error, cx),
             })
             .ok();
         })

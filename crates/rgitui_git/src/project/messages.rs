@@ -48,6 +48,11 @@ pub(crate) fn error_message(error: &anyhow::Error) -> Message {
         })
 }
 
+/// `error` as a user reads it, in the active language.
+pub fn error_text(error: &anyhow::Error) -> String {
+    error_message(error).translated().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

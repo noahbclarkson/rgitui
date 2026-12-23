@@ -46,6 +46,8 @@
 
 use std::sync::Arc;
 
+use rgitui_i18n::t;
+
 use super::conflict::{
     self, BindingSource, BindingSpec, ConflictReport, NormalizedKeystroke, NO_ACTION,
 };
@@ -428,15 +430,18 @@ fn shadow_of(
 /// Explains where a command's keystroke went.
 fn shadow_message(display: &str, winner: &BindingSpec) -> String {
     if winner.action == NO_ACTION {
-        return format!("`{display}` was removed by keymap.json.");
+        return t!("keymap.note.removed", keystrokes = display).to_string();
     }
     let winner_label = command_for_action(&winner.action)
-        .map(|id| format!("`{}`", id.description()))
-        .unwrap_or_else(|| format!("`{}`", winner.action));
-    format!(
-        "`{display}` now runs {winner_label} ({}), so it no longer reaches this command.",
-        winner.source
+        .map(|id| id.description().to_string())
+        .unwrap_or_else(|| winner.action.to_string());
+    t!(
+        "keymap.note.taken",
+        keystrokes = display,
+        command = winner_label,
+        source = winner.source
     )
+    .to_string()
 }
 
 /// The summary shown before the keymap has loaded, built once.

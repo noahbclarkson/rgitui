@@ -359,6 +359,17 @@ impl AutoFetchInterval {
         AutoFetchInterval::FifteenMinutes,
         AutoFetchInterval::ThirtyMinutes,
     ];
+
+    /// Minutes between fetches, or 0 while automatic fetching is off.
+    pub fn minutes(self) -> usize {
+        match self {
+            AutoFetchInterval::Disabled => 0,
+            AutoFetchInterval::OneMinute => 1,
+            AutoFetchInterval::FiveMinutes => 5,
+            AutoFetchInterval::FifteenMinutes => 15,
+            AutoFetchInterval::ThirtyMinutes => 30,
+        }
+    }
 }
 
 impl fmt::Display for AutoFetchInterval {

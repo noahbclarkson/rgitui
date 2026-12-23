@@ -2770,11 +2770,12 @@ impl GitIndexLock {
             .write(true)
             .create_new(true)
             .open(&lock_path)
-            .with_context(|| {
-                format!(
-                    "Could not lock Git index '{}'; another Git operation may still be running",
+            .map_err(|cause| match cause.kind() {
+                std::io::ErrorKind::AlreadyExists => error(msg!("git.index_locked")),
+                _ => anyhow::Error::new(cause).context(format!(
+                    "Could not lock Git index '{}'",
                     index_path.display()
-                )
+                )),
             })?;
         let lock = Self {
             index_path,
@@ -2932,10 +2933,10 @@ fn apply_conflict_side(
     )?;
     let original_worktree = capture_worktree_entry(&worktree_file)?;
     if !original_worktree.matches_conflict_snapshot(&snapshot.worktree) {
-        anyhow::bail!(
-            "'{}' changed outside the conflict resolver. Reload it before choosing a side so no edits are overwritten.",
-            file_path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed",
+            file = file_path.display()
+        )));
     }
 
     // Filters may execute arbitrary processes and take long enough for another
@@ -3146,10 +3147,10 @@ fn apply_conflict_resolution(
             snapshot: loaded_snapshot,
         } => {
             if !original_worktree.matches_conflict_snapshot(&loaded_snapshot.worktree) {
-                anyhow::bail!(
-                    "'{}' changed outside the conflict resolver. Reload it before saving so no edits are overwritten.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.changed",
+                    file = file_path.display()
+                )));
             }
             let worktree_result = result
                 .as_ref()
@@ -3159,17 +3160,17 @@ fn apply_conflict_resolution(
         }
         ConflictResolutionInput::WorkingTree { .. } => {
             let content = current_worktree.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "'{}' does not exist in the working tree. Choose the deleted side explicitly instead.",
-                    file_path.display()
-                )
+                error(msg!(
+                    "git.resolve_conflict.missing",
+                    file = file_path.display()
+                ))
             })?;
             let marker_size = conflict_marker_size(&repo, file_path, &snapshot);
             if contains_conflict_markers(&content, marker_size) {
-                anyhow::bail!(
-                    "'{}' still contains conflict markers. Remove them in your editor before staging the working copy.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.markers",
+                    file = file_path.display()
+                )));
             }
             let fallback_mode = conflict
                 .our
@@ -3181,10 +3182,10 @@ fn apply_conflict_resolution(
             let mode = regular_worktree_mode(&repo, &worktree_file, fallback_mode)?;
             let canonical_content = clean_worktree_bytes(worktree_path, file_path, &content)?;
             if contains_conflict_markers(&canonical_content, marker_size) {
-                anyhow::bail!(
-                    "'{}' still contains conflict markers after applying Git's clean filters. Remove them in your editor before staging the working copy.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.markers_filtered",
+                    file = file_path.display()
+                )));
             }
             (Some(canonical_content), mode, None)
         }
@@ -3201,10 +3202,10 @@ fn apply_conflict_resolution(
     match result_oid {
         Some(result_oid) => {
             if result_mode & 0o170000 != 0o100000 {
-                anyhow::bail!(
-                    "'{}' is not a regular file. Choose Current or Incoming as a whole-file resolution.",
-                    file_path.display()
-                );
+                return Err(error(msg!(
+                    "git.resolve_conflict.not_regular",
+                    file = file_path.display()
+                )));
             }
             conflict
                 .our
@@ -3297,10 +3298,10 @@ fn verify_conflict_snapshot(
         snapshot.theirs_oid.zip(snapshot.theirs_mode),
     );
     if actual != expected {
-        anyhow::bail!(
-            "The conflict for '{}' changed while the resolver was open. Reload it before saving.",
-            file_path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = file_path.display()
+        )));
     }
     Ok(())
 }
@@ -3312,10 +3313,10 @@ fn reload_conflict_index(
 ) -> Result<git2::IndexConflict> {
     index.read(true)?;
     let conflict = index.conflict_get(file_path).map_err(|_| {
-        anyhow::anyhow!(
-            "The conflict for '{}' changed while the resolution was being prepared. Reload it before saving.",
-            file_path.display()
-        )
+        error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = file_path.display()
+        ))
     })?;
     verify_conflict_snapshot(&conflict, snapshot, file_path)?;
     Ok(conflict)
@@ -3338,14 +3339,14 @@ fn regular_worktree_mode(
     path: &AnchoredWorktreePath,
     fallback_mode: u32,
 ) -> Result<u32> {
-    let metadata = path.symlink_metadata()?.ok_or_else(|| {
-        anyhow::anyhow!("'{}' no longer exists in the working tree", path.display())
-    })?;
+    let metadata = path
+        .symlink_metadata()?
+        .ok_or_else(|| error(msg!("git.resolve_conflict.missing", file = path.display())))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!(
-            "'{}' is not a regular file. Choose Current or Incoming as a whole-file resolution.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.not_regular",
+            file = path.display()
+        )));
     }
 
     #[cfg(unix)]
@@ -3847,10 +3848,10 @@ fn write_regular_worktree_file_inner(
                 );
             }
         }
-        anyhow::bail!(
-            "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = path.display()
+        )));
     }
 
     if let Err(publish_error) =
@@ -4106,10 +4107,7 @@ fn displace_worktree_entry_if_matches(
     let displaced = capture_worktree_entry_named(path, &backup_path)?;
     if !displaced.exactly_matches(expected) {
         match restore_displaced_entry(path, &backup_path, &displaced) {
-            Ok(()) => anyhow::bail!(
-                "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-                path.display()
-            ),
+            Ok(()) => return Err(error(msg!("git.resolve_conflict.changed_since", file = path.display()))),
             Err(error) => anyhow::bail!(
                 "'{}' changed while the conflict resolution was being prepared. Its displaced entry was retained at '{}' because it could not be restored: {error}",
                 path.display(),
@@ -4251,10 +4249,10 @@ fn ensure_worktree_entry_matches(
     path.verify_parent_binding()?;
     let current = capture_worktree_entry(path)?;
     if !current.exactly_matches(expected) {
-        anyhow::bail!(
-            "'{}' changed while the conflict resolution was being prepared. Reload it so no edits are overwritten.",
-            path.display()
-        );
+        return Err(error(msg!(
+            "git.resolve_conflict.changed_since",
+            file = path.display()
+        )));
     }
     Ok(())
 }

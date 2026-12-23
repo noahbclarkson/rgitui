@@ -1315,13 +1315,13 @@ impl Workspace {
                             return;
                         }
                         let entry = if invalid_commit {
-                            ViewCacheEntry::Unavailable("Invalid commit identifier".to_string())
+                            ViewCacheEntry::Unavailable(t!("blame.no_commit").to_string())
                         } else {
                             match rgitui_git::compute_blame(&repo1, &blame_path, commit_oid) {
                                 Ok(lines) if !lines.is_empty() => ViewCacheEntry::Ready(lines),
-                                Ok(_) => ViewCacheEntry::Unavailable(
-                                    "The file has no blameable lines".to_string(),
-                                ),
+                                Ok(_) => {
+                                    ViewCacheEntry::Unavailable(t!("blame.no_lines").to_string())
+                                }
                                 Err(error) => ViewCacheEntry::Unavailable(error.to_string()),
                             }
                         };
@@ -1338,7 +1338,7 @@ impl Workspace {
                             return;
                         }
                         let entry = if invalid_commit {
-                            ViewCacheEntry::Unavailable("Invalid commit identifier".to_string())
+                            ViewCacheEntry::Unavailable(t!("blame.no_commit").to_string())
                         } else {
                             match rgitui_git::compute_file_history_at(
                                 &repo2,
@@ -1350,7 +1350,7 @@ impl Workspace {
                                     ViewCacheEntry::Ready(commits)
                                 }
                                 Ok(_) => ViewCacheEntry::Unavailable(
-                                    "The file has no committed history".to_string(),
+                                    t!("file_history.no_commits").to_string(),
                                 ),
                                 Err(error) => ViewCacheEntry::Unavailable(error.to_string()),
                             }

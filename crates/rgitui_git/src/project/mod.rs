@@ -15,7 +15,7 @@ mod history_cache;
 mod hooks;
 mod identity;
 mod local_ops;
-mod messages;
+pub(crate) mod messages;
 mod network;
 mod prompt_diff;
 mod rebase;
@@ -162,6 +162,7 @@ pub use identity::{
     GlobalConfig, Identity, IdentityInfo, SshPublicKey,
 };
 pub use local_ops::CommitOptions;
+pub use messages::error_text;
 pub use prompt_diff::{
     compute_prompt_diff, compute_range_prompt, linguist_generated_paths, recent_commit_subjects,
     PromptDiffBase, PromptFileDiff, RangePrompt,
