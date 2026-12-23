@@ -830,6 +830,14 @@ pub(crate) fn previous_branch(repo: &Repository, current: Option<&str>) -> Optio
         })
 }
 
+/// The local branch the checkout at `worktree_path` was most recently
+/// switched away from, which `git switch -` would return to.
+pub fn previous_branch_in(worktree_path: &Path) -> Option<String> {
+    let repo = Repository::open(worktree_path).ok()?;
+    let (current, _, _) = head_summary(&repo);
+    previous_branch(&repo, current.as_deref())
+}
+
 /// Build a [`WorktreeInfo`] for the checkout at `path` by opening it directly.
 fn worktree_info_at(
     name: String,

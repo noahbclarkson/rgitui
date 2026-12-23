@@ -5,6 +5,7 @@ mod bisect;
 mod blame;
 #[cfg(feature = "perf")]
 mod census;
+mod checkout;
 mod content;
 mod diff;
 mod failure;
@@ -22,6 +23,7 @@ mod reflog;
 mod refresh;
 mod review;
 mod search;
+mod sequencer;
 mod signing;
 mod submodule;
 mod watcher;
@@ -161,13 +163,14 @@ pub use prompt_diff::{
     PromptDiffBase, PromptFileDiff, RangePrompt,
 };
 pub use reflog::{compute_reflog, ReflogEntryInfo};
-pub use refresh::gather_refresh_data;
 pub use refresh::{enrich_commit_info, extract_co_authors};
+pub use refresh::{gather_refresh_data, previous_branch_in};
 pub use review::{
     compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
     ReviewSummary,
 };
 pub use search::git_grep;
+pub use sequencer::prepared_commit_message;
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
     GpgSecretKey, SignPlan, SignatureFormat,
@@ -209,13 +212,10 @@ fn head_branch_name(repo: &Repository) -> Result<String> {
 /// untracked file as "dirty" made a single un-ignored scratch file block branch
 /// switching entirely, with no way to proceed short of deleting it.
 ///
-/// This is only safe because every operation gated on it refuses on its own,
-/// and names the file, when it would actually overwrite an untracked file: the
-/// CLI-backed operations (pull, rebase) do so natively, and the git2-backed
-/// checkout and fast-forward merge paths go through
-/// [`local_ops::checkout_tree_safe`], which never force-checkouts. Any new
-/// caller must hold to that — a forced checkout behind this relaxed guard
-/// silently destroys untracked files.
+/// This is only safe because the operations gated on it (pull, rebase) run
+/// git, which refuses on its own, and names the file, when it would actually
+/// overwrite an untracked file. Any new caller must hold to that — a forced
+/// checkout behind this relaxed guard silently destroys untracked files.
 fn repo_has_worktree_changes(repo: &Repository) -> Result<bool> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(false)

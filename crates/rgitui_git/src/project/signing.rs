@@ -32,6 +32,15 @@ impl SignatureFormat {
             _ => SignatureFormat::OpenPgp,
         }
     }
+
+    /// The value of `gpg.format` that means this format.
+    pub(crate) fn config_name(self) -> &'static str {
+        match self {
+            SignatureFormat::OpenPgp => "openpgp",
+            SignatureFormat::X509 => "x509",
+            SignatureFormat::Ssh => "ssh",
+        }
+    }
 }
 
 /// The signing settings in git's config, as read from one repository (or the

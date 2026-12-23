@@ -767,7 +767,7 @@ impl GitProject {
 
 #[cfg(test)]
 mod tests {
-    use super::super::local_ops::{abort_in_progress_operation, continue_in_progress_operation};
+    use super::super::sequencer::{abort_in_progress_operation, continue_in_progress_operation};
     use super::*;
     use rgitui_test_support::TempRepo;
 

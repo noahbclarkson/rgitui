@@ -367,6 +367,13 @@ impl Picker {
         cx.notify();
     }
 
+    /// A placeholder that names something, over the one from [`Self::set_text`].
+    pub fn set_placeholder(&mut self, placeholder: SharedString, cx: &mut Context<Self>) {
+        self.query_editor
+            .update(cx, |input, _| input.set_placeholder(placeholder));
+        cx.notify();
+    }
+
     pub fn set_rows(&mut self, rows: Vec<PickerRow>, cx: &mut Context<Self>) {
         self.rows = rows;
         self.refresh_matches(cx);

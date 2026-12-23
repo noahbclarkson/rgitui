@@ -1,9 +1,12 @@
+use std::path::PathBuf;
+
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, KeyDownEvent,
     Pixels, Render, SharedString, Window,
 };
 use rgitui_ai::{format_tokens, CommitStyle, TokenUsage};
+use rgitui_git::RepoState;
 use rgitui_i18n::{key, t, tp, Message};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::text_actions;
@@ -214,6 +217,17 @@ fn auto_collapses(staged_count: usize, amend: bool, fields_empty: bool, ai_idle:
     staged_count == 0 && !amend && fields_empty && ai_idle
 }
 
+/// A merge, cherry-pick, revert or rebase waiting to be concluded.
+///
+/// Two values differ whenever git may have prepared another message: in
+/// another checkout, or once a commit moved the operation to its next step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoppedOperation {
+    pub worktree_path: PathBuf,
+    pub state: RepoState,
+    pub head: Option<git2::Oid>,
+}
+
 pub struct CommitPanel {
     summary_editor: Entity<TextInput>,
     description_editor: Entity<TextInput>,
@@ -241,6 +255,12 @@ pub struct CommitPanel {
     /// The HEAD message amend filled the editors with, so switching amend
     /// back off can take it out again if it was left untouched.
     amend_prefill: Option<String>,
+    /// The operation stopped in the checkout being committed to, which the
+    /// next commit concludes.
+    stopped: Option<StoppedOperation>,
+    /// The message git prepared for that commit, once the editors were filled
+    /// with it, so it goes away with the operation if left untouched.
+    operation_prefill: Option<String>,
     /// Skip hooks for the next commit only, overriding the setting; `None`
     /// follows the setting.
     skip_hooks_override: Option<bool>,
@@ -327,6 +347,8 @@ impl CommitPanel {
             fields_empty: true,
             held_open: false,
             amend_prefill: None,
+            stopped: None,
+            operation_prefill: None,
             skip_hooks_override: None,
         }
     }
@@ -411,7 +433,7 @@ impl CommitPanel {
     /// the last commit is the most common reason to amend.
     pub fn can_commit(&self, cx: &Context<Self>) -> bool {
         commit_ready(
-            !self.summary_editor.read(cx).is_empty(),
+            !self.summary_editor.read(cx).text().trim().is_empty(),
             self.staged_count,
             self.amend,
         )
@@ -440,6 +462,7 @@ impl CommitPanel {
             .update(cx, |e: &mut TextInput, cx| e.clear(cx));
         self.amend = false;
         self.amend_prefill = None;
+        self.operation_prefill = None;
         self.skip_hooks_override = None;
         self.co_authors.clear();
         self.adding_co_author = false;
@@ -461,8 +484,55 @@ impl CommitPanel {
             .update(cx, |e: &mut TextInput, cx| e.set_text(summary, cx));
         self.description_editor
             .update(cx, |e: &mut TextInput, cx| e.set_text(description, cx));
-        self.amend = amend;
+        self.amend = amend && self.stopped.is_none();
         self.sync_collapse(cx);
+    }
+
+    /// Tells the panel what is stopped in the checkout being committed to.
+    /// Amending is off while something is. Returns whether the message git
+    /// prepared for the commit is wanted, for
+    /// [`Self::prefill_operation_message`]: once per step, so a message the
+    /// user cleared does not come back.
+    pub(crate) fn set_stopped_operation(
+        &mut self,
+        stopped: Option<StoppedOperation>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.stopped == stopped {
+            return false;
+        }
+        self.stopped = stopped;
+        if let Some(prefill) = self.operation_prefill.take() {
+            if self.message(cx) == prefill {
+                self.clear_editors(cx);
+            }
+        }
+        if self.stopped.is_some() && self.amend {
+            self.set_amend(false, cx);
+        }
+        self.sync_collapse(cx);
+        self.stopped.is_some()
+    }
+
+    /// Fills the editors with the message git prepared for `stopped`, unless
+    /// that is over or something was typed in the meantime.
+    pub(crate) fn prefill_operation_message(
+        &mut self,
+        stopped: &StoppedOperation,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stopped.as_ref() != Some(stopped) || !self.fields_empty {
+            return;
+        }
+        self.set_message(message, cx);
+        self.operation_prefill = Some(self.message(cx));
+    }
+
+    fn clear_editors(&mut self, cx: &mut Context<Self>) {
+        for editor in [&self.summary_editor, &self.description_editor] {
+            editor.update(cx, |e: &mut TextInput, cx| e.clear(cx));
+        }
     }
 
     /// Switches amend on or off. Turning it on with empty editors asks the
@@ -1260,7 +1330,10 @@ impl Render for CommitPanel {
         let colors = cx.colors().clone();
         let summary_empty = self.summary_editor.read(cx).is_empty();
         let description_empty = self.description_editor.read(cx).is_empty();
-        let can_commit = commit_ready(!summary_empty, self.staged_count, self.amend);
+        let can_commit = self.can_commit(cx);
+        // The last commit is not part of the operation, and an amend would
+        // fold what is staged for it into that.
+        let amend_blocked = self.stopped.is_some();
         let summary_len = self.summary_editor.read(cx).text().chars().count();
         let description_len = self.description_editor.read(cx).text().chars().count();
         let description_lines = if description_len == 0 {
@@ -1504,30 +1577,39 @@ impl Render for CommitPanel {
                                     .gap_1()
                                     .px_0p5()
                                     .rounded_small()
-                                    .cursor_pointer()
-                                    // Reachable with Tab and toggled with Space
-                                    // or Enter (gpui clicks a focused element).
-                                    .tab_index(0)
                                     .border_1()
                                     .border_color(gpui::transparent_black())
-                                    .focus_visible({
+                                    .map(|el| {
+                                        if amend_blocked {
+                                            return el.tooltip(Tooltip::text(t!(
+                                                "commit.amend.blocked.tooltip"
+                                            )));
+                                        }
                                         let focus = colors.border_focused;
-                                        move |s| s.border_color(focus)
+                                        // Reachable with Tab and toggled with
+                                        // Space or Enter (gpui clicks a focused
+                                        // element).
+                                        el.tab_index(0)
+                                            .cursor_pointer()
+                                            .focus_visible(move |s| s.border_color(focus))
+                                            .tooltip(Tooltip::text(t!("commit.amend.tooltip")))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                let amend = !this.amend;
+                                                this.set_amend(amend, cx);
+                                            }))
                                     })
-                                    .tooltip(Tooltip::text(t!("commit.amend.tooltip")))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        let amend = !this.amend;
-                                        this.set_amend(amend, cx);
-                                    }))
-                                    .child(Checkbox::new(
-                                        "amend-checkbox",
-                                        if self.amend {
-                                            CheckState::Checked
-                                        } else {
-                                            CheckState::Unchecked
-                                        },
-                                    ))
+                                    .child(
+                                        Checkbox::new(
+                                            "amend-checkbox",
+                                            if self.amend {
+                                                CheckState::Checked
+                                            } else {
+                                                CheckState::Unchecked
+                                            },
+                                        )
+                                        .disabled(amend_blocked),
+                                    )
                                     .child(
                                         Label::new(t!("commit.amend"))
                                             .size(LabelSize::XSmall)
@@ -2014,5 +2096,111 @@ Because reasons.
             ..PreviousMessage::default()
         };
         assert!(blank.is_empty());
+    }
+}
+
+/// Drives a real `CommitPanel` in a headless window through an operation that
+/// stops and is concluded.
+#[cfg(test)]
+mod stopped_operation_tests {
+    use super::*;
+    use rgitui_test_support::ViewTest;
+
+    fn panel() -> ViewTest<CommitPanel> {
+        ViewTest::open(|_, cx| {
+            rgitui_settings::init_test(cx);
+            CommitPanel::new(cx)
+        })
+    }
+
+    fn stopped(state: RepoState, head: u8) -> StoppedOperation {
+        StoppedOperation {
+            worktree_path: "/repo".into(),
+            state,
+            head: git2::Oid::from_bytes(&[head; 20]).ok(),
+        }
+    }
+
+    /// Reports `operation`, answering with `message` if one is asked for, and
+    /// returns what the panel then holds.
+    fn report(
+        host: &mut ViewTest<CommitPanel>,
+        operation: Option<StoppedOperation>,
+        message: &str,
+    ) -> String {
+        host.update(|panel, _, cx| {
+            if panel.set_stopped_operation(operation.clone(), cx) {
+                let operation = operation.expect("a message is asked for only while stopped");
+                panel.prefill_operation_message(&operation, message.into(), cx);
+            }
+            panel.message(cx)
+        })
+    }
+
+    fn write(host: &mut ViewTest<CommitPanel>, text: &str) {
+        host.update(|panel, _, cx| panel.set_message(text.into(), cx));
+    }
+
+    #[test]
+    fn an_empty_panel_gets_the_message_git_prepared_until_the_operation_is_over() {
+        let mut host = panel();
+        let merge = Some(stopped(RepoState::Merge, 1));
+        let message = report(&mut host, merge.clone(), "Merge branch 'topic'\n");
+        assert_eq!(message, "Merge branch 'topic'");
+        assert!(host.read(|panel, _| !panel.is_collapsed()));
+        assert_eq!(report(&mut host, None, ""), "");
+    }
+
+    #[test]
+    fn what_the_user_wrote_is_neither_replaced_nor_taken_away() {
+        let mut host = panel();
+        write(&mut host, "mine");
+        let pick = stopped(RepoState::CherryPick, 1);
+        assert_eq!(report(&mut host, Some(pick.clone()), "theirs"), "mine");
+
+        write(&mut host, "");
+        assert_eq!(
+            report(&mut host, Some(pick), "theirs"),
+            "",
+            "a message cleared by hand does not come back"
+        );
+
+        let next = stopped(RepoState::CherryPick, 2);
+        assert_eq!(
+            report(&mut host, Some(next), "the next one"),
+            "the next one"
+        );
+        write(&mut host, "the next one, adapted");
+        assert_eq!(report(&mut host, None, ""), "the next one, adapted");
+    }
+
+    #[test]
+    fn a_message_that_arrives_too_late_is_dropped() {
+        let mut host = panel();
+        let merge = stopped(RepoState::Merge, 1);
+        host.update(|panel, _, cx| {
+            assert!(panel.set_stopped_operation(Some(merge.clone()), cx));
+            panel.set_stopped_operation(None, cx);
+            panel.prefill_operation_message(&merge, "Merge".into(), cx);
+            assert_eq!(panel.message(cx), "");
+        });
+    }
+
+    #[test]
+    fn amending_is_switched_off_while_an_operation_is_stopped() {
+        let mut host = panel();
+        host.update(|panel, _, cx| {
+            panel.set_amend(true, cx);
+            panel.prefill_amend_message("last commit".into(), cx);
+        });
+        let merge = Some(stopped(RepoState::Merge, 1));
+        assert_eq!(report(&mut host, merge, "Merge"), "Merge");
+        assert!(!host.read(|panel, _| panel.is_amending()));
+
+        host.update(|panel, _, cx| {
+            panel.set_message(String::new(), cx);
+            panel.restore_failed_message("amended".into(), true, cx);
+        });
+        assert!(!host.read(|panel, _| panel.is_amending()));
     }
 }

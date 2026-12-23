@@ -71,6 +71,23 @@ impl RefPickerMode {
         }
     }
 
+    /// The search placeholder, naming what the ref will be used on: `None`
+    /// where the general one says enough. Pure.
+    fn placeholder_for(self, source: &RefSource<'_>) -> Option<gpui::SharedString> {
+        match self {
+            RefPickerMode::Switch => source.worktree.map(|worktree| {
+                t!(
+                    "ref_picker.placeholder.switch_worktree",
+                    worktree = worktree
+                )
+            }),
+            RefPickerMode::Merge => source
+                .head
+                .map(|branch| t!("ref_picker.placeholder.merge_into", branch = branch)),
+            RefPickerMode::Delete => None,
+        }
+    }
+
     fn text(self) -> PickerText {
         let placeholder = match self {
             RefPickerMode::Switch => key!("ref_picker.placeholder.switch"),
@@ -94,6 +111,9 @@ pub(crate) struct RefSource<'a> {
     /// The checked-out branch, which no mode offers: it is already checked
     /// out, cannot be merged into itself and cannot be deleted.
     pub head: Option<&'a str>,
+    /// The inspected worktree's name, when the ref is for that rather than
+    /// the repository's own checkout.
+    pub worktree: Option<&'a str>,
     /// When the commit a tag points at was made, where that is known.
     pub tag_time: &'a dyn Fn(git2::Oid) -> Option<i64>,
 }
@@ -306,6 +326,9 @@ impl RefPicker {
         self.mode = mode;
         self.picker.update(cx, |picker, cx| {
             picker.set_text(mode.text(), cx);
+            if let Some(placeholder) = mode.placeholder_for(source) {
+                picker.set_placeholder(placeholder, cx);
+            }
             picker.set_chips(chips(), cx);
             picker.set_rows(rows, cx);
             picker.set_selected(None, cx);
@@ -399,10 +422,39 @@ mod tests {
                 branches,
                 tags,
                 head,
+                worktree: None,
                 tag_time: &no_time,
             },
             mode,
         )
+    }
+
+    #[test]
+    fn the_placeholder_names_what_the_ref_is_used_on() {
+        let no_time = |_: git2::Oid| None;
+        let source = |head, worktree| RefSource {
+            branches: &[],
+            tags: &[],
+            head,
+            worktree,
+            tag_time: &no_time,
+        };
+        let text = |mode: RefPickerMode, source: RefSource<'_>| {
+            mode.placeholder_for(&source).map(|text| text.to_string())
+        };
+        assert_eq!(
+            text(RefPickerMode::Merge, source(Some("topic"), Some("wt"))).as_deref(),
+            Some("Merge a branch into topic…")
+        );
+        assert_eq!(
+            text(RefPickerMode::Switch, source(Some("topic"), Some("wt"))).as_deref(),
+            Some("Switch worktree wt to a branch or tag…")
+        );
+        assert_eq!(
+            text(RefPickerMode::Switch, source(Some("main"), None)),
+            None
+        );
+        assert_eq!(text(RefPickerMode::Merge, source(None, None)), None);
     }
 
     fn ids(rows: &[PickerRow]) -> Vec<&str> {

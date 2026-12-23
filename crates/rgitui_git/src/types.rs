@@ -148,6 +148,28 @@ pub fn commit_checkout(refs: &[RefLabel], head_branch: Option<&str>) -> CommitCh
         })
 }
 
+/// Something HEAD can be moved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutTarget {
+    /// A local branch, or a remote-tracking one (`origin/main`) to create a
+    /// local branch for.
+    Branch(String),
+    /// A commit, with HEAD detached at it.
+    Commit(git2::Oid),
+    /// A tag's commit, with HEAD detached at it.
+    Tag(String),
+}
+
+impl CheckoutTarget {
+    /// The branch or tag name, or the commit's short id.
+    pub fn label(&self) -> String {
+        match self {
+            CheckoutTarget::Branch(name) | CheckoutTarget::Tag(name) => name.clone(),
+            CheckoutTarget::Commit(oid) => format!("{oid:.7}"),
+        }
+    }
+}
+
 /// Information about a single commit.
 #[derive(Debug, Clone)]
 pub struct CommitInfo {
