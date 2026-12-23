@@ -121,9 +121,11 @@ impl RenderOnce for StatusPill {
             .items_start()
             .child(
                 div()
+                    .flex()
+                    .items_center()
                     .flex_shrink_0()
-                    // Nudge the icon onto the label's baseline.
-                    .pt(px(1.))
+                    // The label's line, so the icon sits beside its middle.
+                    .h(rgitui_theme::rems_from_px(22.))
                     .child(
                         Icon::new(self.state.icon())
                             .size(IconSize::Small)

@@ -27,7 +27,7 @@ use rgitui_settings::{
     AiEndpoint, AiMessageOptions, AiProvider, AiSettings, CommitBody, CommitEmoji, CommitScope,
     SettingsState,
 };
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ConnectionState, Disclosure, Icon,
     IconButton, IconName, IconSize, Label, LabelSize, PickerChip, PickerRow, StatusPill, TextInput,
@@ -1035,41 +1035,31 @@ impl SettingsView {
                         )),
                     ),
                 )
-                .child(
-                    // The active provider is a radio, marked in the header
-                    // rather than chosen from a separate pill row.
-                    div().flex_shrink_0().child(
-                        Icon::new(if is_active {
-                            IconName::Sparkle
-                        } else {
-                            IconName::DotOutline
-                        })
-                        .size(IconSize::XSmall)
-                        .color(if is_active {
-                            Color::Accent
-                        } else {
-                            Color::Muted
-                        }),
-                    ),
-                )
-                .child(div().flex_1().min_w_0())
+                .when(is_active, |el| {
+                    el.child(
+                        div().flex_shrink_0().child(
+                            Icon::new(IconName::Sparkle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Accent),
+                        ),
+                    )
+                })
+                .child(div().flex().flex_1().min_w_0().justify_end().when(
+                    state != ConnectionState::Unconfigured,
+                    |el| {
+                        el.child(
+                            Label::new(pinned_model)
+                                .caption()
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                    },
+                ))
                 .child(div().flex_shrink_0().child(StatusPill::new(
                     ElementId::Name(format!("ai-state-{}", provider.id()).into()),
                     state,
                     pill_label,
-                )))
-                .child(
-                    div().flex_shrink_0().min_w(px(140.)).child(
-                        Label::new(if state == ConnectionState::Unconfigured {
-                            SharedString::default()
-                        } else {
-                            SharedString::from(pinned_model)
-                        })
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate(),
-                    ),
-                );
+                )));
 
             let mut row = div()
                 .id(ElementId::Name(
@@ -1909,16 +1899,19 @@ impl SettingsView {
         };
 
         Self::setting_card(cx)
-            .child(Label::new(t!("settings.ai.commit_style.title")).title())
-            .child(self.pill_group(
-                "commit-style",
-                &styles,
-                style,
-                |this, value, cx| {
-                    this.ai_commit_style = value.id().to_string();
-                    this.save_settings(cx);
-                },
-                cx,
+            .child(Self::setting_row(
+                t!("settings.ai.commit_style.title"),
+                None,
+                self.pill_group(
+                    "commit-style",
+                    &styles,
+                    style,
+                    |this, value, cx| {
+                        this.ai_commit_style = value.id().to_string();
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ),
             ))
             // A live example: the labels are guesses until you see output,
             // which makes this the highest-value line on the page. It follows
@@ -1976,86 +1969,6 @@ impl SettingsView {
             .child(self.render_generation_limits(&message, cx))
     }
 
-    /// One option: its name and what it does on the left, its control on the
-    /// right, wrapping under the text when the page is narrow.
-    fn option_row(
-        title: SharedString,
-        detail: SharedString,
-        control: impl IntoElement,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .gap(px(2.))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Small)
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new(detail)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(div().flex_shrink_0().child(control))
-    }
-
-    /// A number with a minus and a plus button.
-    fn ai_stepper(
-        id: &'static str,
-        value: SharedString,
-        on_step: impl Fn(&mut Self, i32, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let on_step = std::rc::Rc::new(on_step);
-        let down = on_step.clone();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .child(
-                IconButton::new(
-                    ElementId::Name(format!("{id}-down").into()),
-                    IconName::Minus,
-                )
-                .size(ButtonSize::Compact)
-                .color(Color::Muted)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    down(this, -1, cx);
-                })),
-            )
-            .child(
-                div()
-                    .min_w(px(36.))
-                    .flex()
-                    .justify_center()
-                    .child(Label::new(value).size(LabelSize::Small)),
-            )
-            .child(
-                IconButton::new(ElementId::Name(format!("{id}-up").into()), IconName::Plus)
-                    .size(ButtonSize::Compact)
-                    .color(Color::Muted)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        on_step(this, 1, cx);
-                    })),
-            )
-    }
-
     /// How generated messages are written: body, subject length, scope,
     /// emoji, language, style examples and custom instructions.
     fn render_message_options(
@@ -2093,9 +2006,9 @@ impl SettingsView {
             .flex_col()
             .w_full()
             .gap(px(14.))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.body.title"),
-                body_detail,
+                Some(body_detail),
                 self.pill_group(
                     "ai-body",
                     &bodies,
@@ -2104,9 +2017,9 @@ impl SettingsView {
                     cx,
                 ),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.subject_limit.title"),
-                t!("settings.ai.subject_limit.description"),
+                Some(t!("settings.ai.subject_limit.description")),
                 self.pill_group(
                     "ai-subject-limit",
                     &limits,
@@ -2117,9 +2030,9 @@ impl SettingsView {
                     cx,
                 ),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.scope.title"),
-                t!("settings.ai.scope.description"),
+                Some(t!("settings.ai.scope.description")),
                 self.pill_group(
                     "ai-scope",
                     &scopes,
@@ -2128,9 +2041,9 @@ impl SettingsView {
                     cx,
                 ),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.emoji.title"),
-                t!("settings.ai.emoji.description"),
+                Some(t!("settings.ai.emoji.description")),
                 self.pill_group(
                     "ai-emoji",
                     &emojis,
@@ -2139,17 +2052,23 @@ impl SettingsView {
                     cx,
                 ),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.language.title"),
-                t!("settings.ai.language.description"),
-                div().w(px(200.)).child(self.ai_language_editor.clone()),
+                Some(t!("settings.ai.language.description")),
+                div()
+                    .w(rems_from_px(200.))
+                    .child(self.ai_language_editor.clone()),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.style_examples.title"),
-                t!("settings.ai.style_examples.description"),
-                Self::ai_stepper(
+                Some(t!("settings.ai.style_examples.description")),
+                Self::stepper(
                     "ai-style-examples",
-                    SharedString::from(message.style_examples.to_string()),
+                    message.style_examples.to_string(),
+                    (
+                        message.style_examples == 0,
+                        message.style_examples >= AiMessageOptions::MAX_STYLE_EXAMPLES,
+                    ),
                     |this, step, cx| {
                         this.update_ai_message_options(cx, |o| {
                             o.style_examples = o.style_examples.saturating_add_signed(step as isize)
@@ -2193,12 +2112,16 @@ impl SettingsView {
                     .size(LabelSize::XSmall)
                     .color(Color::Muted),
             )
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.temperature.title"),
-                t!("settings.ai.temperature.description"),
-                Self::ai_stepper(
+                Some(t!("settings.ai.temperature.description")),
+                Self::stepper(
                     "ai-temperature",
-                    SharedString::from(format!("{:.1}", message.temperature)),
+                    format!("{:.1}", message.temperature),
+                    (
+                        step_temperature(message.temperature, -1) == message.temperature,
+                        step_temperature(message.temperature, 1) == message.temperature,
+                    ),
                     |this, step, cx| {
                         this.update_ai_message_options(cx, |o| {
                             o.temperature = step_temperature(o.temperature, step)
@@ -2207,9 +2130,9 @@ impl SettingsView {
                     cx,
                 ),
             ))
-            .child(Self::option_row(
+            .child(Self::setting_row(
                 t!("settings.ai.max_tokens.title"),
-                t!("settings.ai.max_tokens.description"),
+                Some(t!("settings.ai.max_tokens.description")),
                 self.pill_group(
                     "ai-max-tokens",
                     &tokens,
@@ -2240,45 +2163,21 @@ impl SettingsView {
             checked,
             tab_index,
         } = toggle;
-        div()
+        let checkbox = Checkbox::new(
+            ElementId::Name(format!("{id}-cb").into()),
+            if checked {
+                CheckState::Checked
+            } else {
+                CheckState::Unchecked
+            },
+        );
+        Self::setting_row(title, Some(detail), checkbox)
             .id(id)
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(10.))
-            .w_full()
-            .min_w_0()
             .cursor_pointer()
             .tab_index(tab_index)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 on_toggle(this, cx);
             }))
-            .child(div().flex_shrink_0().pt(px(1.)).child(Checkbox::new(
-                ElementId::Name(format!("{id}-cb").into()),
-                if checked {
-                    CheckState::Checked
-                } else {
-                    CheckState::Unchecked
-                },
-            )))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Small)
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new(detail)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            )
     }
 }
 

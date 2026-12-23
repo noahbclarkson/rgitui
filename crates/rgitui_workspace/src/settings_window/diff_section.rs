@@ -7,14 +7,14 @@
 //! change made there shows here too.
 
 use gpui::prelude::*;
-use gpui::{div, px, App, BorrowAppContext, ClickEvent, Context, Entity, FontWeight, SharedString};
+use gpui::{div, px, App, BorrowAppContext, Context, Entity, SharedString};
 use rgitui_i18n::t;
 use rgitui_settings::{
     AppSettings, ContextLines, DiffAlgorithm, DiffSettings, DiffViewMode, IgnoreWhitespace,
     SettingsState, TabWidth, WhitespaceDisplay, WordDiff, AUTO_SYNTAX_THEME,
 };
-use rgitui_theme::{Color, StyledExt};
-use rgitui_ui::{CheckState, Checkbox, Label, LabelSize, Select, SelectEvent, SelectOption};
+use rgitui_theme::{rems_from_px, StyledExt};
+use rgitui_ui::{Select, SelectEvent, SelectOption};
 
 use super::view::SettingsView;
 
@@ -97,49 +97,7 @@ impl DiffPageState {
 }
 
 impl SettingsView {
-    /// A setting turned on and off by a checkbox at the end of its row.
-    fn diff_toggle_row(
-        id: &'static str,
-        title: SharedString,
-        description: SharedString,
-        on: bool,
-        toggle: fn(&mut DiffSettings),
-    ) -> impl IntoElement {
-        div()
-            .h_flex()
-            .w_full()
-            .items_center()
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        Label::new(title)
-                            .size(LabelSize::Small)
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new(description)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
-            )
-            .child(
-                Checkbox::new(
-                    id,
-                    if on {
-                        CheckState::Checked
-                    } else {
-                        CheckState::Unchecked
-                    },
-                )
-                .on_click(move |_: &ClickEvent, _, cx| update_diff(cx, toggle)),
-            )
-    }
-
-    /// A setting chosen from a row of pills, under its title and description.
+    /// A setting chosen from a row of pills.
     fn diff_choice_row<T: Copy + PartialEq + 'static>(
         &self,
         id: &str,
@@ -149,17 +107,14 @@ impl SettingsView {
         set: fn(&mut DiffSettings, T),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .v_flex()
-            .gap(px(8.))
-            .child(Self::setting_label(title, description))
-            .child(self.pill_group(
-                id,
-                choices,
-                current,
-                move |_, value, cx| update_diff(cx, |diff| set(diff, value)),
-                cx,
-            ))
+        let pills = self.pill_group(
+            id,
+            choices,
+            current,
+            move |_, value, cx| update_diff(cx, |diff| set(diff, value)),
+            cx,
+        );
+        Self::setting_row(title, Some(description), pills)
     }
 
     pub(super) fn render_diff_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -185,19 +140,22 @@ impl SettingsView {
                 cx,
             ))
             .child(Self::section_divider(cx))
-            .child(Self::diff_toggle_row(
+            .child(Self::toggle_row(
                 "diff-wrap-lines-toggle",
                 t!("settings.wrap_lines.title"),
-                t!("settings.wrap_lines.description"),
+                Some(t!("settings.wrap_lines.description")),
                 diff.wrap_lines,
-                |diff| diff.wrap_lines = !diff.wrap_lines,
+                |_, cx| update_diff(cx, |diff| diff.wrap_lines = !diff.wrap_lines),
+                cx,
             ))
-            .child(Self::diff_toggle_row(
+            .child(Self::section_divider(cx))
+            .child(Self::toggle_row(
                 "show-line-numbers-toggle",
                 t!("settings.show_line_numbers.title"),
-                t!("settings.show_line_numbers.description"),
+                Some(t!("settings.show_line_numbers.description")),
                 diff.show_line_numbers,
-                |diff| diff.show_line_numbers = !diff.show_line_numbers,
+                |_, cx| update_diff(cx, |diff| diff.show_line_numbers = !diff.show_line_numbers),
+                cx,
             ));
 
         let text_card = Self::setting_card(cx)
@@ -310,16 +268,13 @@ impl SettingsView {
                 cx,
             ));
 
-        let colours_card = Self::setting_card(cx).child(
+        let colours_card = Self::setting_card(cx).child(Self::setting_row(
+            t!("settings.editor.syntax_theme.title"),
+            Some(t!("settings.editor.syntax_theme.description")),
             div()
-                .v_flex()
-                .gap(px(8.))
-                .child(Self::setting_label(
-                    t!("settings.editor.syntax_theme.title"),
-                    t!("settings.editor.syntax_theme.description"),
-                ))
+                .w(rems_from_px(240.))
                 .child(self.diff_page.syntax_theme_select.clone()),
-        );
+        ));
 
         div()
             .v_flex()
