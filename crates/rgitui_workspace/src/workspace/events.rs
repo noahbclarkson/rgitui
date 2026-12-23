@@ -1296,9 +1296,7 @@ pub(super) fn subscribe_project(
                         commits, has_more, branches, tags, remotes, stashes, worktrees, authors,
                     )
                 };
-                if rgitui_ui::avatars_enabled(cx) {
-                    crate::avatar_resolver::resolve_avatars(authors, cx);
-                }
+                crate::avatar_resolver::resolve_avatars(authors, cx);
 
                 let worktree_graph_infos = build_worktree_graph_infos(&worktrees);
                 let worktrees_for_sidebar = worktrees.clone();

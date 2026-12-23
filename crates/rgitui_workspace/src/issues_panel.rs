@@ -1323,7 +1323,7 @@ impl IssuesPanel {
             let options = MarkdownOptions {
                 flavor: MarkdownFlavor::Comment,
                 github: github.clone(),
-                load_remote_images: crate::markdown_view::remote_images_enabled_in(cx),
+                remote_images: crate::markdown_view::github_images(cx),
                 selection: Some(self.selection.scope(1)),
                 ..MarkdownOptions::default()
             };

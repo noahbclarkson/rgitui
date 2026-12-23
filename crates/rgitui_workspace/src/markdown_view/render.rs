@@ -5,13 +5,14 @@
 //! gpui's default is black — which is how plain paragraphs in pull-request
 //! descriptions came out black on a dark panel.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
     div, image_cache, img, px, relative, rems, retain_all, AnyElement, App, ElementId, FontStyle,
-    FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveText, ObjectFit, Rems, Rgba,
+    FontWeight, Global, HighlightStyle, Hsla, ImageSource, InteractiveText, ObjectFit, Rems, Rgba,
     SharedString, SharedUri, StrikethroughStyle, StyledImage, StyledText, UnderlineStyle,
 };
 use rgitui_i18n::t;
@@ -24,19 +25,114 @@ use rgitui_ui::{
 use super::parse::{Block, ColumnAlign, Document, ImageRef, Inline, LinkSpan, List, QuoteKind};
 use super::SelectionScope;
 
-/// Whether a link may be handed to the system. The text can be anyone's: a
-/// `file:` link would open a local file or app, and an app's own scheme would
-/// drive that app.
-fn is_openable(url: &str) -> bool {
-    http_client::Url::parse(url)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+/// The address a link may hand to the system, or `None` for one it may not.
+///
+/// The text can be anyone's: a `file:` link would open a local file or app,
+/// and an app's own scheme would drive that app. What is opened is the address
+/// as it was parsed for this check, not the text it was read from.
+fn openable(url: &str) -> Option<String> {
+    let url = http_client::Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https" | "mailto").then(|| url.into())
 }
 
 fn open_link(url: &str, cx: &App) {
-    if is_openable(url) {
-        cx.open_url(url);
+    if let Some(url) = openable(url) {
+        cx.open_url(&url);
+    }
+}
+
+/// What pointing at a link says: where it goes, and whether clicking it does
+/// anything.
+fn link_tooltip(url: &str) -> SharedString {
+    if openable(url).is_some() {
+        url.to_string().into()
     } else {
-        log::warn!("Not opening a Markdown link that is not a web or mail address");
+        t!("markdown.link_not_opened", url = url)
+    }
+}
+
+/// Which images on the web a body loads by itself. One that it does not load
+/// shows as a button that does, except with [`RemoteImages::Never`], where it
+/// shows as a link.
+///
+/// Loading an image tells the site that hosts it who is reading, and when.
+/// Anyone who can comment on a pull request can put one there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemoteImages {
+    #[default]
+    Never,
+    /// Those GitHub hosts itself, which knows the text was opened anyway.
+    GithubOnly,
+    Anywhere,
+}
+
+/// Whether GitHub itself serves the image at `url`: an attachment, a file in a
+/// repository, a workflow badge, or an image behind its proxy.
+///
+/// Only paths known to serve files count on `github.com`, so that nothing else
+/// there can send the request on to another site.
+fn is_hosted_by_github(url: &http_client::Url) -> bool {
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.ends_with(".githubusercontent.com") || host == "github.githubassets.com" {
+        return true;
+    }
+    let mut path = url.path_segments().into_iter().flatten();
+    host == "github.com"
+        && match (path.next(), path.next(), path.next()) {
+            (Some("user-attachments"), Some("assets"), Some(_)) => true,
+            (_, Some(_), Some("assets" | "raw")) => true,
+            (_, Some(_), Some("actions" | "workflows")) => url.path().ends_with("/badge.svg"),
+            _ => false,
+        }
+}
+
+/// The images from other sites the user asked to see, until the app exits.
+#[derive(Default)]
+struct RequestedImages(HashSet<String>);
+
+impl Global for RequestedImages {}
+
+fn request_image(url: String, cx: &mut App) {
+    cx.default_global::<RequestedImages>().0.insert(url);
+    cx.refresh_windows();
+}
+
+/// What becomes of one image on the web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteImage {
+    Load(String),
+    /// Load it when asked to; `host` is who would learn of it.
+    Offer {
+        url: String,
+        host: String,
+    },
+    Link,
+}
+
+fn remote_image(url: &str, images: RemoteImages, requested: &HashSet<String>) -> RemoteImage {
+    let parsed = match http_client::Url::parse(url) {
+        Ok(parsed) if parsed.scheme() == "https" => parsed,
+        _ => return RemoteImage::Link,
+    };
+    let load = match images {
+        RemoteImages::Never => return RemoteImage::Link,
+        RemoteImages::GithubOnly => {
+            is_hosted_by_github(&parsed) || requested.contains(parsed.as_str())
+        }
+        RemoteImages::Anywhere => true,
+    };
+    if load {
+        return RemoteImage::Load(parsed.into());
+    }
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    RemoteImage::Offer {
+        url: parsed.into(),
+        host,
     }
 }
 
@@ -88,9 +184,8 @@ pub struct MarkdownOptions {
     /// Asked first for every image. The viewer resolves repository-relative
     /// paths with it.
     pub image_resolver: Option<ImageResolver>,
-    /// Load `https` images the resolver did not handle (GitHub attachments in
-    /// PR and issue bodies). Off, they show as links.
-    pub load_remote_images: bool,
+    /// What to do with `https` images the resolver did not handle.
+    pub remote_images: RemoteImages,
     /// Makes the text selectable with the given handle; see
     /// [`super::MarkdownSelection::container`].
     pub selection: Option<SelectionScope>,
@@ -493,6 +588,7 @@ pub(crate) struct Renderer<'a> {
     metrics: Metrics,
     /// The user's code font, for inline code and code blocks.
     code_font: gpui::Font,
+    requested_images: Option<&'a RequestedImages>,
     next_text: u32,
 }
 
@@ -504,6 +600,7 @@ impl<'a> Renderer<'a> {
             options,
             palette: Palette::new(cx.colors(), cx.status(), options.text_color),
             metrics: options.scale.metrics(),
+            requested_images: cx.try_global::<RequestedImages>(),
             next_text: 0,
         }
     }
@@ -523,7 +620,7 @@ impl<'a> Renderer<'a> {
             .line_height(relative(metrics.line_height))
             .text_color(body)
             .children(blocks);
-        if !self.options.load_remote_images {
+        if self.options.remote_images == RemoteImages::Never {
             return document_element.into_any_element();
         }
         // Images fetched from the web are decoded into a cache of this
@@ -658,7 +755,7 @@ impl<'a> Renderer<'a> {
             })
             .tooltip(move |offset, window, cx| {
                 let link = urls.iter().find(|link| link.range.contains(&offset))?;
-                Some(Tooltip::text(link.url.clone())(window, cx))
+                Some(Tooltip::text(link_tooltip(&link.url))(window, cx))
             })
             .into_any_element()
         };
@@ -986,22 +1083,35 @@ impl<'a> Renderer<'a> {
 
     fn images(&mut self, images: &[ImageRef], separator: Separator) -> AnyElement {
         let palette = self.palette;
+        let nothing_requested = HashSet::new();
+        let requested = self
+            .requested_images
+            .map_or(&nothing_requested, |requested| &requested.0);
         let mut children = Vec::with_capacity(images.len());
         for (ix, image) in images.iter().enumerate() {
             let image_separator = if ix == 0 { separator } else { Separator::Line };
-            let source = self
+            let id = u64::from(self.next_text) * 64 + ix as u64;
+            let resolved = self
                 .options
                 .image_resolver
                 .as_ref()
-                .and_then(|resolve| resolve(&image.url))
-                .or_else(|| {
-                    (self.options.load_remote_images && image.url.starts_with("https://"))
-                        .then(|| ImageSource::from(SharedUri::from(image.url.clone())))
-                });
+                .and_then(|resolve| resolve(&image.url));
+            let remote = match resolved {
+                Some(_) => RemoteImage::Link,
+                None => remote_image(&image.url, self.options.remote_images, requested),
+            };
             let label: SharedString = if image.alt.trim().is_empty() {
                 t!("markdown.image_untitled")
             } else {
                 t!("markdown.image", alt = image.alt.as_str())
+            };
+            let source = match remote {
+                RemoteImage::Load(url) => Some(ImageSource::from(SharedUri::from(url))),
+                RemoteImage::Link => resolved,
+                RemoteImage::Offer { url, host } => {
+                    children.push(self.image_offer(id, label, url, host));
+                    continue;
+                }
             };
             match source {
                 Some(source) => {
@@ -1010,15 +1120,12 @@ impl<'a> Renderer<'a> {
                     let muted = palette.muted;
                     let link = image.link.clone();
                     let tooltip: SharedString = match &link {
-                        Some(link) => link.clone().into(),
+                        Some(link) => link_tooltip(link),
                         None => label,
                     };
                     children.push(
                         div()
-                            .id(ElementId::NamedInteger(
-                                "md-image".into(),
-                                u64::from(self.next_text) * 64 + ix as u64,
-                            ))
+                            .id(ElementId::NamedInteger("md-image".into(), id))
                             .max_w_full()
                             .tooltip(Tooltip::text(tooltip))
                             .when_some(link, |element, link| {
@@ -1062,6 +1169,32 @@ impl<'a> Renderer<'a> {
             .children(children)
             .into_any_element()
     }
+
+    /// Stands in for an image on a site other than GitHub, and loads it when
+    /// clicked.
+    fn image_offer(&self, id: u64, label: SharedString, url: String, host: String) -> AnyElement {
+        let palette = self.palette;
+        div()
+            .id(ElementId::NamedInteger("md-image-offer".into(), id))
+            .v_flex()
+            .max_w_full()
+            .px(rems(0.75))
+            .py(rems(0.5))
+            .border_1()
+            .border_color(palette.border)
+            .rounded_medium()
+            .cursor_pointer()
+            .hover(|style| style.bg(palette.code_background))
+            .tooltip(Tooltip::text(SharedString::from(url.clone())))
+            .on_click(move |_, _window, cx| request_image(url.clone(), cx))
+            .child(div().text_color(palette.body).child(label))
+            .child(
+                div()
+                    .text_color(palette.link)
+                    .child(t!("markdown.load_image", host = host)),
+            )
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -1080,8 +1213,13 @@ mod tests {
             "HTTPS://EXAMPLE.COM",
             "mailto:ada@example.com",
         ] {
-            assert!(is_openable(url), "{url}");
+            assert!(openable(url).is_some(), "{url}");
         }
+        // What was checked is what is opened.
+        assert_eq!(
+            openable("ht\ttps://example.com/a\nb").as_deref(),
+            Some("https://example.com/ab")
+        );
         for url in [
             "file:///Applications/Calculator.app",
             "smb://evil.test/share",
@@ -1090,9 +1228,144 @@ mod tests {
             " file:///etc/passwd",
             "docs/README.md",
             "#section",
+            "\\\\evil.test\\share\\x.exe",
+            "calc.exe",
             "",
         ] {
-            assert!(!is_openable(url), "{url}");
+            assert_eq!(openable(url), None, "{url}");
+        }
+    }
+
+    /// One body from GitHub, drawn at the top left of a window.
+    struct Body(&'static str);
+
+    impl gpui::Render for Body {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let options = MarkdownOptions {
+                flavor: MarkdownFlavor::Comment,
+                remote_images: super::super::github_images(cx),
+                ..MarkdownOptions::default()
+            };
+            div()
+                .size_full()
+                .child(super::super::render_markdown_with(self.0, &options, cx))
+        }
+    }
+
+    fn click_on(body: &'static str) -> rgitui_test_support::ViewTest<Body> {
+        let mut host = rgitui_test_support::ViewTest::open(|_, cx| {
+            rgitui_settings::init_test(cx);
+            Body(body)
+        });
+        host.draw();
+        host.simulate_click(gpui::point(px(16.), px(10.)), gpui::MouseButton::Left);
+        host
+    }
+
+    #[test]
+    fn clicking_a_link_opens_web_addresses_only() {
+        let mut host = click_on("[a link to click](https://example.com/x)");
+        assert_eq!(
+            host.app().opened_url().as_deref(),
+            Some("https://example.com/x")
+        );
+        for body in [
+            "[a link to click](file:///etc/passwd)",
+            "[a link to click](vscode://extension/install)",
+        ] {
+            assert_eq!(click_on(body).app().opened_url(), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_image_from_another_site_loads_once_clicked() {
+        let mut host = click_on("![shot](https://evil.test/a.png)");
+        assert_eq!(host.app().opened_url(), None);
+        host.read(|_, cx| {
+            let requested = &cx.global::<RequestedImages>().0;
+            assert_eq!(
+                remote_image(
+                    "https://evil.test/a.png",
+                    super::super::github_images(cx),
+                    requested
+                ),
+                RemoteImage::Load("https://evil.test/a.png".into())
+            );
+            assert!(!requested.contains("https://evil.test/b.png"));
+        });
+    }
+
+    #[test]
+    fn only_images_github_serves_load_by_themselves() {
+        let none = HashSet::new();
+        for url in [
+            "https://github.com/user-attachments/assets/d4c0313e",
+            "https://github.com/o/r/assets/123/abc",
+            "https://github.com/o/r/raw/main/shot.png",
+            "https://github.com/o/r/actions/workflows/ci.yml/badge.svg",
+            "https://raw.githubusercontent.com/o/r/main/shot.png",
+            "https://camo.githubusercontent.com/abc/def",
+            "https://private-user-images.githubusercontent.com/1/2.png",
+        ] {
+            assert_eq!(
+                remote_image(url, RemoteImages::GithubOnly, &none),
+                RemoteImage::Load(url.into())
+            );
+            assert_eq!(
+                remote_image(url, RemoteImages::Never, &none),
+                RemoteImage::Link
+            );
+        }
+        for (url, host) in [
+            ("https://evil.test/pixel.png", "evil.test"),
+            (
+                "https://githubusercontent.com.evil.test/a",
+                "githubusercontent.com.evil.test",
+            ),
+            (
+                "https://evilgithubusercontent.com/a",
+                "evilgithubusercontent.com",
+            ),
+            (
+                "https://github.com@evil.test/user-attachments/assets/a",
+                "evil.test",
+            ),
+            (
+                "https://github.com:8443/user-attachments/assets/a",
+                "github.com",
+            ),
+            (
+                "https://github.com/login?return_to=https://evil.test",
+                "github.com",
+            ),
+            ("https://img.shields.io/badge/a-b-c", "img.shields.io"),
+        ] {
+            assert_eq!(
+                remote_image(url, RemoteImages::GithubOnly, &none),
+                RemoteImage::Offer {
+                    url: url.into(),
+                    host: host.into()
+                }
+            );
+            assert_eq!(
+                remote_image(url, RemoteImages::Anywhere, &none),
+                RemoteImage::Load(url.into())
+            );
+            let asked = HashSet::from([url.to_string()]);
+            assert_eq!(
+                remote_image(url, RemoteImages::GithubOnly, &asked),
+                RemoteImage::Load(url.into())
+            );
+        }
+        for url in ["http://evil.test/a.png", "file:///etc/a.png", "docs/a.png"] {
+            assert_eq!(
+                remote_image(url, RemoteImages::Anywhere, &none),
+                RemoteImage::Link
+            );
         }
     }
 

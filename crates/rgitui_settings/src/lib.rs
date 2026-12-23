@@ -611,14 +611,15 @@ pub struct AppSettings {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     /// Fetch avatars over the network, for commit authors and GitHub users.
-    /// Off by default so nothing is requested until the user opts in.
+    /// While off, none is requested and none remembered is drawn.
     #[serde(default = "default_fetch_avatars")]
     pub fetch_avatars: bool,
-    /// Load images embedded in pull request, issue and comment Markdown from
-    /// https URLs. Off by default so rendering GitHub Markdown makes no image
-    /// requests until the user opts in.
-    #[serde(default = "default_fetch_remote_images")]
-    pub fetch_remote_images: bool,
+    /// Load images in pull requests, issues and comments wherever they are
+    /// hosted. While off, only those GitHub hosts load by themselves, since
+    /// anyone who can comment could otherwise learn who reads it and when;
+    /// the others load when clicked.
+    #[serde(default)]
+    pub load_third_party_images: bool,
     /// Timestamp of the most recent successful GitHub release check. Used to
     /// throttle background update polling so restarts don't spam the API.
     #[serde(default)]
@@ -733,11 +734,7 @@ fn default_confirm_destructive() -> bool {
 }
 
 fn default_fetch_avatars() -> bool {
-    false
-}
-
-fn default_fetch_remote_images() -> bool {
-    false
+    true
 }
 
 fn default_auto_check_updates() -> bool {
@@ -1579,7 +1576,7 @@ impl Default for AppSettings {
             confirm_destructive_operations: default_confirm_destructive(),
             auto_check_updates: default_auto_check_updates(),
             fetch_avatars: default_fetch_avatars(),
-            fetch_remote_images: default_fetch_remote_images(),
+            load_third_party_images: false,
             last_update_check_at: None,
             commit_limit: default_commit_limit(),
             watch_all_worktrees: false,
@@ -2669,19 +2666,35 @@ pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Make an open file readable by its owner alone, where that is possible.
+///
+/// Not being able to is no reason to lose what is being saved: a file that
+/// belongs to someone else, or one on a filesystem without modes (some network
+/// and Windows mounts), refuses the change and is written all the same.
+#[cfg(unix)]
+pub(crate) fn restrict_to_owner(file: &std::fs::File, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        log::debug!(
+            "could not restrict {} to its owner: {error}",
+            path.display()
+        );
+    }
+}
+
 /// Write `bytes` to `path`, creating the file owner-only (0600) on Unix.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        restrict_to_owner(&file, path);
         file.write_all(bytes)
     }
     #[cfg(not(unix))]
@@ -3440,21 +3453,12 @@ mod tests {
     }
 
     #[test]
-    fn avatar_fetching_is_off_by_default_and_in_old_settings_files() {
-        assert!(!AppSettings::default().fetch_avatars);
-        let settings: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
-        assert!(!settings.fetch_avatars);
-        let json = serde_json::to_value(AppSettings::default()).expect("settings serialize");
-        assert_eq!(json["fetch_avatars"], serde_json::json!(false));
-    }
-
-    #[test]
-    fn remote_images_are_off_by_default_and_in_old_settings_files() {
-        assert!(!AppSettings::default().fetch_remote_images);
-        let settings: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
-        assert!(!settings.fetch_remote_images);
-        let json = serde_json::to_value(AppSettings::default()).expect("settings serialize");
-        assert_eq!(json["fetch_remote_images"], serde_json::json!(false));
+    fn privacy_defaults_hold_for_settings_files_from_before_them() {
+        let old: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
+        for settings in [AppSettings::default(), old] {
+            assert!(settings.fetch_avatars);
+            assert!(!settings.load_third_party_images);
+        }
     }
 
     // ── Pull with uncommitted changes ─────────────────────────────

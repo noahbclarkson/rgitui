@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use futures::future::select;
 use futures::future::Either;
-use futures::stream::{FuturesUnordered, StreamExt};
 use futures::AsyncReadExt;
 use gpui::{App, AsyncApp, Global, ImgResourceLoader, Resource, SharedUri};
 use http_client::HttpClient;
@@ -115,8 +114,8 @@ fn ensure_cache_loaded(cx: &mut App) {
 /// An author is looked up by email address only. A name is not an identity:
 /// the first GitHub account that happens to share one belongs to a stranger.
 ///
-/// A no-op until the user enables `AppSettings::fetch_avatars`: with the
-/// default settings no lookup is queued and no request is made.
+/// A no-op while `AppSettings::fetch_avatars` is off: no lookup is queued and
+/// no request is made.
 pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
     if !avatars_enabled(cx) {
         return;
@@ -172,8 +171,9 @@ pub fn resolve_avatars(emails: Vec<String>, cx: &mut App) {
 /// both happen in one step, so an address queued meanwhile always finds a
 /// worker.
 ///
-/// Turning avatars off drops what is still queued. Those addresses may be
-/// asked about again at once if avatars are turned back on.
+/// Turning avatars off drops what is still queued. Nothing was learnt about
+/// those addresses, so they are looked up like new ones once avatars are back
+/// on and their commit list is next read.
 fn next_lookup(cx: &mut App) -> Option<String> {
     if !avatars_enabled(cx) {
         let dropped = std::mem::take(&mut resolver(cx).queue);
@@ -295,48 +295,39 @@ fn spawn_persist_collector(rx: smol::channel::Receiver<(String, PersistedAvatar)
     .detach();
 }
 
-/// Look up the avatar of one author from direct sources only.
-///
-/// Every source identifies the author by the email address on the commit:
-/// - a GitHub no-reply address, which names the account outright;
-/// - Gravatar, where the address's owner registered the picture.
-///
-/// Both cost one image request each and run together; the image a check
-/// downloads is the one the view then draws, from the disk cache. No
-/// plaintext author address is ever sent to GitHub search. Each request has a
-/// timeout to avoid hanging on a slow endpoint.
+/// Look up the avatar of one author. The one image request is also the
+/// existence check, and the image it downloads is the one the view then draws,
+/// from the disk cache.
 async fn resolve_single(email: &str, http: &Arc<dyn HttpClient>) -> AvatarLookup {
-    let email = email.trim();
-    if email.is_empty() {
+    let Some(url) = avatar_source(email) else {
         return AvatarLookup::Missing;
-    }
-
-    let mut direct: FuturesUnordered<_> = github_noreply_avatar(email)
-        .into_iter()
-        .chain([gravatar_url(email, AVATAR_SIZE)])
-        .map(|url| {
-            let http = http.clone();
-            async move {
-                let check = check_image(&http, &url).await;
-                (url, check)
-            }
-        })
-        .collect();
-    let mut unanswered = false;
-    while let Some((url, check)) = direct.next().await {
-        match check {
-            ImageCheck::Exists => return AvatarLookup::Found(url),
-            ImageCheck::Missing => {}
-            ImageCheck::Unknown => unanswered = true,
-        }
-    }
-
-    if unanswered {
-        AvatarLookup::Unknown
-    } else {
-        AvatarLookup::Missing
+    };
+    match check_image(http, &url).await {
+        ImageCheck::Exists => AvatarLookup::Found(url),
+        ImageCheck::Missing => AvatarLookup::Missing,
+        ImageCheck::Unknown => AvatarLookup::Unknown,
     }
 }
+
+/// Where the picture for `email` would be, going by the address alone:
+/// - a GitHub no-reply address names the account outright, and nobody can
+///   register it with Gravatar, so Gravatar is not told about it;
+/// - any other address may have a picture its owner gave Gravatar, which is
+///   asked with a hash of the address.
+///
+/// The address itself is never sent anywhere.
+fn avatar_source(email: &str) -> Option<String> {
+    let email = email.trim();
+    if email.is_empty() {
+        return None;
+    }
+    if email.to_lowercase().ends_with(GITHUB_NOREPLY_DOMAIN) {
+        return github_noreply_avatar(email);
+    }
+    Some(gravatar_url(email, AVATAR_SIZE))
+}
+
+const GITHUB_NOREPLY_DOMAIN: &str = "@users.noreply.github.com";
 
 /// Wrap a future with a timeout. Returns `None` if the timeout expires.
 async fn with_timeout<F, T>(future: F) -> Option<T>
@@ -392,7 +383,7 @@ fn image_check_for_status(status: u16) -> ImageCheck {
 /// `https://github.com/{username}.png` redirects to that account's avatar.
 fn github_noreply_avatar(email: &str) -> Option<String> {
     let email = email.to_lowercase();
-    let local = email.strip_suffix("@users.noreply.github.com")?;
+    let local = email.strip_suffix(GITHUB_NOREPLY_DOMAIN)?;
     let (id, username) = match local.split_once('+') {
         Some((id, username)) => (Some(id), username),
         None => (None, local),
@@ -483,6 +474,7 @@ mod tests {
             cache.set_resolved("ada@example.com".into(), "https://a.test/1".into());
             cx.set_global(cache);
 
+            set_fetch_avatars(false, cx);
             assert_eq!(rgitui_ui::shown_avatar_url("ada@example.com", cx), None);
             set_fetch_avatars(true, cx);
             assert_eq!(
@@ -498,6 +490,7 @@ mod tests {
         app.update(|cx| {
             rgitui_settings::init_test(cx);
             cx.set_global(AvatarCache::new());
+            set_fetch_avatars(false, cx);
             resolve_avatars(vec!["ada@example.com".into()], cx);
             assert!(resolver(cx).queue.is_empty());
             assert!(!resolver(cx).disk_load_started);
@@ -516,19 +509,23 @@ mod tests {
     }
 
     #[test]
-    fn a_gravatar_url_never_holds_the_address() {
-        let url = gravatar_url("author@example.com", AVATAR_SIZE);
-        assert!(!url.contains("author@example.com"));
-        assert!(!url.contains("author%40example.com"));
-    }
+    fn an_address_is_looked_up_in_one_place_and_never_sent() {
+        let noreply = avatar_source(" 12345+Ada@users.noreply.GitHub.com ").unwrap();
+        assert_eq!(
+            noreply,
+            "https://avatars.githubusercontent.com/u/12345?s=48"
+        );
+        // An app's account without an id has no picture to find; Gravatar
+        // would not know it either.
+        assert_eq!(
+            avatar_source("dependabot[bot]@users.noreply.github.com"),
+            None
+        );
+        assert_eq!(avatar_source("  "), None);
 
-    #[test]
-    fn no_plaintext_author_email_search_endpoint_remains() {
-        const SOURCE: &str = include_str!("avatar_resolver.rs");
-        const FORBIDDEN_QUERY: &str = concat!("author-", "email:");
-        const FORBIDDEN_ENDPOINT: &str = concat!("api.github.com/search/", "commits");
-        assert!(!SOURCE.contains(FORBIDDEN_QUERY));
-        assert!(!SOURCE.contains(FORBIDDEN_ENDPOINT));
+        let gravatar = avatar_source("Author@example.com").unwrap();
+        assert!(gravatar.starts_with("https://www.gravatar.com/avatar/"));
+        assert!(!gravatar.to_lowercase().contains("author"), "{gravatar}");
     }
 
     #[test]

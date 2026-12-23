@@ -23,7 +23,9 @@ use parse::Document;
 use render::Renderer;
 
 pub use markdown_selection::{MarkdownSelection, SelectionScope};
-pub use render::{GithubRepoRef, ImageResolver, MarkdownFlavor, MarkdownOptions, MarkdownScale};
+pub use render::{
+    GithubRepoRef, ImageResolver, MarkdownFlavor, MarkdownOptions, MarkdownScale, RemoteImages,
+};
 
 const MARKDOWN_CACHE_MAX_ENTRIES: usize = 128;
 const MARKDOWN_CACHE_MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -103,17 +105,17 @@ pub fn render_markdown(text: &str, cx: &App) -> AnyElement {
     render_markdown_with(text, &MarkdownOptions::default(), cx)
 }
 
-/// Whether remote images in GitHub markdown are allowed by `settings`.
-/// Pure so the default-off contract can be tested without a running app.
-pub fn remote_images_enabled(settings: &rgitui_settings::AppSettings) -> bool {
-    settings.fetch_remote_images
-}
-
-/// Whether the running app's settings allow remote markdown images. Off when
-/// no settings global has been installed yet.
-pub fn remote_images_enabled_in(cx: &App) -> bool {
-    cx.try_global::<rgitui_settings::SettingsState>()
-        .is_some_and(|state| remote_images_enabled(state.settings()))
+/// What a body from GitHub does with its images, going by the settings. Only
+/// GitHub's own when no settings global has been installed yet.
+pub fn github_images(cx: &App) -> RemoteImages {
+    let anywhere = cx
+        .try_global::<rgitui_settings::SettingsState>()
+        .is_some_and(|state| state.settings().load_third_party_images);
+    if anywhere {
+        RemoteImages::Anywhere
+    } else {
+        RemoteImages::GithubOnly
+    }
 }
 
 /// Render `text` as Markdown with the given options. A single block renders
@@ -156,33 +158,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_markdown_images_are_off_by_default_and_opt_in() {
-        let settings = rgitui_settings::AppSettings::default();
-        assert!(!remote_images_enabled(&settings));
-        assert!(!MarkdownOptions::default().load_remote_images);
-        let mut enabled = settings;
-        enabled.fetch_remote_images = true;
-        assert!(remote_images_enabled(&enabled));
-    }
-
-    #[test]
-    fn repository_markdown_preview_stays_local_only() {
-        const SOURCE: &str = include_str!("../markdown_preview.rs");
-        assert!(SOURCE.contains("load_remote_images: false"));
-        assert!(!SOURCE.contains("load_remote_images: true"));
-        assert!(!SOURCE.contains("remote_images_enabled"));
-    }
-
-    #[test]
-    fn github_panels_follow_the_remote_image_setting() {
-        for source in [
-            include_str!("../prs_panel.rs"),
-            include_str!("../issues_panel.rs"),
-            include_str!("../github_view.rs"),
-        ] {
-            assert!(source.contains("remote_images_enabled_in(cx)"));
-            assert!(!source.contains("load_remote_images: true"));
-        }
+    fn images_from_other_sites_follow_the_setting() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            assert_eq!(github_images(cx), RemoteImages::GithubOnly);
+            rgitui_settings::init_test(cx);
+            assert_eq!(github_images(cx), RemoteImages::GithubOnly);
+            cx.global_mut::<rgitui_settings::SettingsState>()
+                .settings_mut()
+                .load_third_party_images = true;
+            assert_eq!(github_images(cx), RemoteImages::Anywhere);
+        });
+        // Anything that is not a body from GitHub, such as a file's preview.
+        assert_eq!(
+            MarkdownOptions::default().remote_images,
+            RemoteImages::Never
+        );
     }
 
     #[test]

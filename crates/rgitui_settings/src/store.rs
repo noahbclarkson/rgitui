@@ -470,14 +470,14 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
 fn write_synced(temporary: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(temporary)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        crate::restrict_to_owner(&file, temporary);
         file.write_all(text.as_bytes())?;
         file.sync_all()
     }
@@ -794,12 +794,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_file_is_written_where_it_points_and_keeps_its_mode() {
+    fn a_linked_file_is_written_where_it_points_and_made_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("dotfiles.json");
         std::fs::write(&target, "{}").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         let path = dir.path().join("settings.json");
         std::os::unix::fs::symlink("dotfiles.json", &path).unwrap();
 
