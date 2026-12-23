@@ -408,6 +408,21 @@ pub enum PullLocalChanges {
     RequireClean,
 }
 
+/// What a pull does when the branch and its remote counterpart each have
+/// commits the other lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PullDiverged {
+    /// Do what `pull.rebase` and `pull.ff` say. With neither set, git refuses
+    /// to choose and the pull offers both.
+    #[default]
+    GitConfig,
+    /// Merge the remote commits (`--no-rebase`).
+    Merge,
+    /// Replay the local commits on top of the remote ones (`--rebase`).
+    Rebase,
+}
+
 impl Compactness {
     pub fn multiplier(&self) -> f32 {
         match self {
@@ -538,6 +553,9 @@ pub struct AppSettings {
     /// What Pull does when tracked files have uncommitted changes.
     #[serde(default)]
     pub pull_local_changes: PullLocalChanges,
+    /// What Pull does when both sides have new commits.
+    #[serde(default)]
+    pub pull_diverged: PullDiverged,
     #[serde(default = "default_confirm_destructive")]
     pub confirm_destructive_operations: bool,
     #[serde(default = "default_auto_check_updates")]
@@ -1476,6 +1494,7 @@ impl Default for AppSettings {
             graph_column_max_width: default_graph_column_max_width(),
             auto_fetch_interval: AutoFetchInterval::default(),
             pull_local_changes: PullLocalChanges::default(),
+            pull_diverged: PullDiverged::default(),
             confirm_destructive_operations: default_confirm_destructive(),
             auto_check_updates: default_auto_check_updates(),
             last_update_check_at: None,
@@ -3132,6 +3151,19 @@ mod tests {
     fn settings_without_a_pull_policy_let_git_decide() {
         let settings: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
         assert_eq!(settings.pull_local_changes, PullLocalChanges::GitDecides);
+        assert_eq!(settings.pull_diverged, PullDiverged::GitConfig);
+    }
+
+    #[test]
+    fn the_diverged_pull_choice_round_trips_by_its_snake_case_name() {
+        for (choice, name) in [
+            (PullDiverged::GitConfig, "\"git_config\""),
+            (PullDiverged::Merge, "\"merge\""),
+            (PullDiverged::Rebase, "\"rebase\""),
+        ] {
+            assert_eq!(serde_json::to_string(&choice).unwrap(), name);
+            assert_eq!(serde_json::from_str::<PullDiverged>(name).unwrap(), choice);
+        }
     }
 
     #[test]

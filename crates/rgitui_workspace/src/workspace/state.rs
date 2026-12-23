@@ -1,5 +1,7 @@
+use std::time::Instant;
+
 use gpui::{Bounds, Entity, EntityId, FocusHandle, Pixels, WeakEntity, WeakFocusHandle};
-use rgitui_git::GitOperationUpdate;
+use rgitui_git::{GitOperationState, GitOperationUpdate, GitProject};
 
 use crate::{
     BranchDialog, CommandPalette, CommitPanel, ConfirmDialog, CreatePrDialog, InteractiveRebase,
@@ -139,17 +141,62 @@ pub(crate) struct AiGenerationTarget {
 
 /// Git operation tracking state.
 pub(crate) struct OperationState {
-    pub active_git_operation: Option<GitOperationUpdate>,
-    pub last_failed_git_operation: Option<GitOperationUpdate>,
     /// An operation refused for its credentials whose banner sent the user
-    /// to sign in; it is retried once an account for that host connects.
-    pub auth_retry: Option<GitOperationUpdate>,
-    pub active_operations: Vec<ActiveOperation>,
-    pub last_operation_output: Option<OperationOutput>,
+    /// to sign in, and the repository it ran in; it is retried there once an
+    /// account for that host connects.
+    pub auth_retry: Option<(WeakEntity<GitProject>, GitOperationUpdate)>,
     /// The panel the in-flight AI generation writes to. The generator refuses
     /// to start a second generation while one is running, so one slot is all
     /// there can ever be.
     pub ai_target: Option<AiGenerationTarget>,
+}
+
+/// What the git operations of one tab's repository are doing, and how the last
+/// one ended. It belongs to the tab: operation ids are only unique within a
+/// repository, and a failure is shown over, and retried in, the repository it
+/// happened in.
+#[derive(Clone, Default)]
+pub(crate) struct TabOperations {
+    pub active_git_operation: Option<GitOperationUpdate>,
+    pub last_failed_git_operation: Option<GitOperationUpdate>,
+    pub active_operations: Vec<ActiveOperation>,
+    pub last_operation_output: Option<OperationOutput>,
+}
+
+impl TabOperations {
+    /// Put away the last failure, along with the output shown for it.
+    pub fn clear_failure(&mut self) {
+        self.last_failed_git_operation = None;
+        self.last_operation_output.take_if(|output| output.is_error);
+    }
+
+    /// Take in a report from the repository's `GitProject`.
+    pub fn note(&mut self, update: &GitOperationUpdate) {
+        if update.state == GitOperationState::Running {
+            self.active_git_operation = Some(update.clone());
+            self.active_operations.push(ActiveOperation {
+                id: update.id,
+                label: update.summary.clone(),
+                started_at: Instant::now(),
+            });
+            return;
+        }
+        self.active_operations.retain(|op| op.id != update.id);
+        self.active_git_operation.take_if(|op| op.id == update.id);
+        match update.state {
+            GitOperationState::Failed => self.last_failed_git_operation = Some(update.clone()),
+            GitOperationState::Succeeded => {
+                if self
+                    .last_failed_git_operation
+                    .as_ref()
+                    .is_some_and(|failed| update.kind.settles(failed.kind))
+                {
+                    self.clear_failure();
+                }
+            }
+            GitOperationState::Running | GitOperationState::Cancelled => {}
+        }
+    }
 }
 
 /// Focus management state.

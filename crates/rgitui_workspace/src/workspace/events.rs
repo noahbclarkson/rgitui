@@ -30,8 +30,8 @@ use crate::{
 };
 
 use super::{
-    ActiveOperation, AiGenerationTarget, BottomPanelMode, OperationOutput, UndoAction,
-    ViewCacheKey, ViewCaches, Workspace,
+    AiGenerationTarget, BottomPanelMode, OperationOutput, UndoAction, ViewCacheKey, ViewCaches,
+    Workspace,
 };
 
 pub(super) fn build_worktree_graph_infos(
@@ -198,14 +198,25 @@ pub(super) fn update_toolbar_for_active_worktree(
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
-    let (has_changes, has_stashes, ahead, behind, has_github_token) = {
+    let (has_changes, has_stashes, ahead, behind, has_github_token, push) = {
         let proj = tab.project.read(cx);
         let (status, _) = active_worktree_status(tab, proj);
         let has_changes = !status.staged.is_empty() || !status.unstaged.is_empty();
         let has_stashes = !proj.stashes().is_empty();
         let (ahead, behind) = active_branch_ahead_behind(tab, proj);
         let has_github_token = tab.prs_panel.read(cx).github_token().is_some();
-        (has_changes, has_stashes, ahead, behind, has_github_token)
+        let worktree_path = tab.effective_repo_path(cx);
+        let push = proj
+            .head_branch_at(&worktree_path)
+            .zip(proj.push_target_at(&worktree_path).cloned());
+        (
+            has_changes,
+            has_stashes,
+            ahead,
+            behind,
+            has_github_token,
+            push,
+        )
     };
     let open_pr = workspace
         .active_branch_pull_request(cx)
@@ -213,6 +224,7 @@ pub(super) fn update_toolbar_for_active_worktree(
     tab.toolbar.update(cx, |toolbar, cx| {
         toolbar.set_state(true, true, has_stashes, has_changes, has_github_token, cx);
         toolbar.set_ahead_behind(ahead, behind, cx);
+        toolbar.set_push_target(push, cx);
         toolbar.set_open_pr(open_pr, cx);
     });
 }
@@ -689,6 +701,8 @@ pub(super) fn subscribe_confirm_dialog(
                                 proj.push_default_at(true, &worktree_path, cx).detach();
                             });
                         }
+                        ConfirmAction::PushAll(_) => this.push_all(cx),
+                        ConfirmAction::PullAll(_) => this.pull_all(cx),
                         ConfirmAction::BranchDelete(name) => {
                             let tip_oid = project
                                 .read(cx)
@@ -1392,7 +1406,6 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             }
             GitProjectEvent::OperationUpdated(update) => {
                 let is_running = update.state == GitOperationState::Running;
-                let operation_id = update.id;
                 // An automatic fetch stays quiet when it works and reports a
                 // failure once, not on every interval.
                 let announce = this.observe_network_operation(&project, update, cx);
@@ -1408,22 +1421,16 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                     None => update.summary.clone(),
                 };
 
+                if let Some(operations) = this.operations_of(&project) {
+                    operations.note(update);
+                }
                 match update.state {
+                    // No toast: the status bar reports the operation while it
+                    // runs, and the outcome gets one when it finishes.
                     GitOperationState::Running => {
                         this.set_status_message(update.summary.clone(), cx);
-                        this.operations.active_git_operation = Some(update.clone());
-                        this.operations.active_operations.push(ActiveOperation {
-                            id: operation_id,
-                            label: update.summary.clone(),
-                            started_at: Instant::now(),
-                        });
-                        // No toast: the status bar reports the operation while
-                        // it runs, and the outcome gets one when it finishes.
                     }
                     GitOperationState::Succeeded => {
-                        this.operations
-                            .active_operations
-                            .retain(|op| op.id != operation_id);
                         if matches!(
                             update.kind,
                             rgitui_git::GitOperationKind::Fetch
@@ -1432,82 +1439,41 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                             this.note_fetched(&project);
                         }
                         this.set_status_message(update.summary.clone(), cx);
-                        if this
-                            .operations
-                            .active_git_operation
-                            .as_ref()
-                            .is_some_and(|op| op.id == operation_id)
-                        {
-                            this.operations.active_git_operation = None;
-                        }
-                        if this
-                            .operations
-                            .last_failed_git_operation
-                            .as_ref()
-                            .is_some_and(|op| update.kind.settles(op.kind))
-                        {
-                            this.operations.last_failed_git_operation = None;
-                        }
                         if let Some(details) = update
                             .details
                             .as_ref()
                             .filter(|details| announce && !details.translated().is_empty())
                         {
-                            let now = Instant::now();
-                            this.operations.last_operation_output = Some(OperationOutput {
+                            let output = OperationOutput {
                                 operation: update.kind.name(),
                                 output: details.clone(),
                                 is_error: false,
-                                timestamp: now,
+                                timestamp: Instant::now(),
                                 expanded: false,
-                            });
-                            this.schedule_operation_output_auto_hide(now, cx);
+                            };
+                            this.show_operation_output(&project, output, cx);
                         }
                         if announce {
                             this.show_toast(update.summary.translated(), ToastKind::Success, cx);
                         }
                     }
                     GitOperationState::Failed => {
-                        this.operations
-                            .active_operations
-                            .retain(|op| op.id != operation_id);
-                        if this
-                            .operations
-                            .active_git_operation
-                            .as_ref()
-                            .is_some_and(|op| op.id == operation_id)
-                        {
-                            this.operations.active_git_operation = None;
-                        }
-                        this.operations.last_failed_git_operation = Some(update.clone());
                         if announce {
                             this.set_status_message(failure.clone(), cx);
-                            let error_output =
-                                update.details.clone().unwrap_or_else(|| failure.clone());
-                            this.operations.last_operation_output = Some(OperationOutput {
+                            let output = OperationOutput {
                                 operation: update.kind.name(),
-                                output: error_output,
+                                output: update.details.clone().unwrap_or_else(|| failure.clone()),
                                 is_error: true,
                                 timestamp: Instant::now(),
                                 expanded: true,
-                            });
+                            };
+                            this.show_operation_output(&project, output, cx);
                             this.show_toast(failure.translated(), ToastKind::Error, cx);
                         }
                     }
                     // Stopped on request: said plainly, with no failure banner
                     // or retry, since nothing went wrong.
                     GitOperationState::Cancelled => {
-                        this.operations
-                            .active_operations
-                            .retain(|op| op.id != operation_id);
-                        if this
-                            .operations
-                            .active_git_operation
-                            .as_ref()
-                            .is_some_and(|op| op.id == operation_id)
-                        {
-                            this.operations.active_git_operation = None;
-                        }
                         this.set_status_message(update.summary.clone(), cx);
                         if announce {
                             this.show_toast(update.summary.translated(), ToastKind::Info, cx);
@@ -1682,11 +1648,10 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::RemotePull(name) => {
                 let name = name.clone();
-                let local_changes = Workspace::pull_local_changes_setting(cx);
+                let options = Workspace::pull_options_setting(cx);
                 let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.pull_at(&name, local_changes, &worktree_path, cx)
-                        .detach();
+                    proj.pull_at(&name, options, &worktree_path, cx).detach();
                 });
             }
             SidebarEvent::RemotePush(name) => {
@@ -3675,11 +3640,10 @@ pub(super) fn subscribe_toolbar(
                 });
             }
             ToolbarEvent::Pull => {
-                let local_changes = Workspace::pull_local_changes_setting(cx);
+                let options = Workspace::pull_options_setting(cx);
                 let worktree_path = this.effective_worktree_path(cx);
                 _project.update(cx, |proj, cx| {
-                    proj.pull_default_at(local_changes, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             ToolbarEvent::Push => {

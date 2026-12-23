@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
 use rgitui_git::RepoState;
-use rgitui_i18n::{t, Message};
+use rgitui_i18n::{t, tp, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
 
@@ -15,6 +15,10 @@ pub enum ConfirmAction {
     DiscardAll,
     CleanUntracked,
     ForcePush,
+    /// Push the branch of every open repository, given by name.
+    PushAll(Vec<String>),
+    /// Pull the branch of every open repository, given by name.
+    PullAll(Vec<String>),
     StashDrop(usize),
     BranchDelete(String),
     TagDelete(String),
@@ -140,6 +144,8 @@ impl ConfirmDialog {
     fn severity_icon(&self) -> IconName {
         match &self.action {
             Some(ConfirmAction::ForcePush) => IconName::AlertTriangle,
+            Some(ConfirmAction::PushAll(_)) => IconName::ArrowUp,
+            Some(ConfirmAction::PullAll(_)) => IconName::ArrowDown,
             Some(_) => IconName::Trash,
             None => IconName::Check,
         }
@@ -169,6 +175,8 @@ impl ConfirmDialog {
             Some(ConfirmAction::ResetMixed(_)) => t!("confirm.reset"),
             Some(ConfirmAction::AbortOperation(_)) => t!("common.abort"),
             Some(ConfirmAction::ForcePush) => t!("confirm.force_push"),
+            Some(ConfirmAction::PushAll(_)) => t!("confirm.push_all"),
+            Some(ConfirmAction::PullAll(_)) => t!("confirm.pull_all"),
             Some(ConfirmAction::WorktreeRemove(_)) => t!("confirm.remove_worktree"),
             Some(ConfirmAction::WorktreeRemoveWithBranch { .. }) => {
                 t!("confirm.remove_worktree_branch")
@@ -195,6 +203,22 @@ impl ConfirmDialog {
             ConfirmAction::ForcePush => (
                 t!("confirm.title.force_push"),
                 t!("confirm.body.force_push"),
+            ),
+            ConfirmAction::PushAll(repositories) => (
+                t!("confirm.push_all"),
+                tp!(
+                    "confirm.body.push_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
+                ),
+            ),
+            ConfirmAction::PullAll(repositories) => (
+                t!("confirm.pull_all"),
+                tp!(
+                    "confirm.body.pull_all",
+                    repositories.len(),
+                    repositories = repositories.join(", ")
+                ),
             ),
             ConfirmAction::StashDrop(index) => (
                 t!("confirm.title.drop_stash"),
@@ -458,6 +482,17 @@ mod tests {
         for (action, expected) in cases {
             assert_eq!(ConfirmDialog::confirm_label(&action).as_ref(), expected);
         }
+    }
+
+    #[test]
+    fn push_all_names_every_repository() {
+        let action = ConfirmAction::PushAll(vec!["app (main)".into(), "docs (draft)".into()]);
+        let (_, body) = ConfirmDialog::text(&action);
+        assert!(body.contains("app (main), docs (draft)"), "got {body}");
+        assert_eq!(
+            ConfirmDialog::confirm_label(&Some(action)).as_ref(),
+            "Push All"
+        );
     }
 
     // severity_icon

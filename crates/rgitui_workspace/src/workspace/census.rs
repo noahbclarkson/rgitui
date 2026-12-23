@@ -49,12 +49,11 @@ impl Workspace {
     /// `active_operations` nor `active_git_operation`, so on a large corpus a
     /// startup snapshot would be taken while history was still loading.
     pub(crate) fn is_operation_idle(&self, cx: &App) -> bool {
-        self.operations.active_operations.is_empty()
-            && self.operations.active_git_operation.is_none()
-            && !self
-                .tabs
-                .iter()
-                .any(|tab| tab.project.read(cx).has_background_work())
+        !self.tabs.iter().any(|tab| {
+            !tab.operations.active_operations.is_empty()
+                || tab.operations.active_git_operation.is_some()
+                || tab.project.read(cx).has_background_work()
+        })
     }
 }
 

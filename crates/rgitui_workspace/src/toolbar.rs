@@ -1,7 +1,8 @@
 use gpui::prelude::*;
 use gpui::SharedString;
 use gpui::{div, px, ClickEvent, Context, EventEmitter, Render, Window};
-use rgitui_i18n::{key, t};
+use rgitui_git::PushTarget;
+use rgitui_i18n::t;
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
@@ -17,8 +18,7 @@ type TooltipFactory = Box<dyn Fn(&mut gpui::Window, &mut gpui::App) -> gpui::Any
 struct ToolbarButtonState {
     disabled: bool,
     loading: bool,
-    /// Message key of the tooltip, translated when the button renders.
-    tooltip_text: &'static str,
+    tooltip_text: SharedString,
     /// The command the button runs, if it is one a keystroke can reach. The
     /// tooltip shows that command's current binding rather than a literal.
     command: Option<CommandId>,
@@ -44,6 +44,29 @@ pub enum ToolbarEvent {
     OpenEditor,
 }
 
+/// The push button's label and tooltip. A push that creates the branch on the
+/// remote, or gives it an upstream, is called publishing.
+fn push_button_text(target: Option<&(String, PushTarget)>) -> (SharedString, SharedString) {
+    match target {
+        Some((branch, target)) if target.set_upstream => (
+            t!("toolbar.publish"),
+            t!(
+                "toolbar.publish.tooltip",
+                branch = branch,
+                remote = &target.remote
+            ),
+        ),
+        Some((_, target)) => (
+            t!("toolbar.push"),
+            t!(
+                "toolbar.push.tooltip",
+                upstream = format!("{}/{}", target.remote, target.branch)
+            ),
+        ),
+        None => (t!("toolbar.push"), t!("common.push_remote.tooltip")),
+    }
+}
+
 /// The main toolbar with quick action buttons.
 pub struct Toolbar {
     can_push: bool,
@@ -56,6 +79,8 @@ pub struct Toolbar {
     has_github_token: bool,
     ahead: usize,
     behind: usize,
+    /// The branch checked out and where a push sends it, when known.
+    push_target: Option<(String, PushTarget)>,
     /// The number of the current branch's open pull request, when the
     /// pull requests GitHub last sent include one.
     open_pr: Option<u64>,
@@ -82,6 +107,7 @@ impl Toolbar {
             has_github_token: false,
             ahead: 0,
             behind: 0,
+            push_target: None,
             open_pr: None,
         }
     }
@@ -127,6 +153,19 @@ impl Toolbar {
         self.ahead = ahead;
         self.behind = behind;
         cx.notify();
+    }
+
+    /// The branch checked out and where a push sends it, which the push button
+    /// says.
+    pub fn set_push_target(
+        &mut self,
+        push_target: Option<(String, PushTarget)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.push_target != push_target {
+            self.push_target = push_target;
+            cx.notify();
+        }
     }
 
     pub fn set_fetching(&mut self, fetching: bool, cx: &mut Context<Self>) {
@@ -192,8 +231,7 @@ impl Toolbar {
             Color::Default
         };
 
-        let tooltip_fn =
-            Self::build_tooltip(rgitui_i18n::translate(state.tooltip_text), state.command);
+        let tooltip_fn = Self::build_tooltip(state.tooltip_text, state.command);
 
         div()
             .id(id)
@@ -251,7 +289,7 @@ impl Toolbar {
     fn render_left_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         // The labels stay put while an operation runs, so nothing to their
         // right shifts; the spinner and the tooltip say it is running.
-        let in_progress = |running: bool, idle: &'static str, busy: &'static str| {
+        let in_progress = |running: bool, idle: SharedString, busy: SharedString| {
             if running {
                 busy
             } else {
@@ -269,8 +307,8 @@ impl Toolbar {
                 loading: self.is_fetching,
                 tooltip_text: in_progress(
                     self.is_fetching,
-                    key!("common.fetch_remote.tooltip"),
-                    key!("toolbar.fetching"),
+                    t!("common.fetch_remote.tooltip"),
+                    t!("toolbar.fetching"),
                 ),
                 command: Some(CommandId::Fetch),
             },
@@ -287,27 +325,24 @@ impl Toolbar {
                 loading: self.is_pulling,
                 tooltip_text: in_progress(
                     self.is_pulling,
-                    key!("common.pull_remote.tooltip"),
-                    key!("toolbar.pulling"),
+                    t!("common.pull_remote.tooltip"),
+                    t!("toolbar.pulling"),
                 ),
                 command: Some(CommandId::Pull),
             },
             cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Pull)),
             cx,
         );
+        let (push_label, push_tooltip) = push_button_text(self.push_target.as_ref());
         let push = Self::network_button(
             "tb-push",
             IconName::ArrowUp,
-            t!("toolbar.push"),
+            push_label,
             (self.ahead > 0).then_some(self.ahead),
             ToolbarButtonState {
                 disabled: !self.can_push,
                 loading: self.is_pushing,
-                tooltip_text: in_progress(
-                    self.is_pushing,
-                    key!("common.push_remote.tooltip"),
-                    key!("toolbar.pushing"),
-                ),
+                tooltip_text: in_progress(self.is_pushing, push_tooltip, t!("toolbar.pushing")),
                 command: Some(CommandId::Push),
             },
             cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ToolbarEvent::Push)),
@@ -508,6 +543,27 @@ impl Render for Toolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_push_button_says_where_the_push_goes() {
+        let text = |set_upstream| {
+            let (label, tooltip) = push_button_text(Some(&(
+                "topic".to_string(),
+                PushTarget {
+                    remote: "fork".into(),
+                    branch: "topic".into(),
+                    set_upstream,
+                },
+            )));
+            (label.to_string(), tooltip.to_string())
+        };
+        assert_eq!(text(false), ("Push".into(), "Push to fork/topic".into()));
+        assert_eq!(
+            text(true),
+            ("Publish".into(), "Push topic and track it on fork".into())
+        );
+        assert_eq!(push_button_text(None).0.as_ref(), "Push");
+    }
 
     #[test]
     fn test_toolbar_event_debug() {

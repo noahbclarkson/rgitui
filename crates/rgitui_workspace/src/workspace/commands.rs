@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{BorrowAppContext, Context, Entity, Window};
-use rgitui_i18n::{msg, t, tp};
+use rgitui_i18n::{msg, t};
 
 use crate::ref_picker::{
     local_branch_for, PickedRef, RefKind, RefPicker, RefPickerEvent, RefPickerMode, RefSource,
 };
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
-use rgitui_git::PullLocalChanges;
+use rgitui_git::{PullLocalChanges, PullOptions};
 use rgitui_graph::GraphViewEvent;
 
 use super::{
@@ -442,40 +442,10 @@ impl Workspace {
                 self.execute_undo(cx);
             }
             CommandId::PushAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.push_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.push_default_at(false, &worktree_path, cx).detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PushAll, cx);
             }
             CommandId::PullAll => {
-                let count = self.tabs.len();
-                if count == 0 {
-                    return;
-                }
-                self.show_toast(
-                    tp!("workspace.pull_all.started", count),
-                    ToastKind::Info,
-                    cx,
-                );
-                let local_changes = Self::pull_local_changes_setting(cx);
-                for tab in &self.tabs {
-                    let worktree_path = tab.effective_repo_path(cx);
-                    tab.project.update(cx, |proj, cx| {
-                        proj.pull_default_at(local_changes, &worktree_path, cx)
-                            .detach();
-                    });
-                }
+                self.confirm_for_all_tabs(ConfirmAction::PullAll, cx);
             }
             CommandId::OpenThemeEditor => {
                 self.overlays.theme_editor.update(cx, |te, cx| {
@@ -590,18 +560,20 @@ impl Workspace {
                     .update(cx, |diff, cx| diff.toggle_whitespace(cx));
             }
             CommandId::Pull => {
-                let local_changes = Self::pull_local_changes_setting(cx);
+                let options = Self::pull_options_setting(cx);
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(local_changes, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::PullAutostash => {
+                let options = PullOptions {
+                    local_changes: PullLocalChanges::Autostash,
+                    ..Self::pull_options_setting(cx)
+                };
                 let worktree_path = tab.effective_repo_path(cx);
                 tab.project.update(cx, |proj, cx| {
-                    proj.pull_default_at(PullLocalChanges::Autostash, &worktree_path, cx)
-                        .detach();
+                    proj.pull_default_at(options, &worktree_path, cx).detach();
                 });
             }
             CommandId::Push => {
@@ -714,8 +686,20 @@ impl Workspace {
                 }
             }
             CommandId::ForcePush => {
+                let worktree_path = tab.effective_repo_path(cx);
+                let project = tab.project.read(cx);
+                let target = project
+                    .head_branch_at(&worktree_path)
+                    .zip(project.push_target_at(&worktree_path))
+                    .map(|(branch, target)| {
+                        msg!(
+                            "confirm.force_push.target",
+                            branch = branch,
+                            upstream = format!("{}/{}", target.remote, target.branch)
+                        )
+                    });
                 self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ForcePush, cx);
+                    cd.show_with_warning(ConfirmAction::ForcePush, target, cx);
                 });
             }
             CommandId::DiscardAll => {

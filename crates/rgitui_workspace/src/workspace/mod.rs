@@ -265,6 +265,7 @@ pub(super) struct ProjectTab {
     pub bottom_panel_mode: BottomPanelMode,
     pub caches: ViewCaches,
     pub inspecting_worktree: Option<InspectingWorktree>,
+    pub operations: state::TabOperations,
     /// What each worktree looked like when the user last inspected or
     /// reviewed it, and which have changed since.
     pub seen_worktrees: crate::worktree_seen::SeenWorktrees,
@@ -435,6 +436,7 @@ impl FocusedPanel {
 }
 
 /// Tracks a long-running git operation in progress.
+#[derive(Clone)]
 pub(super) struct ActiveOperation {
     pub id: u64,
     pub label: Message,
@@ -442,6 +444,7 @@ pub(super) struct ActiveOperation {
 }
 
 /// Stores the result of a completed git operation for display in the output bar.
+#[derive(Clone)]
 pub(super) struct OperationOutput {
     pub operation: Message,
     pub output: Message,
@@ -646,11 +649,7 @@ impl Workspace {
                 ref_picker,
             },
             operations: OperationState {
-                active_git_operation: None,
-                last_failed_git_operation: None,
                 auth_retry: None,
-                active_operations: Vec::new(),
-                last_operation_output: None,
                 ai_target: None,
             },
             focus: FocusState {
@@ -861,14 +860,16 @@ impl Workspace {
             }
             crate::SettingsWindowAction::AccountConnected { host } => {
                 self.on_settings_changed(cx);
-                let retry = self.operations.auth_retry.take_if(|update| {
+                let retry = self.operations.auth_retry.take_if(|(_, update)| {
                     crate::accounts::failure_host(update).is_none_or(|failed| {
                         failed.eq_ignore_ascii_case(&host)
                             || failed.ends_with(&format!(".{}", host.to_lowercase()))
                     })
                 });
-                if let Some(update) = retry {
-                    self.retry_git_operation(&update, false, cx);
+                if let Some((project, update)) = retry {
+                    if let Some(project) = project.upgrade() {
+                        self.retry_git_operation(&project, &update, cx);
+                    }
                 }
             }
         }
@@ -877,12 +878,12 @@ impl Workspace {
     /// Open (or focus) the settings window on the Accounts page, at the
     /// account for `host` when one is given.
     ///
-    /// `retry` is an operation refused for its credentials: it runs again
-    /// once an account for its host connects.
+    /// `retry` is an operation refused for its credentials, with its
+    /// repository: it runs again once an account for its host connects.
     pub(crate) fn open_accounts_settings(
         &mut self,
         host: Option<String>,
-        retry: Option<rgitui_git::GitOperationUpdate>,
+        retry: Option<(gpui::WeakEntity<GitProject>, rgitui_git::GitOperationUpdate)>,
         cx: &mut Context<Self>,
     ) {
         self.operations.auth_retry = retry;

@@ -650,6 +650,7 @@ impl Render for Workspace {
 
         // Status bar with operation message and state indicators
         let path_to_copy = repo_path_display.clone();
+        let operations = &active_tab.operations;
         let mut status_bar = StatusBar::new()
             .ahead_behind(ahead, behind)
             .last_fetched(self.last_fetched(&active_tab.project))
@@ -660,17 +661,17 @@ impl Render for Workspace {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(path_to_copy.to_string()));
                 this.show_toast(t!("status_bar.path_copied"), ToastKind::Info, cx);
             }))
-            .loading(!self.operations.active_operations.is_empty())
+            .loading(!operations.active_operations.is_empty())
             .error(
-                self.operations.last_failed_git_operation.is_some()
-                    && self.operations.active_operations.is_empty(),
+                operations.last_failed_git_operation.is_some()
+                    && operations.active_operations.is_empty(),
             );
 
         // A running operation is reported here, in the status bar, for as long
         // as it runs; the transient status message expires after a few seconds
         // and would leave a slow fetch with nothing saying it is still going.
         // Nothing else in the window changes size while it runs.
-        let running_label = self.operations.active_operations.last().map(|op| {
+        let running_label = operations.active_operations.last().map(|op| {
             let label = op.label.translated();
             let elapsed = op.started_at.elapsed().as_secs();
             if elapsed >= 2 {
@@ -680,19 +681,14 @@ impl Render for Workspace {
             }
         });
         // A commit whose hooks are running can be stopped from here.
-        if let Some(id) = self
-            .operations
+        if let Some(id) = operations
             .active_operations
             .last()
             .map(|op| op.id)
             .filter(|id| {
-                self.operations
-                    .active_git_operation
-                    .as_ref()
-                    .is_some_and(|op| {
-                        op.id == *id && op.kind == rgitui_git::GitOperationKind::Commit
-                    })
-                    && active_tab.project.read(cx).can_cancel_operation(*id)
+                operations.active_git_operation.as_ref().is_some_and(|op| {
+                    op.id == *id && op.kind == rgitui_git::GitOperationKind::Commit
+                }) && active_tab.project.read(cx).can_cancel_operation(*id)
             })
         {
             let project = active_tab.project.downgrade();
@@ -704,7 +700,7 @@ impl Render for Workspace {
         }
         if let Some(label) = running_label {
             status_bar = status_bar.operation_message(label.to_string());
-        } else if !self.operations.active_operations.is_empty() {
+        } else if !operations.active_operations.is_empty() {
             status_bar = status_bar.operation_message(t!("workspace.loading").to_string());
         } else if let Some(msg) = &self.status_message {
             status_bar = status_bar.operation_message(msg.translated().to_string());
@@ -714,11 +710,10 @@ impl Render for Workspace {
         // until dealt with. Progress lives in the status bar and the toolbar,
         // where it does not push the panels down and back up again. The banner
         // steps aside while another operation, such as its own retry, runs.
-        let operation_banner = if let Some(update) = self
-            .operations
+        let operation_banner = if let Some(update) = operations
             .last_failed_git_operation
             .clone()
-            .filter(|_| self.operations.active_git_operation.is_none())
+            .filter(|_| operations.active_git_operation.is_none())
         {
             let raw_details = update.details.as_ref().map(|details| details.translated());
             // A refusal of credentials reads as a sentence; git's own output
@@ -733,9 +728,16 @@ impl Render for Workspace {
                 .failure
                 .as_ref()
                 .and_then(crate::accounts::banner_action);
-            let offers_autostash = update
-                .pull
-                .is_some_and(|pull| pull.blocked_by_local_changes);
+            let recoveries = super::operations::recoveries(&update);
+            // Git's own words back these up; the others are said in full here.
+            let has_raw_output = update.failure.as_ref().is_some_and(|failure| {
+                !matches!(
+                    failure,
+                    rgitui_git::OperationFailure::PushRejected
+                        | rgitui_git::OperationFailure::PullDiverged
+                )
+            });
+            let project = active_tab.project.clone();
 
             Some(
                 div()
@@ -775,7 +777,7 @@ impl Render for Workspace {
                             }),
                     )
                     .when_some(failure_action, |el, action| {
-                        let retry_update = update.clone();
+                        let retry = (project.downgrade(), update.clone());
                         let label = match &action {
                             crate::accounts::BannerAction::SignIn { host: Some(host) } => {
                                 t!("workspace.auth.sign_in_to", host = host)
@@ -797,7 +799,7 @@ impl Render for Workspace {
                                         crate::accounts::BannerAction::SignIn { host } => this
                                             .open_accounts_settings(
                                                 host.clone(),
-                                                Some(retry_update.clone()),
+                                                Some(retry.clone()),
                                                 cx,
                                             ),
                                         _ => this.open_accounts_settings(None, None, cx),
@@ -805,7 +807,7 @@ impl Render for Workspace {
                                 })),
                         )
                     })
-                    .when(update.failure.is_some(), |el| {
+                    .when(has_raw_output, |el| {
                         let copied = raw_details.clone().unwrap_or_default();
                         el.child(
                             Button::new(
@@ -823,23 +825,27 @@ impl Render for Workspace {
                             )),
                         )
                     })
-                    // A pull stopped by uncommitted changes fails the same way
-                    // however often it is retried, so the banner leads with the
-                    // one retry that gets past them.
-                    .when(offers_autostash, |el| {
-                        let retry_update = update.clone();
-                        el.child(
-                            Button::new("operation-pull-autostash", t!("common.pull_autostash"))
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    this.retry_git_operation(&retry_update, true, cx);
-                                })),
-                        )
-                    })
+                    // Repeating an operation that something is in the way of
+                    // fails the same way however often it is tried, so the
+                    // banner leads with what gets past it.
+                    .children(recoveries.iter().enumerate().map(|(index, recovery)| {
+                        let recovery = *recovery;
+                        let project = project.clone();
+                        let failed = update.clone();
+                        Button::new(("operation-recovery", index), recovery.label())
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Filled)
+                            .when_some(recovery.tooltip(), |button, tooltip| {
+                                button.tooltip(tooltip)
+                            })
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                this.recover_git_operation(&project, &failed, recovery, cx);
+                            }))
+                    }))
                     .when(update.retryable, |el| {
+                        let project = project.clone();
                         let retry_update = update.clone();
-                        let leads = !offers_autostash && update.failure.is_none();
+                        let leads = recoveries.is_empty() && update.failure.is_none();
                         el.child(
                             Button::new("operation-retry", t!("common.retry"))
                                 .size(ButtonSize::Compact)
@@ -849,7 +855,7 @@ impl Render for Workspace {
                                     ButtonStyle::Filled
                                 })
                                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    this.retry_git_operation(&retry_update, false, cx);
+                                    this.retry_git_operation(&project, &retry_update, cx);
                                 })),
                         )
                     })
@@ -859,7 +865,9 @@ impl Render for Workspace {
                             .color(Color::Muted)
                             .tooltip(t!("common.dismiss"))
                             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                this.operations.last_failed_git_operation = None;
+                                if let Some(operations) = this.active_operations_mut() {
+                                    operations.clear_failure();
+                                }
                                 cx.notify();
                             })),
                     ),

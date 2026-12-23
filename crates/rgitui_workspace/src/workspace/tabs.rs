@@ -243,6 +243,7 @@ impl Workspace {
             bottom_panel_mode: BottomPanelMode::Diff,
             caches,
             inspecting_worktree: None,
+            operations: Default::default(),
             seen_worktrees: crate::worktree_seen::SeenWorktrees::default(),
             unseen_worktrees: std::collections::HashSet::new(),
             worktrees_panel,
@@ -537,10 +538,6 @@ impl Workspace {
     pub(super) fn clear_active_workspace_state(&mut self, cx: &mut Context<Self>) {
         self.active_workspace_id = None;
         self.status_message = None;
-        self.operations.active_git_operation = None;
-        self.operations.last_failed_git_operation = None;
-        self.operations.active_operations.clear();
-        self.operations.last_operation_output = None;
 
         if cx.try_global::<rgitui_settings::SettingsState>().is_some() {
             let settings = cx.global_mut::<rgitui_settings::SettingsState>();
