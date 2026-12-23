@@ -106,6 +106,19 @@ pub fn render_markdown(text: &str, cx: &App) -> AnyElement {
 /// Render `text` as Markdown with the given options. A single block renders
 /// with no margin of its own, so callers that lay blocks out themselves own
 /// the space between them.
+/// Whether remote images in GitHub markdown are allowed by `settings`.
+/// Pure so the default-off contract can be tested without a running app.
+pub fn remote_images_enabled(settings: &rgitui_settings::AppSettings) -> bool {
+    settings.fetch_remote_images
+}
+
+/// Whether the running app's settings allow remote markdown images. Off when
+/// no settings global has been installed yet.
+pub fn remote_images_enabled_in(cx: &App) -> bool {
+    cx.try_global::<rgitui_settings::SettingsState>()
+        .is_some_and(|state| remote_images_enabled(state.settings()))
+}
+
 pub fn render_markdown_with(text: &str, options: &MarkdownOptions, cx: &App) -> AnyElement {
     if text.trim().is_empty() {
         return div().into_any_element();
@@ -141,6 +154,36 @@ pub fn markdown_plain_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_markdown_images_are_off_by_default_and_opt_in() {
+        let settings = rgitui_settings::AppSettings::default();
+        assert!(!remote_images_enabled(&settings));
+        assert!(!MarkdownOptions::default().load_remote_images);
+        let mut enabled = settings;
+        enabled.fetch_remote_images = true;
+        assert!(remote_images_enabled(&enabled));
+    }
+
+    #[test]
+    fn repository_markdown_preview_stays_local_only() {
+        const SOURCE: &str = include_str!("../markdown_preview.rs");
+        assert!(SOURCE.contains("load_remote_images: false"));
+        assert!(!SOURCE.contains("load_remote_images: true"));
+        assert!(!SOURCE.contains("remote_images_enabled"));
+    }
+
+    #[test]
+    fn github_panels_follow_the_remote_image_setting() {
+        for source in [
+            include_str!("../prs_panel.rs"),
+            include_str!("../issues_panel.rs"),
+            include_str!("../github_view.rs"),
+        ] {
+            assert!(source.contains("remote_images_enabled_in(cx)"));
+            assert!(!source.contains("load_remote_images: true"));
+        }
+    }
 
     #[test]
     fn markdown_cache_reuses_parsed_documents() {

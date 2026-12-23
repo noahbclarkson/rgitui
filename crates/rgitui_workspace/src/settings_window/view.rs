@@ -477,6 +477,7 @@ pub struct SettingsView {
     auto_check_updates: bool,
     watch_all_worktrees: bool,
     fetch_avatars: bool,
+    fetch_remote_images: bool,
     terminal_command_editor: Entity<TextInput>,
     editor_command_editor: Entity<TextInput>,
     detected_terminals: Vec<DetectedApp>,
@@ -814,6 +815,7 @@ impl SettingsView {
             auto_check_updates: settings.auto_check_updates,
             watch_all_worktrees: settings.watch_all_worktrees,
             fetch_avatars: settings.fetch_avatars,
+            fetch_remote_images: settings.fetch_remote_images,
             terminal_command_editor,
             editor_command_editor,
             detected_terminals,
@@ -861,6 +863,7 @@ impl SettingsView {
             self.auto_check_updates = s.auto_check_updates;
             self.watch_all_worktrees = s.watch_all_worktrees;
             self.fetch_avatars = s.fetch_avatars;
+            self.fetch_remote_images = s.fetch_remote_images;
             self.feedback_generation = self.feedback_generation.wrapping_add(1);
             self.feedback_message = None;
             self.feedback_is_error = false;
@@ -1060,6 +1063,7 @@ impl SettingsView {
             state.settings_mut().auto_check_updates = self.auto_check_updates;
             state.settings_mut().watch_all_worktrees = self.watch_all_worktrees;
             state.settings_mut().fetch_avatars = self.fetch_avatars;
+            state.settings_mut().fetch_remote_images = self.fetch_remote_images;
             state.settings_mut().terminal_command = terminal_command.trim().to_string();
             state.settings_mut().editor_command = editor_command.trim().to_string();
             state.save()
@@ -1855,6 +1859,19 @@ impl SettingsView {
                 self.fetch_avatars,
                 |this, cx| {
                     this.fetch_avatars = !this.fetch_avatars;
+                    this.save_settings(cx);
+                },
+                cx,
+            )),
+        );
+        section = section.child(
+            Self::setting_card(cx).child(Self::toggle_row(
+                "fetch-remote-images-toggle",
+                t!("settings.fetch_remote_images.title"),
+                Some(t!("settings.fetch_remote_images.description")),
+                self.fetch_remote_images,
+                |this, cx| {
+                    this.fetch_remote_images = !this.fetch_remote_images;
                     this.save_settings(cx);
                 },
                 cx,

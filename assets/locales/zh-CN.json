@@ -1794,6 +1794,8 @@
     "settings.ui_density.title": "界面密度",
     "settings.fetch_avatars.description": "通过网络从 GitHub no-reply 地址和 Gravatar 查找提交作者头像。默认关闭：开启前打开仓库不会发送任何头像请求。",
     "settings.fetch_avatars.title": "获取作者头像",
+    "settings.fetch_remote_images.description": "从 https URL 加载拉取请求、议题和评论文本中嵌入的图片。默认关闭：开启前渲染 GitHub 文本不会发送图片请求。仓库 Markdown 预览始终保持本地加载。",
+    "settings.fetch_remote_images.title": "加载远程 Markdown 图片",
     "settings.watch_worktrees.description": "任何关联工作树文件变化时都刷新提交图，而不仅是当前工作树。并行使用多个工作树时很有用。",
     "settings.watch_worktrees.title": "监视所有工作树",
     "settings.wrap_lines.description": "超长行自动换行，而非横向滚动。",
