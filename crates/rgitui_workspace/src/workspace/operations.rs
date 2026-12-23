@@ -5,15 +5,13 @@ use rgitui_git::{
     PullAttempt, PullDiverged, PullLocalChanges, PullOptions,
 };
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
-use rgitui_ui::{
-    scrollable, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
+use rgitui_ui::{scrollable, ButtonSize, Icon, IconButton, IconName, IconSize, Label, LabelSize};
 
 use crate::{ConfirmAction, ToastKind};
 
 use super::state::TabOperations;
-use super::{OperationOutput, Workspace, OPERATION_OUTPUT_AUTO_HIDE_SECS};
+use super::Workspace;
 
 impl Workspace {
     /// The operations of the tab showing `project`, while it is open.
@@ -34,50 +32,8 @@ impl Workspace {
             .map(|tab| &mut tab.operations)
     }
 
-    /// Show `output` under the toolbar of `project`'s tab. An error stays until
-    /// it is dismissed; anything else goes after a few seconds unless opened.
-    pub(super) fn show_operation_output(
-        &mut self,
-        project: &Entity<GitProject>,
-        output: OperationOutput,
-        cx: &mut Context<Self>,
-    ) {
-        let timestamp = output.timestamp;
-        let is_error = output.is_error;
-        let Some(operations) = self.operations_of(project) else {
-            return;
-        };
-        operations.last_operation_output = Some(output);
-        if is_error {
-            return;
-        }
-        let project = project.downgrade();
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(
-                    OPERATION_OUTPUT_AUTO_HIDE_SECS,
-                ))
-                .await;
-            cx.update(|cx| {
-                let Some(project) = project.upgrade() else {
-                    return;
-                };
-                this.update(cx, |this, cx| {
-                    let hidden = this.operations_of(&project).and_then(|operations| {
-                        operations
-                            .last_operation_output
-                            .take_if(|output| output.timestamp == timestamp && !output.expanded)
-                    });
-                    if hidden.is_some() {
-                        cx.notify();
-                    }
-                })
-                .ok();
-            })
-        })
-        .detach();
-    }
-
+    /// What git printed for the operation that just succeeded, opened from its
+    /// toast.
     pub(super) fn render_operation_output_bar(
         &self,
         cx: &mut Context<Self>,
@@ -88,126 +44,54 @@ impl Workspace {
             .operations
             .last_operation_output
             .as_ref()?;
-        let colors = cx.colors().clone();
-
-        let accent = if output.is_error {
-            cx.status().error
-        } else {
-            cx.status().success
-        };
-        let bg = if output.is_error {
-            cx.status().error_background
-        } else {
-            cx.status().success_background
-        };
-        let icon = if output.is_error {
-            IconName::FileConflict
-        } else {
-            IconName::Check
-        };
-        let icon_color = if output.is_error {
-            Color::Error
-        } else {
-            Color::Success
-        };
-
-        let operation_label = output.operation.translated();
-        let full_output = output.output.translated();
-        let first_line: SharedString = full_output.lines().next().unwrap_or("").to_string().into();
-        let expanded = output.expanded;
-        let has_multiple_lines = full_output.lines().count() > 1;
-
-        let mut bar = div()
-            .id("operation-output-bar")
-            .v_flex()
-            .w_full()
-            .bg(bg)
-            .border_b_1()
-            .border_color(accent);
-
-        let mut header = div()
+        let header = div()
             .h_flex()
             .w_full()
-            .min_h(px(28.))
+            .min_h(rems_from_px(28.))
             .px(px(10.))
             .py(px(2.))
             .gap(px(6.))
-            .items_center()
-            .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
             .child(
-                Label::new(operation_label)
-                    .size(LabelSize::XSmall)
-                    .weight(gpui::FontWeight::SEMIBOLD),
+                Icon::new(IconName::Check)
+                    .size(IconSize::XSmall)
+                    .color(Color::Success),
             )
             .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    Label::new(first_line)
+                div().flex_1().min_w_0().child(
+                    Label::new(output.operation.translated())
                         .size(LabelSize::XSmall)
-                        .color(Color::Muted)
+                        .weight(gpui::FontWeight::SEMIBOLD)
                         .truncate(),
                 ),
+            )
+            .child(
+                IconButton::new("output-dismiss", IconName::X)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip(t!("common.dismiss"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(operations) = this.active_operations_mut() {
+                            operations.last_operation_output = None;
+                        }
+                        cx.notify();
+                    })),
             );
-
-        if has_multiple_lines {
-            header = header.child(
-                IconButton::new(
-                    "output-expand",
-                    if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                )
-                .size(ButtonSize::Compact)
-                .style(ButtonStyle::Transparent)
-                .color(Color::Muted)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(output) = this
-                        .active_operations_mut()
-                        .and_then(|operations| operations.last_operation_output.as_mut())
-                    {
-                        output.expanded = !output.expanded;
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-
-        header = header.child(
-            IconButton::new("output-dismiss", IconName::X)
-                .size(ButtonSize::Compact)
-                .style(ButtonStyle::Transparent)
-                .color(Color::Muted)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(operations) = this.active_operations_mut() {
-                        operations.last_operation_output = None;
-                    }
-                    cx.notify();
-                })),
-        );
-
-        bar = bar.child(header);
-
-        if expanded {
-            bar = bar.child(scrollable(
-                "operation-output-scroll",
-                div()
-                    .id("operation-output-content")
-                    .w_full()
-                    .max_h(px(120.))
-                    .px(px(10.))
-                    .pb(px(6.))
-                    .child(
-                        div()
-                            .code_text(cx)
-                            .text_color(colors.text_muted)
-                            .whitespace_nowrap()
-                            .child(full_output),
-                    ),
-            ));
-        }
-
-        Some(bar.into_any_element())
+        Some(
+            div()
+                .id("operation-output-bar")
+                .v_flex()
+                .w_full()
+                .bg(cx.status().success_background)
+                .border_b_1()
+                .border_color(cx.status().success)
+                .child(header)
+                .child(render_git_output(
+                    "operation-output",
+                    output.output.clone(),
+                    cx,
+                ))
+                .into_any_element(),
+        )
     }
 
     /// How Pull runs, as chosen in Settings.
@@ -297,7 +181,7 @@ impl Workspace {
     /// network operation, whose failure is a timeout or a rejected push,
     /// arriving late is the normal case. Falling back to the tab's checkout
     /// covers operations that record no worktree.
-    fn failed_operation_worktree(
+    pub(super) fn failed_operation_worktree(
         &self,
         project: &Entity<GitProject>,
         update: &GitOperationUpdate,
@@ -416,15 +300,36 @@ impl Workspace {
         });
 
         if !handled {
-            self.show_toast(
-                "This operation cannot be retried automatically.",
-                ToastKind::Info,
-                cx,
-            );
+            self.show_toast(t!("workspace.operation.not_retryable"), ToastKind::Info, cx);
         } else {
             self.dismiss_failed_operation(project);
         }
     }
+}
+
+/// Git's own output in a banner: a few lines, and the rest by scrolling.
+pub(super) fn render_git_output(
+    id: &'static str,
+    output: SharedString,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    scrollable(
+        id,
+        div()
+            .id((id, 0usize))
+            .w_full()
+            .max_h(rems_from_px(160.))
+            // Under the text of the row above, past its icon.
+            .pl(px(30.))
+            .pr(px(10.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .code_text(cx)
+                    .text_color(cx.colors().text_muted)
+                    .child(output),
+            ),
+    )
 }
 
 /// What a checkout stopped by uncommitted changes was checking out.

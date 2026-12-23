@@ -253,13 +253,23 @@ impl ReflogView {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
+        let editor_bg = cx.colors().editor_background;
 
         div()
             .id("reflog-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "ReflogView List",
+                    &["Menu", "ReflogView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.editor_background)
+            .bg(editor_bg)
             .child(self.render_header(None, cx))
             .child(EmptyState::new(t!("reflog.empty")).description(t!("reflog.hint")))
             .into_any_element()

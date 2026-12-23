@@ -1,8 +1,10 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 use gpui::prelude::*;
 use gpui::Context;
 use rgitui_git::GitProject;
-use rgitui_i18n::{msg, t};
+use rgitui_i18n::{msg, t, tp};
 use rgitui_settings::{LayoutSettings, StoredWorkspace};
 
 use crate::command_palette::CommandContext;
@@ -10,9 +12,45 @@ use crate::ToastKind;
 
 use super::{BottomPanelMode, ProjectTab, RightPanelMode, Workspace};
 
+/// A repository of the open workspace that could not be opened, such as one on
+/// a drive that is not connected. It is kept in the saved workspace, where it
+/// was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnavailableRepo {
+    pub path: PathBuf,
+    /// Its place among the workspace's repositories.
+    pub position: usize,
+}
+
+/// The repositories to save for a workspace: the `open` ones in the order of
+/// their tabs, with those that could not be opened back in their places.
+fn with_unavailable(mut open: Vec<PathBuf>, unavailable: &[UnavailableRepo]) -> Vec<PathBuf> {
+    for repo in unavailable {
+        if !open.contains(&repo.path) {
+            open.insert(repo.position.min(open.len()), repo.path.clone());
+        }
+    }
+    open
+}
+
+/// The tab in front once the one at `closed` is gone, leaving `remaining`. It
+/// stays the same tab unless that was the one closed; then it is the next one,
+/// or the last.
+fn active_after_close(active: usize, closed: usize, remaining: usize) -> usize {
+    let active = if closed < active { active - 1 } else { active };
+    active.min(remaining.saturating_sub(1))
+}
+
 impl Workspace {
     /// Open a repository as a new tab.
-    pub fn open_repo(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) -> Result<()> {
+    pub fn open_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<()> {
+        self.open_tab(path, cx)?;
+        self.persist_workspace_snapshot(cx);
+        Ok(())
+    }
+
+    /// [`Self::open_repo`] without saving the workspace.
+    fn open_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<()> {
         // Normalise UNC/WSL2 paths on Windows before any validation or open.
         let path = rgitui_git::normalize_repo_path(path);
         log::info!("open_repo: path={}", path.display());
@@ -82,7 +120,7 @@ impl Workspace {
         let diff_prefetch = super::events::DiffPrefetchScheduler::new(caches.diff.clone());
 
         // Set up subscriptions for child component events
-        super::events::subscribe_project(
+        let mut subscriptions = vec![super::events::subscribe_project(
             cx,
             super::events::ProjectSubscriptions {
                 project: &project,
@@ -94,27 +132,29 @@ impl Workspace {
                 diff_cache: caches.diff.clone(),
                 diff_prefetch: diff_prefetch.clone(),
             },
-        );
-        super::events::subscribe_sidebar(cx, &project, &sidebar, &diff_viewer, &detail_panel);
-        super::events::subscribe_graph(
-            cx,
-            &project,
-            &graph,
-            &diff_viewer,
-            &detail_panel,
-            caches.diff.clone(),
-            diff_prefetch,
-        );
-        super::events::subscribe_detail_panel(cx, &project, &diff_viewer, &detail_panel);
-        super::events::subscribe_diff_viewer(cx, &project, &diff_viewer, caches.clone());
-        super::events::subscribe_commit_panel(cx, &project, &self.ai.clone(), &commit_panel);
-        super::events::subscribe_toolbar(cx, &project, &toolbar);
-        super::events::subscribe_blame_view(cx, &blame_view, &graph);
-        super::events::subscribe_file_history_view(cx, &file_history_view, &graph);
-        super::events::subscribe_reflog_view(cx, &project, &reflog_view, &graph);
-        super::events::subscribe_bisect_view(cx, &bisect_view, &graph);
-        super::events::subscribe_submodule_view(cx, &submodule_view, &project);
-        super::events::subscribe_global_search(cx, &global_search_view);
+        )];
+        subscriptions.extend([
+            super::events::subscribe_sidebar(cx, &project, &sidebar, &diff_viewer, &detail_panel),
+            super::events::subscribe_graph(
+                cx,
+                &project,
+                &graph,
+                &diff_viewer,
+                &detail_panel,
+                caches.diff.clone(),
+                diff_prefetch,
+            ),
+            super::events::subscribe_detail_panel(cx, &project, &diff_viewer, &detail_panel),
+            super::events::subscribe_diff_viewer(cx, &project, &diff_viewer, caches.clone()),
+            super::events::subscribe_commit_panel(cx, &project, &self.ai.clone(), &commit_panel),
+            super::events::subscribe_toolbar(cx, &project, &toolbar),
+            super::events::subscribe_blame_view(cx, &blame_view, &graph),
+            super::events::subscribe_file_history_view(cx, &file_history_view, &graph),
+            super::events::subscribe_reflog_view(cx, &project, &reflog_view, &graph),
+            super::events::subscribe_bisect_view(cx, &bisect_view, &graph),
+            super::events::subscribe_submodule_view(cx, &submodule_view, &project),
+            super::events::subscribe_global_search(cx, &global_search_view),
+        ]);
 
         // Initial sync
         {
@@ -198,8 +238,8 @@ impl Workspace {
         });
         let workspace_weak = cx.entity().downgrade();
         let prs_panel = cx.new(move |cx| crate::PrsPanel::new(cx, github_data));
-        Self::subscribe_prs_panel(&prs_panel, cx);
-        Self::subscribe_issues_panel(&issues_panel, cx);
+        subscriptions.push(Self::subscribe_prs_panel(&prs_panel, cx));
+        subscriptions.push(Self::subscribe_issues_panel(&issues_panel, cx));
         let project_weak = project.downgrade();
         let branch_health_panel =
             cx.new(|cx| crate::BranchHealthPanel::new(cx, project_weak.clone()));
@@ -210,13 +250,12 @@ impl Workspace {
         self.configure_github_panels(&project, &issues_panel, &prs_panel, cx);
 
         let worktrees_panel = cx.new(crate::worktrees_panel::WorktreesPanel::new);
-        cx.subscribe(
+        subscriptions.push(cx.subscribe(
             &worktrees_panel,
             |this, _, event: &crate::worktrees_panel::WorktreesPanelEvent, cx| {
                 this.handle_worktrees_panel_event(event, cx);
             },
-        )
-        .detach();
+        ));
 
         let name = project.read(cx).repo_name().to_string();
         self.tabs.push(ProjectTab {
@@ -246,6 +285,7 @@ impl Workspace {
             seen_worktrees: crate::worktree_seen::SeenWorktrees::default(),
             unseen_worktrees: std::collections::HashSet::new(),
             worktrees_panel,
+            _subscriptions: subscriptions.into(),
         });
         // The initial sync above already showed the new tab's state, so only
         // which project is in front changes.
@@ -253,8 +293,11 @@ impl Workspace {
         self.home_visible = false;
         self.mark_active_project(cx);
         log::info!("open_repo: opened as tab {}", self.tabs.len() - 1);
+        self.unavailable_repos.retain(|repo| repo.path != path);
+        self.layout
+            .project_tab_scroll
+            .scroll_to_item(self.active_tab);
         self.update_command_context(cx);
-        self.persist_workspace_snapshot(cx);
 
         cx.notify();
         Ok(())
@@ -277,8 +320,11 @@ impl Workspace {
                 tab.diff_viewer
                     .update(cx, |viewer, cx| viewer.release_background_memory(cx));
             }
+            self.schedule_layout_save(cx);
         }
         self.mark_active_project(cx);
+        self.dismiss_covered_toasts(cx);
+        self.layout.project_tab_scroll.scroll_to_item(index);
         // Refreshes that landed while the tab was behind were not shown
         // (`subscribe_project` skips them); replaying the event shows the
         // project as it is now.
@@ -305,13 +351,15 @@ impl Workspace {
             return CommandContext::none();
         };
         let proj = tab.project.read(cx);
+        // The commands act on the checkout being looked at.
+        let (status, worktree_path) = super::events::active_worktree_status(tab, proj);
         let has_token = tab.prs_panel.read(cx).github_token().is_some();
         CommandContext::from_parts(
             !proj.remotes().is_empty(),
-            proj.has_changes(),
-            proj.repo_state_at(&tab.effective_repo_path(cx)),
+            !status.staged.is_empty() || !status.unstaged.is_empty(),
+            proj.repo_state_at(&worktree_path),
             !proj.stashes().is_empty(),
-            !proj.status().staged.is_empty(),
+            !status.staged.is_empty(),
             has_token,
         )
         .with_undo(self.undo_count() > 0)
@@ -409,15 +457,39 @@ impl Workspace {
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         log::info!("close_tab: index={}", index);
         if index < self.tabs.len() {
-            self.tabs.remove(index);
-            // The tab in front is the one at the same position, or the last.
-            let next = self.active_tab.min(self.tabs.len().saturating_sub(1));
-            self.set_active_tab(next, cx);
+            let closed = self.tabs.remove(index);
+            self.release_tabs([closed], cx);
+            let was_in_front = index == self.active_tab;
+            self.active_tab = active_after_close(self.active_tab, index, self.tabs.len());
+            if was_in_front {
+                self.set_active_tab(self.active_tab, cx);
+            }
             self.save_workspace_state(cx);
             if self.tabs.is_empty() {
                 self.show_home(cx);
             }
             cx.notify();
+        }
+    }
+
+    /// Let go of the repositories of `tabs`, which are no longer open.
+    pub(super) fn release_tabs(
+        &mut self,
+        tabs: impl IntoIterator<Item = ProjectTab>,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in tabs {
+            // An operation still running keeps the project for a moment; it
+            // has no reason to refresh by then.
+            tab.project
+                .update(cx, |project, _| project.set_active(false));
+            self.forget_network_activity(&tab.project);
+            self.last_fetched.remove(&tab.project.entity_id());
+            self.toast_layer.update(cx, |layer, cx| {
+                for toast in &tab.operations.failure_toasts {
+                    layer.dismiss_toast(toast.id, cx);
+                }
+            });
         }
     }
 
@@ -432,16 +504,21 @@ impl Workspace {
             snapshot.repos.len()
         );
 
-        self.tabs.clear();
+        let closed = std::mem::take(&mut self.tabs);
+        self.release_tabs(closed, cx);
         self.active_tab = 0;
         self.active_workspace_id = Some(snapshot.id.clone());
         self.apply_layout_settings(&snapshot.layout);
 
-        let mut opened_any = false;
-        for repo_path in snapshot.repos.iter().filter(|path| path.exists()) {
-            match self.open_repo(repo_path.clone(), cx) {
-                Ok(()) => opened_any = true,
+        let mut unavailable = Vec::new();
+        for (position, repo_path) in snapshot.repos.iter().enumerate() {
+            match self.open_tab(repo_path.clone(), cx) {
+                Ok(()) => {}
                 Err(error) => {
+                    unavailable.push(UnavailableRepo {
+                        path: repo_path.clone(),
+                        position,
+                    });
                     log::error!(
                         "Failed to restore repo '{}' from workspace '{}': {}",
                         repo_path.display(),
@@ -452,8 +529,9 @@ impl Workspace {
             }
         }
 
-        if !opened_any {
+        if self.tabs.is_empty() {
             self.active_workspace_id = None;
+            self.unavailable_repos.clear();
             self.show_home(cx);
             anyhow::bail!(
                 "{}",
@@ -461,10 +539,17 @@ impl Workspace {
             );
         }
 
-        self.active_tab = snapshot
-            .active_repo_index
-            .min(self.tabs.len().saturating_sub(1));
+        let in_front = snapshot
+            .repos
+            .get(snapshot.active_repo_index)
+            .and_then(|path| self.tab_of_repo(path, cx));
+        self.active_tab = in_front.unwrap_or(0);
         self.mark_active_project(cx);
+        self.layout
+            .project_tab_scroll
+            .scroll_to_item(self.active_tab);
+        self.unavailable_repos = unavailable;
+        self.report_unavailable_repos(cx);
 
         self.refresh_all_tabs_prioritized(cx);
 
@@ -475,6 +560,52 @@ impl Workspace {
         self.persist_workspace_snapshot(cx);
         cx.notify();
         Ok(())
+    }
+
+    fn tab_of_repo(&self, path: &Path, cx: &Context<Self>) -> Option<usize> {
+        let path = rgitui_git::normalize_repo_path(path.to_path_buf());
+        self.tabs
+            .iter()
+            .position(|tab| tab.project.read(cx).repo_path() == path)
+    }
+
+    /// Say which repositories of the workspace just opened are missing, and
+    /// offer to take them out of it.
+    fn report_unavailable_repos(&mut self, cx: &mut Context<Self>) {
+        if self.unavailable_repos.is_empty() {
+            return;
+        }
+        let names = self
+            .unavailable_repos
+            .iter()
+            .map(|repo| match repo.path.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => repo.path.display().to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reported = self.active_workspace_id.clone();
+        let workspace = cx.weak_entity();
+        self.show_toast_with_action(
+            tp!(
+                "workspace.restore.unavailable",
+                self.unavailable_repos.len(),
+                names = names
+            ),
+            ToastKind::Warning,
+            t!("workspace.restore.forget_unavailable"),
+            move |_, _, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        if this.active_workspace_id == reported {
+                            this.unavailable_repos.clear();
+                            this.persist_workspace_snapshot(cx);
+                        }
+                    })
+                    .ok();
+            },
+            cx,
+        );
     }
 
     /// Reopens the workspace used last: the active one, or the most recently
@@ -510,7 +641,7 @@ impl Workspace {
     }
 
     pub(super) fn persist_workspace_snapshot(&mut self, cx: &mut Context<Self>) {
-        let repos: Vec<std::path::PathBuf> = self
+        let repos: Vec<PathBuf> = self
             .tabs
             .iter()
             .map(|t| t.project.read(cx).repo_path().to_path_buf())
@@ -520,13 +651,18 @@ impl Workspace {
             return;
         }
 
+        let in_front = repos.get(self.active_tab).cloned();
         let settings = cx.global_mut::<rgitui_settings::SettingsState>();
         settings.add_open_repos(&repos, self.active_tab);
 
+        let repos = with_unavailable(repos, &self.unavailable_repos);
+        let active = in_front
+            .and_then(|path| repos.iter().position(|repo| *repo == path))
+            .unwrap_or(0);
         if let Some(workspace_id) = settings.save_workspace_snapshot(
             self.active_workspace_id.as_deref(),
             repos,
-            self.active_tab,
+            active,
             self.current_layout_settings(),
         ) {
             self.active_workspace_id = Some(workspace_id);
@@ -539,6 +675,7 @@ impl Workspace {
 
     pub(super) fn clear_active_workspace_state(&mut self, cx: &mut Context<Self>) {
         self.active_workspace_id = None;
+        self.unavailable_repos.clear();
         self.status_message = None;
 
         if cx.try_global::<rgitui_settings::SettingsState>().is_some() {
@@ -558,5 +695,94 @@ impl Workspace {
         } else {
             self.persist_workspace_snapshot(cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestApp;
+    use rgitui_test_support::TempRepo;
+
+    #[test]
+    fn closing_another_tab_keeps_the_one_in_front() {
+        // Tabs a, b and c, with b in front.
+        assert_eq!(active_after_close(1, 0, 2), 0);
+        assert_eq!(active_after_close(1, 2, 2), 1);
+    }
+
+    #[test]
+    fn closing_the_tab_in_front_shows_the_next_or_the_last() {
+        assert_eq!(active_after_close(1, 1, 2), 1);
+        assert_eq!(active_after_close(2, 2, 2), 1);
+        assert_eq!(active_after_close(0, 0, 0), 0);
+    }
+
+    fn unavailable(path: &str, position: usize) -> UnavailableRepo {
+        UnavailableRepo {
+            path: PathBuf::from(path),
+            position,
+        }
+    }
+
+    #[test]
+    fn a_repository_that_could_not_be_opened_keeps_its_place() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            with_unavailable(
+                paths(&["b", "d"]),
+                &[unavailable("a", 0), unavailable("c", 2)]
+            ),
+            paths(&["a", "b", "c", "d"])
+        );
+        assert_eq!(
+            with_unavailable(paths(&["a"]), &[unavailable("z", 5)]),
+            paths(&["a", "z"])
+        );
+        assert_eq!(
+            with_unavailable(paths(&["a"]), &[unavailable("a", 1)]),
+            paths(&["a"])
+        );
+    }
+
+    /// Listeners used to outlive the tab they were set up for, and each held
+    /// the project: a closed repository stayed open and watched until quit.
+    #[test]
+    fn closing_a_tab_lets_go_of_its_repository() {
+        let repos = [TempRepo::with_commits(1), TempRepo::with_commits(1)];
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            rgitui_settings::init_test(cx);
+            rgitui_theme::init(cx);
+        });
+        let workspace = app.update(|cx| cx.new(Workspace::new));
+        let closed = app.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                for repo in &repos {
+                    workspace.open_repo(repo.path().to_path_buf(), cx).unwrap();
+                }
+                let tab = &workspace.tabs[0];
+                let closed = (
+                    tab.project.downgrade(),
+                    tab.graph.downgrade(),
+                    tab.diff_viewer.downgrade(),
+                    tab.commit_panel.downgrade(),
+                );
+                workspace.close_tab(0, cx);
+                assert_eq!(workspace.active_tab, 0);
+                closed
+            })
+        });
+        app.run_until_parked();
+        assert!(closed.0.upgrade().is_none(), "the project is still held");
+        assert!(closed.1.upgrade().is_none(), "the graph is still held");
+        assert!(
+            closed.2.upgrade().is_none(),
+            "the diff viewer is still held"
+        );
+        assert!(
+            closed.3.upgrade().is_none(),
+            "the commit panel is still held"
+        );
     }
 }

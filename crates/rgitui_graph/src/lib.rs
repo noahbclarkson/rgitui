@@ -2713,6 +2713,8 @@ impl Render for GraphView {
         if self.total_list_items() == 0 {
             return div()
                 .id("graph-view")
+                .track_focus(&self.graph_focus)
+                .key_context("GraphView")
                 .v_flex()
                 .size_full()
                 .bg(colors.panel_background)

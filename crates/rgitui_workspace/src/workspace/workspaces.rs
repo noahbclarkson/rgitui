@@ -13,6 +13,7 @@ use crate::{
     WorkspaceSwitcherEvent,
 };
 
+use super::tabs::UnavailableRepo;
 use super::{PanelVisibility, ProjectTab, Workspace};
 
 /// How many workspaces stay open after switching away from them, so that
@@ -24,6 +25,7 @@ const PARKED_WORKSPACES: usize = 2;
 pub(crate) struct ParkedWorkspace {
     pub tabs: Vec<ProjectTab>,
     pub active_tab: usize,
+    pub unavailable_repos: Vec<UnavailableRepo>,
 }
 
 /// Puts `value` at the front of `parked` under `id`, replacing an entry with
@@ -83,6 +85,7 @@ impl Workspace {
     pub(super) fn hide_home(&mut self, cx: &mut Context<Self>) {
         if self.home_visible && !self.tabs.is_empty() {
             self.home_visible = false;
+            self.dismiss_covered_toasts(cx);
             cx.notify();
         }
     }
@@ -241,6 +244,7 @@ impl Workspace {
         if let Some(parked) = unpark_lru(&mut self.parked_workspaces, id) {
             self.tabs = parked.tabs;
             self.active_tab = parked.active_tab.min(self.tabs.len().saturating_sub(1));
+            self.unavailable_repos = parked.unavailable_repos;
             self.active_workspace_id = Some(snapshot.id.clone());
             self.apply_layout_settings(&snapshot.layout);
             self.sync_detail_split(cx);
@@ -270,11 +274,13 @@ impl Workspace {
         self.save_layout(cx);
         let tabs = std::mem::take(&mut self.tabs);
         let active_tab = std::mem::take(&mut self.active_tab);
+        let unavailable_repos = std::mem::take(&mut self.unavailable_repos);
         for tab in &tabs {
             tab.project
                 .update(cx, |project, _| project.set_active(false));
         }
         let Some(id) = self.active_workspace_id.take() else {
+            self.release_tabs(tabs, cx);
             return;
         };
         if tabs.is_empty() {
@@ -283,10 +289,16 @@ impl Workspace {
         let evicted = park_lru(
             &mut self.parked_workspaces,
             id,
-            ParkedWorkspace { tabs, active_tab },
+            ParkedWorkspace {
+                tabs,
+                active_tab,
+                unavailable_repos,
+            },
             PARKED_WORKSPACES,
         );
-        drop(evicted);
+        for workspace in evicted {
+            self.release_tabs(workspace.tabs, cx);
+        }
     }
 
     // ── Naming ────────────────────────────────────────────────────────
@@ -401,10 +413,14 @@ impl Workspace {
     /// home; its repositories stay in the recent list.
     fn delete_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
         let name = self.workspace_name(id, cx).unwrap_or_default();
-        unpark_lru(&mut self.parked_workspaces, id);
+        if let Some(parked) = unpark_lru(&mut self.parked_workspaces, id) {
+            self.release_tabs(parked.tabs, cx);
+        }
         if self.active_workspace_id.as_deref() == Some(id) {
             self.active_workspace_id = None;
-            self.tabs.clear();
+            self.unavailable_repos.clear();
+            let closed = std::mem::take(&mut self.tabs);
+            self.release_tabs(closed, cx);
             self.active_tab = 0;
         }
         self.update_settings(cx, |state| state.delete_workspace(id));

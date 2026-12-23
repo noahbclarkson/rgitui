@@ -1414,6 +1414,12 @@ impl IssuesPanel {
     }
 }
 
+impl gpui::Focusable for IssuesPanel {
+    fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for IssuesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel_bg = cx.colors().panel_background;

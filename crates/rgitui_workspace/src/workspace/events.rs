@@ -2,10 +2,9 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Instant;
 
 use futures::StreamExt;
-use gpui::{AppContext, Context, Entity};
+use gpui::{AppContext, Context, Entity, Subscription};
 use rgitui_ai::{AiEvent, AiGenerator, GenerationId};
 use rgitui_diff::{ConflictResolution, DiffOperation, DiffSource, DiffViewer, DiffViewerEvent};
 use rgitui_git::{
@@ -33,10 +32,7 @@ use crate::{
 };
 
 use super::undo::short_oid;
-use super::{
-    AiGenerationTarget, BottomPanelMode, OperationOutput, UndoAction, ViewCacheKey, ViewCaches,
-    Workspace,
-};
+use super::{AiGenerationTarget, BottomPanelMode, UndoAction, ViewCacheKey, ViewCaches, Workspace};
 
 pub(super) fn build_worktree_graph_infos(
     worktrees: &[rgitui_git::WorktreeInfo],
@@ -333,6 +329,7 @@ pub(super) fn set_inspecting_worktree_for_tab(
     }
     if tab_index == workspace.active_tab {
         update_sidebar_for_active_worktree(workspace, cx);
+        workspace.update_command_context(cx);
     }
     detail_panel.update(cx, |dp, cx| dp.clear(cx));
     diff_viewer.update(cx, |dv, cx| dv.clear(cx));
@@ -643,10 +640,12 @@ pub(super) fn subscribe_stash_save_dialog(
                 message,
                 include_untracked,
             } => {
-                let worktree_path = this.effective_worktree_path(cx);
-                if let Some(tab) = this.tabs.get(this.active_tab) {
+                let target = this.dialogs.stash_target.take();
+                if let Some((project, worktree_path)) =
+                    target.and_then(|(project, path)| Some((project.upgrade()?, path)))
+                {
                     // Reports its own outcome when it finishes.
-                    tab.project.update(cx, |proj, cx| {
+                    project.update(cx, |proj, cx| {
                         proj.stash_save_at(
                             message.as_deref(),
                             *include_untracked,
@@ -972,7 +971,7 @@ pub(super) fn subscribe_shortcuts_help(
 pub(super) fn subscribe_global_search(
     cx: &mut Context<Workspace>,
     global_search: &Entity<GlobalSearchView>,
-) {
+) -> Subscription {
     // Clone once before subscribe so we can use the owned clone inside the async block.
     let gs_for_async = global_search.clone();
     cx.subscribe(
@@ -1096,7 +1095,6 @@ pub(super) fn subscribe_global_search(
             }
         },
     )
-    .detach();
 }
 
 // ---- Per-tab subscriptions (called from open_repo) ----
@@ -1115,7 +1113,10 @@ pub(super) struct ProjectSubscriptions<'a> {
     pub diff_prefetch: DiffPrefetchScheduler,
 }
 
-pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscriptions) {
+pub(super) fn subscribe_project(
+    cx: &mut Context<Workspace>,
+    subs: ProjectSubscriptions,
+) -> Subscription {
     let project = subs.project;
     let graph = subs.graph.clone();
     let sidebar = subs.sidebar.clone();
@@ -1192,6 +1193,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                 // Every tab keeps its worktree marks current, so a tab in the
                 // background can show that a worktree moved on.
                 this.refresh_worktree_views(&project, cx);
+                this.retire_finished_failures(&project, cx);
                 // A tab in the background needs only its tab-bar mark redrawn,
                 // and that reads the project directly. Everything else waits
                 // until the tab is brought forward: `set_active_tab` replays
@@ -1468,87 +1470,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             }
             GitProjectEvent::OperationUpdated(update) => {
                 let is_running = update.state == GitOperationState::Running;
-                // An automatic fetch stays quiet when it works and reports a
-                // failure once, not on every interval.
-                let announce = this.observe_network_operation(&project, update, cx);
-                // Everything kept past this event holds the `Message` and
-                // translates it when drawn; only the toasts, which are gone in
-                // seconds, are translated here.
-                let failure = match &update.details {
-                    Some(details) => msg!(
-                        "workspace.operation.failure",
-                        summary = &update.summary,
-                        details = details
-                    ),
-                    None => update.summary.clone(),
-                };
-
-                if let Some(operations) = this.operations_of(&project) {
-                    operations.note(update);
-                }
-                match update.state {
-                    // No toast: the status bar reports the operation while it
-                    // runs, and the outcome gets one when it finishes.
-                    GitOperationState::Running => {
-                        this.set_status_message(update.summary.clone(), cx);
-                    }
-                    GitOperationState::Succeeded => {
-                        if matches!(
-                            update.kind,
-                            rgitui_git::GitOperationKind::Fetch
-                                | rgitui_git::GitOperationKind::Pull
-                        ) {
-                            this.note_fetched(&project);
-                        }
-                        this.set_status_message(update.summary.clone(), cx);
-                        if let Some(details) = update
-                            .details
-                            .as_ref()
-                            .filter(|details| announce && !details.translated().is_empty())
-                        {
-                            let output = OperationOutput {
-                                operation: update.kind.name(),
-                                output: details.clone(),
-                                is_error: false,
-                                timestamp: Instant::now(),
-                                expanded: false,
-                            };
-                            this.show_operation_output(&project, output, cx);
-                        }
-                        this.operations.last_success = announce.then(|| {
-                            (
-                                project.read(cx).repo_path().to_path_buf(),
-                                update.summary.clone(),
-                            )
-                        });
-                        if announce {
-                            this.show_toast(update.summary.translated(), ToastKind::Success, cx);
-                        }
-                    }
-                    GitOperationState::Failed => {
-                        if announce {
-                            this.set_status_message(failure.clone(), cx);
-                            let output = OperationOutput {
-                                operation: update.kind.name(),
-                                output: update.details.clone().unwrap_or_else(|| failure.clone()),
-                                is_error: true,
-                                timestamp: Instant::now(),
-                                expanded: true,
-                            };
-                            this.show_operation_output(&project, output, cx);
-                            this.show_toast(failure.translated(), ToastKind::Error, cx);
-                        }
-                    }
-                    // Stopped on request: said plainly, with no failure banner
-                    // or retry, since nothing went wrong.
-                    GitOperationState::Cancelled => {
-                        this.set_status_message(update.summary.clone(), cx);
-                        if announce {
-                            this.show_toast(update.summary.translated(), ToastKind::Info, cx);
-                        }
-                    }
-                }
-
+                this.report_operation(&project, update, cx);
                 toolbar.update(cx, |tb, cx| {
                     tb.set_fetching(is_running && update.kind == GitOperationKind::Fetch, cx);
                     tb.set_pulling(is_running && update.kind == GitOperationKind::Pull, cx);
@@ -1557,7 +1479,6 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
             }
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_sidebar(
@@ -1566,7 +1487,7 @@ pub(super) fn subscribe_sidebar(
     sidebar: &Entity<Sidebar>,
     diff_viewer: &Entity<DiffViewer>,
     detail_panel: &Entity<DetailPanel>,
-) {
+) -> Subscription {
     let project = project.clone();
     let diff_viewer = diff_viewer.clone();
     let detail_panel_ref = detail_panel.clone();
@@ -1990,7 +1911,6 @@ pub(super) fn subscribe_sidebar(
             }
         }
     })
-    .detach();
 }
 
 /// A commit's diff as cached: the commit, and the options its diff was
@@ -2184,7 +2104,7 @@ pub(super) fn subscribe_graph(
     detail_panel: &Entity<DetailPanel>,
     diff_cache: Arc<Mutex<CommitDiffCache>>,
     diff_prefetch: DiffPrefetchScheduler,
-) {
+) -> Subscription {
     let project = project.clone();
     let diff_viewer = diff_viewer.clone();
     let detail_panel_ref = detail_panel.clone();
@@ -2599,7 +2519,6 @@ pub(super) fn subscribe_graph(
             }
         }
     })
-    .detach();
 }
 
 /// Shows a page of history loading on the graph until `load` settles, and
@@ -2645,7 +2564,7 @@ pub(super) fn subscribe_detail_panel(
     project: &Entity<GitProject>,
     diff_viewer: &Entity<DiffViewer>,
     detail_panel: &Entity<DetailPanel>,
-) {
+) -> Subscription {
     let project = project.clone();
     let diff_viewer = diff_viewer.clone();
     let detail_panel_cloned = detail_panel.clone();
@@ -2772,7 +2691,6 @@ pub(super) fn subscribe_detail_panel(
             }
         }
     })
-    .detach();
 }
 
 /// A diff viewer's request to read the diff it shows again under the options
@@ -2963,7 +2881,7 @@ pub(super) fn subscribe_diff_viewer(
     project: &Entity<GitProject>,
     diff_viewer: &Entity<DiffViewer>,
     caches: ViewCaches,
-) {
+) -> Subscription {
     let project = project.clone();
     let diff_viewer_ref = diff_viewer.clone();
     // The prefetch waiting for this diff to settle. Replacing it drops the
@@ -3276,7 +3194,6 @@ pub(super) fn subscribe_diff_viewer(
             }
         }
     })
-    .detach();
 }
 
 /// Stage, unstage or discard part of the diff on screen, unless that very part
@@ -3389,7 +3306,7 @@ pub(super) fn subscribe_commit_panel(
     project: &Entity<GitProject>,
     ai: &Entity<AiGenerator>,
     commit_panel: &Entity<CommitPanel>,
-) {
+) -> Subscription {
     let project = project.clone();
     let ai = ai.clone();
     let commit_panel_ref = commit_panel.clone();
@@ -3477,7 +3394,6 @@ pub(super) fn subscribe_commit_panel(
             CommitPanelEvent::CollapsedChanged => cx.notify(),
         }
     })
-    .detach();
 }
 
 /// The message of the commit HEAD points at in `worktree_path`.
@@ -3670,7 +3586,7 @@ pub(super) fn subscribe_toolbar(
     cx: &mut Context<Workspace>,
     project: &Entity<GitProject>,
     toolbar: &Entity<Toolbar>,
-) {
+) -> Subscription {
     let _project = project.clone();
 
     cx.subscribe(toolbar, {
@@ -3694,11 +3610,7 @@ pub(super) fn subscribe_toolbar(
                     proj.push_default_at(false, &worktree_path, cx).detach();
                 });
             }
-            ToolbarEvent::StashSave => {
-                this.dialogs.stash_save_dialog.update(cx, |d, cx| {
-                    d.show_visible(cx);
-                });
-            }
+            ToolbarEvent::StashSave => this.open_stash_save_dialog(cx),
             ToolbarEvent::StashPop => {
                 this.pop_latest_stash(cx);
             }
@@ -3716,13 +3628,7 @@ pub(super) fn subscribe_toolbar(
             ToolbarEvent::Settings => {
                 this.open_or_focus_settings(cx);
             }
-            ToolbarEvent::Search => {
-                if let Some(tab) = this.tabs.get(this.active_tab) {
-                    tab.graph.update(cx, |g, cx| {
-                        g.toggle_search(cx);
-                    });
-                }
-            }
+            ToolbarEvent::Search => this.execute_command(crate::CommandId::Search, cx),
             ToolbarEvent::OpenFileExplorer => {
                 let repo_path = this.effective_worktree_path(cx);
                 super::layout::open_file_explorer(&repo_path);
@@ -3751,14 +3657,13 @@ pub(super) fn subscribe_toolbar(
             ToolbarEvent::ViewPr(number) => this.show_pull_request(*number, cx),
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_blame_view(
     cx: &mut Context<Workspace>,
     blame_view: &Entity<BlameView>,
     graph: &Entity<GraphView>,
-) {
+) -> Subscription {
     let graph = graph.clone();
 
     cx.subscribe(blame_view, {
@@ -3785,14 +3690,13 @@ pub(super) fn subscribe_blame_view(
             }
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_file_history_view(
     cx: &mut Context<Workspace>,
     file_history_view: &Entity<FileHistoryView>,
     graph: &Entity<GraphView>,
-) {
+) -> Subscription {
     let graph = graph.clone();
 
     cx.subscribe(file_history_view, {
@@ -3819,7 +3723,6 @@ pub(super) fn subscribe_file_history_view(
             }
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_reflog_view(
@@ -3827,7 +3730,7 @@ pub(super) fn subscribe_reflog_view(
     project: &Entity<GitProject>,
     reflog_view: &Entity<ReflogView>,
     graph: &Entity<GraphView>,
-) {
+) -> Subscription {
     let graph = graph.clone();
     let project = project.clone();
 
@@ -3876,14 +3779,13 @@ pub(super) fn subscribe_reflog_view(
             }
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_submodule_view(
     cx: &mut Context<Workspace>,
     submodule_view: &Entity<SubmoduleView>,
     project: &Entity<GitProject>,
-) {
+) -> Subscription {
     let project = project.clone();
     let submodule_view = submodule_view.clone();
 
@@ -3910,14 +3812,13 @@ pub(super) fn subscribe_submodule_view(
             }
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_bisect_view(
     cx: &mut Context<Workspace>,
     bisect_view: &Entity<BisectView>,
     graph: &Entity<GraphView>,
-) {
+) -> Subscription {
     let graph = graph.clone();
 
     cx.subscribe(bisect_view, {
@@ -3938,7 +3839,6 @@ pub(super) fn subscribe_bisect_view(
             BisectViewEvent::End => this.end_bisect(cx),
         }
     })
-    .detach();
 }
 
 pub(super) fn subscribe_repo_clone_dialog(

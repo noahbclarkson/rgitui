@@ -13,7 +13,7 @@ use crate::types::*;
 use super::auth::inject_https_credentials;
 use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
 use super::checkout::{checkout_in, CheckedOut};
-use super::failure::{failure_of, OperationFailure};
+use super::failure::{failure, failure_of, OperationFailure};
 use super::file_ops::{
     clean_untracked_in, discard_paths, stage_paths, unstage_all_in, unstage_paths,
 };
@@ -1851,11 +1851,14 @@ impl GitProject {
                                     Ok(())
                                 }
                                 Applied::Conflicts => {
-                                    this.fail_op(
+                                    this.fail_op_with_error(
                                         operation_id,
                                         kind,
                                         messages.conflict.clone(),
-                                        messages.resolve_guide,
+                                        &failure(
+                                            OperationFailure::StoppedOnConflict,
+                                            messages.resolve_guide,
+                                        ),
                                         (None, branch_name, false),
                                         cx,
                                     );
@@ -2076,14 +2079,17 @@ impl GitProject {
                                 }
                             };
                             let outcome = if let MergeOutcome::Conflicts(count) = outcome {
-                                this.fail_op(
+                                this.fail_op_with_error(
                                     operation_id,
                                     GitOperationKind::Merge,
                                     summary.clone(),
-                                    msgp!(
-                                        "git.merge.conflicts_detail",
-                                        count,
-                                        branch = &branch_name
+                                    &failure(
+                                        OperationFailure::StoppedOnConflict,
+                                        msgp!(
+                                            "git.merge.conflicts_detail",
+                                            count,
+                                            branch = &branch_name
+                                        ),
                                     ),
                                     (None, current_branch.clone(), false),
                                     cx,

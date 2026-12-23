@@ -75,6 +75,9 @@ pub enum OperationFailure {
         branch: String,
         path: PathBuf,
     },
+    /// Nothing went wrong: the merge, rebase, cherry-pick or revert waits for
+    /// its conflicts to be resolved, and then goes on.
+    StoppedOnConflict,
 }
 
 /// An error carrying its [`OperationFailure`]. Its text is `message`.

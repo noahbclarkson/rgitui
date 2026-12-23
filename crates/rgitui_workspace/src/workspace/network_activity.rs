@@ -334,6 +334,11 @@ impl Workspace {
         observation.announce
     }
 
+    /// `project` is no longer open.
+    pub(super) fn forget_network_activity(&mut self, project: &Entity<GitProject>) {
+        self.network.repos.remove(&project.entity_id());
+    }
+
     /// Credentials were edited in settings: let a repository whose automatic
     /// fetch was refused try again.
     pub(super) fn network_credentials_changed(&mut self) {

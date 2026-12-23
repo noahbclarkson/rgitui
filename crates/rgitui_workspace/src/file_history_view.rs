@@ -149,13 +149,23 @@ impl FileHistoryView {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
+        let editor_bg = cx.colors().editor_background;
 
         div()
             .id("file-history-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "FileHistoryView List",
+                    &["Menu", "FileHistoryView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.editor_background)
+            .bg(editor_bg)
             .child(
                 EmptyState::new(t!("file_history.empty"))
                     .description(t!("file_history.empty_hint")),

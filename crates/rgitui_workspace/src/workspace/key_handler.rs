@@ -33,37 +33,39 @@ use gpui::Context;
 use super::Workspace;
 
 impl Workspace {
-    /// Whether any overlay or dialog that suppresses panel shortcuts is open.
+    /// Whether any overlay or dialog is open.
     ///
     /// Drives the `modal` key context on the workspace root, which is how
     /// `Workspace && !modal` keeps rebindable global shortcuts from firing while
     /// a modal is up.
     pub(super) fn any_overlay_active(&self, cx: &Context<Self>) -> bool {
-        self.overlays.command_palette.read(cx).is_visible()
-            || self.overlays.interactive_rebase.read(cx).is_visible()
-            || self.overlays.theme_editor.read(cx).is_visible()
-            || self.dialogs.branch_dialog.read(cx).is_visible()
-            || self.dialogs.tag_dialog.read(cx).is_visible()
-            || self.dialogs.worktree_dialog.read(cx).is_visible()
-            || self.dialogs.rename_dialog.read(cx).is_visible()
-            || self.overlays.repo_opener.read(cx).is_visible()
-            || self.dialogs.confirm_dialog.read(cx).is_visible()
-            || self.dialogs.stash_branch_dialog.read(cx).is_visible()
-            || self.overlays.shortcuts_help.read(cx).is_visible()
-            || self.overlays.workspace_switcher.read(cx).is_visible()
-            || self.overlays.ref_picker.read(cx).is_visible()
-            || self.dialogs.workspace_dialog.read(cx).is_visible()
+        self.open_overlays(cx) > 0
     }
 
-    /// Whether any overlay or dialog is on screen.
-    ///
-    /// Wider than [`Self::any_overlay_active`]: it also counts the dialogs that
-    /// leave global shortcuts live, because every overlay takes focus when it
-    /// opens and each of them strands it the same way when it closes.
-    pub(super) fn any_overlay_visible(&self, cx: &Context<Self>) -> bool {
-        self.any_overlay_active(cx)
-            || self.dialogs.stash_save_dialog.read(cx).is_visible()
-            || self.dialogs.create_pr_dialog.read(cx).is_visible()
-            || self.dialogs.repo_clone_dialog.read(cx).is_visible()
+    /// How many overlays and dialogs are open: more than one when the command
+    /// palette is opened over a dialog.
+    pub(super) fn open_overlays(&self, cx: &Context<Self>) -> usize {
+        [
+            self.overlays.command_palette.read(cx).is_visible(),
+            self.overlays.interactive_rebase.read(cx).is_visible(),
+            self.overlays.theme_editor.read(cx).is_visible(),
+            self.overlays.repo_opener.read(cx).is_visible(),
+            self.overlays.shortcuts_help.read(cx).is_visible(),
+            self.overlays.workspace_switcher.read(cx).is_visible(),
+            self.overlays.ref_picker.read(cx).is_visible(),
+            self.dialogs.branch_dialog.read(cx).is_visible(),
+            self.dialogs.tag_dialog.read(cx).is_visible(),
+            self.dialogs.worktree_dialog.read(cx).is_visible(),
+            self.dialogs.rename_dialog.read(cx).is_visible(),
+            self.dialogs.confirm_dialog.read(cx).is_visible(),
+            self.dialogs.stash_save_dialog.read(cx).is_visible(),
+            self.dialogs.stash_branch_dialog.read(cx).is_visible(),
+            self.dialogs.create_pr_dialog.read(cx).is_visible(),
+            self.dialogs.repo_clone_dialog.read(cx).is_visible(),
+            self.dialogs.workspace_dialog.read(cx).is_visible(),
+        ]
+        .into_iter()
+        .filter(|visible| *visible)
+        .count()
     }
 }

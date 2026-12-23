@@ -19,6 +19,7 @@ use crate::types::*;
 
 use super::autostash::{pending_autostash, restore_autostash, AutostashRestore};
 use super::checkout::{ensure_nothing_in_progress, git_output, git_said, refusal};
+use super::failure::{failure, OperationFailure};
 use super::hooks::{CommitHookKind, CommitHookPlan, Hooks};
 use super::identity::commit_signature;
 use super::local_ops::{format_path_list, write_commit, NewCommit};
@@ -421,6 +422,13 @@ fn run_continue_subcommand(worktree_path: &Path, subcommand: &str) -> Result<Str
     args.extend([subcommand.to_string(), "--continue".to_string()]);
     let output = git_output(worktree_path, &args)?;
     if !output.status.success() {
+        // Nothing conflicted before this, so what does now is the next commit.
+        if Repository::open(worktree_path)?.index()?.has_conflicts() {
+            return Err(failure(
+                OperationFailure::StoppedOnConflict,
+                msg!("git.continue.next_conflicts"),
+            ));
+        }
         anyhow::bail!(
             "git {} --continue failed: {}",
             subcommand,

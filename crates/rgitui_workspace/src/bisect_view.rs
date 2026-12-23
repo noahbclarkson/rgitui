@@ -206,6 +206,16 @@ impl BisectView {
         let editor_bg = cx.colors().editor_background;
         div()
             .id("bisect-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "BisectView List",
+                    &["Menu", "BisectView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
             .bg(editor_bg)

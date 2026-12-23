@@ -252,14 +252,38 @@ impl Workspace {
     ///
     /// `modal` is added while any overlay or dialog is open. Deriving it here
     /// rather than from the overlays' own contexts means `!modal` holds even for
-    /// dialogs that do not take focus, matching the old `any_overlay_active`
-    /// gate exactly.
+    /// dialogs that do not take focus.
     fn workspace_key_context(&self, cx: &Context<Self>) -> &'static str {
         if self.any_overlay_active(cx) {
             WORKSPACE_MODAL_KEY_CONTEXT
         } else {
             WORKSPACE_KEY_CONTEXT
         }
+    }
+
+    /// Every overlay and dialog, lowest first, for the home screen and the open
+    /// tabs alike: one missing here would open without being seen. The palette
+    /// and the pickers come last because their shortcuts work over a dialog.
+    fn overlay_layers(&self) -> Vec<gpui::AnyView> {
+        vec![
+            self.overlays.interactive_rebase.clone().into(),
+            self.overlays.theme_editor.clone().into(),
+            self.dialogs.branch_dialog.clone().into(),
+            self.dialogs.tag_dialog.clone().into(),
+            self.dialogs.worktree_dialog.clone().into(),
+            self.dialogs.rename_dialog.clone().into(),
+            self.dialogs.stash_save_dialog.clone().into(),
+            self.dialogs.stash_branch_dialog.clone().into(),
+            self.dialogs.repo_clone_dialog.clone().into(),
+            self.dialogs.create_pr_dialog.clone().into(),
+            self.dialogs.confirm_dialog.clone().into(),
+            self.dialogs.workspace_dialog.clone().into(),
+            self.overlays.workspace_switcher.clone().into(),
+            self.overlays.ref_picker.clone().into(),
+            self.overlays.repo_opener.clone().into(),
+            self.overlays.shortcuts_help.clone().into(),
+            self.overlays.command_palette.clone().into(),
+        ]
     }
 
     /// The workspace root element, carrying the `Workspace` key context and one
@@ -379,7 +403,7 @@ impl Render for Workspace {
         if self.tabs.get(self.active_tab).is_some_and(|tab| {
             (hidden.graph_hidden && tab.graph.read(cx).contains_focus(window, cx))
                 || (hidden.sidebar_hidden && tab.sidebar.read(cx).is_focused(window))
-                || (hidden.right_panel_hidden && tab.detail_panel.read(cx).is_focused(window))
+                || (hidden.right_panel_hidden && tab.right_view_with_focus(window, cx).is_some())
         }) {
             self.focus_panel(FocusedPanel::DiffViewer, window, cx);
         }
@@ -395,6 +419,16 @@ impl Render for Workspace {
                 .is_some_and(|tab| tab.bottom_focus_stranded(window, cx))
         {
             self.focus_panel(FocusedPanel::DiffViewer, window, cx);
+        }
+
+        // The right column draws one view at a time as well.
+        if !self.any_overlay_active(cx)
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.right_focus_stranded(window, cx))
+        {
+            self.focus_panel(FocusedPanel::DetailPanel, window, cx);
         }
 
         // Every route that changes the right column's view ends in a render,
@@ -437,8 +471,7 @@ impl Render for Workspace {
             // claimed when nothing here has it. An overlay that has just
             // opened is left alone: the field it focused is not in the last
             // drawn frame yet, so it would read as focus held elsewhere.
-            if !self.any_overlay_visible(cx) && !self.focus.home_focus.contains_focused(window, cx)
-            {
+            if !self.any_overlay_active(cx) && !self.focus.home_focus.contains_focused(window, cx) {
                 window.focus(&self.focus.home_focus, cx);
             }
             let root = self
@@ -452,21 +485,7 @@ impl Render for Workspace {
                 .w_full()
                 .child(self.home.clone())
                 .child(self.toast_layer.clone())
-                .child(self.overlays.command_palette.clone())
-                .child(self.overlays.interactive_rebase.clone())
-                .child(self.overlays.theme_editor.clone())
-                .child(self.dialogs.branch_dialog.clone())
-                .child(self.dialogs.tag_dialog.clone())
-                .child(self.dialogs.worktree_dialog.clone())
-                .child(self.dialogs.rename_dialog.clone())
-                .child(self.dialogs.stash_save_dialog.clone())
-                .child(self.dialogs.stash_branch_dialog.clone())
-                .child(self.dialogs.create_pr_dialog.clone())
-                .child(self.overlays.repo_opener.clone())
-                .child(self.dialogs.repo_clone_dialog.clone())
-                .child(self.overlays.shortcuts_help.clone())
-                .child(self.overlays.workspace_switcher.clone())
-                .child(self.dialogs.workspace_dialog.clone());
+                .children(self.overlay_layers());
             let title_bar = self.title_bar_chrome(TitleBar::home(), cx);
             return root
                 .v_flex()
@@ -587,7 +606,7 @@ impl Render for Workspace {
             None => project.repo_path().display().to_string(),
         }
         .into();
-        let overlays_active = self.any_overlay_visible(cx);
+        let overlays_active = self.any_overlay_active(cx);
 
         // Detect which panel has keyboard focus for visual indicators
         let sidebar_focused = active_tab.sidebar.read(cx).is_focused(window);
@@ -618,7 +637,17 @@ impl Render for Workspace {
         // the strip only appears once there is a second to switch to; Home
         // and Open Repository live in the title bar either way.
         let show_tab_bar = self.tabs.len() > 1;
-        let mut tab_bar = TabBar::new();
+        let tab_scroll = &self.layout.project_tab_scroll;
+        if show_tab_bar && tab_scroll.bounds().size.width == px(0.) {
+            // A scroll asked for before the strip was first drawn is lost.
+            let tab_scroll = tab_scroll.clone();
+            let active = self.active_tab;
+            cx.on_next_frame(window, move |_, _, cx| {
+                tab_scroll.scroll_to_item(active);
+                cx.notify();
+            });
+        }
+        let mut tab_bar = TabBar::new().track_scroll(tab_scroll);
         let workspace_handle = cx.entity().downgrade();
         for (i, tab) in self.tabs.iter().enumerate() {
             let tab_name: SharedString = tab.name.clone().into();
@@ -667,8 +696,11 @@ impl Render for Workspace {
             }))
             .loading(!operations.active_operations.is_empty())
             .error(
-                operations.last_failed_git_operation.is_some()
-                    && operations.active_operations.is_empty(),
+                operations.active_operations.is_empty()
+                    && self
+                        .status_message
+                        .as_ref()
+                        .is_some_and(|message| message.is_error),
             );
 
         // A running operation is reported here, in the status bar, for as long
@@ -707,7 +739,7 @@ impl Render for Workspace {
         } else if !operations.active_operations.is_empty() {
             status_bar = status_bar.operation_message(t!("workspace.loading").to_string());
         } else if let Some(msg) = &self.status_message {
-            status_bar = status_bar.operation_message(msg.translated().to_string());
+            status_bar = status_bar.operation_message(msg.text.translated().to_string());
         }
 
         // Only a failure gets a banner: it has a retry to offer and has to stay
@@ -719,167 +751,192 @@ impl Render for Workspace {
             .clone()
             .filter(|_| operations.active_git_operation.is_none())
         {
-            let raw_details = update.details.as_ref().map(|details| details.translated());
-            // A refusal of credentials reads as a sentence; git's own output
-            // stays one click away under Copy details.
-            let details = match &update.failure {
-                Some(rgitui_git::OperationFailure::Auth(auth)) => {
-                    Some(crate::accounts::auth_failure_message(auth))
-                }
-                _ => raw_details.clone(),
-            };
+            let raw_details = update
+                .details
+                .as_ref()
+                .map(|details| details.translated())
+                .unwrap_or_default();
+            let mut text = super::outcome::FailureText::of(&raw_details);
+            // A refusal of credentials reads as a sentence, and what git said
+            // backs it up.
+            if let Some(rgitui_git::OperationFailure::Auth(auth)) = &update.failure {
+                text = super::outcome::FailureText {
+                    reason: crate::accounts::auth_failure_message(auth).to_string(),
+                    full: Some(super::outcome::readable_output(&raw_details)),
+                };
+            }
+            let details_open = operations.failure_details_open;
             let failure_action = update
                 .failure
                 .as_ref()
                 .and_then(crate::accounts::banner_action);
             let recoveries = super::operations::recoveries(&update);
-            // Git's own words back these up; the others are said in full here.
-            let has_raw_output = update.failure.as_ref().is_some_and(|failure| {
-                !matches!(
-                    failure,
-                    rgitui_git::OperationFailure::PushRejected
-                        | rgitui_git::OperationFailure::PullDiverged
-                )
-            });
             let project = active_tab.project.clone();
 
+            let summary_row = div()
+                .h_flex()
+                .w_full()
+                .min_h(rgitui_theme::rems_from_px(30.))
+                .px(px(10.))
+                .py(px(4.))
+                .gap(px(6.))
+                .child(
+                    Icon::new(IconName::XCircle)
+                        .size(IconSize::Small)
+                        .color(Color::Error),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            Label::new(update.summary.translated())
+                                .size(LabelSize::Small)
+                                .weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate(),
+                        )
+                        .when(!text.reason.is_empty(), |el| {
+                            // Two lines hold a sentence in a narrow
+                            // window; the whole of a longer one is behind
+                            // Show details.
+                            el.child(
+                                div().line_clamp(2).child(
+                                    Label::new(text.reason)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                            )
+                        }),
+                )
+                .when_some(failure_action, |el, action| {
+                    let retry = (project.downgrade(), update.clone());
+                    let project = project.clone();
+                    let label = action.label();
+                    el.child(
+                        Button::new("operation-failure-action", label)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                match &action {
+                                    crate::accounts::BannerAction::SignIn { host } => this
+                                        .open_accounts_settings(
+                                            host.clone(),
+                                            Some(retry.clone()),
+                                            cx,
+                                        ),
+                                    crate::accounts::BannerAction::StashAndSwitch(target) => this
+                                        .stash_and_checkout(&project, &retry.1, target.clone(), cx),
+                                    crate::accounts::BannerAction::OpenWorktree(path) => {
+                                        this.dismiss_failed_operation(&project);
+                                        this.inspect_worktree_at(path, cx);
+                                    }
+                                    crate::accounts::BannerAction::SshKeys
+                                    | crate::accounts::BannerAction::SetUpIdentity => {
+                                        this.open_accounts_settings(None, None, cx)
+                                    }
+                                }
+                            })),
+                    )
+                })
+                // Repeating an operation that something is in the way of
+                // fails the same way however often it is tried, so the
+                // banner leads with what gets past it.
+                .children(recoveries.iter().enumerate().map(|(index, recovery)| {
+                    let recovery = *recovery;
+                    let project = project.clone();
+                    let failed = update.clone();
+                    Button::new(("operation-recovery", index), recovery.label())
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Filled)
+                        .when_some(recovery.tooltip(), |button, tooltip| {
+                            button.tooltip(tooltip)
+                        })
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            this.recover_git_operation(&project, &failed, recovery, cx);
+                        }))
+                }))
+                .when(update.retryable, |el| {
+                    let project = project.clone();
+                    let retry_update = update.clone();
+                    let leads = recoveries.is_empty() && update.failure.is_none();
+                    el.child(
+                        Button::new("operation-retry", t!("common.retry"))
+                            .size(ButtonSize::Compact)
+                            .style(if !leads {
+                                ButtonStyle::Outlined
+                            } else {
+                                ButtonStyle::Filled
+                            })
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                this.retry_git_operation(&project, &retry_update, cx);
+                            })),
+                    )
+                })
+                .when(text.full.is_some(), |el| {
+                    el.child(
+                        Button::new(
+                            "operation-details",
+                            if details_open {
+                                t!("workspace.operation.hide_details")
+                            } else {
+                                t!("workspace.operation.show_details")
+                            },
+                        )
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(
+                            |this, _: &gpui::ClickEvent, _, cx| {
+                                if let Some(operations) = this.active_operations_mut() {
+                                    operations.failure_details_open =
+                                        !operations.failure_details_open;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                })
+                .when(!raw_details.is_empty(), |el| {
+                    el.child(
+                        IconButton::new("operation-copy-details", IconName::Copy)
+                            .size(ButtonSize::Compact)
+                            .color(Color::Muted)
+                            .tooltip(t!("workspace.operation.copy_details"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    raw_details.to_string(),
+                                ));
+                            }),
+                    )
+                })
+                .child(
+                    IconButton::new("operation-dismiss", IconName::X)
+                        .size(ButtonSize::Compact)
+                        .color(Color::Muted)
+                        .tooltip(t!("common.dismiss"))
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                            if let Some(operations) = this.active_operations_mut() {
+                                operations.clear_failure();
+                            }
+                            cx.notify();
+                        })),
+                );
             Some(
                 div()
-                    .h_flex()
+                    .v_flex()
                     .w_full()
-                    .min_h(px(30.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .gap(px(6.))
-                    .items_center()
+                    .flex_shrink_0()
                     .bg(cx.status().error_background)
                     .border_b_1()
                     .border_color(cx.status().error)
-                    .child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                Label::new(update.summary.translated())
-                                    .size(LabelSize::Small)
-                                    .weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate(),
-                            )
-                            .when_some(details, |el, details| {
-                                el.child(
-                                    Label::new(details)
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                )
-                            }),
-                    )
-                    .when_some(failure_action, |el, action| {
-                        let retry = (project.downgrade(), update.clone());
-                        let project = project.clone();
-                        let label = action.label();
-                        el.child(
-                            Button::new("operation-failure-action", label)
-                                .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    match &action {
-                                        crate::accounts::BannerAction::SignIn { host } => this
-                                            .open_accounts_settings(
-                                                host.clone(),
-                                                Some(retry.clone()),
-                                                cx,
-                                            ),
-                                        crate::accounts::BannerAction::StashAndSwitch(target) => {
-                                            this.stash_and_checkout(
-                                                &project,
-                                                &retry.1,
-                                                target.clone(),
-                                                cx,
-                                            )
-                                        }
-                                        crate::accounts::BannerAction::OpenWorktree(path) => {
-                                            this.dismiss_failed_operation(&project);
-                                            this.inspect_worktree_at(path, cx);
-                                        }
-                                        crate::accounts::BannerAction::SshKeys
-                                        | crate::accounts::BannerAction::SetUpIdentity => {
-                                            this.open_accounts_settings(None, None, cx)
-                                        }
-                                    }
-                                })),
-                        )
-                    })
-                    .when(has_raw_output, |el| {
-                        let copied = raw_details.clone().unwrap_or_default();
-                        el.child(
-                            Button::new(
-                                "operation-copy-details",
-                                t!("workspace.auth.copy_details"),
-                            )
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(
-                                move |_, _: &gpui::ClickEvent, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copied.to_string(),
-                                    ));
-                                },
-                            )),
-                        )
-                    })
-                    // Repeating an operation that something is in the way of
-                    // fails the same way however often it is tried, so the
-                    // banner leads with what gets past it.
-                    .children(recoveries.iter().enumerate().map(|(index, recovery)| {
-                        let recovery = *recovery;
-                        let project = project.clone();
-                        let failed = update.clone();
-                        Button::new(("operation-recovery", index), recovery.label())
-                            .size(ButtonSize::Compact)
-                            .style(ButtonStyle::Filled)
-                            .when_some(recovery.tooltip(), |button, tooltip| {
-                                button.tooltip(tooltip)
-                            })
-                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                this.recover_git_operation(&project, &failed, recovery, cx);
-                            }))
-                    }))
-                    .when(update.retryable, |el| {
-                        let project = project.clone();
-                        let retry_update = update.clone();
-                        let leads = recoveries.is_empty() && update.failure.is_none();
-                        el.child(
-                            Button::new("operation-retry", t!("common.retry"))
-                                .size(ButtonSize::Compact)
-                                .style(if !leads {
-                                    ButtonStyle::Outlined
-                                } else {
-                                    ButtonStyle::Filled
-                                })
-                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                                    this.retry_git_operation(&project, &retry_update, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        IconButton::new("operation-dismiss", IconName::X)
-                            .size(ButtonSize::Compact)
-                            .color(Color::Muted)
-                            .tooltip(t!("common.dismiss"))
-                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                if let Some(operations) = this.active_operations_mut() {
-                                    operations.clear_failure();
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                    .child(summary_row)
+                    .when_some(text.full.filter(|_| details_open), |el, full| {
+                        el.child(super::operations::render_git_output(
+                            "operation-failure-output",
+                            full.into(),
+                            cx,
+                        ))
+                    }),
             )
         } else {
             None
@@ -1768,35 +1825,7 @@ impl Render for Workspace {
             // Status bar
             .child(status_bar)
             .child(self.toast_layer.clone())
-            // Command palette overlay (rendered last to be on top)
-            .child(self.overlays.command_palette.clone())
-            // Interactive rebase dialog overlay
-            .child(self.overlays.interactive_rebase.clone())
-            // Branch dialog overlay
-            .child(self.dialogs.branch_dialog.clone())
-            // Tag dialog overlay
-            .child(self.dialogs.tag_dialog.clone())
-            // Worktree dialog overlay
-            .child(self.dialogs.worktree_dialog.clone())
-            // Rename dialog overlay
-            .child(self.dialogs.rename_dialog.clone())
-            // Stash dialog overlays
-            .child(self.dialogs.stash_save_dialog.clone())
-            .child(self.dialogs.stash_branch_dialog.clone())
-            // Repo opener overlay
-            .child(self.overlays.repo_opener.clone())
-            .child(self.dialogs.repo_clone_dialog.clone())
-            // Confirm dialog overlay
-            .child(self.dialogs.confirm_dialog.clone())
-            // Create PR dialog overlay
-            .child(self.dialogs.create_pr_dialog.clone())
-            // Theme editor overlay
-            .child(self.overlays.theme_editor.clone())
-            // Shortcuts help overlay
-            .child(self.overlays.shortcuts_help.clone())
-            .child(self.overlays.workspace_switcher.clone())
-            .child(self.overlays.ref_picker.clone())
-            .child(self.dialogs.workspace_dialog.clone());
+            .children(self.overlay_layers());
 
         root.child(title_bar).child(body).into_any_element()
     }
@@ -2039,7 +2068,8 @@ impl Workspace {
         self.layout_save_task = Some(task);
     }
 
-    /// Persist current layout dimensions to settings.
+    /// Persist current layout dimensions, and which tab is in front, to
+    /// settings.
     pub(super) fn save_layout(&self, cx: &mut App) {
         if let Some(settings) = self.write_layout(cx) {
             if let Err(e) = settings.save() {
@@ -2070,8 +2100,14 @@ impl Workspace {
     fn write_layout<'a>(&self, cx: &'a mut App) -> Option<&'a mut rgitui_settings::SettingsState> {
         cx.try_global::<rgitui_settings::SettingsState>()?;
         let layout = self.current_layout_settings();
+        let in_front = self
+            .active_project()
+            .map(|project| project.read(cx).repo_path().to_path_buf());
         let settings = cx.global_mut::<rgitui_settings::SettingsState>();
         settings.set_layout(self.active_workspace_id.as_deref(), layout);
+        if let Some((id, path)) = self.active_workspace_id.as_deref().zip(in_front) {
+            settings.set_active_repo(id, &path);
+        }
         Some(settings)
     }
 }
