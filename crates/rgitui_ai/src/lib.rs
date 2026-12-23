@@ -31,7 +31,7 @@ mod usage;
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc;
 use futures::StreamExt;
-use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, Request};
+use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, RedirectPolicy, Request};
 use gpui::{
     AsyncApp, BackgroundExecutor, BorrowAppContext, Context, EventEmitter, Task, WeakEntity,
 };
@@ -603,7 +603,10 @@ async fn send_json(
             // then stalls leaves the spinner running until the app restarts.
             // Clamped to the generation's own remaining time, so the last
             // round of a slow generation cannot overrun it by a full minute.
-            .timeout(REQUEST_TIMEOUT.min(time_left(deadline)?));
+            .timeout(REQUEST_TIMEOUT.min(time_left(deadline)?))
+            // Only `Authorization` is dropped when a redirect leaves the host;
+            // `x-api-key`, `x-goog-api-key` and the prompt would go along.
+            .follow_redirects(RedirectPolicy::NoFollow);
 
         builder = match (auth_style(req.provider), key) {
             // A keyless gateway gets no authorization header at all rather
@@ -1686,6 +1689,7 @@ mod tests {
     struct Stub {
         answers: std::sync::Mutex<Vec<(u16, Value)>>,
         requests: std::sync::Mutex<Vec<Value>>,
+        redirects: std::sync::Mutex<Vec<Option<RedirectPolicy>>>,
     }
 
     impl Stub {
@@ -1695,6 +1699,7 @@ mod tests {
             Arc::new(Self {
                 answers: answers.into(),
                 requests: Default::default(),
+                redirects: Default::default(),
             })
         }
     }
@@ -1713,6 +1718,10 @@ mod tests {
             request: Request<AsyncBody>,
         ) -> futures::future::BoxFuture<'static, Result<gpui::http_client::Response<AsyncBody>>>
         {
+            self.redirects
+                .lock()
+                .unwrap()
+                .push(request.extensions().get().cloned());
             // A body made from bytes is there in full at once.
             let mut sent = String::new();
             futures::FutureExt::now_or_never(futures::AsyncReadExt::read_to_string(
@@ -1724,7 +1733,8 @@ mod tests {
             self.requests
                 .lock()
                 .unwrap()
-                .push(serde_json::from_str(&sent).unwrap());
+                // A catalogue request has no body.
+                .push(serde_json::from_str(&sent).unwrap_or(Value::Null));
             let (status, answer) = self
                 .answers
                 .lock()
@@ -1763,6 +1773,32 @@ mod tests {
 
     fn failure(reply: Result<Reply>) -> String {
         reply.err().expect("the generation should fail").to_string()
+    }
+
+    #[test]
+    fn a_request_carrying_a_key_never_follows_a_redirect() {
+        for provider in [
+            AiProvider::Anthropic,
+            AiProvider::Gemini,
+            AiProvider::OpenAi,
+        ] {
+            let moved = || (307, serde_json::json!({}));
+            let stub = Stub::new([moved(), moved()]);
+            assert!(generate(provider, "m", &stub).is_err());
+            let client: Arc<dyn HttpClient> = stub.clone();
+            let models = futures::executor::block_on(catalog::fetch_models(
+                provider,
+                &client,
+                Some("key"),
+                &AiEndpoint::default(),
+            ));
+            assert!(models.is_err());
+            assert_eq!(
+                *stub.redirects.lock().unwrap(),
+                vec![Some(RedirectPolicy::NoFollow); 2],
+                "{provider:?}"
+            );
+        }
     }
 
     #[test]

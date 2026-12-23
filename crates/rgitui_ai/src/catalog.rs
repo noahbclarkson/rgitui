@@ -17,7 +17,7 @@
 pub mod static_catalog;
 
 use anyhow::{Context as _, Result};
-use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, Request};
+use gpui::http_client::{AsyncBody, HttpClient, HttpRequestExt, Method, RedirectPolicy, Request};
 use rgitui_i18n::{msg, Message};
 use rgitui_settings::{cache_dir, AiEndpoint, AiProvider};
 
@@ -249,13 +249,13 @@ pub fn write_cached(
 ) -> Result<()> {
     let path = catalog_path(provider, endpoint);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        rgitui_settings::create_private_dir_all(parent)?;
     }
     let json = serde_json::to_string(catalog)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
+    rgitui_settings::write_private_file(&tmp, json.as_bytes())?;
     if std::fs::rename(&tmp, &path).is_err() {
-        std::fs::write(&path, &json)?;
+        rgitui_settings::write_private_file(&path, json.as_bytes())?;
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
@@ -341,6 +341,8 @@ pub async fn fetch_models(
         .method(Method::GET)
         .uri(&url)
         .timeout(CATALOG_REQUEST_TIMEOUT)
+        // A redirect to another host would take the key headers with it.
+        .follow_redirects(RedirectPolicy::NoFollow)
         .body(AsyncBody::from(Vec::new()))
         .with_context(|| {
             AiFailure::new(
