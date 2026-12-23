@@ -776,18 +776,7 @@ impl Render for Workspace {
                     )
                     .when_some(failure_action, |el, action| {
                         let retry_update = update.clone();
-                        let label = match &action {
-                            crate::accounts::BannerAction::SignIn { host: Some(host) } => {
-                                t!("workspace.auth.sign_in_to", host = host)
-                            }
-                            crate::accounts::BannerAction::SignIn { host: None } => {
-                                t!("workspace.auth.sign_in")
-                            }
-                            crate::accounts::BannerAction::SshKeys => t!("workspace.auth.ssh_keys"),
-                            crate::accounts::BannerAction::SetUpIdentity => {
-                                t!("workspace.auth.set_up_identity")
-                            }
-                        };
+                        let label = action.label();
                         el.child(
                             Button::new("operation-failure-action", label)
                                 .size(ButtonSize::Compact)
@@ -800,7 +789,21 @@ impl Render for Workspace {
                                                 Some(retry_update.clone()),
                                                 cx,
                                             ),
-                                        _ => this.open_accounts_settings(None, None, cx),
+                                        crate::accounts::BannerAction::StashAndSwitch(target) => {
+                                            this.stash_and_checkout(
+                                                &retry_update,
+                                                target.clone(),
+                                                cx,
+                                            )
+                                        }
+                                        crate::accounts::BannerAction::OpenWorktree(path) => {
+                                            this.dismiss_failure();
+                                            this.inspect_worktree_at(path, cx);
+                                        }
+                                        crate::accounts::BannerAction::SshKeys
+                                        | crate::accounts::BannerAction::SetUpIdentity => {
+                                            this.open_accounts_settings(None, None, cx)
+                                        }
                                     }
                                 })),
                         )

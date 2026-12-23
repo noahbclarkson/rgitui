@@ -401,15 +401,17 @@ impl Hooks {
     /// Put `message` through `prepare-commit-msg` and `commit-msg`, as the
     /// plan says, returning the message to commit.
     ///
-    /// When neither hook is installed the message is returned untouched.
-    /// Otherwise it is written to `COMMIT_EDITMSG`, the hooks may rewrite
-    /// it, and what they leave is tidied the way `git commit -m` tidies a
-    /// message.
+    /// With a hook installed the message is written to `COMMIT_EDITMSG` and
+    /// the hook may rewrite it. Either way it is tidied as `git commit -m`
+    /// tidies a message, and one with nothing in it is refused.
     pub(crate) fn run_message_hooks(&self, plan: &CommitHookPlan, message: &str) -> Result<String> {
         let prepare = self.hook_file("prepare-commit-msg").is_some();
         let verify = plan.verify_message && self.hook_file("commit-msg").is_some();
+        if git2::message_prettify(message, None)?.trim().is_empty() && !prepare {
+            return Err(error(msg!("git.error.empty_message")));
+        }
         if !prepare && !verify {
-            return Ok(message.to_string());
+            return Ok(git2::message_prettify(message, None)?);
         }
 
         let file = self.git_dir.join("COMMIT_EDITMSG");
@@ -623,14 +625,14 @@ mod tests {
     }
 
     #[test]
-    fn without_message_hooks_the_message_is_untouched() {
+    fn without_message_hooks_the_message_is_only_tidied() {
         let repo = TempRepo::init();
         let plan = CommitHookPlan::new(CommitHookKind::Commit, false);
         assert_eq!(
             hooks(&repo)
-                .run_message_hooks(&plan, "  as typed  ")
+                .run_message_hooks(&plan, "  as typed  \n\n\nbody")
                 .unwrap(),
-            "  as typed  "
+            "  as typed\n\nbody\n"
         );
     }
 

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{BorrowAppContext, Context, Entity, Window};
@@ -9,7 +10,7 @@ use crate::ref_picker::{
 };
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
-use rgitui_git::PullLocalChanges;
+use rgitui_git::{GitProject, PullLocalChanges};
 use rgitui_graph::GraphViewEvent;
 
 use super::{
@@ -363,17 +364,48 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Checks out the branch HEAD was on before, like `git switch -`.
+    /// Checks out the branch the checkout in view was on before, like
+    /// `git switch -`.
     pub(super) fn switch_to_previous_branch(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         let project = tab.project.clone();
-        let Some(branch) = project.read(cx).previous_branch().map(str::to_owned) else {
+        let worktree_path = self.effective_worktree_path(cx);
+        if tab.inspecting_worktree.is_none() {
+            let branch = project.read(cx).previous_branch().map(str::to_owned);
+            self.switch_back(&project, branch, &worktree_path, cx);
+            return;
+        }
+        // The project caches the previous branch of its own checkout only.
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let path = worktree_path.clone();
+            let branch = cx
+                .background_executor()
+                .spawn(async move { rgitui_git::previous_branch_in(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.switch_back(&project, branch, &worktree_path, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_back(
+        &mut self,
+        project: &Entity<GitProject>,
+        branch: Option<String>,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(branch) = branch else {
             self.show_toast(t!("workspace.previous_branch.none"), ToastKind::Info, cx);
             return;
         };
-        project.update(cx, |proj, cx| proj.checkout_branch(&branch, cx).detach());
+        project.update(cx, |proj, cx| {
+            proj.checkout_branch_at(&branch, worktree_path, cx).detach()
+        });
     }
 
     /// Shows the commit graph with HEAD's commit selected, scrolled into view and
@@ -770,20 +802,16 @@ impl Workspace {
                 }
             }
             CommandId::CreateTag => {
-                let proj = tab.project.read(cx);
-                if let Some(head) = proj.recent_commits().first() {
-                    let oid = head.oid;
-                    let taken = self.tag_names(cx);
-                    self.dialogs.tag_dialog.update(cx, |td, cx| {
-                        td.show_visible(oid, taken, cx);
-                    });
+                let worktree_path = self.effective_worktree_path(cx);
+                if let Some(oid) = tab.project.read(cx).head_oid_at(&worktree_path) {
+                    self.open_tag_dialog(oid, cx);
                 } else {
                     self.show_toast(t!("workspace.tag.no_head"), ToastKind::Error, cx);
                 }
             }
             CommandId::CreateWorktree => {
-                let proj = tab.project.read(cx);
-                let branch = proj.head_branch().map(String::from);
+                let worktree_path = self.effective_worktree_path(cx);
+                let branch = tab.project.read(cx).head_branch_at(&worktree_path);
                 self.dialogs.worktree_dialog.update(cx, |wd, cx| {
                     wd.show_visible(branch, cx);
                 });
@@ -797,9 +825,8 @@ impl Workspace {
                 });
             }
             CommandId::RenameBranch => {
-                let proj = tab.project.read(cx);
-                if let Some(head) = proj.head_branch() {
-                    let name = head.to_string();
+                let worktree_path = self.effective_worktree_path(cx);
+                if let Some(name) = tab.project.read(cx).head_branch_at(&worktree_path) {
                     let taken = self.local_branch_names(cx);
                     self.dialogs.rename_dialog.update(cx, |rd, cx| {
                         rd.show_visible(name, taken, cx);
@@ -1185,23 +1212,48 @@ impl Workspace {
             }
         }
 
-        let project = tab.project.clone();
-        let reflog_view = tab.reflog_view.clone();
-        let active_tab_index = self.active_tab;
+        self.load_reflog(tab.project.clone(), cx);
+    }
 
-        let task = project.update(cx, |proj, cx| proj.reflog_async("HEAD".to_string(), cx));
+    /// Shows HEAD's reflog of the checkout in view in `project`'s tab.
+    pub(super) fn load_reflog(&mut self, project: Entity<GitProject>, cx: &mut Context<Self>) {
+        let checkout = |workspace: &Self, cx: &gpui::App| {
+            let tab = workspace.tabs.iter().find(|tab| tab.project == project)?;
+            Some(match &tab.inspecting_worktree {
+                Some(inspecting) => inspecting.path.clone(),
+                None => tab.project.read(cx).repo_path().to_path_buf(),
+            })
+        };
+        let Some(worktree_path) = checkout(self, cx) else {
+            return;
+        };
+        let task = project.update(cx, |proj, cx| {
+            proj.reflog_async_at("HEAD".to_string(), &worktree_path, cx)
+        });
+        let project = project.clone();
 
         cx.spawn(
             async move |this, cx: &mut gpui::AsyncApp| match task.await {
                 Ok(entries) => {
                     cx.update(|cx| {
-                        reflog_view.update(cx, |rv, cx| {
-                            rv.set_entries(entries, cx);
-                        });
                         let _ = this.update(cx, |workspace, cx| {
-                            if let Some(active_tab) = workspace.tabs.get_mut(active_tab_index) {
-                                active_tab.bottom_panel_mode = BottomPanelMode::Reflog;
+                            let Some(tab) =
+                                workspace.tabs.iter_mut().find(|tab| tab.project == project)
+                            else {
+                                return;
+                            };
+                            // Another checkout came into view meanwhile, and
+                            // asked for its own.
+                            let in_view = match &tab.inspecting_worktree {
+                                Some(inspecting) => inspecting.path == worktree_path,
+                                None => project.read(cx).repo_path() == worktree_path,
+                            };
+                            if !in_view {
+                                return;
                             }
+                            tab.bottom_panel_mode = BottomPanelMode::Reflog;
+                            tab.reflog_view
+                                .update(cx, |view, cx| view.set_entries(entries, cx));
                             cx.notify();
                         });
                     });
@@ -1603,7 +1655,24 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens the ref picker on the active repository's branches and tags.
+    /// Opens the tag dialog for `oid`, naming the commit where it is loaded.
+    pub(super) fn open_tag_dialog(&mut self, oid: git2::Oid, cx: &mut Context<Self>) {
+        let summary = self.tabs.get(self.active_tab).and_then(|tab| {
+            tab.project
+                .read(cx)
+                .recent_commits()
+                .iter()
+                .find(|commit| commit.oid == oid)
+                .map(|commit| commit.summary.clone())
+        });
+        let taken = self.tag_names(cx);
+        self.dialogs.tag_dialog.update(cx, |dialog, cx| {
+            dialog.show_visible(oid, summary, taken, cx);
+        });
+    }
+
+    /// Opens the ref picker on the active repository's branches and tags, for
+    /// the checkout in view.
     pub(super) fn open_ref_picker(&mut self, mode: RefPickerMode, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
@@ -1611,7 +1680,11 @@ impl Workspace {
         let project = tab.project.read(cx);
         let branches = project.branches().to_vec();
         let tags = project.tags().to_vec();
-        let head = project.head_branch().map(str::to_owned);
+        let head = project.head_branch_at(&self.effective_worktree_path(cx));
+        let worktree = tab
+            .inspecting_worktree
+            .as_ref()
+            .map(|worktree| worktree.name.clone());
         let tag_oids: HashSet<git2::Oid> = tags.iter().map(|tag| tag.oid).collect();
         let tag_times: HashMap<git2::Oid, i64> = project
             .recent_commits()
@@ -1624,6 +1697,7 @@ impl Workspace {
             branches: &branches,
             tags: &tags,
             head: head.as_deref(),
+            worktree: worktree.as_deref(),
             tag_time: &tag_time,
         };
         self.overlays
@@ -1640,9 +1714,13 @@ impl Workspace {
         else {
             return;
         };
+        let worktree_path = self.effective_worktree_path(cx);
         match mode {
             RefPickerMode::Switch if picked.kind == RefKind::Tag => {
-                project.update(cx, |proj, cx| proj.checkout_tag(&picked.name, cx).detach());
+                project.update(cx, |proj, cx| {
+                    proj.checkout_tag_at(&picked.name, &worktree_path, cx)
+                        .detach()
+                });
             }
             RefPickerMode::Switch => {
                 // A remote branch with a local branch tracking it already is
@@ -1650,10 +1728,16 @@ impl Workspace {
                 let target = local_branch_for(picked, project.read(cx).branches())
                     .unwrap_or(picked.name.as_str())
                     .to_owned();
-                project.update(cx, |proj, cx| proj.checkout_branch(&target, cx).detach());
+                project.update(cx, |proj, cx| {
+                    proj.checkout_branch_at(&target, &worktree_path, cx)
+                        .detach()
+                });
             }
             RefPickerMode::Merge => {
-                project.update(cx, |proj, cx| proj.merge_branch(&picked.name, cx).detach());
+                project.update(cx, |proj, cx| {
+                    proj.merge_branch_at(&picked.name, &worktree_path, cx)
+                        .detach()
+                });
             }
             RefPickerMode::Delete => self.confirm_branch_delete(picked.name.clone(), cx),
         }

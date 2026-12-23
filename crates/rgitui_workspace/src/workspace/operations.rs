@@ -2,7 +2,10 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{div, px, ClickEvent, Context, SharedString};
-use rgitui_git::{GitOperationKind, GitOperationUpdate, PullAttempt, PullLocalChanges};
+use rgitui_git::{
+    CheckoutTarget, GitOperationKind, GitOperationUpdate, OperationFailure, PullAttempt,
+    PullLocalChanges,
+};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label, LabelSize,
@@ -168,6 +171,35 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Takes a failed operation's banner and output away.
+    pub(super) fn dismiss_failure(&mut self) {
+        self.operations.last_failed_git_operation = None;
+        self.operations
+            .last_operation_output
+            .take_if(|output| output.is_error);
+    }
+
+    /// Stashes the changes that stopped a checkout, then checks `target` out
+    /// where the failed one ran.
+    pub(super) fn stash_and_checkout(
+        &mut self,
+        update: &GitOperationUpdate,
+        target: CheckoutTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.active_project().cloned() else {
+            return;
+        };
+        let worktree_path = update
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| self.effective_worktree_path(cx));
+        self.dismiss_failure();
+        project.update(cx, |proj, cx| {
+            proj.checkout_at(target, true, &worktree_path, cx).detach();
+        });
+    }
+
     /// Run a failed operation again. `with_autostash` repeats a pull with
     /// autostash whatever it was first run with — the banner offers that when
     /// uncommitted changes are what stopped it.
@@ -232,8 +264,13 @@ impl Workspace {
                 }
             }
             GitOperationKind::Checkout => {
-                if let Some(branch_name) = update.branch_name.as_deref() {
-                    proj.checkout_branch(branch_name, cx).detach();
+                if let Some(target) = blocked_checkout(update) {
+                    proj.checkout_at(target.clone(), false, &worktree_path, cx)
+                        .detach();
+                    true
+                } else if let Some(branch_name) = update.branch_name.as_deref() {
+                    proj.checkout_branch_at(branch_name, &worktree_path, cx)
+                        .detach();
                     true
                 } else {
                     false
@@ -241,7 +278,8 @@ impl Workspace {
             }
             GitOperationKind::Merge => {
                 if let Some(branch_name) = update.branch_name.as_deref() {
-                    proj.merge_branch(branch_name, cx).detach();
+                    proj.merge_branch_at(branch_name, &worktree_path, cx)
+                        .detach();
                     true
                 } else {
                     false
@@ -267,6 +305,14 @@ impl Workspace {
         } else {
             self.operations.last_failed_git_operation = None;
         }
+    }
+}
+
+/// What a checkout stopped by uncommitted changes was checking out.
+fn blocked_checkout(update: &GitOperationUpdate) -> Option<&CheckoutTarget> {
+    match &update.failure {
+        Some(OperationFailure::LocalChangesInTheWay { checkout, .. }) => checkout.as_ref(),
+        _ => None,
     }
 }
 

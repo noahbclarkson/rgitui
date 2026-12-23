@@ -251,8 +251,13 @@ pub(super) fn set_inspecting_worktree_for_tab(
     let detail_panel = tab.detail_panel.clone();
     let diff_viewer = tab.diff_viewer.clone();
     let graph = tab.graph.clone();
+    let shows_reflog = tab.bottom_panel_mode == BottomPanelMode::Reflog;
 
     project.update(cx, |proj, _| proj.set_inspected_worktree(watch_path));
+    // HEAD's reflog is the checkout's own.
+    if shows_reflog {
+        workspace.load_reflog(project.clone(), cx);
+    }
     if tab_index == workspace.active_tab {
         update_sidebar_for_active_worktree(workspace, cx);
     }
@@ -488,6 +493,7 @@ pub(super) fn subscribe_branch_dialog(
                 if let Some(tab) = this.tabs.get(this.active_tab) {
                     let project = tab.project.clone();
                     let name = name.clone();
+                    let worktree_path = this.effective_worktree_path(cx);
                     let base = if base_ref.is_empty() {
                         None
                     } else {
@@ -496,7 +502,8 @@ pub(super) fn subscribe_branch_dialog(
                     // The operation reports its own outcome when it finishes;
                     // a toast here would announce success before it happened.
                     project.update(cx, |proj, cx| {
-                        proj.create_branch_at(&name, base, cx).detach();
+                        proj.create_branch_at(&name, base, &worktree_path, cx)
+                            .detach();
                     });
                 }
             }
@@ -1666,8 +1673,9 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::BranchCheckout(name) => {
                 let name = name.clone();
+                let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.checkout_branch(&name, cx).detach();
+                    proj.checkout_branch_at(&name, &worktree_path, cx).detach();
                 });
             }
             SidebarEvent::RemoteFetch(name) => {
@@ -1869,8 +1877,9 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::MergeBranch(name) => {
                 let name = name.clone();
+                let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.merge_branch(&name, cx).detach();
+                    proj.merge_branch_at(&name, &worktree_path, cx).detach();
                 });
             }
             SidebarEvent::BranchCreate => {
@@ -1886,8 +1895,9 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::TagCheckout(name) => {
                 let name = name.clone();
+                let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.checkout_tag(&name, cx).detach();
+                    proj.checkout_tag_at(&name, &worktree_path, cx).detach();
                 });
             }
             SidebarEvent::TagDelete(name) => {
@@ -2401,12 +2411,14 @@ pub(super) fn subscribe_graph(
                 }
                 GraphViewEvent::CheckoutCommit(oid) => {
                     let oid = *oid;
+                    let worktree_path = this.effective_worktree_path(cx);
                     project.update(cx, |proj, cx| {
-                        proj.checkout_commit(oid, cx).detach();
+                        proj.checkout_commit_at(oid, &worktree_path, cx).detach();
                     });
                 }
                 GraphViewEvent::CommitActivated(oid) => {
                     let oid = *oid;
+                    let worktree_path = this.effective_worktree_path(cx);
                     let checkout = {
                         let proj = project.read(cx);
                         let refs = proj
@@ -2415,7 +2427,10 @@ pub(super) fn subscribe_graph(
                             .find(|commit| commit.oid == oid)
                             .map(|commit| commit.refs.as_slice())
                             .unwrap_or_default();
-                        rgitui_git::commit_checkout(refs, proj.head_branch())
+                        rgitui_git::commit_checkout(
+                            refs,
+                            proj.head_branch_at(&worktree_path).as_deref(),
+                        )
                     };
                     match checkout {
                         CommitCheckout::AlreadyCheckedOut(branch) => {
@@ -2427,12 +2442,13 @@ pub(super) fn subscribe_graph(
                         }
                         CommitCheckout::Branch(branch) => {
                             project.update(cx, |proj, cx| {
-                                proj.checkout_branch(&branch, cx).detach();
+                                proj.checkout_branch_at(&branch, &worktree_path, cx)
+                                    .detach();
                             });
                         }
                         CommitCheckout::Detached => {
                             project.update(cx, |proj, cx| {
-                                proj.checkout_commit(oid, cx).detach();
+                                proj.checkout_commit_at(oid, &worktree_path, cx).detach();
                             });
                         }
                     }
@@ -2516,13 +2532,7 @@ pub(super) fn subscribe_graph(
                         );
                     }
                 }
-                GraphViewEvent::CreateTagAtCommit(oid) => {
-                    let oid = *oid;
-                    let taken = this.tag_names(cx);
-                    this.dialogs.tag_dialog.update(cx, |td, cx| {
-                        td.show_visible(oid, taken, cx);
-                    });
-                }
+                GraphViewEvent::CreateTagAtCommit(oid) => this.open_tag_dialog(*oid, cx),
                 GraphViewEvent::ResetToCommit(oid) => {
                     let oid = *oid;
                     this.dialogs.confirm_dialog.update(cx, |cd, cx| {
@@ -3842,8 +3852,10 @@ pub(super) fn subscribe_reflog_view(
             }
             ReflogViewEvent::CheckoutCommit(oid) => {
                 if let Ok(git_oid) = git2::Oid::from_str(oid) {
+                    let worktree_path = this.effective_worktree_path(cx);
                     project.update(cx, |proj, cx| {
-                        proj.checkout_commit(git_oid, cx).detach();
+                        proj.checkout_commit_at(git_oid, &worktree_path, cx)
+                            .detach();
                     });
                 }
             }

@@ -73,18 +73,15 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use super::GitProject;
 
 impl GitProject {
-    /// Get reflog entries for a reference.
-    pub fn reflog(&self, ref_name: &str) -> Result<Vec<ReflogEntryInfo>> {
-        compute_reflog(self.repo_path(), ref_name)
-    }
-
-    /// Get reflog entries asynchronously.
-    pub fn reflog_async(
+    /// The reflog of `ref_name` as the checkout at `worktree_path` has it. HEAD
+    /// has one per worktree.
+    pub fn reflog_async_at(
         &self,
         ref_name: String,
+        worktree_path: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<ReflogEntryInfo>>> {
-        let repo_path = self.repo_path().to_path_buf();
+        let repo_path = worktree_path.to_path_buf();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
                 .spawn(async move { compute_reflog(&repo_path, &ref_name) })

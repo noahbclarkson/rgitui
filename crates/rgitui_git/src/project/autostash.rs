@@ -7,16 +7,15 @@
 //! the git directory and reapplies it when git itself concludes or aborts the
 //! operation.
 //!
-//! rgitui commits and aborts a merge, and resets, with libgit2, which knows
-//! nothing about that file. Left alone, a concluded or aborted merge would
-//! leave `MERGE_AUTOSTASH` behind and a reset would delete a rebase's copy with
-//! the rest of its state — either way the user's changes would be reachable
-//! only by object id. So each of those paths reads the parked stash first with
+//! rgitui commits a merge, and resets, with libgit2, which knows nothing about
+//! that file. Left alone, a concluded merge would leave `MERGE_AUTOSTASH`
+//! behind and a reset would delete a rebase's copy with the rest of its state —
+//! either way the user's changes would be reachable only by object id. So each of those paths reads the parked stash first with
 //! [`pending_autostash`] and then does what git would have done at that point:
-//! [`restore_autostash`] after concluding or aborting (apply it, and if that
-//! conflicts, put it in the stash list where it can be seen and popped), or
+//! [`restore_autostash`] after concluding (apply it, and if that conflicts,
+//! put it in the stash list where it can be seen and popped), or
 //! [`keep_pending_autostash`] before a reset (straight to the stash list).
-//! A rebase is continued and aborted by git itself, which handles its own.
+//! Git itself continues a rebase and aborts any operation, and handles its own.
 
 use std::path::{Path, PathBuf};
 

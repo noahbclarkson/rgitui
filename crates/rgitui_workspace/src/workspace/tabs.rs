@@ -315,7 +315,8 @@ impl Workspace {
             has_token,
         )
         .with_multi_commit_selection(tab.graph.read(cx).selected_commit_count() > 1)
-        .with_previous_branch(proj.previous_branch().is_some())
+        // Another worktree's is looked up when the command runs.
+        .with_previous_branch(tab.inspecting_worktree.is_some() || proj.previous_branch().is_some())
         .with_ai_ready(
             cx.try_global::<rgitui_settings::SettingsState>()
                 .is_some_and(|state| {

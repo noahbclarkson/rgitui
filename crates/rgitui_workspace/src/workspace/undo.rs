@@ -226,8 +226,10 @@ impl Workspace {
 
         match undo.action {
             UndoAction::RecreateBranch { name, oid_hex } => {
+                let repo_path = project.read(cx).repo_path().to_path_buf();
                 project.update(cx, |proj, cx| {
-                    proj.create_branch_at(&name, Some(&oid_hex), cx).detach();
+                    proj.create_branch_at(&name, Some(&oid_hex), &repo_path, cx)
+                        .detach();
                 });
                 self.show_toast(done.translated(), ToastKind::Success, cx);
             }
