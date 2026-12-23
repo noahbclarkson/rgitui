@@ -175,7 +175,7 @@ impl BlameView {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
+        let editor_bg = cx.colors().editor_background;
         let (title, hint) = if self.file_path.is_some() {
             (t!("blame.no_lines"), None)
         } else {
@@ -184,9 +184,19 @@ impl BlameView {
 
         div()
             .id("blame-view")
+            .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "BlameView List",
+                    &["Menu", "BlameView"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
             .v_flex()
             .size_full()
-            .bg(colors.editor_background)
+            .bg(editor_bg)
             .child(match hint {
                 Some(hint) => EmptyState::new(title).description(hint),
                 None => EmptyState::new(title),

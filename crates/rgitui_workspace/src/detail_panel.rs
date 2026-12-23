@@ -1745,6 +1745,16 @@ impl Render for DetailPanel {
         let Some(commit) = &self.commit else {
             return div()
                 .id("detail-panel")
+                .track_focus(&self.focus_handle)
+                .map(|el| {
+                    keymap::bind_actions(
+                        el,
+                        "DetailPanel List",
+                        &["Menu", "DetailPanel"],
+                        cx,
+                        Self::dispatch_command,
+                    )
+                })
                 .v_flex()
                 .size_full()
                 .bg(colors.panel_background)
