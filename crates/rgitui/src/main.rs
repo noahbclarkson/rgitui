@@ -673,8 +673,9 @@ fn main() {
                 });
             }
             Err(error) => {
-                log::error!("failed to open window: {}", error);
-                cx.update(|cx| cx.quit());
+                log::error!("failed to open window: {error:#}");
+                eprintln!("rgitui could not open its window: {error:#}");
+                std::process::exit(1);
             }
         })
         .detach();

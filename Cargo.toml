@@ -27,10 +27,10 @@ dbg_macro = "deny"
 todo = "deny"
 
 [workspace.dependencies]
-# GPUI framework (standalone gpui repository)
-gpui = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0", features = ["font-kit", "x11", "wayland"] }
-http_client = { git = "https://github.com/zed-industries/gpui.git", tag = "v0.3.0", package = "gpui_http_client" }
+# GPUI framework, v0.3.0. Pinned by commit because a tag can be moved.
+gpui = { git = "https://github.com/zed-industries/gpui.git", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui.git", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = ["font-kit", "x11", "wayland"] }
+http_client = { git = "https://github.com/zed-industries/gpui.git", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", package = "gpui_http_client" }
 
 # Internal crates
 rgitui_theme = { path = "crates/rgitui_theme" }
@@ -95,6 +95,14 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 semver = "1"
 url = "2"
 urlencoding = "2"
+
+# Fixes that GPUI's README asks applications to add, since Cargo ignores a
+# dependency's own patches. Check that list when updating GPUI.
+[patch.crates-io]
+# Linux: a flood of idle callbacks cannot hold up input and drawing.
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+# Linux: some drivers fail an EGL call without an error code, which panicked.
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 
 [profile.dev]
 incremental = true

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-rgitui is a GPU-accelerated **desktop** Git client (not a TUI, despite the name) built on GPUI — Zed's UI framework, pinned to a release tag of the standalone `zed-industries/gpui` repository in the root `Cargo.toml`. Rust toolchain is pinned to 1.100.0 via `rust-toolchain.toml`.
+rgitui is a GPU-accelerated **desktop** Git client (not a TUI, despite the name) built on GPUI — Zed's UI framework, pinned to the commit of a release (v0.3.0) of the standalone `zed-industries/gpui` repository in the root `Cargo.toml`. Rust toolchain is pinned to 1.100.0 via `rust-toolchain.toml`.
 
 ## Commands
 
@@ -53,7 +53,7 @@ Example flow: `GraphView` emits `CommitSelected(oid)` → `subscribe_graph` spaw
 ### Rendering crates
 
 - `rgitui_diff` (`src/lib.rs`): `DiffViewer` receives a `FileDiff` via `set_diff`; precomputes rows per `DiffDisplayMode` (Unified/SideBySide/ThreeWay) into a virtualized list; a display cache bounded in bytes; syntect highlighting loaded off the UI thread, stored as compact runs against a per-diff palette (`styled.rs`), with `similar`-based intra-line word-diff merged on top. A line is drawn up to 4,000 bytes (`styled::clip`); anything that needs the whole line — copy, staging, *Show full line* — reads it from the `FileDiff`, never from a display row. Diffs travel as `Arc<FileDiff>`. Emits its stage, unstage, discard, apply and revert requests back to the workspace.
-- `rgitui_graph` (`src/lib.rs`): `GraphView` renders lane layout computed in `rgitui_git::compute_graph` (`src/graph.rs`); rows in a `uniform_list`, drawn per row with `gpui::canvas`. Straight lanes, dots and rings are quads (`paint_vertical_lane`, `src/paint.rs`); only curves use `PathBuilder`, and nothing a row paints may leave its bounds. Each separate run of paths costs gpui a full-window MSAA render pass, and painting into a neighbouring row chains draw order down the list so runs stop merging — together these made the graph GPU-bound on integrated GPUs.
+- `rgitui_graph` (`src/lib.rs`): `GraphView` renders lane layout computed in `rgitui_git::compute_graph` (`src/graph.rs`); rows in a `uniform_list`, drawn per row with `gpui::canvas`. Straight lanes, dots and rings are quads (`paint_vertical_lane`, `src/paint.rs`); only curves use `PathBuilder`, and nothing a row paints may leave its bounds. A path is binned into tiles on the CPU and costs the shader far more than a quad, and painting into a neighbouring row chains draw order down the list so draw calls stop merging.
 
 ### UI, theme, settings, AI
 
