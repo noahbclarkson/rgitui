@@ -1,11 +1,13 @@
 use anyhow::{Context as _, Result};
-use rgitui_i18n::Message;
+use rgitui_i18n::{msg, Message};
 use rgitui_settings::{current_git_auth_runtime, GitAuthRuntime, GitProviderRuntime};
 
 use super::argsafe::sh_quote;
 use super::failure::{failure, AuthFailure, AuthFailureReason, AuthTransport, OperationFailure};
+use super::messages::error;
+use super::process::{network_output, OperationCancel};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Run a git network command via system git.
 ///
@@ -18,9 +20,16 @@ use std::process::Command;
 ///
 /// A failure caused by credentials carries an [`AuthFailure`] naming the host
 /// and what went wrong; its text is still git's own output.
-pub(crate) fn run_git_network_command(repo_path: &Path, args: &[&str]) -> Result<Option<String>> {
+///
+/// `cancel` stops it, except in the part of a pull that changes the working
+/// tree.
+pub(crate) fn run_git_network_command(
+    repo_path: &Path,
+    args: &[&str],
+    cancel: &OperationCancel,
+) -> Result<Option<String>> {
     let remote_url = resolve_remote_url(repo_path, args);
-    run_git_network_command_to(repo_path, args, remote_url)
+    run_git_network_command_to(repo_path, args, remote_url, cancel)
 }
 
 /// [`run_git_network_command`] for a command whose arguments name no remote:
@@ -29,21 +38,24 @@ pub(crate) fn run_git_network_command_to(
     repo_path: &Path,
     args: &[&str],
     remote_url: Option<String>,
+    cancel: &OperationCancel,
 ) -> Result<Option<String>> {
     let auth = current_git_auth_runtime();
 
     // --- First attempt: run as-is (with SSH key / HTTPS token if configured) ---
-    let result = run_git_command(repo_path, args, &auth, &remote_url, false);
+    let result = run_git_command(repo_path, args, &auth, &remote_url, false, cancel);
 
     // --- If SSH auth failed, retry with HTTPS rewriting ---
     let result = match result {
         Err(e) if is_ssh_auth_error(&e.to_string()) => match remote_url.as_deref() {
             Some(url) if is_ssh_url(url) && can_use_https(repo_path, &auth, url) => {
                 log::info!("SSH auth failed, retrying over HTTPS");
-                run_git_command(repo_path, args, &auth, &remote_url, true).map_err(|retry| {
-                    log::warn!("the HTTPS retry failed too: {retry}");
-                    e
-                })
+                run_git_command(repo_path, args, &auth, &remote_url, true, cancel).map_err(
+                    |retry| {
+                        log::warn!("the HTTPS retry failed too: {retry}");
+                        e
+                    },
+                )
             }
             _ => Err(e),
         },
@@ -166,10 +178,10 @@ fn run_git_command(
     auth: &GitAuthRuntime,
     remote_url: &Option<String>,
     force_https: bool,
+    cancel: &OperationCancel,
 ) -> Result<Option<String>> {
-    // Bound network inactivity for both HTTP and SSH transports. Git still owns
-    // the child process, but these limits prevent a dead peer from hanging an
-    // operation indefinitely when no explicit UI cancellation token exists.
+    // Bound network inactivity for both HTTP and SSH transports, so a dead
+    // peer does not hang an operation nobody is there to cancel.
     let mut config_args: Vec<String> =
         vec!["http.lowSpeedLimit=1".into(), "http.lowSpeedTime=30".into()];
     let mut cmd = super::git_command();
@@ -214,9 +226,15 @@ fn run_git_command(
         cmd.args(rest);
     }
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("Failed to run system git command: git {}", args.join(" ")))?;
+    // With no standard input and no terminal, nothing git starts can wait for
+    // an answer nobody is asked for.
+    cmd.stdin(Stdio::null());
+    // `git fetch`, which a pull runs first, says where it fetched from once it
+    // has everything; the merge or rebase starts after that.
+    let seal_at = (args.first() == Some(&"pull")).then_some("From ");
+    let output = network_output(cmd, cancel, seal_at)
+        .with_context(|| format!("Failed to run system git command: git {}", args.join(" ")))?
+        .ok_or_else(|| error(msg!("git.network.cancelled")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1198,7 +1216,12 @@ mod tests {
         // Refused at once, whatever proxy or network the machine has.
         config.set_str("http.proxy", "http://127.0.0.1:1").unwrap();
 
-        let error = run_git_network_command(repo.path(), &["fetch", "origin"]).unwrap_err();
+        let error = run_git_network_command(
+            repo.path(),
+            &["fetch", "origin"],
+            &OperationCancel::default(),
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("Permission denied (publickey)"),

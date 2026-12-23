@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -881,7 +882,8 @@ pub(crate) fn palette_commands() -> Vec<PaletteCommand> {
 /// order they were run, then the rest in the order the palette declares them.
 /// With a query: the available matches best first, then the matches that
 /// cannot run right now, best first, so they never push a runnable command
-/// down.
+/// down — unless a command is named by the query and nothing that can run is:
+/// Enter would then run something the user did not ask for.
 fn filter_commands(
     commands: &[PaletteCommand],
     context: CommandContext,
@@ -928,15 +930,38 @@ fn filter_commands(
             })
         })
         .collect();
-    // Available before unavailable, then the best rank first; the sort is
-    // stable, so equal ranks keep the declared order.
-    scored.sort_by_key(|(row, rank)| (!row.available, std::cmp::Reverse(*rank)));
+    let runnable_is_named = scored
+        .iter()
+        .any(|(row, rank)| row.available && rank.0 >= TIER_WORD);
+    let group = |row: &PaletteMatch, rank: &MatchRank| {
+        if row.available {
+            1
+        } else if rank.0 >= TIER_WORD && !runnable_is_named {
+            0
+        } else {
+            2
+        }
+    };
+    // The best rank first within each group; the sort is stable, so equal
+    // ranks keep the declared order.
+    scored.sort_by_key(|(row, rank)| (group(row, rank), Reverse(*rank)));
     scored.into_iter().map(|(row, _)| row).collect()
 }
 
 /// How well a command matches the query. Compared as a tuple: the tier first,
-/// then the fuzzy score within it.
-type MatchRank = (u8, usize);
+/// then the shorter name where the name is what matched, then the fuzzy score.
+type MatchRank = (u8, Reverse<usize>, usize);
+
+/// The letters appear in order, scattered.
+const TIER_SCATTERED: u8 = 0;
+/// The label or id contains the query somewhere.
+const TIER_CONTAINS: u8 = 1;
+/// A word of the name starts with the query.
+const TIER_WORD: u8 = 2;
+/// The name starts with the query.
+const TIER_PREFIX: u8 = 3;
+/// The query is the name.
+const TIER_EXACT: u8 = 4;
 
 /// The name part of a palette label: `"Git: Stash"` is `"Stash"`.
 fn command_name(label: &str) -> &str {
@@ -954,13 +979,33 @@ fn word_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Where in `name` each word of a query of several words starts a word, in
+/// order; `None` when one does not. "hard reset" finds "Reset Hard".
+fn word_matches(query: &str, name: &str) -> Option<Vec<Range<usize>>> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(words.len());
+    for word in words {
+        let start = word_starts(name).find(|&start| {
+            name[start..].starts_with(word)
+                && !ranges
+                    .iter()
+                    .any(|taken: &Range<usize>| taken.contains(&start))
+        })?;
+        ranges.push(start..start + word.len());
+    }
+    ranges.sort_by_key(|range| range.start);
+    Some(ranges)
+}
+
 /// Ranks `command` for `query` (lower-cased), or `None` when it does not match.
 ///
 /// A scattered-letter match alone ranked "Workspace: Restore Last" above
 /// "Git: Stash" for "sta". Typed text is nearly always the start of a word in
-/// the name, so the tiers are: the name starts with the query, then a word of
-/// the name does, then the label or id contains it anywhere, then the letters
-/// appear in order.
+/// the name, so what matched decides first, and among names it is the shortest:
+/// "push" is Push before it is Push All.
 fn rank_command(command: &PaletteCommand, query: &str) -> Option<MatchRank> {
     let label = command.label().to_lowercase();
     let name = command_name(&label);
@@ -969,17 +1014,25 @@ fn rank_command(command: &PaletteCommand, query: &str) -> Option<MatchRank> {
     let fuzzy = [label.as_str(), id.as_str(), category.as_str()]
         .iter()
         .filter_map(|target| rgitui_ui::fuzzy_score(query, target))
-        .max()?;
-    let tier = if name.starts_with(query) {
-        3
+        .max();
+    let every_word = word_matches(query, name).is_some();
+    if fuzzy.is_none() && !every_word {
+        return None;
+    }
+    let query = query.trim_end();
+    let tier = if name == query {
+        TIER_EXACT
+    } else if name.starts_with(query) {
+        TIER_PREFIX
     } else if word_starts(name).any(|start| name[start..].starts_with(query)) {
-        2
-    } else if label.contains(query) || id.contains(query) {
-        1
+        TIER_WORD
+    } else if every_word || label.contains(query) || id.contains(query) {
+        TIER_CONTAINS
     } else {
-        0
+        TIER_SCATTERED
     };
-    Some((tier, fuzzy))
+    let length = if tier >= TIER_WORD { name.len() } else { 0 };
+    Some((tier, Reverse(length), fuzzy.unwrap_or(0)))
 }
 
 /// The byte ranges of `target` to highlight for `query`.
@@ -1002,6 +1055,12 @@ fn match_ranges(query: &str, target: &str) -> Vec<Range<usize>> {
         if let Some(start) = at_word.or_else(|| name.find(query)) {
             let start = name_start + start;
             return std::iter::once(start..start + query.len()).collect();
+        }
+        if let Some(ranges) = word_matches(&query.to_lowercase(), name) {
+            return ranges
+                .into_iter()
+                .map(|range| name_start + range.start..name_start + range.end)
+                .collect();
         }
     }
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -1438,9 +1497,13 @@ impl Render for CommandPalette {
                         .color(Color::Placeholder),
                 )
                 .child(
-                    Label::new(t!("palette.hint.dismiss"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
+                    Label::new(if self.query_editor.read(cx).is_empty() {
+                        t!("palette.hint.dismiss")
+                    } else {
+                        t!("palette.hint.clear")
+                    })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
                 )
                 .when(!query.is_empty() && filtered_count > 0, |footer| {
                     let available = self.filtered.iter().filter(|row| row.available).count();
@@ -1751,6 +1814,50 @@ mod filter_tests {
             .all(|row| !row.available));
     }
 
+    /// Everything a repository needs for the common commands to be available.
+    fn context_with_everything() -> CommandContext {
+        CommandContext {
+            has_changes: true,
+            has_staged: true,
+            has_stashes: true,
+            has_remotes: true,
+            ..CommandContext::none()
+        }
+    }
+
+    /// "push" and Enter used to publish every open repository's branch.
+    #[test]
+    fn typing_a_command_s_name_selects_that_command() {
+        let commands = palette_commands();
+        let context = context_with_everything();
+        for (query, expected) in [
+            ("push", CommandId::Push),
+            ("pull", CommandId::Pull),
+            ("stash", CommandId::StashSave),
+            ("reset", CommandId::ResetHard),
+            ("push all", CommandId::PushAll),
+        ] {
+            let rows = filter_commands(&commands, context, query, &[]);
+            assert_eq!(commands[rows[0].index].id, expected, "for \"{query}\"");
+        }
+    }
+
+    #[test]
+    fn a_command_named_but_not_available_is_not_replaced_by_a_weak_match() {
+        let commands = palette_commands();
+        let clean = CommandContext {
+            has_remotes: true,
+            ..CommandContext::none()
+        };
+        let rows = filter_commands(&commands, clean, "reset", &[]);
+        assert_eq!(commands[rows[0].index].id, CommandId::ResetHard);
+        assert!(!rows[0].available);
+
+        // Something runnable is named too, so it leads.
+        let rows = filter_commands(&commands, clean, "sta", &[]);
+        assert!(rows[0].available, "{:?}", commands[rows[0].index].id);
+    }
+
     #[test]
     fn an_unavailable_command_says_why() {
         let context = context_without_remotes();
@@ -1774,6 +1881,22 @@ mod filter_tests {
         assert_eq!(match_ranges("sta", "Git: Stash"), vec![5..8]);
         assert_eq!(match_ranges("bra", "Git: Create Branch"), vec![12..15]);
         assert_eq!(match_ranges("gf", "Git: Fetch"), vec![0..1, 5..6]);
+    }
+
+    #[test]
+    fn the_words_of_a_name_match_in_any_order() {
+        let commands = palette_commands();
+        let hard = commands
+            .iter()
+            .find(|command| command.id == CommandId::ResetHard)
+            .unwrap();
+        assert!(rank_command(hard, "hard reset").is_some());
+        assert!(rank_command(hard, "hard rebase").is_none());
+        assert_eq!(
+            match_ranges("hard reset", "Git: Reset Hard"),
+            [5..10, 11..15]
+        );
+        assert!(word_matches("stash stash", "stash").is_none());
     }
 
     #[test]

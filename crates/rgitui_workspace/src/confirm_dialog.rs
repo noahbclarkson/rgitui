@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, EventEmitter, FocusHandle, Render, SharedString, Window};
 use rgitui_diff::DiffOperation;
-use rgitui_git::{PartialChange, RepoState, StashEntry};
+use rgitui_git::{PartialChange, RepoState, ResetMode, StashEntry};
 use rgitui_i18n::{t, tp, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, Label, LabelSize, TintColor};
 
-use crate::dialog_frame::{Dialog, DIALOG_WIDTH_WIDE};
+use crate::dialog_frame::{context_line, Dialog, DIALOG_WIDTH_WIDE};
 use crate::CommandId;
 
 /// The action that was confirmed (so the workspace knows what to do).
@@ -57,9 +57,17 @@ pub enum ConfirmAction {
     PullAll(Vec<String>),
     TagDelete(String),
     RemoveRemote(String),
-    ResetHard(String),
-    ResetSoft(String),
-    ResetMixed(String),
+    /// Reset the checkout at `worktree`.
+    Reset {
+        mode: ResetMode,
+        /// `None` keeps the checkout on its commit and only drops changes.
+        commit: Option<git2::Oid>,
+        /// The branch that moves; none while HEAD is detached.
+        branch: Option<String>,
+        worktree: PathBuf,
+        /// The checkout's name, when the repository has more than one.
+        worktree_name: Option<String>,
+    },
     /// Abort the merge, rebase or other operation the repository is in.
     AbortOperation(RepoState),
     WorktreeRemove(String),
@@ -170,9 +178,10 @@ impl ConfirmDialog {
     fn is_destructive(action: &ConfirmAction) -> bool {
         !matches!(
             action,
-            ConfirmAction::ResetSoft(_)
-                | ConfirmAction::ResetMixed(_)
-                | ConfirmAction::PushAll(_)
+            ConfirmAction::Reset {
+                mode: ResetMode::Soft | ResetMode::Mixed,
+                ..
+            } | ConfirmAction::PushAll(_)
                 | ConfirmAction::PullAll(_)
         )
     }
@@ -181,8 +190,11 @@ impl ConfirmDialog {
         match action {
             ConfirmAction::ForcePush { .. }
             | ConfirmAction::AbortOperation(_)
-            | ConfirmAction::ResetHard(_) => IconName::AlertTriangle,
-            ConfirmAction::ResetSoft(_) | ConfirmAction::ResetMixed(_) => IconName::Undo,
+            | ConfirmAction::Reset {
+                mode: ResetMode::Hard,
+                ..
+            } => IconName::AlertTriangle,
+            ConfirmAction::Reset { .. } => IconName::Undo,
             ConfirmAction::PushAll(_) => IconName::ArrowUp,
             ConfirmAction::PullAll(_) => IconName::ArrowDown,
             _ => IconName::Trash,
@@ -206,9 +218,12 @@ impl ConfirmDialog {
             Some(ConfirmAction::TagDelete(_)) => t!("confirm.delete_tag"),
             Some(ConfirmAction::RemoveRemote(_)) => t!("confirm.remove"),
             Some(ConfirmAction::StashDrop { .. }) => t!("confirm.drop_stash"),
-            Some(ConfirmAction::ResetHard(_)) => t!("confirm.reset"),
-            Some(ConfirmAction::ResetSoft(_)) => t!("confirm.reset"),
-            Some(ConfirmAction::ResetMixed(_)) => t!("confirm.reset"),
+            Some(ConfirmAction::Reset { commit: None, .. }) => t!("confirm.discard"),
+            Some(ConfirmAction::Reset { mode, .. }) => match mode {
+                ResetMode::Hard => t!("confirm.reset_hard"),
+                ResetMode::Mixed => t!("confirm.reset_mixed"),
+                ResetMode::Soft => t!("confirm.reset_soft"),
+            },
             Some(ConfirmAction::AbortOperation(_)) => t!("common.abort"),
             Some(ConfirmAction::ForcePush { .. }) => t!("confirm.force_push"),
             Some(ConfirmAction::PushAll(_)) => t!("confirm.push_all"),
@@ -317,21 +332,29 @@ impl ConfirmDialog {
                 t!("confirm.title.remove_remote"),
                 t!("confirm.body.remove_remote", remote = name),
             ),
-            ConfirmAction::ResetHard(target) if target == "HEAD" => (
-                t!("confirm.title.reset_hard"),
-                t!("confirm.body.reset_hard_head"),
-            ),
-            ConfirmAction::ResetHard(target) => (
-                t!("confirm.title.reset_hard"),
-                t!("confirm.body.reset_hard", commit = short_target(target)),
-            ),
-            ConfirmAction::ResetSoft(target) => (
-                t!("confirm.title.reset_soft"),
-                t!("confirm.body.reset_soft", commit = short_target(target)),
-            ),
-            ConfirmAction::ResetMixed(target) => (
-                t!("confirm.title.reset_mixed"),
-                t!("confirm.body.reset_mixed", commit = short_target(target)),
+            ConfirmAction::Reset {
+                mode,
+                commit,
+                branch,
+                ..
+            } => (
+                match (mode, commit, branch) {
+                    (_, None, _) => t!("confirm.title.discard_all"),
+                    (_, Some(commit), Some(branch)) => t!(
+                        "confirm.title.reset_branch",
+                        branch = branch,
+                        commit = short_id(commit)
+                    ),
+                    (_, Some(commit), None) => {
+                        t!("confirm.title.reset", commit = short_id(commit))
+                    }
+                },
+                match (mode, commit) {
+                    (_, None) => t!("confirm.body.reset_hard_head"),
+                    (ResetMode::Hard, _) => t!("confirm.body.reset_hard"),
+                    (ResetMode::Mixed, _) => t!("confirm.body.reset_mixed"),
+                    (ResetMode::Soft, _) => t!("confirm.body.reset_soft"),
+                },
             ),
             ConfirmAction::AbortOperation(state) => (abort_title(*state), t!("confirm.body.abort")),
             ConfirmAction::WorktreeRemove(path) => (
@@ -351,8 +374,8 @@ impl ConfirmDialog {
 }
 
 /// A commit id cut to the seven characters the graph shows.
-fn short_target(target: &str) -> &str {
-    target.get(..7).unwrap_or(target)
+fn short_id(commit: &git2::Oid) -> String {
+    format!("{commit:.7}")
 }
 
 fn abort_title(state: RepoState) -> SharedString {
@@ -392,6 +415,11 @@ impl Render for ConfirmDialog {
         let confirm_label = Self::confirm_label(&self.action);
         let is_destructive = self.action.as_ref().is_some_and(Self::is_destructive);
 
+        let worktree = match &self.action {
+            Some(ConfirmAction::Reset { worktree_name, .. }) => worktree_name.clone(),
+            _ => None,
+        };
+
         // Wide enough that the Enter/Esc hint is never cut short beside a
         // long verb such as "Force Push": here Enter runs the destructive
         // action, so the hint has to stay readable.
@@ -403,6 +431,13 @@ impl Render for ConfirmDialog {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when_some(worktree, |body, worktree| {
+                        body.child(context_line(
+                            t!("confirm.worktree"),
+                            IconName::Folder,
+                            worktree,
+                        ))
+                    })
                     .child(Label::new(message).size(LabelSize::Small))
                     .when_some(self.warning.as_ref(), |body, warning| {
                         body.child(
@@ -477,6 +512,18 @@ mod tests {
         }
     }
 
+    fn reset(mode: ResetMode, commit: Option<&str>, branch: Option<&str>) -> ConfirmAction {
+        ConfirmAction::Reset {
+            mode,
+            commit: commit.map(|id| git2::Oid::from_str(id).unwrap()),
+            branch: branch.map(String::from),
+            worktree: PathBuf::from("/src/app"),
+            worktree_name: None,
+        }
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     // ConfirmAction
 
     #[test]
@@ -490,9 +537,7 @@ mod tests {
             branch_delete(None),
             ConfirmAction::TagDelete("v1.0".into()),
             ConfirmAction::RemoveRemote("origin".into()),
-            ConfirmAction::ResetHard("HEAD~1".into()),
-            ConfirmAction::ResetSoft("HEAD~1".into()),
-            ConfirmAction::ResetMixed("HEAD~1".into()),
+            reset(ResetMode::Hard, Some(COMMIT), Some("main")),
             ConfirmAction::AbortOperation(RepoState::Merge),
             ConfirmAction::WorktreeRemove("/path/to/worktree".into()),
         ];
@@ -536,14 +581,14 @@ mod tests {
             force_push(),
             stash_drop(1),
             branch_delete(None),
-            ConfirmAction::ResetHard("HEAD".into()),
+            reset(ResetMode::Hard, None, None),
             ConfirmAction::WorktreeRemove("/tmp/wt".into()),
         ] {
             assert!(ConfirmDialog::is_destructive(&action), "{action:?}");
         }
         for action in [
-            ConfirmAction::ResetSoft("HEAD".into()),
-            ConfirmAction::ResetMixed("HEAD".into()),
+            reset(ResetMode::Soft, Some(COMMIT), None),
+            reset(ResetMode::Mixed, Some(COMMIT), None),
             ConfirmAction::PushAll(vec!["app".into()]),
             ConfirmAction::PullAll(vec!["app".into()]),
         ] {
@@ -567,9 +612,15 @@ mod tests {
             (Some(ConfirmAction::TagDelete("v".into())), "Delete Tag"),
             (Some(ConfirmAction::RemoveRemote("o".into())), "Remove"),
             (Some(stash_drop(1)), "Drop Stash"),
-            (Some(ConfirmAction::ResetHard("HEAD".into())), "Reset"),
-            (Some(ConfirmAction::ResetSoft("HEAD".into())), "Reset"),
-            (Some(ConfirmAction::ResetMixed("HEAD".into())), "Reset"),
+            (Some(reset(ResetMode::Hard, None, None)), "Discard"),
+            (
+                Some(reset(ResetMode::Soft, Some(COMMIT), None)),
+                "Soft Reset",
+            ),
+            (
+                Some(reset(ResetMode::Mixed, Some(COMMIT), None)),
+                "Mixed Reset",
+            ),
             (
                 Some(ConfirmAction::AbortOperation(RepoState::Rebase)),
                 "Abort",
@@ -620,9 +671,12 @@ mod tests {
             text(stash_drop(1)).1.as_ref(),
             "This deletes 'On main: parser' and the changes saved in it. Undo can bring it back."
         );
-        assert!(text(ConfirmAction::ResetHard("0123456789abcdef".into()))
-            .1
-            .starts_with("This moves the current branch to 0123456."));
+        assert_eq!(
+            text(reset(ResetMode::Hard, Some(COMMIT), Some("main")))
+                .0
+                .as_ref(),
+            "Reset main to 0123456?"
+        );
         assert_eq!(
             text(ConfirmAction::AbortOperation(RepoState::RebaseInteractive))
                 .0

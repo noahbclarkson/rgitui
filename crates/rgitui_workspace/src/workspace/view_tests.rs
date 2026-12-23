@@ -151,6 +151,41 @@ fn the_stash_dialog_stashes_where_it_was_opened() {
     });
 }
 
+/// Without changes the dialog could only fail once it was filled in.
+#[test]
+fn stashing_a_clean_checkout_opens_no_dialog() {
+    let repo = TempRepo::with_commits(1);
+    let mut workspace = open(&[&repo]);
+    let project = project(&workspace);
+    workspace.app().update(|cx| {
+        project.update(cx, |project, cx| project.refresh(cx).detach());
+    });
+    settle(&mut workspace);
+    workspace.update(|workspace, _, cx| {
+        assert!(workspace.tabs[0].project.read(cx).has_loaded());
+        workspace.open_stash_save_dialog(cx);
+        assert!(!workspace.any_overlay_active(cx));
+        assert!(workspace.dialogs.stash_target.is_none());
+    });
+}
+
+#[test]
+fn closing_the_other_tabs_keeps_the_one_asked_from() {
+    let repos = [
+        TempRepo::with_commits(1),
+        TempRepo::with_commits(1),
+        TempRepo::with_commits(1),
+    ];
+    let mut workspace = open(&[&repos[0], &repos[1], &repos[2]]);
+    workspace.update(|workspace, _, cx| {
+        let kept = workspace.tabs[1].project.entity_id();
+        workspace.close_other_tabs(1, cx);
+        assert_eq!(workspace.tabs.len(), 1);
+        assert_eq!(workspace.tabs[0].project.entity_id(), kept);
+        assert_eq!(workspace.active_tab, 0);
+    });
+}
+
 fn project(workspace: &ViewTest<Workspace>) -> Entity<GitProject> {
     workspace.read(|workspace, _| workspace.tabs[0].project.clone())
 }

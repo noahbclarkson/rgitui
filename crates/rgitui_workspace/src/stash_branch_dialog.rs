@@ -158,7 +158,7 @@ impl Render for StashBranchDialog {
         Dialog::new("stash-branch-dialog", t!("branch_dialog.from_stash.title"))
             .icon(IconName::GitBranch)
             .child(context_line(
-                t!("branch_dialog.from_stash.from"),
+                t!("branch_dialog.from"),
                 IconName::Stash,
                 self.stash
                     .as_ref()

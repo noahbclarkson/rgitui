@@ -374,19 +374,19 @@ impl Workspace {
         );
     }
 
-    /// Reset the checkout in view to `target`: a commit id, or `HEAD`.
+    /// Reset the checkout at `worktree_path` to `oid`, or to the commit it is
+    /// on without one.
     pub(super) fn reset(
         &mut self,
         project: &Entity<GitProject>,
         mode: ResetMode,
-        target: &str,
+        oid: Option<git2::Oid>,
+        worktree_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let worktree_path = self.effective_worktree_path(cx);
-        let oid = git2::Oid::from_str(target).ok();
         let label = msg!(
             "workspace.undo.label.reset",
-            commit = oid.map_or_else(|| target.to_string(), short_oid)
+            commit = oid.map_or_else(|| "HEAD".to_string(), short_oid)
         );
         let task = project.update(cx, |proj, cx| proj.reset_at(mode, oid, &worktree_path, cx));
         self.push_undo_after(

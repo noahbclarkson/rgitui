@@ -11,6 +11,7 @@ use rgitui_ui::{
 };
 
 use crate::dialog_frame::{field, field_note, Dialog, DIALOG_WIDTH_WIDE};
+use crate::folder_picker::{pick_folder, typed_path, FolderPick};
 use crate::CommandId;
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,8 @@ pub struct RepoCloneDialog {
     /// Set when the last clone attempt failed, so the user can fix the URL/path
     /// and retry without re-entering everything.
     error: Option<String>,
+    /// Browse found no folder dialog to show.
+    no_folder_dialog: bool,
 }
 
 impl RepoCloneDialog {
@@ -76,6 +79,7 @@ impl RepoCloneDialog {
             pending_focus: false,
             cloning: false,
             error: None,
+            no_folder_dialog: false,
         }
     }
 
@@ -88,6 +92,7 @@ impl RepoCloneDialog {
         self.pending_focus = true;
         self.cloning = false;
         self.error = None;
+        self.no_folder_dialog = false;
         self.url_editor.update(cx, |e, cx| e.clear(cx));
 
         self.path_editor.update(cx, |e, cx| {
@@ -126,7 +131,7 @@ impl RepoCloneDialog {
 
         // Stay open in a loading state; the workspace runs the clone and calls
         // `on_clone_finished` with the outcome.
-        let path_buf = PathBuf::from(&path);
+        let path_buf = typed_path(&path);
         self.cloning = true;
         self.error = None;
         cx.emit(RepoCloneEvent::CloneRepo {
@@ -160,12 +165,18 @@ impl RepoCloneDialog {
     fn browse_path(&mut self, cx: &mut Context<Self>) {
         let current_url = self.url_editor.read(cx).text().to_string();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let picked = rfd::AsyncFileDialog::new()
-                .set_title(t!("clone_dialog.browse_title").to_string())
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf());
-            let Some(folder) = picked else { return };
+            let folder = match pick_folder(t!("clone_dialog.browse_title")).await {
+                FolderPick::Picked(folder) => folder,
+                FolderPick::Cancelled => return,
+                FolderPick::Unavailable => {
+                    this.update(cx, |this, cx| {
+                        this.no_folder_dialog = true;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
             let destination = match repo_name_from_url(&current_url) {
                 Some(name) => folder.join(name),
                 None => folder,
@@ -261,7 +272,11 @@ impl Render for RepoCloneDialog {
                 .into_any_element()
         } else {
             field_note(
-                (!can_clone).then(|| t!("clone_dialog.hint")),
+                if self.no_folder_dialog {
+                    Some(t!("folder_picker.unavailable"))
+                } else {
+                    (!can_clone).then(|| t!("clone_dialog.hint"))
+                },
                 self.error.clone().map(SharedString::from),
             )
             .into_any_element()

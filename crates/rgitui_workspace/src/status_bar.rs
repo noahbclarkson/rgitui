@@ -19,7 +19,7 @@ const STATUS_BAR_HEIGHT: f32 = 26.0;
 ///
 /// The separator after `~` follows the path's own, so a Windows path that git
 /// reports with forward slashes does not come back with a backslash in front.
-fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
+pub(crate) fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
     let Some(home) = home else {
         return path.to_owned();
     };

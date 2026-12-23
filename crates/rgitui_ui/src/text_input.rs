@@ -29,7 +29,7 @@ use rgitui_i18n::t;
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, Radius};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{ContextMenu, ContextMenuItem, IconButton, IconName};
+use crate::{ContextMenu, ContextMenuItem, Icon, IconButton, IconName, IconSize};
 use editing::{EditBuffer, EditKind};
 use element::{TextElement, TextLayout};
 
@@ -267,6 +267,7 @@ pub struct TextInput {
     invalid: bool,
     clear_on_escape: bool,
     clearable: bool,
+    leading_icon: Option<IconName>,
     min_lines: usize,
     max_lines: usize,
     /// Geometry of the last paint.
@@ -302,6 +303,7 @@ impl TextInput {
             invalid: false,
             clear_on_escape: false,
             clearable: false,
+            leading_icon: None,
             min_lines: 3,
             max_lines: 10,
             layout: None,
@@ -415,6 +417,12 @@ impl TextInput {
     /// For a filter: a clear button at the end of a non-empty field.
     pub fn set_clearable(&mut self, clearable: bool) {
         self.clearable = clearable;
+    }
+
+    /// An icon at the start of the field, inside its border: a magnifier for a
+    /// search or filter.
+    pub fn set_leading_icon(&mut self, icon: IconName) {
+        self.leading_icon = Some(icon);
     }
 
     /// The rows a multi-line field shows when it holds less text, and the most
@@ -1518,6 +1526,10 @@ impl Render for TextInput {
                 colors.text
             })
             .overflow_hidden()
+            .when_some(self.leading_icon, |el, icon| {
+                el.gap_2()
+                    .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            })
             .child(text_area)
             .when_some(self.menu_at, |el, position| {
                 el.child(self.render_menu(position, cx))

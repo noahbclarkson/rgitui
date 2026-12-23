@@ -17,6 +17,7 @@ mod create_pr_dialog;
 mod detail_panel;
 mod dialog_frame;
 mod file_history_view;
+mod folder_picker;
 mod github_api;
 mod github_data_service;
 mod github_device_flow;

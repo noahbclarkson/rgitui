@@ -8,34 +8,39 @@
 //! repositories at a time, and kept for the session, so rows draw at once and
 //! fill in.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use gpui::prelude::*;
 use gpui::{
-    anchored, deferred, div, px, relative, Anchor, ClickEvent, Context, ElementId, Entity,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, Render,
-    SharedString, Window,
+    anchored, canvas, deferred, div, px, relative, Anchor, Bounds, ClickEvent, Context, ElementId,
+    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent,
+    Pixels, Render, ScrollHandle, SharedString, Window,
 };
 use rgitui_git::RepoGlance;
 use rgitui_i18n::{key, t, tp};
 use rgitui_settings::{SettingsState, StoredWorkspace};
-use rgitui_theme::{ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize,
-    KeyBinding, Label, LabelSize, MotionDuration, MotionExt, Spinner, SpinnerSize, TextInput,
+    Button, ButtonSize, ButtonStyle, EnterFrom, Icon, IconButton, IconName, IconSize, KeyBinding,
+    Label, LabelSize, MotionDuration, MotionExt, Scrollbar, Spinner, SpinnerSize, TextInput,
     TextInputEvent, Tooltip,
 };
 
+use crate::folder_picker::{pick_folder, FolderPick};
 use crate::keymap;
 use crate::CommandId;
 
 /// Widest the home screen's content grows; wider windows centre it.
-const HOME_MAX_WIDTH: f32 = 960.0;
-/// Narrowest a column is before the two stack.
-const HOME_COLUMN_MIN_WIDTH: f32 = 340.0;
+const HOME_MAX_WIDTH: f32 = 880.0;
+/// Widest the first-run card grows.
+const FIRST_RUN_MAX_WIDTH: f32 = 640.0;
+/// Narrowest a workspace card is before it takes a line of its own.
+const CARD_MIN_WIDTH: f32 = 240.0;
 /// Repositories read at the same time when home opens.
 const GLANCE_WORKERS: usize = 4;
 
@@ -64,6 +69,11 @@ pub enum WorkspaceHomeEvent {
     /// Create a repository in this folder and open it.
     InitRepository(PathBuf),
     CloneRepository,
+    /// There is no folder dialog to pick with: ask for the path to be typed,
+    /// of a repository to open or of a folder to create one in.
+    TypePath {
+        creating: bool,
+    },
     /// Escape, with something open to go back to.
     Dismissed,
 }
@@ -164,6 +174,27 @@ pub(crate) fn repo_last_opened(
         .max()
 }
 
+/// Whether `workspace` is no more than the one repository it holds, which
+/// `repos` already lists: opening a repository by itself saves a workspace too.
+fn is_only_a_repository(workspace: &StoredWorkspace, repos: &[PathBuf]) -> bool {
+    match workspace.repos.as_slice() {
+        [repo] => !workspace.pinned && !workspace.named_by_user && repos.contains(repo),
+        _ => false,
+    }
+}
+
+/// How far to move content scrolled to `offset` so that `row` lies within
+/// `view`, both in window coordinates.
+fn scroll_into_view(offset: Pixels, view: Bounds<Pixels>, row: Bounds<Pixels>) -> Pixels {
+    if row.top() < view.top() {
+        offset + (view.top() - row.top())
+    } else if row.bottom() > view.bottom() {
+        offset - (row.bottom() - view.bottom())
+    } else {
+        offset
+    }
+}
+
 /// The highlighted row after moving `delta` rows from `current` in a list of
 /// `count`, stopping at either end.
 pub(crate) fn step_selection(current: Option<usize>, delta: isize, count: usize) -> Option<usize> {
@@ -189,8 +220,14 @@ pub struct WorkspaceHome {
     filter: Entity<TextInput>,
     repos: Vec<PathBuf>,
     workspaces: Vec<StoredWorkspace>,
+    /// When each recent repository was last opened.
+    last_opened: HashMap<PathBuf, DateTime<Utc>>,
     entries: Vec<HomeEntry>,
     selected: Option<usize>,
+    scroll: ScrollHandle,
+    /// Set when the keyboard moved the highlight, until the row it is on has
+    /// been brought into view.
+    reveal_selected: Rc<Cell<bool>>,
     /// What is known about each repository, kept for the session.
     glances: HashMap<PathBuf, Glance>,
     /// Repositories whose glance is from an earlier visit and is to be read
@@ -218,6 +255,8 @@ impl WorkspaceHome {
             let mut input = TextInput::new(cx);
             input.set_placeholder_message(key!("workspace.home.filter.placeholder"));
             input.set_clear_on_escape(true);
+            input.set_clearable(true);
+            input.set_leading_icon(IconName::Search);
             input
         });
         cx.subscribe(
@@ -238,8 +277,11 @@ impl WorkspaceHome {
             filter,
             repos: Vec::new(),
             workspaces: Vec::new(),
+            last_opened: HashMap::new(),
             entries: Vec::new(),
             selected: None,
+            scroll: ScrollHandle::new(),
+            reveal_selected: Rc::new(Cell::new(false)),
             glances: HashMap::new(),
             stale_glances: HashSet::new(),
             glance_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -279,8 +321,15 @@ impl WorkspaceHome {
                 )
             })
             .unwrap_or_default();
+        self.last_opened = repos
+            .iter()
+            .filter_map(|path| Some((path.clone(), repo_last_opened(path, &workspaces)?)))
+            .collect();
+        self.workspaces = workspaces
+            .into_iter()
+            .filter(|workspace| !is_only_a_repository(workspace, &repos))
+            .collect();
         self.repos = repos;
-        self.workspaces = workspaces;
         self.refilter(cx);
         self.read_glances(cx);
         cx.notify();
@@ -377,7 +426,15 @@ impl WorkspaceHome {
         cx.notify();
     }
 
+    fn nothing_saved(&self) -> bool {
+        self.repos.is_empty() && self.workspaces.is_empty()
+    }
+
     fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if self.nothing_saved() {
+            self.pick_folder_to_open(cx);
+            return;
+        }
         let entry = self
             .selected
             .or_else(|| (self.entries.len() == 1).then_some(0))
@@ -389,66 +446,65 @@ impl WorkspaceHome {
 
     fn select(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.selected = step_selection(self.selected, delta, self.entries.len());
+        self.reveal_selected.set(true);
         cx.notify();
     }
 
     fn select_index(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         self.selected = index.filter(|index| *index < self.entries.len());
+        self.reveal_selected.set(true);
         cx.notify();
     }
 
     /// Asks where a moved repository went, and swaps the new path in.
     fn locate(&mut self, old: PathBuf, cx: &mut Context<Self>) {
-        let title = t!("workspace.home.locate.title").to_string();
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let picked = rfd::AsyncFileDialog::new()
-                .set_title(title)
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf());
-            if let Some(new) = picked {
-                this.update(cx, |home, cx| {
-                    home.glances.remove(&new);
-                    cx.emit(WorkspaceHomeEvent::RelocateRecent(old, new));
-                })
-                .ok();
-            }
-        })
-        .detach();
+        self.ask_for_folder(t!("workspace.home.locate.title"), false, cx, move |new| {
+            WorkspaceHomeEvent::RelocateRecent(old, new)
+        });
     }
 
     /// Asks for a folder and opens the repository in it.
     fn pick_folder_to_open(&mut self, cx: &mut Context<Self>) {
-        let title = t!("repo_opener.browse.title").to_string();
-        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let picked = rfd::AsyncFileDialog::new()
-                .set_title(title)
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf());
-            if let Some(path) = picked {
-                this.update(cx, |_, cx| cx.emit(WorkspaceHomeEvent::OpenRepo(path)))
-                    .ok();
-            }
-        })
-        .detach();
+        self.ask_for_folder(
+            t!("repo_opener.browse.title"),
+            false,
+            cx,
+            WorkspaceHomeEvent::OpenRepo,
+        );
     }
 
     /// Asks for a folder to create a repository in.
     fn pick_folder_to_init(&mut self, cx: &mut Context<Self>) {
-        let title = t!("workspace.home.init.title").to_string();
+        self.ask_for_folder(
+            t!("workspace.home.init.title"),
+            true,
+            cx,
+            WorkspaceHomeEvent::InitRepository,
+        );
+    }
+
+    /// Shows the system's folder dialog and emits what `picked` makes of the
+    /// folder, or asks for a typed path where the system has no dialog.
+    fn ask_for_folder(
+        &mut self,
+        title: SharedString,
+        creating: bool,
+        cx: &mut Context<Self>,
+        picked: impl FnOnce(PathBuf) -> WorkspaceHomeEvent + 'static,
+    ) {
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let picked = rfd::AsyncFileDialog::new()
-                .set_title(title)
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf());
-            if let Some(path) = picked {
-                this.update(cx, |_, cx| {
-                    cx.emit(WorkspaceHomeEvent::InitRepository(path))
-                })
-                .ok();
-            }
+            let event = match pick_folder(title).await {
+                FolderPick::Picked(path) => picked(path),
+                FolderPick::Unavailable => WorkspaceHomeEvent::TypePath { creating },
+                FolderPick::Cancelled => return,
+            };
+            this.update(cx, |home, cx| {
+                if let WorkspaceHomeEvent::RelocateRecent(_, new) = &event {
+                    home.glances.remove(new);
+                }
+                cx.emit(event);
+            })
+            .ok();
         })
         .detach();
     }
@@ -483,107 +539,21 @@ impl WorkspaceHome {
 
 impl Render for WorkspaceHome {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let nothing_saved = self.nothing_saved();
         if std::mem::take(&mut self.focus_requested) {
-            self.filter
-                .update(cx, |filter, cx| filter.focus(window, cx));
+            if nothing_saved {
+                self.focus_handle.focus(window, cx);
+            } else {
+                self.filter
+                    .update(cx, |filter, cx| filter.focus(window, cx));
+            }
         }
         let colors = cx.colors().clone();
-        let query = self.filter.read(cx).text().trim().to_string();
-        let nothing_saved = self.repos.is_empty() && self.workspaces.is_empty();
-
-        let filter_row = div()
-            .h_flex()
-            .w_full()
-            .gap_2()
-            .px_3()
-            .h(rgitui_theme::rems_from_px(36.))
-            .rounded_small()
-            .border_1()
-            .border_color(colors.border_variant)
-            .bg(colors.editor_background)
-            .child(
-                Icon::new(IconName::Search)
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(div().flex_1().min_w_0().child(self.filter.clone()));
 
         let body = if nothing_saved {
-            self.render_empty(cx).into_any_element()
+            self.render_first_run(window, cx).into_any_element()
         } else {
-            let repo_rows: Vec<(usize, usize)> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(position, entry)| match entry {
-                    HomeEntry::Repo(index) => Some((position, *index)),
-                    HomeEntry::Workspace(_) => None,
-                })
-                .collect();
-            let workspace_rows: Vec<(usize, usize)> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(position, entry)| match entry {
-                    HomeEntry::Workspace(index) => Some((position, *index)),
-                    HomeEntry::Repo(_) => None,
-                })
-                .collect();
-
-            let left = div()
-                .v_flex()
-                .flex_grow(1.)
-                .flex_basis(px(HOME_COLUMN_MIN_WIDTH))
-                .min_w(px(HOME_COLUMN_MIN_WIDTH))
-                .gap_1()
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .child(Label::new(t!("common.recent_repositories")).heading()),
-                )
-                .children(
-                    repo_rows
-                        .iter()
-                        .map(|(position, index)| self.render_repo_row(*position, *index, cx)),
-                )
-                .when(repo_rows.is_empty() && !self.repos.is_empty(), |el| {
-                    el.child(no_match_line(&query))
-                });
-
-            let right = div()
-                .v_flex()
-                .flex_grow(1.)
-                .flex_basis(px(HOME_COLUMN_MIN_WIDTH * 0.8))
-                .min_w(px(HOME_COLUMN_MIN_WIDTH * 0.8))
-                .gap_2()
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .child(Label::new(t!("workspace.home.workspaces")).heading()),
-                )
-                .children(
-                    workspace_rows
-                        .iter()
-                        .map(|(position, index)| self.render_workspace_card(*position, *index, cx)),
-                )
-                .when(
-                    workspace_rows.is_empty() && !self.workspaces.is_empty(),
-                    |el| el.child(no_match_line(&query)),
-                )
-                .child(self.render_actions(cx));
-
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_start()
-                .w_full()
-                .gap_6()
-                .child(left)
-                .child(right)
-                .into_any_element()
+            self.render_lists(cx).into_any_element()
         };
 
         let shortcuts = div()
@@ -610,9 +580,12 @@ impl Render for WorkspaceHome {
         let content = div()
             .v_flex()
             .w_full()
-            .max_w(px(HOME_MAX_WIDTH))
+            .max_w(px(if nothing_saved {
+                FIRST_RUN_MAX_WIDTH
+            } else {
+                HOME_MAX_WIDTH
+            }))
             .gap_5()
-            .child(filter_row)
             .child(body)
             .child(shortcuts);
 
@@ -636,19 +609,25 @@ impl Render for WorkspaceHome {
                     cx.emit(WorkspaceHomeEvent::OpenRepo(path.clone()));
                 }
             }))
-            .child(scrollable(
-                "workspace-home-scroll",
-                div().id("workspace-home-scroll").size_full().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .w_full()
-                        .px_6()
-                        .py_6()
-                        .child(content),
-                ),
-            ))
+            .relative()
+            .child(
+                div()
+                    .id("workspace-home-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .w_full()
+                            .px_6()
+                            .py_8()
+                            .child(content),
+                    ),
+            )
+            .child(Scrollbar::vertical("workspace-home-scrollbar", self.scroll.clone()).overlay())
     }
 }
 
@@ -671,7 +650,112 @@ fn no_match_line(query: &str) -> impl IntoElement {
     )
 }
 
+/// A heading over one of the lists.
+fn section_heading(title: SharedString) -> gpui::Div {
+    div()
+        .h_flex()
+        .justify_between()
+        .gap_2()
+        .px_1()
+        .min_h(rems_from_px(28.))
+        .child(Label::new(title).title())
+}
+
 impl WorkspaceHome {
+    fn render_lists(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let query = self.filter.read(cx).text().trim().to_string();
+        let mut repo_rows = Vec::new();
+        let mut cards = Vec::new();
+        for (position, entry) in self.entries.iter().enumerate() {
+            match entry {
+                HomeEntry::Repo(index) => {
+                    repo_rows.push(self.render_repo_row(position, *index, cx))
+                }
+                HomeEntry::Workspace(index) => {
+                    cards.push(self.render_workspace_card(position, *index, cx))
+                }
+            }
+        }
+        let filtering = !query.is_empty();
+        let nothing_found = repo_rows.is_empty() && cards.is_empty();
+
+        let top = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems_from_px(260.))
+                    .child(self.filter.clone()),
+            )
+            .child(self.render_actions(cx));
+
+        let repos = div()
+            .v_flex()
+            .gap_1p5()
+            .child(section_heading(t!("common.recent_repositories")))
+            .child(
+                div()
+                    .v_flex()
+                    .p_1()
+                    .rounded_large()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.surface_background)
+                    .children(repo_rows),
+            );
+
+        let workspaces = div()
+            .v_flex()
+            .gap_1p5()
+            .child(
+                section_heading(t!("workspace.home.workspaces")).child(
+                    Button::new(
+                        "home-new-workspace",
+                        t!("workspace.home.action.new_workspace"),
+                    )
+                    .icon(IconName::Plus)
+                    .size(ButtonSize::Compact)
+                    .style(ButtonStyle::Subtle)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(WorkspaceHomeEvent::NewWorkspace);
+                    })),
+                ),
+            )
+            .map(|el| {
+                if self.workspaces.is_empty() {
+                    el.child(
+                        div().px_1().child(
+                            Label::new(t!("workspace.home.workspaces.empty"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                } else {
+                    el.child(div().flex().flex_row().flex_wrap().gap_2().children(cards))
+                }
+            });
+
+        // A list the filter emptied leaves, rather than saying so twice.
+        let shows_repo = |entry: &HomeEntry| matches!(entry, HomeEntry::Repo(_));
+        let show_repos = self.entries.iter().any(shows_repo);
+        let show_workspaces = !filtering || !self.entries.iter().all(shows_repo);
+        div()
+            .v_flex()
+            .w_full()
+            .gap_6()
+            .child(top)
+            .when(show_repos, |el| el.child(repos))
+            .when(nothing_found && filtering, |el| {
+                el.child(no_match_line(&query))
+            })
+            .when(show_workspaces, |el| el.child(workspaces))
+    }
+
     fn row_frame(
         &self,
         id: ElementId,
@@ -687,17 +771,36 @@ impl WorkspaceHome {
             .relative()
             .h_flex()
             .w_full()
-            .items_start()
             .gap_3()
-            .px_2()
-            .py(px(7.))
+            .px_3()
+            .py_2()
             .rounded_medium()
             .border_1()
             .border_color(colors.border_transparent)
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(move |style| style.border_color(focus))
-            .when(selected, |el| el.bg(colors.ghost_element_selected))
+            .when(selected, |el| {
+                let (scroll, reveal) = (self.scroll.clone(), self.reveal_selected.clone());
+                el.bg(colors.ghost_element_selected).child(
+                    canvas(
+                        move |row, window, _| {
+                            if !reveal.take() {
+                                return;
+                            }
+                            let offset = scroll.offset();
+                            let y = scroll_into_view(offset.y, scroll.bounds(), row);
+                            if y != offset.y {
+                                scroll.set_offset(gpui::point(offset.x, y));
+                                window.refresh();
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .when(!selected, |el| el.hover(move |style| style.bg(hover)))
     }
 
@@ -710,11 +813,16 @@ impl WorkspaceHome {
         let colors = cx.colors().clone();
         let path = self.repos[index].clone();
         let name: SharedString = folder_name(&path).into();
-        let shown_path: SharedString = path.display().to_string().into();
+        let shown_path: SharedString = crate::status_bar::abbreviate_home(
+            &path.display().to_string(),
+            dirs::home_dir().as_deref(),
+        )
+        .into();
         let glance = self.glances.get(&path);
         let missing = matches!(glance, Some(Glance::Missing));
         let opening = self.opening == Some(HomeEntry::Repo(index));
-        let last_opened = repo_last_opened(&path, &self.workspaces);
+        let last_opened = self.last_opened.get(&path);
+        let selected = self.selected == Some(position);
 
         let name_color = if missing {
             Color::Muted
@@ -730,7 +838,14 @@ impl WorkspaceHome {
                     .truncate(),
             ),
         );
-        let mut second_line = div().h_flex().gap_2().min_w_0();
+        let mut second_line = div().h_flex().gap_2().min_w_0().child(
+            div().min_w_0().flex_shrink(1.).child(
+                Label::new(shown_path)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .truncate_start(),
+            ),
+        );
 
         match glance {
             Some(Glance::Ready(glance)) => {
@@ -786,14 +901,22 @@ impl WorkspaceHome {
                         },
                     );
                 if let Some(subject) = &glance.last_commit_subject {
-                    second_line = second_line.child(
-                        div().min_w_0().flex_shrink(1.).child(
-                            Label::new(SharedString::from(subject.clone()))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                    );
+                    second_line = second_line
+                        .child(
+                            div().flex_shrink_0().pl_2().child(
+                                Icon::new(IconName::GitCommit)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                        .child(
+                            div().min_w_0().flex_shrink(1.).child(
+                                Label::new(SharedString::from(subject.clone()))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                        );
                 }
                 if let Some(time) = glance.last_commit_time {
                     second_line = second_line.child(
@@ -821,31 +944,6 @@ impl WorkspaceHome {
             }
             None => {}
         }
-
-        let third_line = div()
-            .h_flex()
-            .gap_2()
-            .min_w_0()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(shown_path)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder)
-                        .truncate_start(),
-                ),
-            )
-            .when_some(last_opened, |el, opened| {
-                el.child(
-                    div().flex_shrink_0().child(
-                        Label::new(t!(
-                            "workspace.home.opened",
-                            when = crate::time::format_relative_time_full(opened.timestamp())
-                        ))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Placeholder),
-                    ),
-                )
-            });
 
         let actions = if missing {
             let locate_path = path.clone();
@@ -883,12 +981,17 @@ impl WorkspaceHome {
         } else {
             let reveal_path = path.clone();
             let remove_path = path.clone();
+            // They take the place of the time while the row is pointed at or
+            // highlighted, so the times line up with the edge of the list.
             div()
                 .h_flex()
-                .flex_shrink_0()
+                .absolute()
+                .right_2()
                 .gap_0p5()
-                .invisible()
-                .group_hover("home-row", |style| style.visible())
+                .when(!selected, |el| {
+                    el.invisible()
+                        .group_hover("home-row", |style| style.visible())
+                })
                 .child(
                     IconButton::new(
                         ElementId::NamedInteger("home-repo-reveal".into(), index as u64),
@@ -927,7 +1030,7 @@ impl WorkspaceHome {
             this.selected = Some(position);
             this.open_entry(HomeEntry::Repo(index), cx);
         }))
-        .child(div().pt(px(2.)).flex_shrink_0().child(if opening {
+        .child(div().flex_shrink_0().child(if opening {
             Spinner::new().size(SpinnerSize::Small).into_any_element()
         } else {
             Icon::new(IconName::Folder)
@@ -942,9 +1045,23 @@ impl WorkspaceHome {
                 .min_w_0()
                 .gap_0p5()
                 .child(first_line)
-                .child(second_line)
-                .child(third_line),
+                .child(second_line),
         )
+        .when_some(last_opened, |el, opened| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .when(!missing, |el| {
+                        el.group_hover("home-row", |style| style.invisible())
+                            .when(selected, |el| el.invisible())
+                    })
+                    .child(
+                        Label::new(crate::time::format_relative_time_full(opened.timestamp()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+        })
         .child(actions)
         .into_any_element()
     }
@@ -975,7 +1092,7 @@ impl WorkspaceHome {
 
         let menu_button = div()
             .flex_shrink_0()
-            .when(!menu_open, |el| {
+            .when(!menu_open && self.selected != Some(position), |el| {
                 el.invisible()
                     .group_hover("home-row", |style| style.visible())
             })
@@ -1003,12 +1120,18 @@ impl WorkspaceHome {
             position,
             &colors,
         )
+        .flex_1()
+        .min_w(rems_from_px(CARD_MIN_WIDTH))
+        .rounded_large()
         .border_color(colors.border_variant)
+        .when(self.selected != Some(position), |el| {
+            el.bg(colors.surface_background)
+        })
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.selected = Some(position);
             this.open_entry(HomeEntry::Workspace(index), cx);
         }))
-        .child(div().pt(px(2.)).flex_shrink_0().child(if opening {
+        .child(div().flex_shrink_0().child(if opening {
             Spinner::new().size(SpinnerSize::Small).into_any_element()
         } else {
             Icon::new(IconName::Workspace)
@@ -1057,7 +1180,7 @@ impl WorkspaceHome {
                         )
                     ))
                     .size(LabelSize::XSmall)
-                    .color(Color::Placeholder),
+                    .color(Color::Muted),
                 ),
         )
         .child(menu_button)
@@ -1168,13 +1291,13 @@ impl WorkspaceHome {
             ))
     }
 
-    /// Open folder, Clone, Init and New Workspace, under the workspaces.
+    /// Open Folder, Clone and New Repository: the ways to get a repository
+    /// onto the list.
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h_flex()
             .flex_wrap()
             .gap_2()
-            .pt_2()
             .child(
                 Button::new("home-open-folder", t!("workspace.home.action.open_folder"))
                     .icon(IconName::Folder)
@@ -1199,60 +1322,46 @@ impl WorkspaceHome {
                         this.pick_folder_to_init(cx);
                     })),
             )
-            .child(
-                Button::new(
-                    "home-new-workspace",
-                    t!("workspace.home.action.new_workspace"),
-                )
-                .icon(IconName::Workspace)
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    cx.emit(WorkspaceHomeEvent::NewWorkspace);
-                })),
-            )
     }
 
-    /// Nothing opened yet: the two ways in, and the window as a drop target.
-    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Nothing opened yet: the ways in, and the window as a drop target.
+    fn render_first_run(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors().clone();
         div()
             .v_flex()
             .items_center()
             .gap_3()
             .w_full()
+            .mt(window.viewport_size().height * 0.14)
+            .px_6()
             .py_10()
             .rounded_large()
             .border_1()
-            .border_dashed()
             .border_color(colors.border_variant)
-            .child(Label::new(t!("workspace.home.empty.title")).heading())
-            .child(
-                Label::new(t!("workspace.home.empty.description"))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
+            .bg(colors.surface_background)
             .child(
                 div()
-                    .h_flex()
-                    .gap_2()
-                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(rems_from_px(48.))
+                    .rounded_large()
+                    .bg(colors.accent.opacity(0.12))
                     .child(
-                        Button::new("home-empty-open", t!("workspace.home.action.open_folder"))
-                            .icon(IconName::Folder)
-                            .style(ButtonStyle::Primary)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.pick_folder_to_open(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("home-empty-clone", t!("workspace.home.action.clone"))
-                            .icon(IconName::Fetch)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(WorkspaceHomeEvent::CloneRepository);
-                            })),
+                        Icon::new(IconName::GitBranch)
+                            .size(IconSize::Large)
+                            .color(Color::Accent),
                     ),
             )
+            .child(Label::new(t!("workspace.home.empty.title")).heading())
+            .child(
+                div().text_center().child(
+                    Label::new(t!("workspace.home.empty.description"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+            )
+            .child(div().pt_2().child(self.render_actions(cx)))
     }
 }
 
@@ -1369,5 +1478,43 @@ mod tests {
         let gone = temp.join(format!("rgitui-home-missing-{}", std::process::id()));
         assert_eq!(load_glance(&gone), Glance::Missing);
         assert_eq!(load_glance(&temp), Glance::Unreadable);
+    }
+
+    /// Opening a repository by itself saves a workspace of the same name, so
+    /// home listed everything twice.
+    #[test]
+    fn a_workspace_that_is_only_a_recent_repository_is_left_out() {
+        let repos = repos();
+        let mut only = workspace("a", "zed", &["/src/zed"], 0);
+        only.named_by_user = false;
+        assert!(is_only_a_repository(&only, &repos));
+
+        let named = workspace("b", "Editor", &["/src/zed"], 0);
+        assert!(!is_only_a_repository(&named, &repos));
+        let pinned = StoredWorkspace {
+            pinned: true,
+            ..only.clone()
+        };
+        assert!(!is_only_a_repository(&pinned, &repos));
+        // Taken off the recent list, the workspace is the only way back to it.
+        assert!(!is_only_a_repository(&only, &repos[..1]));
+        let mut pair = workspace("c", "zed", &["/src/zed", "/src/rgitui"], 0);
+        pair.named_by_user = false;
+        assert!(!is_only_a_repository(&pair, &repos));
+    }
+
+    #[test]
+    fn a_row_is_scrolled_to_only_as_far_as_needed() {
+        let bounds = |top: f32, height: f32| {
+            Bounds::new(
+                gpui::point(px(0.), px(top)),
+                gpui::size(px(100.), px(height)),
+            )
+        };
+        let view = bounds(50., 200.);
+        let scroll = |row| scroll_into_view(px(-30.), view, row);
+        assert_eq!(scroll(bounds(100., 40.)), px(-30.));
+        assert_eq!(scroll(bounds(40., 40.)), px(-20.));
+        assert_eq!(scroll(bounds(230., 40.)), px(-50.));
     }
 }

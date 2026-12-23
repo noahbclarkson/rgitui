@@ -17,6 +17,7 @@ type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub struct ContextMenuItem {
     label: SharedString,
+    detail: Option<SharedString>,
     icon: Option<IconName>,
     destructive: bool,
     disabled: bool,
@@ -29,6 +30,7 @@ impl ContextMenuItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            detail: None,
             icon: None,
             destructive: false,
             disabled: false,
@@ -41,6 +43,7 @@ impl ContextMenuItem {
     pub fn separator() -> Self {
         Self {
             label: "".into(),
+            detail: None,
             icon: None,
             destructive: false,
             disabled: false,
@@ -52,6 +55,12 @@ impl ContextMenuItem {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// What the entry does, in a few muted words after its label.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
@@ -374,6 +383,20 @@ impl RenderOnce for ContextMenu {
                         .truncate(),
                 ),
             );
+
+            if let Some(detail) = item.detail {
+                row = row.child(
+                    div().pl_4().flex_shrink_0().child(
+                        Label::new(detail)
+                            .size(LabelSize::XSmall)
+                            .color(if disabled {
+                                crate::Color::Disabled
+                            } else {
+                                crate::Color::Muted
+                            }),
+                    ),
+                );
+            }
 
             if let Some(shortcut) = item.shortcut {
                 row = row.child(

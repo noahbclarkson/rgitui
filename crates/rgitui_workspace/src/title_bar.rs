@@ -60,6 +60,7 @@ pub struct TitleBar {
     on_branch_click: Option<ClickHandler>,
     on_home_click: Option<ClickHandler>,
     on_open_repo_click: Option<ClickHandler>,
+    on_settings_click: Option<ClickHandler>,
     on_commands_click: Option<ClickHandler>,
     on_help_click: Option<ClickHandler>,
     panel_toggles: Option<(PanelToggles, ClickHandler, ClickHandler)>,
@@ -93,6 +94,7 @@ impl TitleBar {
             on_branch_click: None,
             on_home_click: None,
             on_open_repo_click: None,
+            on_settings_click: None,
             on_commands_click: None,
             on_help_click: None,
             panel_toggles: None,
@@ -129,6 +131,16 @@ impl TitleBar {
     ) -> Self {
         self.on_home_click = show_home.then(|| Box::new(on_home) as ClickHandler);
         self.on_open_repo_click = Some(Box::new(on_open_repo));
+        self
+    }
+
+    /// The Settings button, for the home screen: with a repository open it is
+    /// in the toolbar.
+    pub fn on_settings(
+        mut self,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_settings_click = Some(Box::new(on_click));
         self
     }
 
@@ -644,6 +656,15 @@ impl RenderOnce for TitleBar {
                 IconName::Plus,
                 keymap::command_tooltip(t!("title_bar.open_repo.tooltip"), CommandId::OpenRepo),
                 on_open,
+                &colors,
+            )));
+        }
+        if let Some(on_settings) = self.on_settings_click {
+            controls = controls.child(claim_presses(Self::render_icon_button(
+                "title-settings",
+                IconName::Settings,
+                keymap::command_tooltip(t!("toolbar.settings.tooltip"), CommandId::Settings),
+                on_settings,
                 &colors,
             )));
         }

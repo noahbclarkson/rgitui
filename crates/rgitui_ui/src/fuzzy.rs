@@ -5,16 +5,19 @@
 //! a scattered-letter hit can surface a similar name without outranking a row
 //! that contains the query outright.
 
+/// Matches this far in, or further, count for nothing.
+const SPAN: usize = 4096;
+
 /// Score `query` against `target`, or `None` when the query's characters do
 /// not all appear in `target` in order.
 ///
 /// Higher is better. Matches nearer the start of the target score higher, so
-/// typing a prefix surfaces the obvious candidate first.
+/// typing a prefix surfaces the obvious candidate first. The target's length
+/// does not count: it used to, and a longer name won every tie.
 pub fn fuzzy_score(query: &str, target: &str) -> Option<usize> {
     if query.is_empty() {
         return Some(0);
     }
-    let target_len = target.len();
     let mut score: usize = 0;
     let mut target_chars = target.char_indices();
     // Callers usually lowercase both sides already; doing it here as well keeps
@@ -24,7 +27,7 @@ pub fn fuzzy_score(query: &str, target: &str) -> Option<usize> {
             match target_chars.next() {
                 Some((pos, target_char)) => {
                     if target_char.to_ascii_lowercase() == query_char {
-                        score += target_len.saturating_sub(pos);
+                        score += SPAN.saturating_sub(pos);
                         break;
                     }
                 }
@@ -73,6 +76,11 @@ mod tests {
         let early = fuzzy_score("g", "gemini").unwrap();
         let late = fuzzy_score("g", "openai/g").unwrap();
         assert!(early > late);
+    }
+
+    #[test]
+    fn a_longer_target_does_not_score_higher() {
+        assert_eq!(fuzzy_score("push", "push"), fuzzy_score("push", "push all"));
     }
 
     #[test]

@@ -1,12 +1,14 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, ClickEvent, CursorStyle, ElementId, ScrollHandle, SharedString,
-    Window,
+    div, px, AnyElement, App, ClickEvent, CursorStyle, ElementId, MouseButton, MouseDownEvent,
+    ScrollHandle, SharedString, Window,
 };
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use smallvec::SmallVec;
 
 use crate::{IconButton, IconName, Label, LabelSize, Scrollbar};
+
+type MouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 /// A single tab in a tab bar.
 #[derive(IntoElement)]
@@ -19,6 +21,7 @@ pub struct Tab {
     closeable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<crate::ClickHandler>,
+    on_secondary_click: Option<MouseDownHandler>,
     on_close: Option<crate::ClickHandler>,
 }
 
@@ -33,6 +36,7 @@ impl Tab {
             closeable: true,
             tooltip: None,
             on_click: None,
+            on_secondary_click: None,
             on_close: None,
         }
     }
@@ -71,6 +75,15 @@ impl Tab {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// What a right click on the tab does.
+    pub fn on_secondary_click(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_secondary_click = Some(Box::new(handler));
         self
     }
 
@@ -133,6 +146,10 @@ impl RenderOnce for Tab {
 
         if let Some(on_click) = self.on_click {
             tab = tab.on_click(on_click);
+        }
+
+        if let Some(on_secondary_click) = self.on_secondary_click {
+            tab = tab.on_mouse_down(MouseButton::Right, on_secondary_click);
         }
 
         let on_close = self.on_close.map(std::rc::Rc::new);

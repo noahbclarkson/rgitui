@@ -485,6 +485,19 @@ impl Workspace {
         }
     }
 
+    /// Close every tab but the one at `index`, which comes to the front.
+    pub(super) fn close_other_tabs(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let kept = self.tabs.remove(index);
+        let closed = std::mem::replace(&mut self.tabs, vec![kept]);
+        self.release_tabs(closed, cx);
+        self.set_active_tab(0, cx);
+        self.save_workspace_state(cx);
+        cx.notify();
+    }
+
     /// Let go of the repositories of `tabs`, which are no longer open.
     pub(super) fn release_tabs(
         &mut self,

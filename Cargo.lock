@@ -5625,6 +5625,7 @@ dependencies = [
  "dirs",
  "git2",
  "gpui",
+ "libc",
  "log",
  "notify",
  "parking_lot",
