@@ -12,7 +12,7 @@
 //! side, and nothing is decoded. A request writes the index once, however many
 //! hunks it covers.
 
-use super::diff::{diff_line, diff_of_file, head_tree};
+use super::diff::{diff_line, diff_of_file, entries_of_file, head_tree};
 use super::messages::{error, error_message};
 use super::worktree_patch::{
     clean_worktree_bytes, permissions_for_new_file, read_worktree_file_state,
@@ -151,9 +151,13 @@ struct CurrentHunk {
     lines: Vec<ScopedLine>,
 }
 
-fn current_hunks(diff: &git2::Diff) -> Result<Vec<CurrentHunk>> {
+fn current_hunks(diff: &git2::Diff, path: &Path) -> Result<Vec<CurrentHunk>> {
+    let of_file = entries_of_file(diff, path);
     let mut hunks = Vec::new();
-    for delta_index in 0..diff.deltas().len() {
+    for (delta_index, delta) in diff.deltas().enumerate() {
+        if !of_file(&delta) {
+            continue;
+        }
         let Some(patch) = git2::Patch::from_diff(diff, delta_index)? else {
             continue;
         };
@@ -458,7 +462,7 @@ pub fn apply_partial_change(
     }
 
     let staged = change.action == PartialAction::Unstage;
-    let current = current_hunks(&diff_of_file(&repo, path, staged, change.options)?)?;
+    let current = current_hunks(&diff_of_file(&repo, path, staged, change.options)?, path)?;
     let located = locate(change, &current)?;
     let hunks: Vec<Vec<ScopedLine>> = current.into_iter().map(|hunk| hunk.lines).collect();
 
@@ -566,7 +570,9 @@ fn unstage(
 ) -> Result<()> {
     let committed = match head_tree(repo)? {
         Some(tree) => match tree.get_path(path) {
-            Ok(entry) => Some((entry.id(), entry.filemode() as u32)),
+            // A folder there is not this file: the file took its place.
+            Ok(entry) => (entry.kind() != Some(git2::ObjectType::Tree))
+                .then(|| (entry.id(), entry.filemode() as u32)),
             Err(error) if error.code() == git2::ErrorCode::NotFound => None,
             Err(error) => return Err(error.into()),
         },
@@ -1347,6 +1353,26 @@ mod tests {
             (0o100644, b"a\nb\n".to_vec())
         );
         assert_eq!(displayed(&fixture, FILE, Stage).hunks.len(), 0);
+    }
+
+    #[test]
+    fn a_file_that_replaced_a_folder_is_unstaged_from_its_diff() {
+        let fixture = TempRepo::init();
+        fixture.commit_file("a/one.txt", "one\n", "base");
+        std::fs::remove_dir_all(fixture.path().join("a")).unwrap();
+        fixture.write_file("a", "file\n");
+        let mut index = fixture.repo().index().unwrap();
+        index.remove_path(Path::new("a/one.txt")).unwrap();
+        index.write().unwrap();
+        fixture.stage("a");
+
+        let diff = displayed(&fixture, "a", Unstage);
+        assert_eq!(diff.kind, crate::FileChangeKind::Added);
+        assert_eq!((diff.additions, diff.deletions), (1, 0));
+        run(&fixture, "a", Unstage, hunks(&[0])).unwrap();
+
+        assert_eq!(staged(&fixture, "a"), None);
+        assert_eq!(on_disk(&fixture, "a"), b"file\n");
     }
 
     #[test]

@@ -152,6 +152,7 @@ fn read_mode(repo: &Repository, file_path: &Path, revision: &FileRevision) -> Op
     let in_tree = |tree: git2::Tree| {
         tree.get_path(file_path)
             .ok()
+            .filter(|entry| entry.kind() != Some(ObjectType::Tree))
             .map(|entry| entry.filemode() as u32)
     };
     match revision {

@@ -76,6 +76,9 @@ impl BisectTerms {
 /// git bisect bad def5678
 /// # first bad commit: [def5678] another subject
 /// ```
+///
+/// Newer versions of git put the term of the last one in quotes:
+/// `# first 'bad' commit:`.
 fn parse_bisect_line(line: &str, terms: &BisectTerms) -> Option<BisectLogEntry> {
     let line = line.trim();
     if line.starts_with("git bisect start") {
@@ -92,12 +95,20 @@ fn parse_bisect_line(line: &str, terms: &BisectTerms) -> Option<BisectLogEntry> 
         BisectDecision::Bad
     } else if label == "skip" {
         BisectDecision::Skip
-    } else if label == format!("first {} commit", terms.bad) {
-        BisectDecision::FirstBad
-    } else if label == format!("possible first {} commit", terms.bad) {
-        BisectDecision::PossibleFirstBad
     } else {
-        return None;
+        let term = label.strip_suffix(" commit")?;
+        let (decision, term) = match term.strip_prefix("possible first ") {
+            Some(term) => (BisectDecision::PossibleFirstBad, term),
+            None => (BisectDecision::FirstBad, term.strip_prefix("first ")?),
+        };
+        let unquoted = term
+            .strip_prefix('\'')
+            .and_then(|term| term.strip_suffix('\''))
+            .unwrap_or(term);
+        if unquoted != terms.bad {
+            return None;
+        }
+        decision
     };
 
     let (sha, subject) = commit.trim().strip_prefix('[')?.split_once(']')?;
@@ -435,6 +446,17 @@ mod tests {
         assert_eq!(entry.decision, BisectDecision::FirstBad);
         assert_eq!(entry.subject.as_deref(), Some("feat: x"));
 
+        // As git 2.56 writes it.
+        let entry = parse("# first 'bad' commit: [193310c] feat: x").unwrap();
+        assert_eq!(entry.decision, BisectDecision::FirstBad);
+        for line in [
+            "# possible first bad commit: [193310c] feat: x",
+            "# possible first 'bad' commit: [193310c] feat: x",
+        ] {
+            let entry = parse(line).unwrap();
+            assert_eq!(entry.decision, BisectDecision::PossibleFirstBad);
+        }
+
         let entry = parse("git bisect start 'HEAD' 'v1'").unwrap();
         assert_eq!(entry.decision, BisectDecision::Start);
         assert!(entry.sha.is_empty());
@@ -448,6 +470,7 @@ mod tests {
             "# status: waiting for both good and bad commits",
             "# only skipped commits left to test",
             "# old: [193310c] another bisect's word",
+            "# first 'new' commit: [193310c] another bisect's word",
         ] {
             assert_eq!(parse(line), None, "{line}");
         }

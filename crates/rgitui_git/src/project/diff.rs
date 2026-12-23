@@ -253,6 +253,21 @@ pub(crate) fn delta_to_file_change_kind(delta: git2::Delta) -> FileChangeKind {
     }
 }
 
+/// Which entries of a diff limited to `path` are about that file.
+///
+/// libgit2 takes `path` for a folder too, so where a file took a folder's place,
+/// or a folder a file's, the diff also has what is or was inside the folder.
+pub(super) fn entries_of_file<'a>(
+    diff: &git2::Diff,
+    path: &'a Path,
+) -> impl Fn(&git2::DiffDelta) -> bool + 'a {
+    let names_it = move |delta: &git2::DiffDelta| {
+        delta.new_file().path() == Some(path) || delta.old_file().path() == Some(path)
+    };
+    let listed = diff.deltas().any(|delta| names_it(&delta));
+    move |delta| !listed || names_it(delta)
+}
+
 /// Parse a git2::Diff into a FileDiff using the print API to avoid borrow issues.
 pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff> {
     let mut file_diff = FileDiff {
@@ -265,7 +280,11 @@ pub(crate) fn parse_file_diff(path: &Path, diff: &git2::Diff) -> Result<FileDiff
         against_first_parent: false,
     };
 
+    let of_file = entries_of_file(diff, path);
     diff.print(git2::DiffFormat::Patch, |delta, hunk, line| {
+        if !of_file(&delta) {
+            return true;
+        }
         file_diff.kind = delta_to_file_change_kind(delta.status());
         file_diff.old_path = moved_from(&delta);
         // Lines before the first hunk are the file's header.

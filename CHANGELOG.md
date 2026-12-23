@@ -576,6 +576,10 @@ easier to read and to use from the keyboard.
   line, and show the hash of the commit they are on with a "commit not
   loaded" note. Click the note to load history down to that commit, where
   the row joins it properly.
+- **A finished bisect is recognised with current versions of git.** They
+  write the result differently, so rgitui went on asking for more marks.
+- **A file that took a folder's place can be unstaged**, and its diff no
+  longer mixes in what was in the folder.
 
 ## [0.6.1] - 2026-12-12
 

@@ -9,7 +9,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use git2::{Delta, ErrorCode, Index, IndexEntry, IndexEntryExtendedFlag, IndexTime, Repository};
+use git2::{
+    Delta, ErrorCode, Index, IndexEntry, IndexEntryExtendedFlag, IndexTime, ObjectType, Repository,
+};
 use rgitui_i18n::msg;
 
 use super::local_ops::count_would_remove;
@@ -139,7 +141,8 @@ fn reset_entries(
     let mut restored = Vec::new();
     for path in paths {
         let committed = match head.map(|tree| tree.get_path(path)) {
-            Some(Ok(entry)) => Some(entry),
+            // A folder there is not this file: the file took its place.
+            Some(Ok(entry)) => (entry.kind() != Some(ObjectType::Tree)).then_some(entry),
             Some(Err(cause)) if cause.code() != ErrorCode::NotFound => return Err(cause.into()),
             _ => None,
         };
@@ -591,6 +594,35 @@ mod tests {
         unstage_all_in(repo.path()).unwrap();
 
         assert_eq!(git(repo.path(), &["ls-files"]), "a\n");
+    }
+
+    #[test]
+    fn unstaging_a_folder_a_file_replaced_puts_its_files_back() {
+        let replaced = || {
+            let repo = TempRepo::init();
+            repo.commit_file("a/one.txt", "one\n", "initial");
+            std::fs::remove_dir_all(repo.path().join("a")).unwrap();
+            repo.write_file("a", "file\n");
+            git(repo.path(), &["add", "-A"]);
+            repo
+        };
+        let index = |repo: &TempRepo| git(repo.path(), &["ls-files", "-s"]);
+
+        let repo = replaced();
+        unstage_all_in(repo.path()).unwrap();
+        assert!(index(&repo).ends_with("\ta/one.txt\n"));
+        assert_eq!(read(&repo, "a"), "file\n");
+
+        // Each row of the staged list on its own, in either order.
+        let repo = replaced();
+        unstage_paths(repo.path(), &["a".into()]).unwrap();
+        assert_eq!(index(&repo), "");
+        unstage_paths(repo.path(), &["a/one.txt".into()]).unwrap();
+        assert!(index(&repo).ends_with("\ta/one.txt\n"));
+
+        let repo = replaced();
+        unstage_paths(repo.path(), &["a/one.txt".into()]).unwrap();
+        assert!(index(&repo).ends_with("\ta/one.txt\n"));
     }
 
     #[test]
