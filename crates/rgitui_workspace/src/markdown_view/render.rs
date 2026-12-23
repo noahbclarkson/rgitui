@@ -24,6 +24,22 @@ use rgitui_ui::{
 use super::parse::{Block, ColumnAlign, Document, ImageRef, Inline, LinkSpan, List, QuoteKind};
 use super::SelectionScope;
 
+/// Whether a link may be handed to the system. The text can be anyone's: a
+/// `file:` link would open a local file or app, and an app's own scheme would
+/// drive that app.
+fn is_openable(url: &str) -> bool {
+    http_client::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+}
+
+fn open_link(url: &str, cx: &App) {
+    if is_openable(url) {
+        cx.open_url(url);
+    } else {
+        log::warn!("Not opening a Markdown link that is not a web or mail address");
+    }
+}
+
 /// How large the text is set: `Compact` for side panels, `Document` for a
 /// reading pane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -637,7 +653,7 @@ impl<'a> Renderer<'a> {
             )
             .on_click(ranges, move |ix, _window, cx| {
                 if let Some(link) = open.get(ix) {
-                    cx.open_url(&link.url);
+                    open_link(&link.url, cx);
                 }
             })
             .tooltip(move |offset, window, cx| {
@@ -1008,7 +1024,7 @@ impl<'a> Renderer<'a> {
                             .when_some(link, |element, link| {
                                 element
                                     .cursor_pointer()
-                                    .on_click(move |_, _window, cx| cx.open_url(&link))
+                                    .on_click(move |_, _window, cx| open_link(&link, cx))
                             })
                             .child(
                                 img(source)
@@ -1055,6 +1071,30 @@ mod tests {
     use rgitui_theme::builtin_themes;
 
     const EVERY_CONSTRUCT: &str = include_str!("fixture.md");
+
+    #[test]
+    fn only_web_and_mail_links_are_handed_to_the_system() {
+        for url in [
+            "https://example.com/x",
+            "http://example.com",
+            "HTTPS://EXAMPLE.COM",
+            "mailto:ada@example.com",
+        ] {
+            assert!(is_openable(url), "{url}");
+        }
+        for url in [
+            "file:///Applications/Calculator.app",
+            "smb://evil.test/share",
+            "vscode://extension/install",
+            "javascript:alert(1)",
+            " file:///etc/passwd",
+            "docs/README.md",
+            "#section",
+            "",
+        ] {
+            assert!(!is_openable(url), "{url}");
+        }
+    }
 
     fn repo() -> GithubRepoRef {
         GithubRepoRef {

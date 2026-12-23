@@ -103,9 +103,6 @@ pub fn render_markdown(text: &str, cx: &App) -> AnyElement {
     render_markdown_with(text, &MarkdownOptions::default(), cx)
 }
 
-/// Render `text` as Markdown with the given options. A single block renders
-/// with no margin of its own, so callers that lay blocks out themselves own
-/// the space between them.
 /// Whether remote images in GitHub markdown are allowed by `settings`.
 /// Pure so the default-off contract can be tested without a running app.
 pub fn remote_images_enabled(settings: &rgitui_settings::AppSettings) -> bool {
@@ -119,6 +116,9 @@ pub fn remote_images_enabled_in(cx: &App) -> bool {
         .is_some_and(|state| remote_images_enabled(state.settings()))
 }
 
+/// Render `text` as Markdown with the given options. A single block renders
+/// with no margin of its own, so callers that lay blocks out themselves own
+/// the space between them.
 pub fn render_markdown_with(text: &str, options: &MarkdownOptions, cx: &App) -> AnyElement {
     if text.trim().is_empty() {
         return div().into_any_element();
