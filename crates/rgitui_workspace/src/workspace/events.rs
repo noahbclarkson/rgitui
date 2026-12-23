@@ -672,7 +672,8 @@ pub(super) fn subscribe_confirm_dialog(
                 if let Some(tab) = this.tabs.get(this.active_tab) {
                     let project = tab.project.clone();
                     match action {
-                        ConfirmAction::DiscardFile(path) => {
+                        ConfirmAction::DiscardFile(path)
+                        | ConfirmAction::DeleteUntrackedFile(path) => {
                             let path_buf = std::path::PathBuf::from(path);
                             let worktree_path = this.effective_worktree_path(cx);
                             project.update(cx, |proj, cx| {
@@ -1700,9 +1701,20 @@ pub(super) fn subscribe_sidebar(
                 });
             }
             SidebarEvent::DiscardFile(path) => {
-                let path = path.clone();
+                let untracked = this.tabs.get(this.active_tab).is_some_and(|tab| {
+                    let (status, _) = active_worktree_status(tab, tab.project.read(cx));
+                    status.unstaged.iter().any(|file| {
+                        file.kind == rgitui_git::FileChangeKind::Untracked
+                            && file.path.display().to_string() == *path
+                    })
+                });
+                let action = if untracked {
+                    ConfirmAction::DeleteUntrackedFile(path.clone())
+                } else {
+                    ConfirmAction::DiscardFile(path.clone())
+                };
                 this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::DiscardFile(path), cx);
+                    cd.show_visible(action, cx);
                 });
             }
             SidebarEvent::StashSelected(index) => {

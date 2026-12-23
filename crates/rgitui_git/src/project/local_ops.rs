@@ -14,6 +14,9 @@ use super::auth::inject_https_credentials;
 use super::autostash::{
     keep_pending_autostash, pending_autostash, restore_autostash, AutostashRestore,
 };
+use super::file_ops::{
+    clean_untracked_in, discard_paths, stage_paths, unstage_all_in, unstage_paths,
+};
 use super::hooks::{CommitHookKind, CommitHookPlan, HookCancel, Hooks};
 use super::identity::commit_signature;
 use super::signing::{resolve_sign_plan, sign_buffer, GitSigningConfig};
@@ -595,7 +598,7 @@ pub(super) fn format_path_list(paths: &[String]) -> Message {
 /// `git add -A` for `worktree_path`: stage every change, but neither a
 /// conflicted file, which staging would mark resolved, nor a file a sparse
 /// checkout leaves out.
-fn stage_all_in(worktree_path: &Path) -> Result<()> {
+pub(super) fn stage_all_in(worktree_path: &Path) -> Result<()> {
     let repo = Repository::open(worktree_path)?;
     let mut index = repo.index()?;
     let conflicted = index
@@ -613,13 +616,24 @@ fn stage_all_in(worktree_path: &Path) -> Result<()> {
     // libgit2 sees the files a sparse checkout leaves out as deleted, and
     // would stage their deletion.
     let left_out = crate::sparse::skip_worktree_paths(&index);
+    // Files whose filters libgit2 cannot run are left to git. A deleted one
+    // has nothing to filter.
+    let mut with_git = Vec::new();
     let mut skip = |path: &Path, _matched: &[u8]| {
-        let path = path.as_os_str().as_encoded_bytes();
-        i32::from(conflicted.contains(path) || left_out.contains(path))
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if conflicted.contains(bytes) || left_out.contains(bytes) {
+            return 1;
+        }
+        let filtered = crate::filters::needs_git(&repo, path)
+            && worktree_path.join(path).symlink_metadata().is_ok();
+        if filtered {
+            with_git.push(path.to_path_buf());
+        }
+        i32::from(filtered)
     };
     index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, Some(&mut skip))?;
     index.write()?;
-    Ok(())
+    crate::filters::stage(&repo, &with_git)
 }
 
 /// Checks out `target` without overwriting local work, naming the files that
@@ -757,22 +771,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let mut index = repo.index()?;
-                    for path in &task_paths {
-                        if index.conflict_get(path).is_ok() {
-                            return Err(error(msg!(
-                                "git.error.staging_conflict",
-                                path = path.display()
-                            )));
-                        }
-                        if worktree_path.join(path).exists() {
-                            index.add_path(path)?;
-                        } else {
-                            index.remove_path(path)?;
-                        }
-                    }
-                    index.write()?;
+                    stage_paths(&worktree_path, &task_paths)?;
                     refresh.gather()
                 })
                 .await;
@@ -804,6 +803,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -841,22 +841,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    if let Ok(head_tree) = repo.head().and_then(|h| h.peel_to_tree()) {
-                        repo.reset_default(Some(&head_tree.into_object()), &task_paths)?;
-                    } else {
-                        let mut index = repo.index()?;
-                        for path in &task_paths {
-                            if let Err(e) = index.remove_path(path) {
-                                log::warn!(
-                                    "Failed to remove path from index during unstage: {}: {}",
-                                    path.display(),
-                                    e
-                                );
-                            }
-                        }
-                        index.write()?;
-                    }
+                    unstage_paths(&worktree_path, &task_paths)?;
                     refresh.gather()
                 })
                 .await;
@@ -888,6 +873,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -946,6 +932,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -976,12 +963,7 @@ impl GitProject {
             let result: anyhow::Result<RefreshData> = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    if let Ok(head) = repo.head() {
-                        let obj = head.peel(git2::ObjectType::Any)?;
-                        keep_pending_autostash(&repo, &worktree_path)?;
-                        repo.reset(&obj, git2::ResetType::Mixed, None)?;
-                    }
+                    unstage_all_in(&worktree_path)?;
                     refresh.gather()
                 })
                 .await;
@@ -1009,6 +991,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     cx.notify();
@@ -2148,7 +2131,10 @@ impl GitProject {
         })
     }
 
-    /// Discard changes in specific files for the given worktree (restore to HEAD).
+    /// Throw away the unstaged changes to `paths` in the given worktree: a
+    /// tracked file goes back to its staged version and an untracked one is
+    /// deleted. Emits [`GitProjectEvent::WorktreePatchApplied`] with what the
+    /// files held when that can be undone.
     pub fn discard_changes_at(
         &mut self,
         paths: &[PathBuf],
@@ -2168,61 +2154,48 @@ impl GitProject {
             self.head_branch.clone(),
             cx,
         );
+        let undo_label = if paths.len() == 1 {
+            msg!("git.discard.undo_label_file", path = paths[0].display())
+        } else {
+            msgp!("git.discard.undo_label_files", paths.len())
+        };
+        let repo_path = self.repo_path.clone();
         let worktree_path = worktree_path.to_path_buf();
+        let task_worktree_path = worktree_path.clone();
         let refresh = self.operation_refresh(&worktree_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&worktree_path)?;
-                    let workdir = repo
-                        .workdir()
-                        .ok_or_else(|| anyhow::anyhow!("Bare repository has no working directory"))?
-                        .to_path_buf();
-                    let mut checkout_opts = git2::build::CheckoutBuilder::new();
-                    checkout_opts.force();
-                    let mut has_tracked = false;
-                    for path in &paths {
-                        let is_untracked = repo
-                            .status_file(path)
-                            .map(|s| s.contains(git2::Status::WT_NEW))
-                            .unwrap_or(false);
-                        if is_untracked {
-                            let full = workdir.join(path);
-                            if full.is_file() {
-                                std::fs::remove_file(&full).with_context(|| {
-                                    format!("Failed to delete {}", full.display())
-                                })?;
-                            } else if full.is_dir() {
-                                std::fs::remove_dir_all(&full).with_context(|| {
-                                    format!("Failed to delete directory {}", full.display())
-                                })?;
-                            }
-                        } else {
-                            checkout_opts.path(path);
-                            has_tracked = true;
-                        }
-                    }
-                    if has_tracked {
-                        repo.checkout_head(Some(&mut checkout_opts))?;
-                    }
-                    let data = refresh.gather()?;
-                    Ok::<_, anyhow::Error>(data)
+                    let snapshots = discard_paths(&task_worktree_path, &paths)?;
+                    Ok::<_, anyhow::Error>((snapshots, refresh.gather()?))
                 })
                 .await;
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(data) => {
+                        Ok((snapshots, data)) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
                                 operation_id,
                                 GitOperationKind::Discard,
-                                msg!("git.discard.done"),
+                                if snapshots.is_empty() {
+                                    msg!("git.discard.done")
+                                } else {
+                                    msg!("git.discard.done_undoable")
+                                },
                                 (None, None, this.head_branch.clone()),
                                 cx,
                             );
                             cx.emit(GitProjectEvent::StatusChanged);
+                            if !snapshots.is_empty() {
+                                cx.emit(GitProjectEvent::WorktreePatchApplied {
+                                    label: undo_label,
+                                    snapshots,
+                                    repo_path,
+                                    worktree_path,
+                                });
+                            }
                             cx.notify();
                         }
                         Err(e) => {
@@ -2234,6 +2207,7 @@ impl GitProject {
                                 (None, this.head_branch.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     Ok(())
@@ -2263,42 +2237,8 @@ impl GitProject {
             let result: anyhow::Result<(usize, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
-                    // Dry run first to count files
-                    let dry_output = super::git_command()
-                        .current_dir(&worktree_path)
-                        .args(["clean", "-n", "-fd"])
-                        .output()
-                        .context("Failed to execute git clean -n")?;
-
-                    if !dry_output.status.success() {
-                        anyhow::bail!(
-                            "git clean -n failed: {}",
-                            String::from_utf8_lossy(&dry_output.stderr).trim()
-                        );
-                    }
-
-                    // `git clean -n` reports what it would remove on stdout.
-                    let file_count =
-                        count_would_remove(&String::from_utf8_lossy(&dry_output.stdout));
-
-                    if file_count == 0 {
-                        // Nothing to clean
-                        return Ok((0, refresh.gather()?));
-                    }
-
-                    // Actually remove untracked files and directories
-                    let output = super::git_command()
-                        .current_dir(&worktree_path)
-                        .args(["clean", "-f", "-fd"])
-                        .output()
-                        .context("Failed to execute git clean -f")?;
-
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !output.status.success() {
-                        anyhow::bail!("git clean -f failed: {}", stderr.trim());
-                    }
-
-                    Ok((file_count, refresh.gather()?))
+                    let removed = clean_untracked_in(&worktree_path)?;
+                    Ok((removed, refresh.gather()?))
                 })
                 .await;
 
@@ -2334,6 +2274,7 @@ impl GitProject {
                                 (None, branch_name.clone(), false),
                                 cx,
                             );
+                            return Err(e);
                         }
                     }
                     Ok(())
@@ -5937,7 +5878,7 @@ enum ConflictSide {
 /// The dry run writes `Would remove <path>` lines to **stdout**; stderr stays
 /// empty on success. Directories are reported the same way as files, so this
 /// counts entries rather than individual files.
-fn count_would_remove(stdout: &str) -> usize {
+pub(super) fn count_would_remove(stdout: &str) -> usize {
     stdout
         .lines()
         .filter(|line| line.trim_start().starts_with("Would remove "))

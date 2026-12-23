@@ -45,10 +45,10 @@ use anyhow::{Context as _, Result};
 use git2::{FileMode, IndexEntry, IndexTime, Oid, Repository};
 
 /// Serializes every in-process filesystem transaction performed by this
-/// module. The filesystem compare-and-swap checks still defend against edits
+/// module and by discarding files. The filesystem compare-and-swap checks still defend against edits
 /// from editors and other processes; this lock prevents two background tasks
 /// in rgitui from both accepting the same pre-image.
-static WORKTREE_MUTATION_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(super) static WORKTREE_MUTATION_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Which side of a diff the working tree should be moved toward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +868,28 @@ fn read_worktree_file_state(workdir: &Path, path: &Path) -> Result<Option<Worktr
         contents,
         permissions: permissions_from_metadata(&metadata_after),
     }))
+}
+
+/// The state of each of `paths` under `workdir`, to keep for undo. `None` when
+/// one of them is not a regular file or they are too large to keep; they are
+/// measured before any is read.
+pub(super) fn capture_worktree_files(
+    workdir: &Path,
+    paths: &[PathBuf],
+) -> Option<Vec<Option<WorktreeFileState>>> {
+    let workdir = workdir.canonicalize().ok()?;
+    let size: u64 = paths
+        .iter()
+        .filter_map(|path| std::fs::symlink_metadata(workdir.join(path)).ok())
+        .map(|metadata| metadata.len())
+        .sum();
+    if size > MAX_UNDO_SNAPSHOT_BYTES as u64 {
+        return None;
+    }
+    paths
+        .iter()
+        .map(|path| read_worktree_file_state(&workdir, path).ok())
+        .collect()
 }
 
 fn git_path_arg(path: &Path) -> OsString {

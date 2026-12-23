@@ -9,6 +9,7 @@ mod content;
 mod diff;
 mod failure;
 mod file_history;
+mod file_ops;
 mod history_cache;
 mod hooks;
 mod identity;

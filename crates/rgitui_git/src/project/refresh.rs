@@ -3570,4 +3570,27 @@ mod sparse_checkout_tests {
             .collect();
         assert_eq!(unstaged, vec![std::path::PathBuf::from("keep/a.txt")]);
     }
+
+    /// Checking a file out leaves it and the index with the same timestamp,
+    /// so libgit2 compares contents and sees the filtered file as changed.
+    #[test]
+    fn a_filtered_file_git_finds_unchanged_is_not_listed() {
+        let repo = crate::filters::test_support::filtered_repo();
+        repo.write_file("a.up", "hello\n");
+        crate::filters::stage(repo.repo(), &["a.up"]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("a.up"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        assert!(status.unstaged.is_empty(), "{:?}", status.unstaged);
+        assert_eq!(status.staged.len(), 1);
+
+        repo.write_file("a.up", "edited\n");
+        let status = super::compute_working_tree_status(repo.path(), None, true).unwrap();
+        assert_eq!(status.unstaged.len(), 1);
+    }
 }

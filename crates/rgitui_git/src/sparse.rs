@@ -40,12 +40,15 @@ pub(crate) fn skip_worktree_paths(index: &Index) -> HashSet<Vec<u8>> {
         .collect()
 }
 
-/// Takes the deletions libgit2 reports for skip-worktree files out of a status
-/// walk, so it says what `git status` says.
+/// Takes the deletions libgit2 reports for skip-worktree files, and the changes
+/// it sees in files it cannot run the filters of (see [`crate::filters`]), out
+/// of a status walk, so it says what `git status` says.
 pub(crate) struct StatusFilter {
     /// Read only when the walk reports a deletion: without one there is
     /// nothing to take out, and a large index is not worth reading for it.
     index: Option<Index>,
+    /// Files reported as modified that git finds unchanged.
+    unchanged: HashSet<String>,
 }
 
 impl StatusFilter {
@@ -55,13 +58,19 @@ impl StatusFilter {
             .any(|entry| entry.status().contains(Status::WT_DELETED));
         Self {
             index: any_deleted.then(|| repo.index().ok()).flatten(),
+            unchanged: crate::filters::unchanged_paths(repo, statuses),
         }
     }
 
-    /// `entry`'s status, without a working-tree deletion git would not report.
-    /// Empty when that deletion was all there was.
+    /// `entry`'s status, without a working-tree change git would not report.
+    /// Empty when that change was all there was.
     pub(crate) fn status(&self, entry: &StatusEntry<'_>) -> Status {
-        let status = entry.status();
+        let mut status = entry.status();
+        if status.contains(Status::WT_MODIFIED)
+            && entry.path().is_ok_and(|path| self.unchanged.contains(path))
+        {
+            status -= Status::WT_MODIFIED;
+        }
         if !status.contains(Status::WT_DELETED) {
             return status;
         }

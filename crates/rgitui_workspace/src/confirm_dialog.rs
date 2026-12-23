@@ -12,6 +12,8 @@ use crate::CommandId;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
     DiscardFile(String),
+    /// Discard an untracked file, which deletes it.
+    DeleteUntrackedFile(String),
     DiscardAll,
     CleanUntracked,
     ForcePush,
@@ -123,6 +125,7 @@ impl ConfirmDialog {
             &self.action,
             Some(
                 ConfirmAction::DiscardFile(_)
+                    | ConfirmAction::DeleteUntrackedFile(_)
                     | ConfirmAction::DiscardAll
                     | ConfirmAction::CleanUntracked
                     | ConfirmAction::BranchDelete(_)
@@ -159,6 +162,7 @@ impl ConfirmDialog {
             Some(ConfirmAction::DiscardFile(_) | ConfirmAction::DiscardAll) => {
                 t!("confirm.discard")
             }
+            Some(ConfirmAction::DeleteUntrackedFile(_)) => t!("confirm.delete_file"),
             Some(ConfirmAction::CleanUntracked) => t!("confirm.clean"),
             Some(ConfirmAction::BranchDelete(_)) => t!("confirm.delete_branch"),
             Some(ConfirmAction::TagDelete(_)) => t!("confirm.delete_tag"),
@@ -183,6 +187,10 @@ impl ConfirmDialog {
             ConfirmAction::DiscardFile(path) => (
                 t!("confirm.title.discard_file"),
                 t!("confirm.body.discard_file", path = path),
+            ),
+            ConfirmAction::DeleteUntrackedFile(path) => (
+                t!("confirm.title.delete_untracked_file"),
+                t!("confirm.body.delete_untracked_file", path = path),
             ),
             ConfirmAction::DiscardAll => (
                 t!("confirm.title.discard_all"),
@@ -432,6 +440,10 @@ mod tests {
     fn confirm_label_matches_action() {
         let cases: Vec<(Option<ConfirmAction>, &'static str)> = vec![
             (Some(ConfirmAction::DiscardFile("a".into())), "Discard"),
+            (
+                Some(ConfirmAction::DeleteUntrackedFile("a".into())),
+                "Delete File",
+            ),
             (Some(ConfirmAction::DiscardAll), "Discard"),
             (Some(ConfirmAction::CleanUntracked), "Clean"),
             (
