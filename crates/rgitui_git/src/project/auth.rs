@@ -134,7 +134,7 @@ fn quoted_url_host(output: &str) -> Option<String> {
 pub(crate) fn url_host(url: &str) -> Option<String> {
     let url = url.trim();
     let host = if url.starts_with("https://") || url.starts_with("http://") {
-        extract_host(url).to_string()
+        extract_host(url)?.0
     } else if let Some(rest) = url.strip_prefix("ssh://") {
         let authority = rest.split('/').next()?;
         let authority = authority
@@ -357,7 +357,7 @@ fn can_use_https(repo_path: &Path, auth: &GitAuthRuntime, ssh_url: &str) -> bool
 /// redirect's, a `git-lfs` server's. Nothing is offered over plain `http://`,
 /// where the token could be read on the way.
 pub(crate) fn inject_https_credentials(cmd: &mut Command, auth: &GitAuthRuntime, remote_url: &str) {
-    let Some(host) = https_host_and_port(remote_url) else {
+    let Some(remote) = parse_https_remote(remote_url) else {
         return;
     };
     let Some((username, token)) = find_https_credentials(auth, remote_url) else {
@@ -365,13 +365,17 @@ pub(crate) fn inject_https_credentials(cmd: &mut Command, auth: &GitAuthRuntime,
     };
     remove_old_askpass_script();
 
+    let host = remote
+        .port
+        .map(|port| format!("{}:{port}", remote.host))
+        .unwrap_or_else(|| remote.host.clone());
     cmd.arg("-c").arg(format!(
         "credential.https://{host}.helper={CREDENTIAL_HELPER}"
     ));
     // The user the URL names is the one git asks for a password for.
     cmd.env(
         "RGITUI_GIT_USER",
-        extract_user(remote_url).unwrap_or(&username),
+        remote.user.as_deref().unwrap_or(&username),
     );
     cmd.env("RGITUI_GIT_TOKEN", token);
 }
@@ -380,16 +384,6 @@ pub(crate) fn inject_https_credentials(cmd: &mut Command, auth: &GitAuthRuntime,
 /// through `sh` on every platform. The token never appears on a command line.
 const CREDENTIAL_HELPER: &str = "!f() { test \"$1\" = get && \
      printf 'username=%s\\npassword=%s\\n' \"$RGITUI_GIT_USER\" \"$RGITUI_GIT_TOKEN\"; }; f";
-
-/// `host` or `host:port` of an `https://` URL, as git matches a
-/// `credential.<url>` setting against it.
-fn https_host_and_port(url: &str) -> Option<&str> {
-    let authority = url.trim().strip_prefix("https://")?.split('/').next()?;
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    (!host.is_empty()).then_some(host)
-}
 
 /// Versions up to 0.6.1 answered git through a script in the settings folder
 /// that gave the token to any host that asked.
@@ -420,37 +414,44 @@ pub fn url_without_credentials(url: &str) -> String {
     url.to_string()
 }
 
-/// Extract the bare host from an HTTP(S) URL for credential matching.
+/// Parse an HTTP(S) URL and return its exact host and scheme.
 ///
-/// Strips the scheme, any `user@` userinfo prefix, and any `:port` suffix so
-/// that URLs like `https://user@host:443/owner/repo.git` resolve to `host`.
-/// Userinfo is removed before the port so a `:` inside `user:pass@` is not
-/// mistaken for the port separator. IPv6 literals are not handled.
-fn extract_host(url: &str) -> &str {
-    let authority = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("");
-
-    let host = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-
-    host.split(':').next().unwrap_or(host)
+/// Routing through `url::Url` keeps the host authoritative: crafted remotes
+/// containing `@github.com` after `?`, `#`, or a backslash cannot make a
+/// different host look like the configured one.
+fn extract_host(url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let scheme = parsed.scheme().to_string();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    Some((parsed.host_str()?.to_lowercase(), scheme))
 }
 
-/// The user a URL names before its host (`https://alice@host/...`).
-fn extract_user(url: &str) -> Option<&str> {
-    let authority = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?
-        .split('/')
-        .next()?;
-    let (userinfo, _) = authority.rsplit_once('@')?;
-    let user = userinfo.split(':').next()?;
-    (!user.is_empty()).then_some(user)
+/// The parts of a remote URL that HTTPS credential lookup may act on.
+struct HttpsRemote {
+    host: String,
+    port: Option<u16>,
+    user: Option<String>,
+}
+
+/// Parse a remote URL that is safe to send saved credentials to.
+///
+/// Only `https://` remotes qualify: plain `http://` would put a saved token on
+/// the wire in clear text. Query and fragment components have no place in a
+/// git remote and are refused as well.
+fn parse_https_remote(url: &str) -> Option<HttpsRemote> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port();
+    let user = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
+    Some(HttpsRemote { host, port, user })
 }
 
 /// The account whose token goes to `remote_url`, if any.
@@ -463,8 +464,9 @@ fn find_https_provider<'a>(
     auth: &'a GitAuthRuntime,
     remote_url: &str,
 ) -> Option<&'a GitProviderRuntime> {
-    let host = extract_host(remote_url);
-    let user = extract_user(remote_url);
+    let remote = parse_https_remote(remote_url)?;
+    let host = remote.host.as_str();
+    let user = remote.user.as_deref();
     let candidates: Vec<&GitProviderRuntime> = auth
         .providers
         .iter()
@@ -571,10 +573,9 @@ fn insteadof_pair(ssh_url: &str) -> Option<(String, String)> {
 }
 
 fn has_credential_helper_for_host(repo_path: &Path, https_url: &str) -> bool {
-    let host = extract_host(https_url);
-    if host.is_empty() {
+    let Some((host, _)) = extract_host(https_url) else {
         return false;
-    }
+    };
 
     let output = super::git_command()
         .args(["config", "--get-regexp", "credential"])
@@ -736,13 +737,80 @@ mod tests {
 
     #[test]
     fn the_user_is_read_from_the_url() {
-        assert_eq!(extract_user("https://alice@github.com/o/r"), Some("alice"));
+        let user = |url| parse_https_remote(url).and_then(|remote| remote.user);
         assert_eq!(
-            extract_user("https://alice:pw@github.com/o/r"),
+            user("https://alice@github.com/o/r").as_deref(),
             Some("alice")
         );
-        assert_eq!(extract_user("https://github.com/o/r"), None);
-        assert_eq!(extract_user("git@github.com:o/r"), None);
+        assert_eq!(
+            user("https://alice:pw@github.com/o/r").as_deref(),
+            Some("alice")
+        );
+        assert_eq!(user("https://github.com/o/r"), None);
+        assert_eq!(user("git@github.com:o/r"), None);
+    }
+
+    #[test]
+    fn crafted_urls_never_resolve_a_token_for_another_host() {
+        let auth = GitAuthRuntime {
+            providers: vec![account("gh", "github.com", "", Some("alice"))],
+            ..Default::default()
+        };
+        for url in [
+            "https://evil.example?@github.com/o/r.git",
+            "https://evil.example#@github.com/o/r.git",
+            "https://evil.example\\@github.com/o/r.git",
+            "https://evil.example/@github.com/o/r.git",
+            "https://github.com@evil.example/o/r.git",
+        ] {
+            assert_eq!(token_for(&auth, url), None, "for {url:?}");
+        }
+    }
+
+    #[test]
+    fn plain_http_never_resolves_or_injects_a_saved_token() {
+        let auth = GitAuthRuntime {
+            providers: vec![account("gh", "github.com", "", Some("alice"))],
+            ..Default::default()
+        };
+        assert_eq!(token_for(&auth, "http://github.com/o/r.git"), None);
+
+        let mut cmd = Command::new("git");
+        inject_https_credentials(&mut cmd, &auth, "http://github.com/o/r.git");
+        let injected: Vec<_> = cmd
+            .get_envs()
+            .filter(|(key, value)| {
+                value.is_some()
+                    && matches!(
+                        key.to_str(),
+                        Some("GIT_ASKPASS" | "RGITUI_GIT_USER" | "RGITUI_GIT_TOKEN")
+                    )
+            })
+            .collect();
+        assert!(injected.is_empty(), "plain http injected {injected:?}");
+    }
+
+    #[test]
+    fn valid_https_remotes_still_match() {
+        let auth = GitAuthRuntime {
+            providers: vec![
+                account("exact", "github.com", "", Some("alice")),
+                account("sub", "corp.com", "", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            token_for(&auth, "https://github.com/o/r.git").as_deref(),
+            Some("exact-token")
+        );
+        assert_eq!(
+            token_for(&auth, "https://alice@github.com/o/r.git").as_deref(),
+            Some("exact-token")
+        );
+        assert_eq!(
+            token_for(&auth, "https://git.corp.com/o/r.git").as_deref(),
+            Some("sub-token")
+        );
     }
 
     // ─── classify_auth_failure ─────────────────────────────────────────────
