@@ -282,6 +282,8 @@ impl Workspace {
             caches,
             inspecting_worktree: None,
             operations: Default::default(),
+            shown_change: None,
+            wanted_file: None,
             seen_worktrees: crate::worktree_seen::SeenWorktrees::default(),
             unseen_worktrees: std::collections::HashSet::new(),
             worktrees_panel,

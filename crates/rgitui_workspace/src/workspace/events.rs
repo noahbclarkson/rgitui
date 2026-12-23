@@ -31,6 +31,7 @@ use crate::{
     WorktreeDialog, WorktreeDialogEvent,
 };
 
+use super::shown_file::{file_to_show, load_failed, ChangeList, FilePanes};
 use super::undo::short_oid;
 use super::{AiGenerationTarget, BottomPanelMode, UndoAction, ViewCacheKey, ViewCaches, Workspace};
 
@@ -977,17 +978,21 @@ pub(super) fn subscribe_global_search(
     cx.subscribe(
         global_search,
         move |this, gs, event: &GlobalSearchViewEvent, cx| match event {
-            GlobalSearchViewEvent::SearchSubmit { query, generation } => {
+            GlobalSearchViewEvent::SearchSubmit {
+                query,
+                options,
+                generation,
+            } => {
+                let options = *options;
                 let Some(project) = this.active_project().cloned() else {
                     return;
                 };
-                gs.update(cx, |g, cx| g.set_loading(true, cx));
                 let gs_clone = gs_for_async.clone();
                 // What is searched, and later opened, is the checkout in view.
                 let worktree_path = this.effective_worktree_path(cx);
                 let generation = *generation;
                 let task = project.update(cx, |proj, cx| {
-                    proj.git_grep_async_at(query.clone(), &worktree_path, cx)
+                    proj.git_grep_async_at(query.clone(), options, &worktree_path, cx)
                 });
                 cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
                     let result = task.await;
@@ -999,9 +1004,8 @@ pub(super) fn subscribe_global_search(
                             Ok(results) => {
                                 gs_clone.update(cx, |g, cx| g.set_results(generation, results, cx))
                             }
-                            Err(e) => gs_clone.update(cx, |g, cx| {
-                                g.set_error(generation, format!("Search failed: {}", e), cx)
-                            }),
+                            Err(e) => gs_clone
+                                .update(cx, |g, cx| g.set_error(generation, e.to_string(), cx)),
                         }
                     })
                     .ok();
@@ -1027,8 +1031,7 @@ pub(super) fn subscribe_global_search(
                 let dv = tab.diff_viewer.clone();
                 let dp = tab.detail_panel.clone();
                 let path_buf = std::path::PathBuf::from(&path);
-                let path_for_toast = path.clone();
-                let line_for_toast = *line_number;
+                let line_number = *line_number;
                 let request_generation = dv.update(cx, |dv, cx| {
                     dv.set_diff_loading(path.clone(), DiffSource::Worktree, cx)
                 });
@@ -1055,34 +1058,22 @@ pub(super) fn subscribe_global_search(
                         match result {
                             Ok(diff) => {
                                 let path_str_owned = path_str.clone();
-                                let line_owned = line_for_toast;
                                 dv.update(cx, move |dv, cx| {
                                     dv.set_diff(diff, path_str_owned, DiffSource::Worktree, cx);
                                     // The match can be anywhere in the file,
                                     // not only where it differs from the index.
-                                    dv.reveal_file_line(line_owned, cx);
+                                    dv.reveal_file_line(line_number, cx);
                                 });
                                 dp.update(cx, |dp, cx| dp.clear(cx));
                             }
                             Err(e) => {
                                 log::error!("Failed to get diff for search result: {}", e);
-                                dv.update(cx, |dv, cx| {
-                                    dv.set_error(
-                                        format!("Failed to load '{}': {}", path_str, e),
-                                        cx,
-                                    )
-                                });
+                                dv.update(cx, |dv, cx| dv.set_error(load_failed(&path_str, e), cx));
                             }
                         }
                     });
                 })
                 .detach();
-
-                this.show_toast(
-                    format!("{}:{}", path_for_toast, line_for_toast),
-                    ToastKind::Info,
-                    cx,
-                );
             }
             GlobalSearchViewEvent::Dismissed => {
                 gs.update(cx, |g, cx| g.hide(cx));
@@ -1121,10 +1112,14 @@ pub(super) fn subscribe_project(
     let graph = subs.graph.clone();
     let sidebar = subs.sidebar.clone();
     let toolbar = subs.toolbar.clone();
-    let diff_viewer = subs.diff_viewer.clone();
     let detail_panel_ref = subs.detail_panel.clone();
     let diff_cache = subs.diff_cache;
     let diff_prefetch = subs.diff_prefetch;
+    let shown_panes = FilePanes {
+        project: project.clone(),
+        diff_viewer: subs.diff_viewer.clone(),
+        detail_panel: subs.detail_panel.clone(),
+    };
     let has_prewarmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The commit list whose authors were last handed to the avatar resolver.
     // Most refreshes reuse the list, and then there is nobody new to look up.
@@ -1336,115 +1331,7 @@ pub(super) fn subscribe_project(
                 update_sidebar_for_active_worktree(this, cx);
                 this.refresh_listed_view(&project, cx);
 
-                // Refresh diff viewer if currently displaying a working-tree
-                // diff. Commit and stash diffs are immutable (don't refresh)
-                // and three-way conflict diffs are owned by the merge flow.
-                // Without this gate, the refresh would replace whatever was
-                // shown with an unstaged working-tree diff of the same path —
-                // emptying the panel when the path has no working-tree
-                // changes (e.g. while viewing a commit diff).
-                let conflict_view_path = {
-                    let viewer = diff_viewer.read(cx);
-                    viewer
-                        .is_conflict_view_active()
-                        .then(|| viewer.file_path().map(str::to_string))
-                        .flatten()
-                };
-                if let Some(conflict_path) = conflict_view_path {
-                    let worktree_path = this
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.project == project)
-                        .map(|tab| tab.effective_repo_path(cx))
-                        .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf());
-                    let still_conflicted = project
-                        .read(cx)
-                        .conflicted_files_at(&worktree_path)
-                        .iter()
-                        .any(|file| file.path == std::path::Path::new(&conflict_path));
-                    if !still_conflicted {
-                        diff_viewer.update(cx, |viewer, cx| viewer.clear(cx));
-                    }
-                }
-
-                let refresh_state = {
-                    let dv = diff_viewer.read(cx);
-                    if dv.is_conflict_view_active() || dv.source().is_historical() {
-                        None
-                    } else {
-                        let is_staged = dv.source().offers(DiffOperation::Unstage);
-                        dv.file_path().map(|p| (p.to_string(), is_staged))
-                    }
-                };
-                if let Some((path_str, is_staged)) = refresh_state {
-                    // Capture the viewer generation at the moment we commit to
-                    // this refresh. If the user selects a different file or commit
-                    // while the diff computes, the generation changes and we skip
-                    // applying — a stale recompute must not clobber the newer
-                    // selection (nor its detail panel).
-                    let viewer_generation = diff_viewer.read(cx).generation();
-                    let dp = detail_panel_ref.clone();
-                    // Recompute against the checkout the diff was read from. Using
-                    // the main repository here found no changes for a file that is
-                    // only modified inside an inspected worktree, and the empty
-                    // result below cleared the pane on every refresh.
-                    let repo_path = this
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.project == project)
-                        .map(|tab| tab.effective_repo_path(cx))
-                        .unwrap_or_else(|| project.read(cx).repo_path().to_path_buf());
-                    let dv = diff_viewer.clone();
-                    let path_str_for_spawn = path_str.clone();
-                    let path_str_for_update = path_str.clone();
-                    let options = diff_content_options(cx);
-                    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                        let result = cx
-                            .background_executor()
-                            .spawn(async move {
-                                rgitui_git::compute_file_diff(
-                                    &repo_path,
-                                    std::path::Path::new(&path_str_for_spawn),
-                                    is_staged,
-                                    options,
-                                )
-                            })
-                            .await;
-                        if let Ok(diff) = result {
-                            cx.update(|cx| {
-                                // Bail if a newer selection superseded this refresh.
-                                if dv.read(cx).generation() != viewer_generation {
-                                    return;
-                                }
-                                if diff.hunks.is_empty() {
-                                    // The displayed file no longer has working-tree
-                                    // changes (e.g. it was discarded or fully
-                                    // staged). Clear rather than render an empty
-                                    // pane for a file that's left the change set.
-                                    dv.update(cx, |dv, cx| dv.clear(cx));
-                                    dp.update(cx, |dp, cx| dp.clear(cx));
-                                } else {
-                                    dv.update(cx, |dv, cx| {
-                                        let source = DiffSource::working_tree(is_staged);
-                                        if dv.matches_current_diff(
-                                            &path_str_for_update,
-                                            &source,
-                                            &diff,
-                                        ) {
-                                            return;
-                                        }
-                                        dv.set_diff(diff, path_str_for_update, source, cx);
-                                    });
-                                    // The detail panel only ever shows commit/stash
-                                    // details, never the working tree. Keep it
-                                    // cleared while a working-tree diff is shown.
-                                    dp.update(cx, |dp, cx| dp.clear(cx));
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
+                this.refresh_shown_file(&shown_panes, cx);
 
                 // Pre-warm diff cache once for the first 30 commits.
                 if has_prewarmed.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1511,6 +1398,8 @@ pub(super) fn subscribe_sidebar(
                 let path_buf = std::path::PathBuf::from(path);
                 let p = path.clone();
                 let is_staged = *staged;
+                let list = ChangeList::working_tree(is_staged);
+                this.note_shown_change(&diff_viewer, &path_buf, list, cx);
                 let repo_path = this.effective_worktree_path(cx);
                 let dv = diff_viewer.clone();
                 let dp = detail_panel_ref.clone();
@@ -1545,7 +1434,7 @@ pub(super) fn subscribe_sidebar(
                                 if dv.generation() == request_generation
                                     && dv.file_path() == Some(p.as_str())
                                 {
-                                    dv.set_error(format!("Failed to load '{}': {}", p, error), cx);
+                                    dv.set_error(load_failed(&p, error), cx);
                                 }
                             });
                         }
@@ -1555,6 +1444,7 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::ConflictFileSelected(path) => {
                 let path_buf = std::path::PathBuf::from(path);
+                this.note_shown_change(&diff_viewer, &path_buf, ChangeList::Conflicts, cx);
                 let path_string = path.clone();
                 let repo_path = this
                     .tabs
@@ -1584,10 +1474,7 @@ pub(super) fn subscribe_sidebar(
                             }
                             match result {
                                 Ok(three_way_diff) => dv.set_three_way_diff(three_way_diff, cx),
-                                Err(error) => dv.set_error(
-                                    format!("Failed to load '{}': {}", path_string, error),
-                                    cx,
-                                ),
+                                Err(error) => dv.set_error(load_failed(&path_string, error), cx),
                             }
                         });
                     });
@@ -2123,6 +2010,7 @@ pub(super) fn subscribe_graph(
                 GraphViewEvent::CommitSelected(oid) => {
                     let commit_oid = *oid;
                     log::info!("CommitSelected: oid={:.7}", commit_oid);
+                    let wanted = this.take_wanted_file(&graph_entity, commit_oid);
 
                     // Extract everything we need from the project before
                     // releasing the immutable borrow on cx.
@@ -2164,7 +2052,9 @@ pub(super) fn subscribe_graph(
                         let dv = diff_viewer.clone();
                         let dp = detail_panel_ref.clone();
                         let cached = cached.clone();
-                        let display_generation = if let Some(first_file) = cached.files.first() {
+                        let shown = file_to_show(&cached, wanted.as_deref())
+                            .map(|(index, file)| (index, Arc::clone(file)));
+                        let display_generation = if let Some((_, first_file)) = &shown {
                             let path = first_file.path.display().to_string();
                             let oid_str = commit_oid.to_string();
                             dv.update(cx, |dv, cx| {
@@ -2185,7 +2075,12 @@ pub(super) fn subscribe_graph(
                         // those two arrive when the commit has been read.
                         match commit_info.clone() {
                             Some(info) => {
-                                dp.update(cx, |dp, cx| dp.set_commit_arc(info, cached, cx));
+                                dp.update(cx, |dp, cx| {
+                                    dp.set_commit_arc(info, cached, cx);
+                                    if let (Some(_), Some((index, _))) = (&wanted, &shown) {
+                                        dp.mark_file(*index, cx);
+                                    }
+                                });
                                 let enrich_path = repo_path.clone();
                                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                                     let enriched = cx
@@ -2258,16 +2153,20 @@ pub(super) fn subscribe_graph(
                                         return;
                                     }
 
+                                    let shown = file_to_show(&diff_arc, wanted.as_deref());
                                     if let Some(mut info) = commit_info {
                                         if let Ok((is_signed, co_authors)) = enrich_result {
                                             info.is_signed = is_signed;
                                             info.co_authors = co_authors;
                                         }
                                         dp.update(cx, |dp, cx| {
-                                            dp.set_commit_arc(info, diff_arc.clone(), cx)
+                                            dp.set_commit_arc(info, diff_arc.clone(), cx);
+                                            if let (Some(_), Some((index, _))) = (&wanted, shown) {
+                                                dp.mark_file(index, cx);
+                                            }
                                         });
                                     }
-                                    if let Some(first_file) = diff_arc.files.first() {
+                                    if let Some((_, first_file)) = shown {
                                         let path = first_file.path.display().to_string();
                                         dv.update(cx, |dv, cx| {
                                             dv.set_diff(
@@ -2736,7 +2635,7 @@ fn reload_diff(
                 }
                 match result {
                     Ok(diff) => dv.set_diff(diff, path.clone(), source.clone(), cx),
-                    Err(error) => dv.set_error(format!("Failed to load '{path}': {error}"), cx),
+                    Err(error) => dv.set_error(load_failed(&path, error), cx),
                 }
             })
             .ok();
@@ -2925,6 +2824,20 @@ pub(super) fn subscribe_diff_viewer(
                 reload_diff(this, &diff_viewer_ref, &caches, request, cx);
                 return;
             }
+            if let DiffViewerEvent::ConflictReloadRequested { path } = event {
+                // Selecting it again is what reads a conflict.
+                let sidebar = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.diff_viewer == diff_viewer_ref)
+                    .map(|tab| tab.sidebar.clone());
+                if let Some(sidebar) = sidebar {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.open_change(std::path::Path::new(path), false, cx)
+                    });
+                }
+                return;
+            }
             if let DiffViewerEvent::ContentRequested(request) = event {
                 // Read from the checkout the content names, or else the
                 // worktree of the tab that owns this viewer: "the file on
@@ -3017,6 +2930,7 @@ pub(super) fn subscribe_diff_viewer(
                     DiffViewerEvent::WorktreePatchRequested { operation, .. } => Some(*operation),
                     DiffViewerEvent::ConflictResolutionRequested(_) => None,
                     DiffViewerEvent::DiffChanged { .. }
+                    | DiffViewerEvent::ConflictReloadRequested { .. }
                     | DiffViewerEvent::NothingToActOn(_)
                     | DiffViewerEvent::ContentRequested(_)
                     | DiffViewerEvent::ReloadRequested { .. } => None,
@@ -3187,6 +3101,7 @@ pub(super) fn subscribe_diff_viewer(
                         }
                     },
                     DiffViewerEvent::DiffChanged { .. }
+                    | DiffViewerEvent::ConflictReloadRequested { .. }
                     | DiffViewerEvent::NothingToActOn(_)
                     | DiffViewerEvent::ContentRequested(_)
                     | DiffViewerEvent::ReloadRequested { .. } => {}
@@ -3668,12 +3583,8 @@ pub(super) fn subscribe_blame_view(
 
     cx.subscribe(blame_view, {
         move |this, _bv, event: &BlameViewEvent, cx| match event {
-            BlameViewEvent::CommitSelected(oid_str) => {
-                if let Ok(oid) = git2::Oid::from_str(oid_str) {
-                    graph.update(cx, |g, cx| {
-                        g.scroll_to_commit(oid, cx);
-                    });
-                }
+            BlameViewEvent::CommitSelected { oid, path } => {
+                this.show_file_of_commit(&graph, *oid, path.clone(), cx);
             }
             BlameViewEvent::Dismissed | BlameViewEvent::SwitchToDiff => {
                 if let Some(tab) = this.tabs.get_mut(this.active_tab) {
@@ -3701,12 +3612,8 @@ pub(super) fn subscribe_file_history_view(
 
     cx.subscribe(file_history_view, {
         move |this, _fv, event: &FileHistoryViewEvent, cx| match event {
-            FileHistoryViewEvent::CommitSelected(oid_str) => {
-                if let Ok(oid) = git2::Oid::from_str(oid_str) {
-                    graph.update(cx, |g, cx| {
-                        g.scroll_to_commit(oid, cx);
-                    });
-                }
+            FileHistoryViewEvent::CommitSelected { oid, path } => {
+                this.show_file_of_commit(&graph, *oid, path.clone(), cx);
             }
             FileHistoryViewEvent::Dismissed | FileHistoryViewEvent::SwitchToDiff => {
                 if let Some(tab) = this.tabs.get_mut(this.active_tab) {

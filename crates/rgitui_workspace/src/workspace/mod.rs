@@ -9,6 +9,7 @@ mod layout;
 mod network_activity;
 mod operations;
 mod outcome;
+mod shown_file;
 mod state;
 mod tabs;
 mod undo;
@@ -165,7 +166,7 @@ pub(super) struct ViewCaches {
     >,
     pub history: std::sync::Arc<
         std::sync::Mutex<
-            crate::cache::LruCache<ViewCacheKey, ViewCacheEntry<Vec<rgitui_git::CommitInfo>>>,
+            crate::cache::LruCache<ViewCacheKey, ViewCacheEntry<Vec<rgitui_git::FileHistoryEntry>>>,
         >,
     >,
     /// Commit diffs by commit and the options they were computed under.
@@ -187,16 +188,18 @@ const COMMIT_DIFF_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const FILE_HISTORY_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Roughly what a file history entry holds on the heap.
-fn file_history_bytes(entry: &ViewCacheEntry<Vec<rgitui_git::CommitInfo>>) -> usize {
+fn file_history_bytes(entry: &ViewCacheEntry<Vec<rgitui_git::FileHistoryEntry>>) -> usize {
     let signature =
         |signature: &rgitui_git::Signature| signature.name.capacity() + signature.email.capacity();
     match entry {
         ViewCacheEntry::Loading => 0,
         ViewCacheEntry::Unavailable(reason) => reason.capacity(),
-        ViewCacheEntry::Ready(commits) => commits
+        ViewCacheEntry::Ready(entries) => entries
             .iter()
-            .map(|commit| {
-                std::mem::size_of::<rgitui_git::CommitInfo>()
+            .map(|entry| {
+                let commit = &entry.commit;
+                std::mem::size_of::<rgitui_git::FileHistoryEntry>()
+                    + entry.path.as_os_str().len()
                     + commit.short_id.capacity()
                     + commit.summary.capacity()
                     + commit.message.capacity()
@@ -271,6 +274,10 @@ pub(super) struct ProjectTab {
     pub caches: ViewCaches,
     pub inspecting_worktree: Option<InspectingWorktree>,
     pub operations: state::TabOperations,
+    /// The change open in the diff pane, while it is one of a list.
+    pub shown_change: Option<shown_file::ShownChange>,
+    /// The file to open that commit on, once its diff is there.
+    pub wanted_file: Option<(git2::Oid, PathBuf)>,
     /// What each worktree looked like when the user last inspected or
     /// reviewed it, and which have changed since.
     pub seen_worktrees: crate::worktree_seen::SeenWorktrees,

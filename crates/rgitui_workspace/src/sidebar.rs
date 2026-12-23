@@ -1558,6 +1558,38 @@ impl Sidebar {
         }
     }
 
+    /// The staged or the unstaged files, in the order their rows are shown.
+    pub(crate) fn changes_in_order(&self, staged: bool) -> Vec<PathBuf> {
+        let (rows, files) = if staged {
+            (&self.flattened_staged, &self.staged)
+        } else {
+            (&self.flattened_unstaged, &self.unstaged)
+        };
+        rows.iter()
+            .filter_map(|row| match row {
+                FlatFileItem::File { file_idx, .. } => files.get(*file_idx),
+                FlatFileItem::Dir { .. } => None,
+            })
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
+    /// Open the change to `path`, as a click on its row does.
+    pub(crate) fn open_change(&mut self, path: &Path, staged: bool, cx: &mut Context<Self>) {
+        let files = if staged { &self.staged } else { &self.unstaged };
+        let Some(kind) = files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.kind)
+        else {
+            return;
+        };
+        let path = path.display().to_string();
+        self.selected_file = Some((path.clone(), staged));
+        cx.emit(Self::file_selection_event(path, staged, kind));
+        cx.notify();
+    }
+
     fn file_selection_event(path: String, staged: bool, kind: FileChangeKind) -> SidebarEvent {
         if !staged && kind == FileChangeKind::Conflicted {
             SidebarEvent::ConflictFileSelected(path)
