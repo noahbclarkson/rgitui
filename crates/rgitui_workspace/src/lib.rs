@@ -36,6 +36,7 @@ mod reflog_view;
 mod rename_dialog;
 mod repo_clone_dialog;
 mod repo_opener;
+mod row_actions;
 mod row_height;
 mod search_panel;
 mod settings_problems;

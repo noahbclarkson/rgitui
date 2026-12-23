@@ -625,6 +625,24 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         label: "the pull requests panel",
     },
     KeyContextNode {
+        context: "BranchHealthPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the branch health panel",
+    },
+    KeyContextNode {
+        context: "StashesPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the stashes panel",
+    },
+    KeyContextNode {
+        context: "WorktreesPanel List",
+        parent: Some("Workspace"),
+        modal: false,
+        label: "the worktrees overview",
+    },
+    KeyContextNode {
         context: "WorkspaceHome List",
         parent: Some("Workspace"),
         modal: false,

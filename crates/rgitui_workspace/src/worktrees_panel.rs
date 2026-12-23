@@ -11,18 +11,21 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, Render, SharedString,
-    Window,
+    canvas, div, px, App, Bounds, ClickEvent, Context, ElementId, EventEmitter, FocusHandle,
+    Pixels, Render, ScrollHandle, SharedString, Window,
 };
 use rgitui_git::{ChangeSummary, CommitInfo, RepoState, WorktreeInfo};
 use rgitui_i18n::{t, tp};
-use rgitui_theme::{rems_from_px, ActiveTheme, Color, StyledExt};
+use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    scrollable, Badge, ButtonSize, DiffStat, IconButton, IconName, Indicator, Label, LabelSize,
-    Tooltip,
+    Badge, Button, ButtonSize, ButtonStyle, DiffStat, EmptyState, IconButton, IconName, Indicator,
+    Label, LabelSize, Scrollbar, Tooltip,
 };
 
+use crate::keymap;
+use crate::row_actions::{before_destructive, row_actions};
 use crate::time::format_relative_time_abbreviated;
+use crate::CommandId;
 
 /// One worktree as the overview shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,19 +97,97 @@ pub(crate) enum WorktreesPanelEvent {
     Prune,
 }
 
-/// Column widths, at the default UI font size.
-const NAME_WIDTH: f32 = 160.0;
-const BRANCH_WIDTH: f32 = 180.0;
-const DRIFT_WIDTH: f32 = 80.0;
-const CHANGES_WIDTH: f32 = 170.0;
-const EDITED_WIDTH: f32 = 72.0;
-const STATE_WIDTH: f32 = 110.0;
+/// A column's width and the least it shrinks to, at the default UI font size.
+#[derive(Clone, Copy)]
+struct Column {
+    width: f32,
+    min: f32,
+}
+
+const NAME: Column = Column {
+    width: 170.0,
+    min: 90.0,
+};
+const BRANCH: Column = Column {
+    width: 180.0,
+    min: 80.0,
+};
+const DRIFT: Column = Column {
+    width: 80.0,
+    min: 80.0,
+};
+const CHANGES: Column = Column {
+    width: 170.0,
+    min: 100.0,
+};
+const EDITED: Column = Column {
+    width: 72.0,
+    min: 72.0,
+};
+const STATE: Column = Column {
+    width: 110.0,
+    min: 80.0,
+};
+/// The last commit takes what the others leave, and is dropped below this.
+const LAST_COMMIT_MIN: f32 = 140.0;
 const ROW_HEIGHT: f32 = 30.0;
+const COLUMN_GAP: f32 = 8.0;
+/// Space around the rows, and inside each one.
+const LIST_PADDING: f32 = 4.0;
+const ROW_PADDING: f32 = 8.0;
+/// The slot of the unseen mark, before the name and before its header.
+const MARK_WIDTH: f32 = 8.0;
+const MARK_GAP: f32 = 6.0;
+const ROW_GROUP: &str = "overview-row";
+
+/// Which of the columns that can go are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    drift: bool,
+    edited: bool,
+    last_commit: bool,
+    /// Only while a worktree has an operation in progress.
+    state: bool,
+}
+
+impl Columns {
+    /// The columns that fit in `width`, at the default UI font size. What the
+    /// worktree is and what changed in it stay; how far it has drifted goes
+    /// first, then when it was edited, then its last commit.
+    fn fitting(width: f32, state: bool) -> Self {
+        let mut needed = 2.0 * (LIST_PADDING + ROW_PADDING)
+            + NAME.width
+            + BRANCH.width
+            + CHANGES.width
+            + 2.0 * COLUMN_GAP;
+        if state {
+            needed += STATE.width + COLUMN_GAP;
+        }
+        let mut fits = |column: f32| {
+            needed += column + COLUMN_GAP;
+            needed <= width
+        };
+        let last_commit = fits(LAST_COMMIT_MIN);
+        let edited = fits(EDITED.width);
+        let drift = fits(DRIFT.width);
+        Self {
+            drift,
+            edited,
+            last_commit,
+            state,
+        }
+    }
+}
 
 pub(crate) struct WorktreesPanel {
     rows: Vec<OverviewRow>,
     /// The branch drift is counted against, for the column header.
     trunk: Option<SharedString>,
+    /// The row the keys act on, by path: worktrees come and go.
+    selected: Option<PathBuf>,
+    /// The panel's width when last drawn.
+    width: Pixels,
+    scroll: ScrollHandle,
     focus_handle: FocusHandle,
 }
 
@@ -117,6 +198,9 @@ impl WorktreesPanel {
         Self {
             rows: Vec::new(),
             trunk: None,
+            selected: None,
+            width: px(0.),
+            scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -144,52 +228,117 @@ impl WorktreesPanel {
         }
     }
 
-    fn header(&self) -> gpui::Div {
-        let cell = |width: f32, text: SharedString| {
-            div()
-                .w(rems_from_px(width))
-                .flex_shrink_0()
-                .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+    fn selected_index(&self) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        self.rows.iter().position(|row| row.path == *selected)
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get(index) {
+            self.selected = Some(row.path.clone());
+            self.scroll.scroll_to_item(index);
+            cx.notify();
+        }
+    }
+
+    fn dispatch_command(&mut self, cmd: CommandId, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            cx.propagate();
+            return;
         };
-        let drift = match &self.trunk {
-            Some(trunk) => t!("worktrees.column.drift", trunk = trunk),
-            None => t!("worktrees.column.drift_no_trunk"),
-        };
+        let selected = self.selected_index();
+        match cmd {
+            CommandId::SelectNext => self.select(selected.map_or(0, |i| (i + 1).min(last)), cx),
+            CommandId::SelectPrev => {
+                self.select(selected.map_or(last, |i| i.saturating_sub(1)), cx)
+            }
+            CommandId::SelectFirst => self.select(0, cx),
+            CommandId::SelectLast => self.select(last, cx),
+            CommandId::Confirm => {
+                let row = selected.and_then(|index| self.rows.get(index));
+                if let Some(row) = row.filter(|row| !row.is_missing) {
+                    cx.emit(WorktreesPanelEvent::Inspect(row.path.clone()));
+                }
+            }
+            _ => cx.propagate(),
+        }
+    }
+
+    /// The header and every row are this same strip of cells, so the columns
+    /// line up however far they have shrunk.
+    fn strip() -> gpui::Div {
         div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
-            .h(rems_from_px(24.))
-            .px(px(10.))
-            .gap(px(8.))
-            .child(cell(NAME_WIDTH, t!("worktrees.column.worktree")))
-            .child(cell(BRANCH_WIDTH, t!("worktrees.column.branch")))
-            .child(cell(DRIFT_WIDTH, drift))
-            .child(cell(CHANGES_WIDTH, t!("worktrees.column.changes")))
-            .child(cell(EDITED_WIDTH, t!("worktrees.column.edited")))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(t!("worktrees.column.last_commit"))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate(),
-                ),
-            )
-            .child(cell(STATE_WIDTH, t!("worktrees.column.state")))
+            .px(px(ROW_PADDING))
+            .gap(px(COLUMN_GAP))
     }
 
-    fn row(&self, index: usize, row: &OverviewRow, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let colors = cx.colors();
-        let hover = colors.ghost_element_hover;
-        let action = |id: &'static str,
-                      icon: IconName,
+    fn cell(column: Column) -> gpui::Div {
+        div()
+            .w(rems_from_px(column.width))
+            .min_w(rems_from_px(column.min))
+            .flex_shrink(1.)
+            .overflow_hidden()
+    }
+
+    fn header(&self, columns: Columns) -> gpui::Div {
+        let title = |text: SharedString| {
+            Label::new(text)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate()
+        };
+        let drift = match &self.trunk {
+            Some(trunk) => t!("worktrees.column.drift", trunk = trunk),
+            None => t!("worktrees.column.drift_no_trunk"),
+        };
+        Self::strip()
+            .h(rems_from_px(26.))
+            .child(
+                Self::cell(NAME)
+                    .pl(px(MARK_WIDTH + MARK_GAP))
+                    .child(title(t!("worktrees.column.worktree"))),
+            )
+            .child(Self::cell(BRANCH).child(title(t!("worktrees.column.branch"))))
+            .when(columns.drift, |el| {
+                el.child(Self::cell(DRIFT).child(title(drift)))
+            })
+            .child(Self::cell(CHANGES).child(title(t!("worktrees.column.changes"))))
+            .when(columns.edited, |el| {
+                el.child(Self::cell(EDITED).child(title(t!("worktrees.column.edited"))))
+            })
+            .when(columns.state, |el| {
+                el.child(Self::cell(STATE).child(title(t!("worktrees.column.state"))))
+            })
+            .when(columns.last_commit, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(title(t!("worktrees.column.last_commit"))),
+                )
+            })
+    }
+
+    /// What can be done with a worktree. The two that look at its work are in
+    /// words.
+    fn actions(
+        &self,
+        index: usize,
+        row: &OverviewRow,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let button = |id: &'static str,
+                      label: SharedString,
                       tooltip: SharedString,
                       event: WorktreesPanelEvent,
                       cx: &mut Context<Self>| {
-            IconButton::new(ElementId::NamedInteger(id.into(), index as u64), icon)
+            Button::new(ElementId::NamedInteger(id.into(), index as u64), label)
                 .size(ButtonSize::Compact)
-                .color(Color::Muted)
+                .style(ButtonStyle::Subtle)
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -197,66 +346,101 @@ impl WorktreesPanel {
                 }))
                 .into_any_element()
         };
-
-        let mut actions: Vec<gpui::AnyElement> = Vec::new();
+        let icon = |id: &'static str,
+                    icon: IconName,
+                    color: Color,
+                    tooltip: SharedString,
+                    event: WorktreesPanelEvent,
+                    cx: &mut Context<Self>| {
+            IconButton::new(ElementId::NamedInteger(id.into(), index as u64), icon)
+                .size(ButtonSize::Compact)
+                .color(color)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(event.clone());
+                }))
+                .into_any_element()
+        };
+        let path = || row.path.clone();
         if row.is_missing {
-            actions.push(action(
+            return vec![button(
                 "overview-prune",
-                IconName::Trash,
-                t!("sidebar.worktree.prune"),
+                t!("worktrees.prune"),
+                t!("sidebar.worktree.prune_tooltip"),
                 WorktreesPanelEvent::Prune,
                 cx,
-            ));
-        } else {
-            actions.extend([
-                action(
-                    "overview-inspect",
-                    IconName::Eye,
-                    t!("sidebar.worktree.inspect"),
-                    WorktreesPanelEvent::Inspect(row.path.clone()),
-                    cx,
-                ),
-                action(
-                    "overview-review",
-                    IconName::GitCompare,
-                    t!("sidebar.review_changes"),
-                    WorktreesPanelEvent::Review(row.path.clone()),
-                    cx,
-                ),
-                action(
-                    "overview-terminal",
-                    IconName::Terminal,
-                    t!("sidebar.worktree.open_terminal"),
-                    WorktreesPanelEvent::OpenTerminal(row.path.clone()),
-                    cx,
-                ),
-                action(
-                    "overview-editor",
-                    IconName::ExternalLink,
-                    t!("sidebar.worktree.open_editor"),
-                    WorktreesPanelEvent::OpenEditor(row.path.clone()),
-                    cx,
-                ),
-            ]);
-            if row.branch.is_some() {
-                actions.push(action(
-                    "overview-pr",
-                    IconName::GitPullRequest,
-                    t!("sidebar.worktree.create_pr"),
-                    WorktreesPanelEvent::CreatePr(row.path.clone()),
-                    cx,
-                ));
-            }
-            if !row.is_current {
-                actions.push(action(
-                    "overview-remove",
-                    IconName::Trash,
-                    t!("sidebar.remove_worktree.tooltip"),
-                    WorktreesPanelEvent::Remove(row.path.clone()),
-                    cx,
-                ));
-            }
+            )];
         }
+        let mut actions = vec![
+            button(
+                "overview-inspect",
+                t!("sidebar.worktree.inspect"),
+                t!("worktrees.inspect.tooltip"),
+                WorktreesPanelEvent::Inspect(path()),
+                cx,
+            ),
+            button(
+                "overview-review",
+                t!("worktrees.review"),
+                t!("sidebar.review_changes"),
+                WorktreesPanelEvent::Review(path()),
+                cx,
+            ),
+            icon(
+                "overview-terminal",
+                IconName::Terminal,
+                Color::Muted,
+                t!("sidebar.worktree.open_terminal"),
+                WorktreesPanelEvent::OpenTerminal(path()),
+                cx,
+            ),
+            icon(
+                "overview-editor",
+                IconName::ExternalLink,
+                Color::Muted,
+                t!("sidebar.worktree.open_editor"),
+                WorktreesPanelEvent::OpenEditor(path()),
+                cx,
+            ),
+        ];
+        if row.branch.is_some() {
+            actions.push(icon(
+                "overview-pr",
+                IconName::GitPullRequest,
+                Color::Muted,
+                t!("sidebar.worktree.create_pr"),
+                WorktreesPanelEvent::CreatePr(path()),
+                cx,
+            ));
+        }
+        if !row.is_current {
+            actions.push(before_destructive());
+            actions.push(icon(
+                "overview-remove",
+                IconName::Trash,
+                Color::Deleted,
+                t!("sidebar.remove_worktree.tooltip"),
+                WorktreesPanelEvent::Remove(path()),
+                cx,
+            ));
+        }
+        actions
+    }
+
+    fn row(
+        &self,
+        index: usize,
+        row: &OverviewRow,
+        columns: Columns,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let actions = self.actions(index, row, cx);
+        let colors = cx.colors();
+        let hover = colors.ghost_element_hover;
+        let background = colors.panel_background;
+        let selected = self.selected.as_ref() == Some(&row.path);
+        let selected_background = colors.ghost_element_selected;
 
         let muted = |text: SharedString| {
             Label::new(text)
@@ -264,18 +448,25 @@ impl WorktreesPanel {
                 .color(Color::Muted)
                 .truncate()
         };
-        let cell = |width: f32| div().w(rems_from_px(width)).flex_shrink_0().min_w_0();
+        let none = || muted(SharedString::new_static("—"));
 
         let name = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
+            .gap(px(MARK_GAP))
             .child(
                 div()
-                    .w(px(7.))
+                    .id(ElementId::NamedInteger(
+                        "overview-unseen".into(),
+                        index as u64,
+                    ))
+                    .w(px(MARK_WIDTH))
                     .flex_shrink_0()
-                    .when(row.unseen, |slot| slot.child(Indicator::dot(Color::Accent))),
+                    .when(row.unseen, |slot| {
+                        slot.tooltip(Tooltip::text(t!("sidebar.worktree.unseen")))
+                            .child(Indicator::dot(Color::Accent))
+                    }),
             )
             .child(
                 div().min_w_0().child(
@@ -302,7 +493,7 @@ impl WorktreesPanel {
                     .unwrap_or_default()
                     .into(),
             ),
-            None => muted(SharedString::new_static("—")),
+            None => none(),
         };
 
         let changes = if row.is_missing {
@@ -318,33 +509,33 @@ impl WorktreesPanel {
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(muted(if row.changes.files == 0 {
-                    t!("sidebar.worktree.clean")
+                .child(div().min_w_0().child(if row.changes.files == 0 {
+                    muted(t!("sidebar.worktree.clean"))
                 } else {
-                    tp!("sidebar.worktree.files", row.changes.files)
+                    Label::new(tp!("sidebar.worktree.files", row.changes.files))
+                        .size(LabelSize::XSmall)
+                        .truncate()
                 }))
                 .when(row.changes.additions + row.changes.deletions > 0, |el| {
-                    el.child(
+                    el.child(div().flex_shrink_0().child(
                         DiffStat::new(row.changes.additions, row.changes.deletions).count_changes(
                             ElementId::NamedInteger("overview-stat".into(), index as u64),
                         ),
-                    )
+                    ))
                 })
         };
 
-        let edited = muted(
-            row.last_modified
-                .map(format_relative_time_abbreviated)
-                .unwrap_or_else(|| SharedString::new_static("—")),
-        );
+        let edited = match row.last_modified {
+            Some(time) => muted(format_relative_time_abbreviated(time)),
+            None => none(),
+        };
 
         let last_commit = match &row.last_commit {
             Some((subject, time)) => div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
-                .min_w_0()
+                .gap(px(8.))
                 .child(
                     div().min_w_0().child(
                         Label::new(subject.clone())
@@ -357,99 +548,146 @@ impl WorktreesPanel {
                         .flex_shrink_0()
                         .child(muted(format_relative_time_abbreviated(*time))),
                 ),
-            None => div().child(muted(SharedString::new_static("—"))),
-        };
-
-        let state = if row.state.is_clean() {
-            div()
-        } else {
-            div().child(Badge::new(row.state.label().translated()).color(Color::Warning))
+            None => div().child(none()),
         };
 
         let path = row.path.clone();
-        div()
+        let missing = row.is_missing;
+        Self::strip()
             .id(ElementId::NamedInteger("overview-row".into(), index as u64))
-            .group("overview-row")
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
+            .group(ROW_GROUP)
+            .relative()
+            .flex_shrink_0()
             .h(rems_from_px(ROW_HEIGHT))
-            .px(px(10.))
-            .gap(px(8.))
             .rounded_medium()
-            .hover(move |style| style.bg(hover))
-            .tooltip(Tooltip::text(row.path.display().to_string()))
-            .when(!row.is_missing, |el| {
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                        if event.click_count() >= 2 {
-                            cx.emit(WorktreesPanelEvent::Inspect(path.clone()));
-                        }
-                    }))
+            .overflow_hidden()
+            .map(|el| {
+                if selected {
+                    el.bg(selected_background)
+                } else {
+                    el.hover(move |style| style.bg(hover))
+                }
             })
-            .child(cell(NAME_WIDTH).child(name))
-            .child(cell(BRANCH_WIDTH).child(branch))
-            .child(cell(DRIFT_WIDTH).child(drift))
-            .child(cell(CHANGES_WIDTH).child(changes))
-            .child(cell(EDITED_WIDTH).child(edited))
-            .child(div().flex_1().min_w_0().child(last_commit))
-            .child(cell(STATE_WIDTH).child(state))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap(px(2.))
-                    .children(actions),
-            )
+            .tooltip(Tooltip::text(row.path.display().to_string()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.selected = Some(path.clone());
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+                if event.click_count() == 2 && !missing {
+                    cx.emit(WorktreesPanelEvent::Inspect(path.clone()));
+                }
+            }))
+            .child(Self::cell(NAME).child(name))
+            .child(Self::cell(BRANCH).child(branch))
+            .when(columns.drift, |el| el.child(Self::cell(DRIFT).child(drift)))
+            .child(Self::cell(CHANGES).child(changes))
+            .when(columns.edited, |el| {
+                el.child(Self::cell(EDITED).child(edited))
+            })
+            .when(columns.state, |el| {
+                el.child(Self::cell(STATE).when(!row.state.is_clean(), |cell| {
+                    cell.flex()
+                        .child(Badge::new(row.state.label().translated()).color(Color::Warning))
+                }))
+            })
+            .when(columns.last_commit, |el| {
+                el.child(div().flex_1().min_w_0().child(last_commit))
+            })
+            .child(row_actions(
+                ROW_GROUP,
+                background,
+                if selected { selected_background } else { hover },
+                actions,
+            ))
             .into_any_element()
     }
 }
 
 impl Render for WorktreesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors();
         let background = colors.panel_background;
         let rule = colors.border_variant;
+        let scale = f32::from(scaled_px(1., window.rem_size()));
+        let columns = Columns::fitting(
+            f32::from(self.width) / scale,
+            self.rows.iter().any(|row| !row.state.is_clean()),
+        );
         let rows: Vec<gpui::AnyElement> = self
             .rows
             .clone()
             .iter()
             .enumerate()
-            .map(|(index, row)| self.row(index, row, cx))
+            .map(|(index, row)| self.row(index, row, columns, cx))
             .collect();
+        let panel = cx.weak_entity();
+        let width_tracker = canvas(
+            move |bounds: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+                panel
+                    .update(cx, |this, cx| {
+                        if this.width != bounds.size.width {
+                            this.width = bounds.size.width;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
+            .id("worktrees-panel")
             .track_focus(&self.focus_handle)
+            .map(|el| {
+                keymap::bind_actions(
+                    el,
+                    "WorktreesPanel List",
+                    &["Menu"],
+                    cx,
+                    Self::dispatch_command,
+                )
+            })
+            .relative()
             .v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .bg(background)
-            .child(div().border_b_1().border_color(rule).child(self.header()))
+            .child(width_tracker)
+            .when(!rows.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(LIST_PADDING))
+                        .border_b_1()
+                        .border_color(rule)
+                        .child(self.header(columns)),
+                )
+            })
             .child(if rows.is_empty() {
                 div()
-                    .p(px(12.))
-                    .child(
-                        Label::new(t!("sidebar.no_worktrees"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
+                    .flex_1()
+                    .child(EmptyState::new(t!("sidebar.no_worktrees")).icon(IconName::Folder))
                     .into_any_element()
             } else {
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(scrollable(
-                        "worktrees-overview",
+                    .child(
                         div()
                             .id("worktrees-overview-rows")
                             .v_flex()
                             .size_full()
-                            .p(px(4.))
+                            .p(px(LIST_PADDING))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
                             .children(rows),
-                    ))
+                    )
+                    .child(Scrollbar::vertical("worktrees-overview", self.scroll.clone()).overlay())
                     .into_any_element()
             })
     }
@@ -548,5 +786,85 @@ mod tests {
         assert!(rows
             .iter()
             .all(|row| !row.unseen && row.divergence.is_none()));
+    }
+
+    /// The columns that say least about the work go first as the panel narrows.
+    #[test]
+    fn columns_are_dropped_as_the_panel_narrows() {
+        let dropped = |width| {
+            let columns = Columns::fitting(width, false);
+            (columns.drift, columns.edited, columns.last_commit)
+        };
+        assert_eq!(dropped(960.0), (true, true, true));
+        assert_eq!(dropped(800.0), (false, true, true));
+        assert_eq!(dropped(740.0), (false, false, true));
+        assert_eq!(dropped(500.0), (false, false, false));
+    }
+
+    #[test]
+    fn a_state_column_takes_its_width_from_the_others() {
+        assert!(Columns::fitting(880.0, false).drift);
+        let with_state = Columns::fitting(880.0, true);
+        assert!(with_state.state && !with_state.drift && with_state.last_commit);
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use rgitui_test_support::ViewTest;
+
+    use super::*;
+
+    fn row(name: &str) -> OverviewRow {
+        OverviewRow {
+            path: PathBuf::from(name),
+            name: name.to_string().into(),
+            branch: None,
+            is_current: false,
+            is_missing: name == "gone",
+            is_locked: false,
+            divergence: None,
+            changes: ChangeSummary::default(),
+            last_modified: None,
+            last_commit: None,
+            state: RepoState::Clean,
+            unseen: false,
+        }
+    }
+
+    /// The arrow keys pick a row and Enter inspects it, unless its folder is
+    /// gone.
+    #[test]
+    fn the_keyboard_picks_a_worktree_and_opens_it() {
+        let mut view = ViewTest::open(|_, cx| {
+            rgitui_settings::init_test(cx);
+            let mut panel = WorktreesPanel::new(cx);
+            panel.set_rows(vec![row("a"), row("gone"), row("b")], None, cx);
+            panel
+        });
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        view.update(|_, _, cx| {
+            let panel = cx.entity();
+            cx.subscribe(&panel, move |_, _, event: &WorktreesPanelEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        for command in [
+            CommandId::Confirm,
+            CommandId::SelectNext,
+            CommandId::SelectNext,
+            CommandId::Confirm,
+            CommandId::SelectNext,
+            CommandId::SelectNext,
+            CommandId::Confirm,
+        ] {
+            view.update(|panel, window, cx| panel.dispatch_command(command, window, cx));
+        }
+        assert_eq!(
+            *opened.borrow(),
+            [WorktreesPanelEvent::Inspect(PathBuf::from("b"))]
+        );
     }
 }
