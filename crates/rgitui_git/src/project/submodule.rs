@@ -1,6 +1,7 @@
 use super::auth::run_git_network_command_to;
 use super::checkout::{git_output, git_said};
 use super::messages::error;
+use super::process::OperationCancel;
 use super::{GitProject, GitProjectEvent};
 use crate::types::GitOperationKind;
 use anyhow::{Context as _, Result};
@@ -117,7 +118,7 @@ fn update_submodule(worktree_path: &Path, name: &str, path: &Path, options: &[&s
         ],
     ]
     .concat();
-    run_git_network_command_to(worktree_path, &args, url)?;
+    run_git_network_command_to(worktree_path, &args, url, &OperationCancel::default())?;
     Ok(())
 }
 

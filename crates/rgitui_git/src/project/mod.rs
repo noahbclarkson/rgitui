@@ -17,6 +17,7 @@ mod identity;
 mod local_ops;
 mod messages;
 mod network;
+mod process;
 mod prompt_diff;
 mod rebase;
 mod reflog;
@@ -331,8 +332,8 @@ pub struct GitProject {
     /// checkout rather than to whatever is on screen when the failure lands.
     operation_worktrees: std::collections::HashMap<u64, PathBuf>,
     /// The running operations that can be stopped, by id: a commit, whose
-    /// hooks may run for minutes.
-    cancellable_operations: std::collections::HashMap<u64, hooks::HookCancel>,
+    /// hooks may run for minutes, and what waits for a remote.
+    cancellable_operations: std::collections::HashMap<u64, process::OperationCancel>,
     /// Remote default branch (e.g. "main"), from `refs/remotes/origin/HEAD`.
     default_branch: Option<String>,
     /// Each worktree's commits ahead of and behind the trunk, by path, with
@@ -725,13 +726,24 @@ impl GitProject {
         }));
     }
 
-    /// Whether operation `id` is running and can be stopped.
-    pub fn can_cancel_operation(&self, id: u64) -> bool {
-        self.cancellable_operations.contains_key(&id)
+    /// Let operation `id` be stopped with [`Self::cancel_operation`] until it
+    /// is taken out of `cancellable_operations`.
+    fn make_cancellable(&mut self, id: u64) -> process::OperationCancel {
+        let cancel = process::OperationCancel::default();
+        self.cancellable_operations.insert(id, cancel.clone());
+        cancel
     }
 
-    /// Stop operation `id`: a commit's running hook is killed, and the commit
-    /// reports as cancelled unless it was already written. Does nothing for an
+    /// Whether operation `id` is running and can be stopped.
+    pub fn can_cancel_operation(&self, id: u64) -> bool {
+        self.cancellable_operations
+            .get(&id)
+            .is_some_and(process::OperationCancel::can_cancel)
+    }
+
+    /// Stop operation `id`: the process it is waiting for, a commit's hook or
+    /// a git command talking to a remote, is stopped, and it reports as
+    /// cancelled unless it had already finished. Does nothing for an
     /// operation that cannot be stopped or has finished.
     pub fn cancel_operation(&self, id: u64) {
         if let Some(cancel) = self.cancellable_operations.get(&id) {

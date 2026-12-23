@@ -17,8 +17,9 @@ use super::failure::{failure, failure_of, OperationFailure};
 use super::file_ops::{
     clean_untracked_in, discard_paths, stage_paths, unstage_all_in, unstage_paths,
 };
-use super::hooks::{CommitHookKind, CommitHookPlan, HookCancel, Hooks};
+use super::hooks::{CommitHookKind, CommitHookPlan, Hooks};
 use super::identity::commit_signature;
+use super::process::OperationCancel;
 use super::reversal::{
     delete_branch_in, delete_tag_in, reset_ends, snapshot_changes, DeletedBranch, DeletedTag,
     DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
@@ -407,7 +408,7 @@ pub(super) fn commit_in_worktree(
     message: &str,
     options: CommitOptions,
     runtime: &rgitui_settings::GitAuthRuntime,
-    cancel: &HookCancel,
+    cancel: &OperationCancel,
 ) -> Result<(git2::Oid, Option<AutostashRestore>)> {
     let repo = Repository::open(worktree_path)?;
 
@@ -878,10 +879,7 @@ impl GitProject {
             branch_name.clone(),
             cx,
         );
-        // Held while the commit runs, so its hooks can be stopped.
-        let cancel = HookCancel::default();
-        self.cancellable_operations
-            .insert(operation_id, cancel.clone());
+        let cancel = self.make_cancellable(operation_id);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let task_cancel = cancel.clone();
             let result: anyhow::Result<(git2::Oid, Option<AutostashRestore>, RefreshData)> = cx
@@ -6876,7 +6874,7 @@ mod commit_tests {
             message,
             options,
             &unsigned(),
-            &HookCancel::default(),
+            &OperationCancel::default(),
         )
         .map(|(oid, _)| oid)
     }
@@ -7058,7 +7056,7 @@ mod commit_tests {
         let head = repo.head_oid();
         install(repo.path(), "pre-commit", "sleep 30");
         staged(&repo, "a.txt", "changed\n");
-        let cancel = HookCancel::default();
+        let cancel = OperationCancel::default();
         cancel.cancel();
 
         let result = commit_in_worktree(
@@ -7286,7 +7284,7 @@ mod commit_tests {
             "second",
             CommitOptions::default(),
             &runtime,
-            &HookCancel::default(),
+            &OperationCancel::default(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("rgitui-no-such-gpg"), "{error}");

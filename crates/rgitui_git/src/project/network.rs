@@ -12,6 +12,7 @@ use super::argsafe::{validate_branch_name, validate_remote_name};
 use super::auth::run_git_network_command;
 use super::autostash::{pending_autostash, AutostashRestore};
 use super::local_ops::format_path_list;
+use super::process::OperationCancel;
 use super::tracking::{pull_target, push_target, LOCAL_REMOTE};
 use super::{
     head_branch_name, repo_has_worktree_changes, GitProject, GitProjectEvent, RefreshData,
@@ -190,6 +191,7 @@ fn run_pull(
     remote_name: &str,
     branch_name: &str,
     options: PullOptions,
+    cancel: &OperationCancel,
 ) -> Result<PullReport, PullFailure> {
     validate_remote_name(remote_name)?;
     validate_branch_name(branch_name)?;
@@ -212,7 +214,7 @@ fn run_pull(
 
     let args = pull_args(options, remote_name, branch_name);
 
-    match run_git_network_command(worktree_path, &args) {
+    match run_git_network_command(worktree_path, &args, cancel) {
         Ok(output) => {
             let up_to_date = output
                 .as_deref()
@@ -283,7 +285,12 @@ fn push_rejected(output: &str) -> bool {
 
 /// Push the branch checked out in `worktree_path` to `target`, returning what
 /// git printed.
-fn run_push(worktree_path: &Path, target: &PushTarget, force: bool) -> Result<Option<String>> {
+fn run_push(
+    worktree_path: &Path,
+    target: &PushTarget,
+    force: bool,
+    cancel: &OperationCancel,
+) -> Result<Option<String>> {
     validate_remote_name(&target.remote)?;
     validate_branch_name(&target.branch)?;
     let refspec = format!("HEAD:refs/heads/{}", target.branch);
@@ -294,7 +301,7 @@ fn run_push(worktree_path: &Path, target: &PushTarget, force: bool) -> Result<Op
             args.push("--set-upstream");
         }
         args.extend([target.remote.as_str(), refspec.as_str()]);
-        run_git_network_command(worktree_path, &args)
+        run_git_network_command(worktree_path, &args, cancel)
     };
 
     let result = if force {
@@ -438,6 +445,8 @@ impl GitProject {
             cx,
         );
         self.note_operation_worktree(operation_id, worktree_path);
+        let cancel = self.make_cancellable(operation_id);
+        let task_cancel = cancel.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result: anyhow::Result<(Option<String>, RefreshData)> = cx
                 .background_executor()
@@ -446,6 +455,7 @@ impl GitProject {
                     let details = run_git_network_command(
                         &task_worktree_path,
                         &["fetch", "--prune", &task_remote_name],
+                        &task_cancel,
                     )?;
                     let data = refresh.gather()?;
                     anyhow::Ok((details, data))
@@ -454,6 +464,7 @@ impl GitProject {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
+                    this.cancellable_operations.remove(&operation_id);
                     let outcome = match result {
                         Ok((details, data)) => {
                             this.apply_operation_refresh(data, cx);
@@ -472,6 +483,16 @@ impl GitProject {
                             );
                             cx.emit(GitProjectEvent::RefsChanged);
                             Ok(())
+                        }
+                        Err(e) if cancel.is_cancelled() => {
+                            this.cancelled_op(
+                                operation_id,
+                                GitOperationKind::Fetch,
+                                msg!("git.fetch.cancelled", remote = &remote_name),
+                                this.head_branch.clone(),
+                                cx,
+                            );
+                            Err(e)
                         }
                         Err(e) => {
                             log::error!("Fetch failed: {}", e);
@@ -568,6 +589,8 @@ impl GitProject {
             cx,
         );
         self.note_operation_worktree(operation_id, worktree_path);
+        let cancel = self.make_cancellable(operation_id);
+        let task_cancel = cancel.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result: Result<(PullReport, RefreshData), PullFailure> = cx
                 .background_executor()
@@ -577,6 +600,7 @@ impl GitProject {
                         &task_remote_name,
                         &task_branch_name,
                         options,
+                        &task_cancel,
                     )?;
                     let data = refresh.gather()?;
                     Ok((report, data))
@@ -585,6 +609,7 @@ impl GitProject {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
+                    this.cancellable_operations.remove(&operation_id);
                     let finish = |this: &Self,
                                   state: GitOperationState,
                                   summary: Message,
@@ -689,6 +714,16 @@ impl GitProject {
                             cx.emit(GitProjectEvent::RepositoryChanged);
                             outcome
                         }
+                        Err(failure) if cancel.is_cancelled() => {
+                            this.cancelled_op(
+                                operation_id,
+                                GitOperationKind::Pull,
+                                msg!("git.pull.cancelled", remote = &remote_text),
+                                Some(branch_name.clone()),
+                                cx,
+                            );
+                            Err(failure.error)
+                        }
                         Err(failure) => {
                             log::error!("Pull failed: {}", failure.error);
                             let cause = failure_of(&failure.error);
@@ -789,12 +824,14 @@ impl GitProject {
             cx,
         );
         self.note_operation_worktree(operation_id, worktree_path);
+        let cancel = self.make_cancellable(operation_id);
+        let task_cancel = cancel.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result: anyhow::Result<(Message, Option<String>, RefreshData)> = cx
                 .background_executor()
                 .spawn(async move {
                     let branch_name = head_branch_name(&Repository::open(&task_worktree_path)?)?;
-                    let details = run_push(&task_worktree_path, &target, force)?;
+                    let details = run_push(&task_worktree_path, &target, force, &task_cancel)?;
                     let msg = if force {
                         msg!(
                             "git.force_push.done",
@@ -824,6 +861,7 @@ impl GitProject {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
+                    this.cancellable_operations.remove(&operation_id);
                     let outcome = match result {
                         Ok((msg, details, data)) => {
                             this.apply_operation_refresh(data, cx);
@@ -840,6 +878,20 @@ impl GitProject {
                             );
                             cx.emit(GitProjectEvent::RefsChanged);
                             Ok(())
+                        }
+                        Err(e) if cancel.is_cancelled() => {
+                            this.cancelled_op(
+                                operation_id,
+                                kind,
+                                if force {
+                                    msg!("git.force_push.cancelled", remote = &remote_name)
+                                } else {
+                                    msg!("git.push.cancelled", remote = &remote_name)
+                                },
+                                Some(remote_branch_name.clone()),
+                                cx,
+                            );
+                            Err(e)
                         }
                         Err(e) => {
                             log::error!("Push failed: {}", e);
@@ -939,6 +991,7 @@ mod tests {
                 local_changes,
                 diverged: PullDiverged::GitConfig,
             },
+            &OperationCancel::default(),
         )
     }
 
@@ -1232,6 +1285,7 @@ mod tests {
                 local_changes,
                 diverged,
             },
+            &OperationCancel::default(),
         )
     }
 
@@ -1380,6 +1434,75 @@ mod tests {
             .unwrap()
     }
 
+    /// Cancels as soon as `cancel` has a process running, giving up after a
+    /// while so one that never starts fails the test instead of hanging it.
+    fn cancel_once_running(cancel: &OperationCancel) -> std::thread::JoinHandle<()> {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !cancel.is_running() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            cancel.cancel();
+        })
+    }
+
+    #[test]
+    fn a_remote_that_never_answers_can_be_cancelled() {
+        let (_bare, checkout, _) = bare_remote_and_two_clones();
+        git(
+            &checkout,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://nowhere.invalid/repo.git",
+            ],
+        );
+        // Stands in for ssh, whose arguments go to the `:` after it.
+        git(&checkout, &["config", "core.sshCommand", "sleep 60; :"]);
+
+        for args in [
+            &["fetch", "origin"] as &[&str],
+            &["pull", "origin", "main"],
+            &["push", "origin", "main"],
+        ] {
+            let started = std::time::Instant::now();
+            let cancel = OperationCancel::default();
+            let stopper = cancel_once_running(&cancel);
+            let result = run_git_network_command(checkout.path(), args, &cancel);
+            stopper.join().unwrap();
+            assert!(result.is_err(), "{args:?}");
+            assert!(cancel.is_cancelled(), "{args:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(40),
+                "{args:?} ran for {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(state(&checkout), git2::RepositoryState::Clean);
+    }
+
+    #[test]
+    fn a_pull_that_has_fetched_can_no_longer_be_cancelled() {
+        let (_bare, first, second) = bare_remote_and_two_clones();
+        second.commit_file("theirs.txt", "theirs\n", "their change");
+        run_push(
+            second.path(),
+            &to_main(),
+            false,
+            &OperationCancel::default(),
+        )
+        .unwrap();
+
+        let cancel = OperationCancel::default();
+        assert!(cancel.can_cancel());
+        run_git_network_command(first.path(), &["pull", "origin", "main"], &cancel).unwrap();
+        assert!(!cancel.can_cancel());
+        cancel.cancel();
+        assert!(!cancel.is_cancelled());
+    }
+
     #[test]
     fn publishing_a_branch_creates_it_under_its_own_name() {
         let (bare, first, _second) = bare_remote_and_two_clones();
@@ -1392,7 +1515,7 @@ mod tests {
         git(&first, &["config", "push.default", "simple"]);
 
         let target = push_target(first.repo(), None).unwrap();
-        run_push(first.path(), &target, false).unwrap();
+        run_push(first.path(), &target, false, &OperationCancel::default()).unwrap();
 
         assert_eq!(remote_main(&bare), main, "main must not move");
         assert_eq!(
@@ -1411,10 +1534,17 @@ mod tests {
     fn a_push_the_remote_is_ahead_of_is_reported_as_rejected() {
         let (_bare, first, second) = bare_remote_and_two_clones();
         second.commit_file("theirs.txt", "theirs\n", "their change");
-        run_push(second.path(), &to_main(), false).unwrap();
+        run_push(
+            second.path(),
+            &to_main(),
+            false,
+            &OperationCancel::default(),
+        )
+        .unwrap();
         first.commit_file("ours.txt", "ours\n", "our change");
 
-        let error = run_push(first.path(), &to_main(), false).unwrap_err();
+        let error =
+            run_push(first.path(), &to_main(), false, &OperationCancel::default()).unwrap_err();
 
         assert_eq!(failure_of(&error), Some(OperationFailure::PushRejected));
         assert_eq!(
@@ -1429,11 +1559,18 @@ mod tests {
     fn a_force_push_does_not_drop_commits_that_were_only_fetched() {
         let (bare, first, second) = bare_remote_and_two_clones();
         let theirs = second.commit_file("theirs.txt", "theirs\n", "their change");
-        run_push(second.path(), &to_main(), false).unwrap();
+        run_push(
+            second.path(),
+            &to_main(),
+            false,
+            &OperationCancel::default(),
+        )
+        .unwrap();
         first.commit_file("ours.txt", "ours\n", "our change");
         git(&first, &["fetch", "origin"]);
 
-        let error = run_push(first.path(), &to_main(), true).unwrap_err();
+        let error =
+            run_push(first.path(), &to_main(), true, &OperationCancel::default()).unwrap_err();
 
         assert_eq!(failure_of(&error), Some(OperationFailure::PushRejected));
         assert_eq!(remote_main(&bare), theirs);
@@ -1443,10 +1580,10 @@ mod tests {
     fn a_force_push_replaces_the_branchs_own_rewritten_commit() {
         let (bare, first, _second) = bare_remote_and_two_clones();
         first.commit_file("ours.txt", "ours\n", "our change");
-        run_push(first.path(), &to_main(), false).unwrap();
+        run_push(first.path(), &to_main(), false, &OperationCancel::default()).unwrap();
         git(&first, &["commit", "--amend", "-m", "our change, reworded"]);
 
-        run_push(first.path(), &to_main(), true).unwrap();
+        run_push(first.path(), &to_main(), true, &OperationCancel::default()).unwrap();
 
         assert_eq!(remote_main(&bare), first.head_oid());
     }
