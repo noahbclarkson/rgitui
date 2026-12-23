@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, Task};
-use rgitui_git::{GitProject, HeadMove, HeadPosition, HeadRestore, ResetMode, Reversal};
+use rgitui_git::{
+    GitProject, HeadMove, HeadPosition, HeadRestore, ResetMode, Reversal, UndoneCommit,
+};
 use rgitui_i18n::{msg, t, Message};
 
 use crate::ToastKind;
@@ -451,6 +453,13 @@ impl Workspace {
                 return;
             }
         };
+        let commit_panel = self.tabs[tab_index].commit_panel.downgrade();
+        let from_panel = match &reversal {
+            Reversal::MoveHead(head_move) if head_move.restore == HeadRestore::Commit => {
+                Some(head_move.clone())
+            }
+            _ => None,
+        };
         let task = project.update(cx, |proj, cx| {
             proj.reverse_at(
                 reversal,
@@ -463,6 +472,20 @@ impl Workspace {
         self.undo_stack.undoing = true;
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let result = task.await;
+            if let Some(head_move) = from_panel.filter(|_| result.is_ok()) {
+                let path = undo.worktree_path.clone();
+                let commit = cx
+                    .background_executor()
+                    .spawn(async move { UndoneCommit::read(&path, &head_move) })
+                    .await;
+                if let Some(commit) = commit {
+                    commit_panel
+                        .update(cx, |panel, cx| {
+                            panel.restore_undone_message(&undo.worktree_path, &commit, cx)
+                        })
+                        .ok();
+                }
+            }
             this.update(cx, |this, cx| {
                 this.undo_stack.undoing = false;
                 // Moving what is in the way and undoing again then works.

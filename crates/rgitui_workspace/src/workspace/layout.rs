@@ -1009,8 +1009,7 @@ impl Render for Workspace {
                             el.child(
                                 Button::new("conflict-continue", t!("workspace.conflict.continue"))
                                     .size(ButtonSize::Compact)
-                                    .style(ButtonStyle::Filled)
-                                    .color(Color::Success)
+                                    .style(ButtonStyle::Primary)
                                     .disabled(has_conflicts)
                                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                         this.execute_command(CommandId::ContinueMerge, cx);

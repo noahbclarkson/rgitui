@@ -140,7 +140,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::sparse_repo;
     use super::*;
-    use rgitui_test_support::TempRepo;
 
     #[test]
     fn the_files_a_sparse_checkout_leaves_out_are_not_deleted() {

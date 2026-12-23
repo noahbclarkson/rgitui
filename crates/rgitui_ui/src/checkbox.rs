@@ -106,6 +106,7 @@ impl RenderOnce for Checkbox {
             .flex()
             .items_center()
             .justify_center()
+            .flex_shrink_0()
             .w(px(16.))
             .h(px(16.))
             .rounded(Radius::SMALL)

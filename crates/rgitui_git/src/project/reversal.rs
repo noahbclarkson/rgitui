@@ -96,6 +96,28 @@ impl HeadMove {
     }
 }
 
+/// A commit that was taken back, as far as writing it again needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoneCommit {
+    pub message: String,
+    /// The commit it had replaced, if it was an amend.
+    pub amends: Option<git2::Oid>,
+}
+
+impl UndoneCommit {
+    /// Reads the commit `head_move` took back. No ref points at it any more,
+    /// but git keeps it for weeks.
+    pub fn read(worktree_path: &Path, head_move: &HeadMove) -> Option<Self> {
+        let repo = Repository::open(worktree_path).ok()?;
+        let commit = repo.find_commit(head_move.after.oid).ok()?;
+        let added = commit.parent_ids().any(|oid| oid == head_move.before);
+        Some(Self {
+            message: String::from_utf8_lossy(commit.message_bytes()).into_owned(),
+            amends: (!added).then_some(head_move.before),
+        })
+    }
+}
+
 /// A deleted local branch, with what brings it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedBranch {
@@ -613,6 +635,12 @@ mod tests {
         undo(&repo, &reversal).unwrap();
 
         assert_eq!(porcelain(repo.path()), "M  a.txt\n M b.txt\n");
+        let Reversal::MoveHead(head_move) = reversal else {
+            unreachable!();
+        };
+        let undone = UndoneCommit::read(repo.path(), &head_move).unwrap();
+        assert_eq!(undone.message.trim_end(), "second");
+        assert_eq!(undone.amends, None);
     }
 
     #[test]
@@ -676,10 +704,17 @@ mod tests {
         git(repo.path(), &["commit", "-q", "--amend", "-m", "reworded"]);
         let head_move = HeadMove::between(&before, position(&repo), HeadRestore::Commit).unwrap();
 
-        undo(&repo, &Reversal::MoveHead(head_move)).unwrap();
+        undo(&repo, &Reversal::MoveHead(head_move.clone())).unwrap();
 
         assert_eq!(repo.head_oid(), before.oid);
         assert_eq!(repo.repo().state(), git2::RepositoryState::Clean);
+        assert_eq!(
+            UndoneCommit::read(repo.path(), &head_move),
+            Some(UndoneCommit {
+                message: "reworded\n".into(),
+                amends: Some(before.oid),
+            })
+        );
     }
 
     #[test]

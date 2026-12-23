@@ -11,6 +11,7 @@ mod branch_health_panel;
 mod cache;
 mod command_palette;
 mod commit_panel;
+mod commit_trailers;
 mod confirm_dialog;
 mod create_pr_dialog;
 mod detail_panel;

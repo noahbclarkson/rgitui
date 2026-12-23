@@ -193,23 +193,28 @@ pub(super) fn update_commit_panel_for_active_worktree(
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
-    let (staged_count, stopped) = {
+    let (staged_count, stopped, worktree_path, head, has_conflicts) = {
         let proj = tab.project.read(cx);
         let (status, worktree_path) = active_worktree_status(tab, proj);
         let state = proj.repo_state_at(&worktree_path);
         let head = proj
             .worktree_at(&worktree_path)
             .and_then(|worktree| worktree.head_oid);
+        let has_conflicts = proj.has_conflicts_at(&worktree_path);
         (
             status.staged.len(),
             state.continue_subcommand().map(|_| StoppedOperation {
-                worktree_path,
+                worktree_path: worktree_path.clone(),
                 state,
                 head,
             }),
+            worktree_path,
+            head,
+            has_conflicts,
         )
     };
     let wants_message = tab.commit_panel.update(cx, |commit_panel, cx| {
+        commit_panel.set_commit_target(&worktree_path, head, has_conflicts, cx);
         commit_panel.set_staged_count(staged_count, cx);
         commit_panel.set_stopped_operation(stopped.clone(), cx)
     });
@@ -3337,38 +3342,37 @@ pub(super) fn subscribe_commit_panel(
         move |this, _cp, event: &CommitPanelEvent, cx| match event {
             CommitPanelEvent::CommitRequested {
                 message,
+                worktree_path,
                 amend,
+                replaces,
                 skip_hooks,
             } => {
-                let worktree_path = this.effective_worktree_path(cx);
+                let worktree_path = worktree_path
+                    .clone()
+                    .unwrap_or_else(|| this.effective_worktree_path(cx));
                 // Capture the pre-commit HEAD of the worktree the commit targets
                 // (not the main repo's log, which may be a different branch) so a
                 // later undo moves back the branch the commit was actually made on.
                 let before = project.read(cx).head_position_at(&worktree_path);
-                let msg = message.clone();
                 let is_amend = *amend;
                 let options = rgitui_git::CommitOptions {
                     amend: is_amend,
                     skip_hooks: *skip_hooks,
+                    replaces: *replaces,
                 };
                 let commit = project.update(cx, |proj, cx| {
-                    proj.commit_at(&msg, options, &worktree_path, cx)
+                    proj.commit_at(message, options, &worktree_path, cx)
                 });
-                commit_panel_ref.update(cx, |cp, cx| {
-                    cp.set_message(String::new(), cx);
-                });
-                // The panel cleared itself when the commit was requested; if
-                // the commit fails, give the message back rather than losing it.
                 let panel = commit_panel_ref.downgrade();
-                let failed_message = msg.clone();
                 let project = project.clone();
                 cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-                    if commit.await.is_err() {
-                        panel
-                            .update(cx, |cp, cx| {
-                                cp.restore_failed_message(failed_message, is_amend, cx)
-                            })
-                            .ok();
+                    let committed = commit.await.is_ok();
+                    panel
+                        .update(cx, |cp, cx| {
+                            cp.commit_finished(&worktree_path, committed, cx)
+                        })
+                        .ok();
+                    if !committed {
                         return;
                     }
                     this.update(cx, |this, cx| {
@@ -3396,7 +3400,27 @@ pub(super) fn subscribe_commit_panel(
                 let worktree_path = this.effective_worktree_path(cx);
                 if let Some(message) = head_message(&project, &worktree_path, cx) {
                     commit_panel_ref.update(cx, |cp, cx| cp.prefill_amend_message(message, cx));
+                    return;
                 }
+                // Not among the loaded commits: an author filter hides it.
+                let panel = commit_panel_ref.downgrade();
+                let path = worktree_path.clone();
+                let message = cx
+                    .background_executor()
+                    .spawn(async move { rgitui_git::head_commit_message(&path) });
+                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                    let Some(message) = message.await else {
+                        return;
+                    };
+                    panel
+                        .update(cx, |cp, cx| {
+                            if cp.commits_to(&worktree_path) {
+                                cp.prefill_amend_message(message, cx)
+                            }
+                        })
+                        .ok();
+                })
+                .detach();
             }
             CommitPanelEvent::GenerateAiMessage => {
                 start_ai_generation(this, &project, &ai, CommitAiRequest::Generate, cx);
@@ -3472,6 +3496,9 @@ pub(super) fn start_ai_generation(
         return;
     };
     let commit_panel = tab.commit_panel.clone();
+    if commit_panel.read(cx).is_committing() {
+        return;
+    }
     let amend = commit_panel.read(cx).is_amending();
 
     let settings_state = cx.global::<rgitui_settings::SettingsState>();
