@@ -200,7 +200,7 @@ impl Workspace {
                     proj.repo_path().to_path_buf(),
                 )
             };
-            if crate::avatar_resolver::avatars_enabled_in(cx) {
+            if rgitui_ui::avatars_enabled(cx) {
                 crate::avatar_resolver::resolve_avatars(authors, cx);
             }
             let worktree_graph_infos = super::events::build_worktree_graph_infos(&worktrees);

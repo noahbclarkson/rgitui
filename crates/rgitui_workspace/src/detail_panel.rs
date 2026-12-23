@@ -18,9 +18,9 @@ use rgitui_i18n::{key, t, tp};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    resize_handle, scrollable, AvatarCache, Button, ButtonSize, ButtonStyle, DiffStat, EmptyState,
-    Icon, IconButton, IconName, IconSize, Label, LabelSize, Scrollbar, TextInput, TextInputEvent,
-    Tooltip,
+    resize_handle, scrollable, shown_avatar_url, Button, ButtonSize, ButtonStyle, DiffStat,
+    EmptyState, Icon, IconButton, IconName, IconSize, Label, LabelSize, Scrollbar, TextInput,
+    TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -1482,10 +1482,7 @@ impl DetailPanel {
             let co_name: SharedString = co_author.name.clone().into();
             let co_email: SharedString = format!("<{}>", co_author.email).into();
 
-            let avatar_url = cx
-                .try_global::<AvatarCache>()
-                .and_then(|cache| cache.avatar_url(&co_author.email))
-                .map(|s| s.to_string());
+            let avatar_url = shown_avatar_url(&co_author.email, cx);
 
             let avatar_circle =
                 self.render_avatar(avatar_url, initials, avatar_bg, avatar_text_color, px(16.));
@@ -2253,10 +2250,7 @@ impl Render for DetailPanel {
         );
 
         // -- Who, when and which --
-        let avatar_url = cx
-            .try_global::<AvatarCache>()
-            .and_then(|cache| cache.avatar_url(&commit.author.email))
-            .map(|s| s.to_string());
+        let avatar_url = shown_avatar_url(&commit.author.email, cx);
         let avatar_circle = self.render_avatar(
             avatar_url,
             initials,

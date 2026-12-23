@@ -610,8 +610,8 @@ pub struct AppSettings {
     pub confirm_destructive_operations: bool,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
-    /// Look up commit author avatars over the network. Off by default so
-    /// opening a repository makes no avatar requests until the user opts in.
+    /// Fetch avatars over the network, for commit authors and GitHub users.
+    /// Off by default so nothing is requested until the user opts in.
     #[serde(default = "default_fetch_avatars")]
     pub fetch_avatars: bool,
     /// Load images embedded in pull request, issue and comment Markdown from
@@ -2689,6 +2689,7 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::write(path, bytes)
     }
 }
+
 /// Initialize settings. Must be called during app init.
 pub fn init(cx: &mut App) {
     let mut state = SettingsState::load(settings_path(), Arc::new(SystemKeyring));
