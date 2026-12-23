@@ -10,7 +10,7 @@ use rgitui_ai::{AiEvent, AiGenerator, GenerationId};
 use rgitui_diff::{ConflictResolution, DiffOperation, DiffSource, DiffViewer, DiffViewerEvent};
 use rgitui_git::{
     CommitCheckout, CommitInfo, GitOperationKind, GitOperationState, GitProject, GitProjectEvent,
-    RebaseEntryAction, RebasePlanEntry, Signature,
+    HeadRestore, RebaseEntryAction, RebasePlanEntry, ResetMode, Reversal, Signature,
 };
 use rgitui_graph::{GraphView, GraphViewEvent, WorktreeGraphInfo};
 use rgitui_i18n::msg;
@@ -29,6 +29,7 @@ use crate::{
     WorktreeDialog, WorktreeDialogEvent,
 };
 
+use super::undo::short_oid;
 use super::{
     ActiveOperation, AiGenerationTarget, BottomPanelMode, OperationOutput, UndoAction,
     ViewCacheKey, ViewCaches, Workspace,
@@ -92,7 +93,15 @@ pub(super) fn active_branch_ahead_behind(
         .unwrap_or((0, 0))
 }
 
-fn active_worktree_status(
+fn stash_by_oid(project: &GitProject, oid: git2::Oid) -> Option<rgitui_git::StashEntry> {
+    project
+        .stashes()
+        .iter()
+        .find(|stash| stash.oid == oid)
+        .cloned()
+}
+
+pub(super) fn active_worktree_status(
     tab: &super::ProjectTab,
     proj: &GitProject,
 ) -> (
@@ -564,15 +573,15 @@ pub(super) fn subscribe_stash_branch_dialog(
     cx.subscribe(
         stash_branch_dialog,
         |this, _d, event: &StashBranchDialogEvent, cx| match event {
-            StashBranchDialogEvent::CreateBranch { name, stash_index } => {
+            StashBranchDialogEvent::CreateBranch { name, stash } => {
                 if let Some(tab) = this.tabs.get(this.active_tab) {
                     let project = tab.project.clone();
                     let name = name.clone();
-                    let idx = *stash_index;
+                    let stash = *stash;
                     let worktree_path = this.effective_worktree_path(cx);
                     // Reports its own progress and outcome.
                     project.update(cx, |proj, cx| {
-                        proj.stash_branch_at(&name, idx, &worktree_path, cx)
+                        proj.stash_branch_at(&name, stash, &worktree_path, cx)
                             .detach();
                     });
                 }
@@ -680,162 +689,80 @@ pub(super) fn subscribe_confirm_dialog(
                                     .detach();
                             });
                         }
-                        ConfirmAction::ForcePush => {
+                        ConfirmAction::ForcePush { .. } => {
                             let worktree_path = this.effective_worktree_path(cx);
                             project.update(cx, |proj, cx| {
                                 proj.push_default_at(true, &worktree_path, cx).detach();
                             });
                         }
-                        ConfirmAction::BranchDelete(name) => {
-                            let tip_oid = project
-                                .read(cx)
-                                .branches()
-                                .iter()
-                                .find(|b| b.name == *name)
-                                .and_then(|b| b.tip_oid)
-                                .map(|oid| oid.to_string());
-                            let name = name.clone();
-                            project.update(cx, |proj, cx| {
-                                proj.delete_branch(&name, cx).detach();
-                            });
-                            if let Some(oid_hex) = tip_oid {
-                                this.push_undo(
-                                    msg!("workspace.undo.label.delete_branch", branch = &name),
-                                    UndoAction::RecreateBranch { name, oid_hex },
-                                    cx,
-                                );
-                                this.show_toast(
-                                    rgitui_i18n::t!("workspace.undo.hint.branch_deleted"),
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            }
+                        ConfirmAction::BranchDelete { name, .. } => {
+                            let label = msg!("workspace.undo.label.delete_branch", branch = name);
+                            let task = project.update(cx, |proj, cx| proj.delete_branch(name, cx));
+                            this.push_undo_after(
+                                &project,
+                                this.effective_worktree_path(cx),
+                                task,
+                                |branch| Some((label, Reversal::RestoreBranch(branch))),
+                                cx,
+                            );
                         }
-                        ConfirmAction::StashDrop(index) => {
-                            let index = *index;
-                            project.update(cx, |proj, cx| {
-                                proj.stash_drop(index, cx).detach();
-                            });
+                        ConfirmAction::StashDrop { oid, .. } => {
+                            let task = project.update(cx, |proj, cx| proj.stash_drop(*oid, cx));
+                            this.push_undo_after(
+                                &project,
+                                this.effective_worktree_path(cx),
+                                task,
+                                |stash| {
+                                    let label = msg!(
+                                        "workspace.undo.label.drop_stash",
+                                        message = &stash.message
+                                    );
+                                    Some((label, Reversal::RestoreStash(stash)))
+                                },
+                                cx,
+                            );
                         }
-                        ConfirmAction::DiscardAll => {
-                            // Discard what the user is *looking at*. Reading the
-                            // main checkout's status here meant confirming
-                            // "discard all" while inspecting a worktree stashed
-                            // the main repository's work instead.
+                        ConfirmAction::DiscardAll { .. } => {
+                            // Discard what the user is *looking at*, which is
+                            // not the main checkout while inspecting a worktree.
                             let worktree_path = this.effective_worktree_path(cx);
-                            let has_changes = this
-                                .tabs
-                                .get(this.active_tab)
-                                .map(|tab| {
-                                    let (status, _) =
-                                        active_worktree_status(tab, tab.project.read(cx));
-                                    !status.staged.is_empty() || !status.unstaged.is_empty()
-                                })
-                                .unwrap_or(false);
-                            if has_changes {
-                                project.update(cx, |proj, cx| {
-                                    proj.stash_save_at(
-                                        Some("rgitui-undo-discard"),
-                                        false,
-                                        &worktree_path,
-                                        cx,
-                                    )
-                                    .detach();
-                                });
-                                this.push_undo(
-                                    msg!("workspace.undo.label.discard_all"),
-                                    UndoAction::PopStash(0),
-                                    cx,
-                                );
-                                this.show_toast(
-                                    rgitui_i18n::t!("workspace.undo.hint.changes_discarded"),
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            }
+                            let task = project
+                                .update(cx, |proj, cx| proj.discard_all_at(&worktree_path, cx));
+                            this.push_undo_after(
+                                &project,
+                                worktree_path,
+                                task,
+                                |reversal| {
+                                    Some((msg!("workspace.undo.label.discard_all"), reversal))
+                                },
+                                cx,
+                            );
                         }
-                        ConfirmAction::CleanUntracked => {
+                        ConfirmAction::CleanUntracked { .. } => {
                             let worktree_path = this.effective_worktree_path(cx);
                             project.update(cx, |proj, cx| {
                                 proj.clean_untracked_at(&worktree_path, cx).detach();
                             });
                         }
                         ConfirmAction::TagDelete(name) => {
-                            let tag_oid = project
-                                .read(cx)
-                                .tags()
-                                .iter()
-                                .find(|t| t.name == *name)
-                                .map(|t| t.oid.to_string());
-                            let name = name.clone();
-                            project.update(cx, |proj, cx| {
-                                proj.delete_tag(&name, cx).detach();
-                            });
-                            if let Some(oid_hex) = tag_oid {
-                                this.push_undo(
-                                    msg!("workspace.undo.label.delete_tag", tag = &name),
-                                    UndoAction::RecreateTag { name, oid_hex },
-                                    cx,
-                                );
-                                this.show_toast(
-                                    rgitui_i18n::t!("workspace.undo.hint.tag_deleted"),
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            }
+                            let label = msg!("workspace.undo.label.delete_tag", tag = name);
+                            let task = project.update(cx, |proj, cx| proj.delete_tag(name, cx));
+                            this.push_undo_after(
+                                &project,
+                                this.effective_worktree_path(cx),
+                                task,
+                                |tag| Some((label, Reversal::RestoreTag(tag))),
+                                cx,
+                            );
                         }
                         ConfirmAction::ResetHard(target) => {
-                            let target = target.clone();
-                            let worktree_path = this.effective_worktree_path(cx);
-                            // The graph's first row is the repository-wide log,
-                            // which is a different branch's tip whenever the
-                            // inspected worktree is on its own branch. Undo has
-                            // to put back the HEAD the reset moved, so it is
-                            // read from that worktree, as the commit path does.
-                            let previous_head_oid = project
-                                .read(cx)
-                                .head_oid_at(&worktree_path)
-                                .map(|oid| oid.to_string());
-                            project.update(cx, |proj, cx| {
-                                if let Ok(oid) = git2::Oid::from_str(&target) {
-                                    proj.reset_to_commit_at(oid, &worktree_path, cx).detach();
-                                } else {
-                                    proj.reset_hard_at(&worktree_path, cx).detach();
-                                }
-                            });
-                            if let Some(oid_hex) = previous_head_oid {
-                                this.push_undo(
-                                    msg!(
-                                        "workspace.undo.label.reset",
-                                        commit = &target[..7.min(target.len())]
-                                    ),
-                                    UndoAction::ResetTo(oid_hex),
-                                    cx,
-                                );
-                                this.show_toast(
-                                    rgitui_i18n::t!("workspace.undo.hint.reset"),
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            }
+                            this.reset(&project, ResetMode::Hard, target, cx);
                         }
                         ConfirmAction::ResetSoft(target) => {
-                            let target = target.clone();
-                            let worktree_path = this.effective_worktree_path(cx);
-                            project.update(cx, |proj, cx| {
-                                if let Ok(oid) = git2::Oid::from_str(&target) {
-                                    proj.reset_soft_at(oid, &worktree_path, cx).detach();
-                                }
-                            });
+                            this.reset(&project, ResetMode::Soft, target, cx);
                         }
                         ConfirmAction::ResetMixed(target) => {
-                            let target = target.clone();
-                            let worktree_path = this.effective_worktree_path(cx);
-                            project.update(cx, |proj, cx| {
-                                if let Ok(oid) = git2::Oid::from_str(&target) {
-                                    proj.reset_mixed_at(oid, &worktree_path, cx).detach();
-                                }
-                            });
+                            this.reset(&project, ResetMode::Mixed, target, cx);
                         }
                         ConfirmAction::RemoveRemote(name) => {
                             let name = name.clone();
@@ -1460,6 +1387,12 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                             });
                             this.schedule_operation_output_auto_hide(now, cx);
                         }
+                        this.operations.last_success = announce.then(|| {
+                            (
+                                project.read(cx).repo_path().to_path_buf(),
+                                update.summary.clone(),
+                            )
+                        });
                         if announce {
                             this.show_toast(update.summary.translated(), ToastKind::Success, cx);
                         }
@@ -1705,8 +1638,8 @@ pub(super) fn subscribe_sidebar(
                     cd.show_visible(ConfirmAction::DiscardFile(path), cx);
                 });
             }
-            SidebarEvent::StashSelected(index) => {
-                let idx = *index;
+            SidebarEvent::StashSelected(oid) => {
+                let oid = *oid;
                 let repo_path = project.read(cx).repo_path().to_path_buf();
                 let dv = diff_viewer.clone();
                 let dp = detail_panel_ref.clone();
@@ -1714,7 +1647,8 @@ pub(super) fn subscribe_sidebar(
                 let stash_info = project
                     .read(cx)
                     .stashes()
-                    .get(idx)
+                    .iter()
+                    .find(|stash| stash.oid == oid)
                     .map(|s| (s.message.clone(), s.oid));
                 let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
                 let options = diff_content_options(cx);
@@ -1722,7 +1656,7 @@ pub(super) fn subscribe_sidebar(
                     let result = cx
                         .background_executor()
                         .spawn(
-                            async move { rgitui_git::compute_stash_diff(&repo_path, idx, options) },
+                            async move { rgitui_git::compute_stash_diff(&repo_path, oid, options) },
                         )
                         .await;
                     cx.update(|cx| {
@@ -1751,7 +1685,7 @@ pub(super) fn subscribe_sidebar(
                                         log::warn!(
                                             "stash {} is missing from the cached stash list; \
                                          skipping its diff",
-                                            idx
+                                            oid
                                         );
                                         dv.update(cx, |dv, cx| dv.clear(cx));
                                     }
@@ -1896,11 +1830,11 @@ pub(super) fn subscribe_sidebar(
                     cd.show_visible(ConfirmAction::TagDelete(name), cx);
                 });
             }
-            SidebarEvent::StashApply(index) => {
-                let index = *index;
+            SidebarEvent::StashApply(oid) => {
+                let oid = *oid;
                 let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.stash_apply_at(index, &worktree_path, cx).detach();
+                    proj.stash_apply_at(oid, &worktree_path, cx).detach();
                 });
             }
             SidebarEvent::BranchRename(name) => {
@@ -1910,25 +1844,27 @@ pub(super) fn subscribe_sidebar(
                     rd.show_visible(name, taken, cx);
                 });
             }
-            SidebarEvent::StashDrop(index) => {
-                let index = *index;
-                this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::StashDrop(index), cx);
-                });
+            SidebarEvent::StashDrop(oid) => {
+                if let Some(stash) = stash_by_oid(project.read(cx), *oid) {
+                    this.dialogs.confirm_dialog.update(cx, |cd, cx| {
+                        cd.show_visible(ConfirmAction::drop_stash(&stash), cx);
+                    });
+                }
             }
-            SidebarEvent::StashPop(index) => {
-                let index = *index;
+            SidebarEvent::StashPop(oid) => {
+                let oid = *oid;
                 let worktree_path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.stash_pop_at(index, &worktree_path, cx).detach();
+                    proj.stash_pop_at(oid, &worktree_path, cx).detach();
                 });
             }
-            SidebarEvent::StashBranch(index) => {
-                let index = *index;
-                let taken = this.local_branch_names(cx);
-                this.dialogs.stash_branch_dialog.update(cx, |d, cx| {
-                    d.show_visible(index, taken, cx);
-                });
+            SidebarEvent::StashBranch(oid) => {
+                if let Some(stash) = stash_by_oid(project.read(cx), *oid) {
+                    let taken = this.local_branch_names(cx);
+                    this.dialogs.stash_branch_dialog.update(cx, |d, cx| {
+                        d.show_visible(stash, taken, cx);
+                    });
+                }
             }
             SidebarEvent::ToggleDir(dir_key) => {
                 let (prefix, dir) = dir_key.split_once(':').unwrap_or(("", ""));
@@ -2345,52 +2281,10 @@ pub(super) fn subscribe_graph(
                     }
                 }
                 GraphViewEvent::CherryPick(oid) => {
-                    let oid = *oid;
-                    let worktree_path = this.effective_worktree_path(cx);
-                    // The HEAD the undo will reset to, read from the checkout
-                    // the cherry-pick is about to change. The repository-wide log's
-                    // HEAD row is the main checkout's branch, which is a
-                    // different commit whenever a worktree is being inspected.
-                    let previous_head_oid: Option<String> = project
-                        .read(cx)
-                        .head_oid_at(&worktree_path)
-                        .map(|oid| oid.to_string());
-
-                    project.update(cx, |proj, cx| {
-                        proj.cherry_pick_at(oid, &worktree_path, cx).detach();
-                    });
-
-                    if let Some(oid_hex) = previous_head_oid {
-                        let label = msg!(
-                            "workspace.undo.label.cherry_pick",
-                            commit = &oid_hex[..7.min(oid_hex.len())]
-                        );
-                        this.push_undo(label, UndoAction::ResetTo(oid_hex), cx);
-                    }
+                    this.cherry_pick(&project, *oid, cx);
                 }
                 GraphViewEvent::RevertCommit(oid) => {
-                    let oid = *oid;
-                    let worktree_path = this.effective_worktree_path(cx);
-                    // The HEAD the undo will reset to, read from the checkout
-                    // the revert is about to change. The repository-wide log's
-                    // HEAD row is the main checkout's branch, which is a
-                    // different commit whenever a worktree is being inspected.
-                    let previous_head_oid: Option<String> = project
-                        .read(cx)
-                        .head_oid_at(&worktree_path)
-                        .map(|oid| oid.to_string());
-
-                    project.update(cx, |proj, cx| {
-                        proj.revert_commit_at(oid, &worktree_path, cx).detach();
-                    });
-
-                    if let Some(oid_hex) = previous_head_oid {
-                        let label = msg!(
-                            "workspace.undo.label.revert",
-                            commit = &oid_hex[..7.min(oid_hex.len())]
-                        );
-                        this.push_undo(label, UndoAction::ResetTo(oid_hex), cx);
-                    }
+                    this.revert(&project, *oid, cx);
                 }
                 GraphViewEvent::CreateBranchAtCommit(oid) => {
                     let sha = oid.to_string();
@@ -2523,10 +2417,15 @@ pub(super) fn subscribe_graph(
                         td.show_visible(oid, taken, cx);
                     });
                 }
-                GraphViewEvent::ResetToCommit(oid) => {
-                    let oid = *oid;
+                GraphViewEvent::ResetToCommit(oid, mode) => {
+                    let target = oid.to_string();
+                    let action = match mode {
+                        ResetMode::Soft => ConfirmAction::ResetSoft(target),
+                        ResetMode::Mixed => ConfirmAction::ResetMixed(target),
+                        ResetMode::Hard => ConfirmAction::ResetHard(target),
+                    };
                     this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                        cd.show_visible(ConfirmAction::ResetHard(oid.to_string()), cx);
+                        cd.show_visible(action, cx);
                     });
                 }
                 GraphViewEvent::BisectGood(oid) => {
@@ -2676,24 +2575,7 @@ pub(super) fn subscribe_detail_panel(
             DetailPanelEvent::CherryPick(sha) => {
                 if let Some(project) = this.active_project().cloned() {
                     if let Ok(oid) = git2::Oid::from_str(sha) {
-                        // Capture HEAD before cherry-pick for undo support
-                        let worktree_path = this.effective_worktree_path(cx);
-                        let previous_head_oid: Option<String> = project
-                            .read(cx)
-                            .head_oid_at(&worktree_path)
-                            .map(|oid| oid.to_string());
-
-                        project.update(cx, |proj, cx| {
-                            proj.cherry_pick_at(oid, &worktree_path, cx).detach();
-                        });
-
-                        if let Some(oid_hex) = previous_head_oid {
-                            let label = msg!(
-                                "workspace.undo.label.cherry_pick",
-                                commit = &oid_hex[..7.min(oid_hex.len())]
-                            );
-                            this.push_undo(label, UndoAction::ResetTo(oid_hex), cx);
-                        }
+                        this.cherry_pick(&project, oid, cx);
                     }
                 }
             }
@@ -2872,28 +2754,18 @@ fn reload_diff(
             let Ok(oid) = git2::Oid::from_str(oid) else {
                 return show(Err(anyhow::anyhow!("'{oid}' is not a commit id")), cx);
             };
-            let stash_index = match kind {
-                DiffSource::Stash(_) => {
-                    let index = tab
-                        .project
-                        .read(cx)
-                        .stashes()
-                        .iter()
-                        .position(|stash| stash.oid == oid);
-                    let Some(index) = index else {
-                        return show(
-                            Err(anyhow::anyhow!("This stash entry no longer exists.")),
-                            cx,
-                        );
-                    };
-                    Some(index)
-                }
-                _ => None,
-            };
+            let is_stash = matches!(kind, DiffSource::Stash(_));
+            if is_stash && stash_by_oid(tab.project.read(cx), oid).is_none() {
+                return show(
+                    Err(anyhow::anyhow!("This stash entry no longer exists.")),
+                    cx,
+                );
+            }
             let cache = caches.diff.clone();
-            let cached = match stash_index {
-                None => cache.lock().unwrap().get(&CommitDiffKey { oid, options }),
-                Some(_) => None,
+            let cached = if is_stash {
+                None
+            } else {
+                cache.lock().unwrap().get(&CommitDiffKey { oid, options })
             };
             cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                 let result = match cached {
@@ -2901,11 +2773,10 @@ fn reload_diff(
                     None => cx
                         .background_executor()
                         .spawn(async move {
-                            match stash_index {
-                                Some(index) => {
-                                    rgitui_git::compute_stash_diff(&repo_path, index, options)
-                                }
-                                None => rgitui_git::compute_commit_diff(&repo_path, oid, options),
+                            if is_stash {
+                                rgitui_git::compute_stash_diff(&repo_path, oid, options)
+                            } else {
+                                rgitui_git::compute_commit_diff(&repo_path, oid, options)
                             }
                         })
                         .await
@@ -2916,7 +2787,7 @@ fn reload_diff(
                         Ok(commit_diff) => commit_diff,
                         Err(error) => return show(Err(error), cx),
                     };
-                    if stash_index.is_none() {
+                    if !is_stash {
                         cache
                             .lock()
                             .unwrap()
@@ -3420,11 +3291,8 @@ pub(super) fn subscribe_commit_panel(
                 let worktree_path = this.effective_worktree_path(cx);
                 // Capture the pre-commit HEAD of the worktree the commit targets
                 // (not the main repo's log, which may be a different branch) so a
-                // later undo soft-resets the branch the commit was actually made on.
-                let previous_head_oid = project
-                    .read(cx)
-                    .head_oid_at(&worktree_path)
-                    .map(|o| o.to_string());
+                // later undo moves back the branch the commit was actually made on.
+                let before = project.read(cx).head_position_at(&worktree_path);
                 let msg = message.clone();
                 let is_amend = *amend;
                 let options = rgitui_git::CommitOptions {
@@ -3441,25 +3309,36 @@ pub(super) fn subscribe_commit_panel(
                 // the commit fails, give the message back rather than losing it.
                 let panel = commit_panel_ref.downgrade();
                 let failed_message = msg.clone();
-                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                let project = project.clone();
+                cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
                     if commit.await.is_err() {
                         panel
                             .update(cx, |cp, cx| {
                                 cp.restore_failed_message(failed_message, is_amend, cx)
                             })
                             .ok();
+                        return;
                     }
-                })
-                .detach();
-                if !is_amend {
-                    if let Some(oid_hex) = previous_head_oid {
-                        this.push_undo(
-                            msg!("workspace.undo.label.commit"),
-                            UndoAction::SoftResetHead(oid_hex),
+                    this.update(cx, |this, cx| {
+                        this.push_head_undo(
+                            &project,
+                            before,
+                            &worktree_path,
+                            HeadRestore::Commit,
+                            |made| {
+                                let commit = short_oid(made);
+                                if is_amend {
+                                    msg!("workspace.undo.label.amend", commit = commit)
+                                } else {
+                                    msg!("workspace.undo.label.commit", commit = commit)
+                                }
+                            },
                             cx,
                         );
-                    }
-                }
+                    })
+                    .ok();
+                })
+                .detach();
             }
             CommitPanelEvent::AmendRequested => {
                 let worktree_path = this.effective_worktree_path(cx);
@@ -3691,10 +3570,7 @@ pub(super) fn subscribe_toolbar(
                 });
             }
             ToolbarEvent::StashPop => {
-                let worktree_path = this.effective_worktree_path(cx);
-                _project.update(cx, |proj, cx| {
-                    proj.stash_pop_at(0, &worktree_path, cx).detach();
-                });
+                this.pop_latest_stash(cx);
             }
             ToolbarEvent::Branch => {
                 let taken = this.local_branch_names(cx);

@@ -95,17 +95,17 @@ impl StashesPanel {
             .unwrap_or_default()
     }
 
-    fn apply_stash(&self, index: usize, cx: &mut Context<Self>) {
+    fn apply_stash(&self, stash: &StashEntry, cx: &mut Context<Self>) {
         let Some(proj) = self.project.upgrade() else {
             return;
         };
         let worktree_path = self.target_worktree(cx);
         proj.update(cx, |proj, cx| {
-            proj.stash_apply_at(index, &worktree_path, cx).detach();
+            proj.stash_apply_at(stash.oid, &worktree_path, cx).detach();
         });
     }
 
-    fn pop_stash(&self, index: usize, cx: &mut Context<Self>) {
+    fn pop_stash(&self, stash: &StashEntry, cx: &mut Context<Self>) {
         let Some(proj) = self.project.upgrade() else {
             return;
         };
@@ -113,30 +113,30 @@ impl StashesPanel {
         proj.update(cx, |proj, cx| {
             // `pop` removes the entry from a list every worktree shares, so
             // applying it to the wrong one loses it for all of them.
-            proj.stash_pop_at(index, &worktree_path, cx).detach();
+            proj.stash_pop_at(stash.oid, &worktree_path, cx).detach();
         });
     }
 
-    fn drop_stash(&self, index: usize, cx: &mut Context<Self>) {
+    fn drop_stash(&self, stash: &StashEntry, cx: &mut Context<Self>) {
         let Some(ws) = self.workspace.upgrade() else {
             return;
         };
         ws.update(cx, |ws, cx| {
             ws.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                cd.show_visible(crate::ConfirmAction::StashDrop(index), cx);
+                cd.show_visible(crate::ConfirmAction::drop_stash(stash), cx);
             });
         });
     }
 
     /// Open the branch-from-stash dialog for the given stash entry.
-    fn branch_stash(&self, index: usize, cx: &mut Context<Self>) {
+    fn branch_stash(&self, stash: &StashEntry, cx: &mut Context<Self>) {
         let Some(ws) = self.workspace.upgrade() else {
             return;
         };
         ws.update(cx, |ws, cx| {
             let taken = ws.local_branch_names(cx);
             ws.dialogs.stash_branch_dialog.update(cx, |d, cx| {
-                d.show_visible(index, taken, cx);
+                d.show_visible(stash.clone(), taken, cx);
             });
         });
     }
@@ -234,7 +234,6 @@ impl StashesPanel {
                 range
                     .map(|i| {
                         let stash = &stashes[i];
-                        let idx = stash.index;
                         let msg: SharedString = stash.message.clone().into();
                         let meta: SharedString =
                             format!("stash@{{{}}} · {:.7}", stash.index, stash.oid).into();
@@ -245,15 +244,22 @@ impl StashesPanel {
                                       icon: IconName,
                                       color: Color,
                                       tooltip: SharedString,
-                                      run: fn(&StashesPanel, usize, &mut Context<StashesPanel>)| {
+                                      run: fn(
+                            &StashesPanel,
+                            &StashEntry,
+                            &mut Context<StashesPanel>,
+                        )| {
                             let w = weak.clone();
+                            let stash = stash.clone();
                             IconButton::new(ElementId::NamedInteger(id.into(), i as u64), icon)
                                 .size(ButtonSize::Compact)
                                 .color(color)
                                 .tooltip(tooltip)
                                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    w.update(cx, |this: &mut StashesPanel, cx| run(this, idx, cx))
-                                        .ok();
+                                    w.update(cx, |this: &mut StashesPanel, cx| {
+                                        run(this, &stash, cx)
+                                    })
+                                    .ok();
                                 })
                         };
 

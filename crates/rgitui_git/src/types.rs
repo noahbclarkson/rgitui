@@ -740,6 +740,17 @@ pub struct RebasePlanEntry {
     pub action: RebaseEntryAction,
 }
 
+/// What a reset does with the changes between HEAD and the commit it goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetMode {
+    /// Leave them staged.
+    Soft,
+    /// Leave them in the working tree, unstaged.
+    Mixed,
+    /// Discard them, and every uncommitted change to a tracked file.
+    Hard,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitOperationKind {
     Fetch,
@@ -771,6 +782,8 @@ pub enum GitOperationKind {
     ApplyToWorktree,
     /// Removing diff content from another revision out of the working tree.
     RevertInWorktree,
+    /// Taking back an earlier operation.
+    Undo,
 }
 
 impl GitOperationKind {
@@ -822,6 +835,7 @@ impl GitOperationKind {
             GitOperationKind::Clone => msg!("git.operation.clone"),
             GitOperationKind::ApplyToWorktree => msg!("git.operation.apply_to_worktree"),
             GitOperationKind::RevertInWorktree => msg!("git.operation.revert_in_worktree"),
+            GitOperationKind::Undo => msg!("git.operation.undo"),
         }
     }
 }

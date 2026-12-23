@@ -1,10 +1,9 @@
-use std::path::PathBuf;
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use gpui::Context;
-use rgitui_i18n::{msg, msgp, t, Message};
+use gpui::{Context, Entity, Task};
+use rgitui_git::{GitProject, HeadMove, HeadPosition, HeadRestore, ResetMode, Reversal};
+use rgitui_i18n::{msg, t, Message};
 
 use crate::ToastKind;
 
@@ -13,12 +12,20 @@ use super::Workspace;
 /// Maximum number of undo entries to keep in history.
 const MAX_UNDO_HISTORY: usize = 20;
 
-/// Undo entry expiry time in seconds.
-const UNDO_EXPIRY_SECS: u64 = 60;
+/// How long an entry can be undone. Long is safe because every reversal checks
+/// that the repository, or the files, are still as the operation left them.
+const UNDO_EXPIRY: Duration = Duration::from_secs(600);
+
+/// A commit id cut to the seven characters labels show.
+pub(super) fn short_oid(oid: git2::Oid) -> String {
+    format!("{oid:.7}")
+}
 
 /// An undoable operation with the data needed to reverse it.
 #[derive(Debug, Clone)]
 pub struct UndoEntry {
+    /// Assigned by [`UndoStack::push`].
+    id: u64,
     /// What the action did, translated when a toast shows it.
     pub label: Message,
     pub action: UndoAction,
@@ -28,27 +35,18 @@ pub struct UndoEntry {
     /// path so undo can never run against whichever tab happens to be active.
     pub repo_path: PathBuf,
     /// Effective worktree the action targeted (the inspected worktree, or the
-    /// repo path when none). Used to route staging undo to the right index.
+    /// repo path when none).
     pub worktree_path: PathBuf,
+    /// The toast whose button undoes this. It goes once this is undone some
+    /// other way.
+    toast: Option<usize>,
 }
 
 /// The specific reversal strategy for each operation type.
 #[derive(Debug, Clone)]
 pub enum UndoAction {
-    /// Undo discard: pop a hidden stash that was saved before discarding.
-    PopStash(usize),
-    /// Undo branch delete: recreate the branch at the given OID.
-    RecreateBranch { name: String, oid_hex: String },
-    /// Undo tag delete: recreate the tag at the given OID.
-    RecreateTag { name: String, oid_hex: String },
-    /// Undo reset: hard-reset back to the previous HEAD OID.
-    ResetTo(String),
-    /// Undo commit: soft-reset to the previous HEAD OID (preserves changes in index).
-    SoftResetHead(String),
-    /// Undo stage: unstage the file paths.
-    UnstageFiles { paths: Vec<String> },
-    /// Undo unstage: stage the file paths.
-    StageFiles { paths: Vec<String> },
+    /// Undo a git operation, provided nothing has moved on since.
+    Reverse(Reversal),
     /// Undo an apply/revert of diff content: write the files back byte for byte.
     ///
     /// The bytes travel with the entry because the forward operation may have gone
@@ -68,29 +66,33 @@ impl UndoEntry {
         worktree_path: PathBuf,
     ) -> Self {
         Self {
+            id: 0,
             label,
             action,
             created_at: Instant::now(),
             repo_path,
             worktree_path,
+            toast: None,
         }
     }
 
     pub fn is_expired(&self) -> bool {
-        self.created_at.elapsed().as_secs() > UNDO_EXPIRY_SECS
+        self.created_at.elapsed() > UNDO_EXPIRY
     }
 
     #[cfg(test)]
     pub(crate) fn expired_entry(label: &str, action: UndoAction) -> Self {
         UndoEntry {
-            label: Message::verbatim(label.to_string()),
-            action,
             // subtract enough time to make it expired
             created_at: Instant::now()
-                .checked_sub(Duration::from_secs(UNDO_EXPIRY_SECS + 2))
+                .checked_sub(UNDO_EXPIRY + Duration::from_secs(2))
                 .unwrap_or(Instant::now()),
-            repo_path: PathBuf::new(),
-            worktree_path: PathBuf::new(),
+            ..UndoEntry::for_paths(
+                Message::verbatim(label.to_string()),
+                action,
+                PathBuf::new(),
+                PathBuf::new(),
+            )
         }
     }
 }
@@ -103,6 +105,10 @@ impl UndoEntry {
 #[derive(Debug, Default)]
 pub struct UndoStack {
     entries: Vec<UndoEntry>,
+    next_id: u64,
+    /// An undo is running. A second one waits for its outcome: what comes next
+    /// depends on whether it worked.
+    undoing: bool,
 }
 
 impl UndoStack {
@@ -110,12 +116,29 @@ impl UndoStack {
         Self::default()
     }
 
-    /// Push an entry, capping at `MAX_UNDO_HISTORY`.
-    pub fn push(&mut self, entry: UndoEntry) {
+    /// Push an entry, capping at `MAX_UNDO_HISTORY`. Returns the id that
+    /// [`Self::take`] finds it by.
+    pub fn push(&mut self, mut entry: UndoEntry) -> u64 {
+        entry.id = self.next_id;
+        self.next_id += 1;
+        let id = entry.id;
         self.entries.push(entry);
         if self.entries.len() > MAX_UNDO_HISTORY {
             self.entries.remove(0);
         }
+        id
+    }
+
+    fn set_toast(&mut self, id: u64, toast: usize) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.toast = Some(toast);
+        }
+    }
+
+    /// Put back an entry whose undo did not happen, where it was.
+    fn put_back(&mut self, entry: UndoEntry) {
+        let at = self.entries.partition_point(|other| other.id < entry.id);
+        self.entries.insert(at, entry);
     }
 
     /// Pop the most-recent non-expired entry (purges expired ones first).
@@ -123,6 +146,18 @@ impl UndoStack {
     pub fn pop(&mut self) -> Option<UndoEntry> {
         self.purge_expired();
         self.entries.pop()
+    }
+
+    /// Take the entry with `id` out of the stack, unless it is gone or expired.
+    fn take(&mut self, id: u64) -> Option<UndoEntry> {
+        self.purge_expired();
+        let index = self.entries.iter().position(|entry| entry.id == id)?;
+        Some(self.entries.remove(index))
+    }
+
+    /// The entry [`Self::pop`] would return.
+    pub fn latest(&self) -> Option<&UndoEntry> {
+        self.entries.iter().rev().find(|entry| !entry.is_expired())
     }
 
     /// Number of non-expired entries remaining.
@@ -141,17 +176,25 @@ impl UndoStack {
 // ── Workspace glue ────────────────────────────────────────────────────────────
 
 impl Workspace {
-    /// Push an undo entry for an action performed on the active tab. The entry
-    /// is stamped with the active tab's repository and effective worktree so
-    /// `execute_undo` can route the reversal back to the originating repo rather
-    /// than whichever tab is active when undo is pressed.
-    pub fn push_undo(&mut self, label: Message, action: UndoAction, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let repo_path = tab.project.read(cx).repo_path().to_path_buf();
-        let worktree_path = self.effective_worktree_path(cx);
-        self.push_undo_for_paths(label, action, repo_path, worktree_path, cx);
+    /// Record how to undo an operation of `project` that succeeded, and offer
+    /// it on the toast that says so. Called once the operation is over: an
+    /// entry for one that failed would undo something else.
+    pub(super) fn push_undo(
+        &mut self,
+        project: &Entity<GitProject>,
+        label: Message,
+        reversal: Reversal,
+        worktree_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_path = project.read(cx).repo_path().to_path_buf();
+        self.push_undo_for_paths(
+            label,
+            UndoAction::Reverse(reversal),
+            repo_path,
+            worktree_path,
+            cx,
+        );
     }
 
     /// Push an undo entry stamped with paths captured by the operation itself.
@@ -165,14 +208,177 @@ impl Workspace {
         worktree_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.undo_stack.push(UndoEntry::for_paths(
+        // The operation has just announced its success. The same words with a
+        // button take that toast's place.
+        let done = self
+            .operations
+            .last_success
+            .take()
+            .filter(|(repo, _)| *repo == repo_path)
+            .map_or_else(|| label.clone(), |(_, done)| done);
+        let id = self.undo_stack.push(UndoEntry::for_paths(
             label,
             action,
             repo_path,
             worktree_path,
         ));
+        let workspace = cx.weak_entity();
+        let toast = self.show_toast_with_action(
+            done.translated(),
+            ToastKind::Success,
+            t!("common.undo"),
+            move |_, _, cx| {
+                workspace
+                    .update(cx, |this, cx| this.undo_by_id(id, cx))
+                    .ok();
+            },
+            cx,
+        );
+        self.undo_stack.set_toast(id, toast);
         self.schedule_undo_expiry(cx);
+        self.update_command_context(cx);
         cx.notify();
+    }
+
+    /// Record an undo for `task` once it succeeds, if `undo` finds one in what
+    /// it returned.
+    pub(super) fn push_undo_after<T: 'static>(
+        &mut self,
+        project: &Entity<GitProject>,
+        worktree_path: PathBuf,
+        task: Task<anyhow::Result<T>>,
+        undo: impl FnOnce(T) -> Option<(Message, Reversal)> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let project = project.clone();
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            // A failure is reported by the operation itself.
+            let Ok(outcome) = task.await else {
+                return;
+            };
+            if let Some((label, reversal)) = undo(outcome) {
+                this.update(cx, |this, cx| {
+                    this.push_undo(&project, label, reversal, worktree_path, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Record an undo for an operation that took HEAD of `worktree_path` from
+    /// `before` to where it is now. `label` is given the commit it made.
+    pub(super) fn push_head_undo(
+        &mut self,
+        project: &Entity<GitProject>,
+        before: Option<HeadPosition>,
+        worktree_path: &Path,
+        restore: HeadRestore,
+        label: impl FnOnce(git2::Oid) -> Message,
+        cx: &mut Context<Self>,
+    ) {
+        let after = project.read(cx).head_position_at(worktree_path);
+        let head_move = before
+            .zip(after)
+            .and_then(|(before, after)| HeadMove::between(&before, after, restore));
+        if let Some(head_move) = head_move {
+            let label = label(head_move.after.oid);
+            self.push_undo(
+                project,
+                label,
+                Reversal::MoveHead(head_move),
+                worktree_path.to_path_buf(),
+                cx,
+            );
+        }
+    }
+
+    /// Start an operation on the checkout in view that adds a commit, and once
+    /// it succeeds record how to take that commit back.
+    fn run_with_head_undo(
+        &mut self,
+        project: &Entity<GitProject>,
+        label: Message,
+        start: impl FnOnce(&mut GitProject, &Path, &mut Context<GitProject>) -> Task<anyhow::Result<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree_path = self.effective_worktree_path(cx);
+        // Read from the checkout the operation is about to change: the
+        // repository-wide log's HEAD row is the main checkout's branch.
+        let before = project.read(cx).head_position_at(&worktree_path);
+        let task = project.update(cx, |proj, cx| start(proj, &worktree_path, cx));
+        let project = project.clone();
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            if task.await.is_err() {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.push_head_undo(
+                    &project,
+                    before,
+                    &worktree_path,
+                    HeadRestore::Files,
+                    |_| label,
+                    cx,
+                )
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Cherry-pick `oid` onto the checkout in view.
+    pub(super) fn cherry_pick(
+        &mut self,
+        project: &Entity<GitProject>,
+        oid: git2::Oid,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_with_head_undo(
+            project,
+            msg!("workspace.undo.label.cherry_pick", commit = short_oid(oid)),
+            |proj, worktree_path, cx| proj.cherry_pick_at(oid, worktree_path, cx),
+            cx,
+        );
+    }
+
+    /// Revert `oid` in the checkout in view.
+    pub(super) fn revert(
+        &mut self,
+        project: &Entity<GitProject>,
+        oid: git2::Oid,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_with_head_undo(
+            project,
+            msg!("workspace.undo.label.revert", commit = short_oid(oid)),
+            |proj, worktree_path, cx| proj.revert_commit_at(oid, worktree_path, cx),
+            cx,
+        );
+    }
+
+    /// Reset the checkout in view to `target`: a commit id, or `HEAD`.
+    pub(super) fn reset(
+        &mut self,
+        project: &Entity<GitProject>,
+        mode: ResetMode,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree_path = self.effective_worktree_path(cx);
+        let oid = git2::Oid::from_str(target).ok();
+        let label = msg!(
+            "workspace.undo.label.reset",
+            commit = oid.map_or_else(|| target.to_string(), short_oid)
+        );
+        let task = project.update(cx, |proj, cx| proj.reset_at(mode, oid, &worktree_path, cx));
+        self.push_undo_after(
+            project,
+            worktree_path,
+            task,
+            |reversal| Some((label, reversal?)),
+            cx,
+        );
     }
 
     /// Get the number of available undo entries.
@@ -180,19 +386,40 @@ impl Workspace {
         self.undo_stack.count()
     }
 
-    /// Execute the most recent undo operation, if any, and show a result toast.
+    /// Execute the most recent undo operation, if any.
     pub fn execute_undo(&mut self, cx: &mut Context<Self>) {
-        let Some(undo) = self.undo_stack.pop() else {
-            self.show_toast(t!("workspace.undo.nothing"), ToastKind::Info, cx);
+        if self.undo_stack.undoing {
             return;
-        };
+        }
+        match self.undo_stack.pop() {
+            Some(entry) => self.undo_entry(entry, cx),
+            None => self.show_toast(t!("workspace.undo.nothing"), ToastKind::Info, cx),
+        }
+    }
 
+    /// Undo one entry in particular, from the toast that offered it.
+    fn undo_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.undo_stack.undoing {
+            return;
+        }
+        match self.undo_stack.take(id) {
+            Some(entry) => self.undo_entry(entry, cx),
+            None => self.show_toast(t!("workspace.undo.nothing"), ToastKind::Info, cx),
+        }
+    }
+
+    /// Undo `undo`. The operation reports how it went when it is over.
+    fn undo_entry(&mut self, undo: UndoEntry, cx: &mut Context<Self>) {
+        if let Some(toast) = undo.toast {
+            self.toast_layer
+                .update(cx, |layer, cx| layer.dismiss_toast(toast, cx));
+        }
         // Route the reversal to the tab whose repository the action was performed
         // on — NOT whichever tab is active now. Undoing against a different repo
-        // (recreating a branch, resetting to a foreign OID, (un)staging paths) is
-        // data loss. Repo paths are normalized at open time, so an exact match
-        // against the stamped path is reliable; if that tab has since been closed,
-        // refuse with a toast rather than touching the wrong repository.
+        // (recreating a branch, resetting to a foreign OID) is data loss. Repo
+        // paths are normalized at open time, so an exact match against the
+        // stamped path is reliable; if that tab has since been closed, refuse
+        // with a toast rather than touching the wrong repository.
         let Some(tab_index) = self
             .tabs
             .iter()
@@ -206,106 +433,61 @@ impl Workspace {
                 ToastKind::Error,
                 cx,
             );
+            self.update_command_context(cx);
             return;
         };
         // Surface the result in the tab it applies to.
         self.set_active_tab(tab_index, cx);
         let project = self.tabs[tab_index].project.clone();
-        let worktree_path = undo.worktree_path.clone();
 
-        let remaining = self.undo_stack.count();
-        let done = if remaining > 0 {
-            msgp!(
-                "workspace.undo.done_with_more",
-                remaining,
-                label = undo.label
-            )
-        } else {
-            msg!("workspace.undo.done", label = undo.label)
-        };
-
-        match undo.action {
-            UndoAction::RecreateBranch { name, oid_hex } => {
-                project.update(cx, |proj, cx| {
-                    proj.create_branch_at(&name, Some(&oid_hex), cx).detach();
-                });
-                self.show_toast(done.translated(), ToastKind::Success, cx);
-            }
-            UndoAction::RecreateTag { name, oid_hex } => {
-                if let Ok(oid) = git2::Oid::from_str(&oid_hex) {
-                    project.update(cx, |proj, cx| {
-                        proj.create_tag(&name, oid, cx).detach();
-                    });
-                    self.show_toast(done.translated(), ToastKind::Success, cx);
-                } else {
-                    self.show_toast(t!("workspace.undo.invalid_oid"), ToastKind::Error, cx);
-                }
-            }
-            UndoAction::PopStash(index) => {
-                project.update(cx, |proj, cx| {
-                    proj.stash_pop_at(index, &worktree_path, cx).detach();
-                });
-                self.show_toast(done.translated(), ToastKind::Success, cx);
-            }
-            UndoAction::SoftResetHead(oid_hex) => {
-                if let Ok(oid) = git2::Oid::from_str(&oid_hex) {
-                    project.update(cx, |proj, cx| {
-                        proj.reset_soft_at(oid, &worktree_path, cx).detach();
-                    });
-                    self.show_toast(done.translated(), ToastKind::Success, cx);
-                } else {
-                    self.show_toast(t!("workspace.undo.invalid_oid"), ToastKind::Error, cx);
-                }
-            }
-            UndoAction::ResetTo(oid_hex) => {
-                if let Ok(oid) = git2::Oid::from_str(&oid_hex) {
-                    project.update(cx, |proj, cx| {
-                        proj.reset_to_commit_at(oid, &worktree_path, cx).detach();
-                    });
-                    self.show_toast(done.translated(), ToastKind::Success, cx);
-                } else {
-                    self.show_toast(t!("workspace.undo.invalid_oid"), ToastKind::Error, cx);
-                }
-            }
-            UndoAction::UnstageFiles { paths } => {
-                let paths: Vec<std::path::PathBuf> =
-                    paths.iter().map(std::path::PathBuf::from).collect();
-                project.update(cx, |proj, cx| {
-                    proj.unstage_files_at(&paths, &worktree_path, cx).detach();
-                });
-                self.show_toast(done.translated(), ToastKind::Success, cx);
-            }
-            UndoAction::StageFiles { paths } => {
-                let paths: Vec<std::path::PathBuf> =
-                    paths.iter().map(std::path::PathBuf::from).collect();
-                project.update(cx, |proj, cx| {
-                    proj.stage_files_at(&paths, &worktree_path, cx).detach();
-                });
-                self.show_toast(done.translated(), ToastKind::Success, cx);
-            }
+        let reversal = match undo.action.clone() {
+            UndoAction::Reverse(reversal) => reversal,
             UndoAction::RestoreWorktreeFiles { snapshots } => {
                 project.update(cx, |proj, cx| {
-                    proj.restore_worktree_files_at(snapshots, &worktree_path, cx)
+                    proj.restore_worktree_files_at(snapshots, &undo.worktree_path, cx)
                         .detach();
                 });
-                // The restore performs a filesystem compare-and-swap in the
-                // background and can legitimately refuse after a later edit.
-                // Its operation event reports the actual result; do not show
-                // an optimistic success toast here.
+                self.update_command_context(cx);
+                return;
             }
-        }
+        };
+        let task = project.update(cx, |proj, cx| {
+            proj.reverse_at(
+                reversal,
+                undo.label.clone(),
+                msg!("workspace.undo.done", label = &undo.label),
+                &undo.worktree_path,
+                cx,
+            )
+        });
+        self.undo_stack.undoing = true;
+        cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.undo_stack.undoing = false;
+                // Moving what is in the way and undoing again then works.
+                if result.is_err_and(|failure| failure.can_retry) {
+                    this.undo_stack.put_back(undo);
+                }
+                this.update_command_context(cx);
+            })
+            .ok();
+        })
+        .detach();
+        self.update_command_context(cx);
     }
 
     /// Schedule periodic cleanup of expired undo entries.
     pub(super) fn schedule_undo_expiry(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(UNDO_EXPIRY_SECS + 1))
+                .timer(UNDO_EXPIRY + Duration::from_secs(1))
                 .await;
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     let removed = this.undo_stack.purge_expired();
                     if removed > 0 {
+                        this.update_command_context(cx);
                         cx.notify();
                     }
                 })
@@ -333,16 +515,17 @@ mod tests {
         }
     }
 
+    fn no_files() -> UndoAction {
+        UndoAction::RestoreWorktreeFiles { snapshots: vec![] }
+    }
+
     fn make_entry(label: &str) -> UndoEntry {
-        UndoEntry {
-            label: Message::verbatim(label.to_string()),
-            action: UndoAction::StageFiles {
-                paths: vec!["a.rs".to_string()],
-            },
-            created_at: Instant::now(),
-            repo_path: PathBuf::new(),
-            worktree_path: PathBuf::new(),
-        }
+        UndoEntry::for_paths(
+            Message::verbatim(label.to_string()),
+            no_files(),
+            PathBuf::new(),
+            PathBuf::new(),
+        )
     }
 
     // ── push / pop basics ─────────────────────────────────────────
@@ -407,10 +590,9 @@ mod tests {
     fn expired_entries_not_counted() {
         let mut stack = UndoStack::new();
         stack.push(make_entry("live"));
-        stack.entries.push(UndoEntry::expired_entry(
-            "dead",
-            UndoAction::StageFiles { paths: vec![] },
-        ));
+        stack
+            .entries
+            .push(UndoEntry::expired_entry("dead", no_files()));
         // 2 raw entries, 1 expired → count = 1
         assert_eq!(stack.entries.len(), 2);
         assert_eq!(stack.count(), 1);
@@ -419,10 +601,9 @@ mod tests {
     #[test]
     fn pop_skips_and_removes_expired_entries() {
         let mut stack = UndoStack::new();
-        stack.entries.push(UndoEntry::expired_entry(
-            "old-expired",
-            UndoAction::StageFiles { paths: vec![] },
-        ));
+        stack
+            .entries
+            .push(UndoEntry::expired_entry("old-expired", no_files()));
         stack.push(make_entry("live"));
 
         let popped = stack.pop().unwrap();
@@ -436,13 +617,12 @@ mod tests {
         let mut stack = UndoStack::new();
         stack.push(make_entry("live-a"));
         stack.push(make_entry("live-b"));
-        stack.entries.push(UndoEntry::expired_entry(
-            "dead-1",
-            UndoAction::ResetTo("abc".into()),
-        ));
         stack
             .entries
-            .push(UndoEntry::expired_entry("dead-2", UndoAction::PopStash(0)));
+            .push(UndoEntry::expired_entry("dead-1", no_files()));
+        stack
+            .entries
+            .push(UndoEntry::expired_entry("dead-2", no_files()));
 
         let removed = stack.purge_expired();
         assert_eq!(removed, 2);
@@ -461,60 +641,33 @@ mod tests {
             msg!("workspace.undo.done", label = &label).english(),
             "Undid: Reset to a1b2c3d"
         );
-        assert_eq!(
-            msgp!("workspace.undo.done_with_more", 2, label = &label).english(),
-            "Undid: Reset to a1b2c3d (2 more)"
-        );
     }
 
-    // ── action variant coverage ──────────────────────────────────
+    // ── undoing one entry in particular ──────────────────────────
 
     #[test]
-    fn push_pop_all_action_variants() {
-        let actions = vec![
-            UndoAction::PopStash(3),
-            UndoAction::RecreateBranch {
-                name: "feat".into(),
-                oid_hex: "abc123".into(),
-            },
-            UndoAction::RecreateTag {
-                name: "v1.0".into(),
-                oid_hex: "def456".into(),
-            },
-            UndoAction::ResetTo("oldhead".into()),
-            UndoAction::SoftResetHead("prevhead".into()),
-            UndoAction::UnstageFiles {
-                paths: vec!["b.rs".into()],
-            },
-            UndoAction::StageFiles {
-                paths: vec!["c.rs".into()],
-            },
-            UndoAction::RestoreWorktreeFiles {
-                snapshots: vec![rgitui_git::WorktreeFileSnapshot {
-                    path: PathBuf::from("d.rs"),
-                    before: Some(file_state(b"before\n")),
-                    expected_after: Some(file_state(b"after\n")),
-                }],
-            },
-        ];
-
-        let count = actions.len();
+    fn a_toast_takes_its_own_entry_and_only_once() {
         let mut stack = UndoStack::new();
-        for (i, action) in actions.into_iter().enumerate() {
-            stack.push(UndoEntry {
-                label: Message::verbatim(format!("op-{i}")),
-                action,
-                created_at: Instant::now(),
-                repo_path: PathBuf::new(),
-                worktree_path: PathBuf::new(),
-            });
-        }
-        assert_eq!(stack.count(), count);
-        // pop all back off without panicking
-        for _ in 0..count {
-            assert!(stack.pop().is_some());
-        }
-        assert!(stack.pop().is_none());
+        let first = stack.push(make_entry("first"));
+        stack.push(make_entry("second"));
+
+        assert_eq!(stack.take(first).unwrap().label.english(), "first");
+        assert!(stack.take(first).is_none());
+        assert_eq!(stack.latest().unwrap().label.english(), "second");
+    }
+
+    #[test]
+    fn an_entry_that_could_not_be_undone_goes_back_where_it_was() {
+        let mut stack = UndoStack::new();
+        let first = stack.push(make_entry("first"));
+        stack.push(make_entry("second"));
+
+        let entry = stack.take(first).unwrap();
+        stack.push(make_entry("third"));
+        stack.put_back(entry);
+
+        let labels: Vec<_> = stack.entries.iter().map(|e| e.label.english()).collect();
+        assert_eq!(labels, ["first", "second", "third"]);
     }
 
     // ── worktree apply/revert undo ───────────────────────────────
@@ -522,9 +675,9 @@ mod tests {
     #[test]
     fn an_apply_undo_entry_carries_the_bytes_it_will_restore() {
         let mut stack = UndoStack::new();
-        stack.push(UndoEntry {
-            label: Message::verbatim("Applied hunk 1 of src/main.rs from a1b2c3d"),
-            action: UndoAction::RestoreWorktreeFiles {
+        stack.push(UndoEntry::for_paths(
+            Message::verbatim("Applied hunk 1 of src/main.rs from a1b2c3d"),
+            UndoAction::RestoreWorktreeFiles {
                 snapshots: vec![
                     rgitui_git::WorktreeFileSnapshot {
                         path: PathBuf::from("src/main.rs"),
@@ -538,10 +691,9 @@ mod tests {
                     },
                 ],
             },
-            created_at: Instant::now(),
-            repo_path: PathBuf::from("/repo"),
-            worktree_path: PathBuf::from("/repo"),
-        });
+            PathBuf::from("/repo"),
+            PathBuf::from("/repo"),
+        ));
 
         let entry = stack.pop().expect("the entry should be undoable");
         let UndoAction::RestoreWorktreeFiles { snapshots } = entry.action else {
@@ -599,15 +751,8 @@ mod census {
     impl HeapSize for UndoAction {
         fn heap_size(&self, census: &mut Census) -> usize {
             match self {
-                UndoAction::PopStash(_) => 0,
-                UndoAction::ResetTo(oid) | UndoAction::SoftResetHead(oid) => oid.heap_size(census),
-                UndoAction::RecreateBranch { name, oid_hex }
-                | UndoAction::RecreateTag { name, oid_hex } => {
-                    name.heap_size(census) + oid_hex.heap_size(census)
-                }
-                UndoAction::UnstageFiles { paths } | UndoAction::StageFiles { paths } => {
-                    paths.heap_size(census)
-                }
+                // Object ids and a few short names.
+                UndoAction::Reverse(_) => 0,
                 UndoAction::RestoreWorktreeFiles { snapshots } => snapshots.heap_size(census),
             }
         }

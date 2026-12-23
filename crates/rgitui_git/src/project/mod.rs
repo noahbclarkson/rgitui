@@ -19,6 +19,7 @@ mod prompt_diff;
 mod rebase;
 mod reflog;
 mod refresh;
+mod reversal;
 mod review;
 mod search;
 mod signing;
@@ -162,6 +163,10 @@ pub use prompt_diff::{
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub use refresh::gather_refresh_data;
 pub use refresh::{enrich_commit_info, extract_co_authors};
+pub use reversal::{
+    DeletedBranch, DeletedTag, DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
+    ReversalError,
+};
 pub use review::{
     compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
     ReviewSummary,

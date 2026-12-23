@@ -141,6 +141,9 @@ pub(crate) struct AiGenerationTarget {
 pub(crate) struct OperationState {
     pub active_git_operation: Option<GitOperationUpdate>,
     pub last_failed_git_operation: Option<GitOperationUpdate>,
+    /// The repository of the operation that just succeeded and what its toast
+    /// says, for the undo recorded right after it.
+    pub last_success: Option<(std::path::PathBuf, rgitui_i18n::Message)>,
     /// An operation refused for its credentials whose banner sent the user
     /// to sign in; it is retried once an account for that host connects.
     pub auth_retry: Option<GitOperationUpdate>,

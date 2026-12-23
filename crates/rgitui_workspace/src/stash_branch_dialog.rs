@@ -5,6 +5,7 @@
 
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
+use rgitui_git::StashEntry;
 use rgitui_i18n::{key, t};
 use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
 
@@ -18,7 +19,7 @@ pub enum StashBranchDialogEvent {
     /// Create a branch from the stash with the given name.
     CreateBranch {
         name: String,
-        stash_index: usize,
+        stash: git2::Oid,
     },
     Dismissed,
 }
@@ -26,7 +27,9 @@ pub enum StashBranchDialogEvent {
 /// A modal dialog for creating a branch from a stash entry.
 pub struct StashBranchDialog {
     editor: Entity<TextInput>,
-    stash_index: usize,
+    /// The stash the branch is made from. Kept whole: stashes added or dropped
+    /// while the dialog is open move the others around in the list.
+    stash: Option<StashEntry>,
     error: Option<NameProblem>,
     /// Names already used by refs of this kind in the repository, so a
     /// clash is caught in the dialog rather than reported by git after it
@@ -67,7 +70,7 @@ impl StashBranchDialog {
 
         Self {
             editor,
-            stash_index: 0,
+            stash: None,
             error: None,
             taken: Vec::new(),
             visible: false,
@@ -76,13 +79,13 @@ impl StashBranchDialog {
         }
     }
 
-    /// Show the dialog for creating a branch from the stash at the given
-    /// index, and focus the name field on the next render.
-    pub fn show_visible(&mut self, stash_index: usize, taken: Vec<String>, cx: &mut Context<Self>) {
+    /// Show the dialog for creating a branch from `stash`, and focus the name
+    /// field on the next render.
+    pub fn show_visible(&mut self, stash: StashEntry, taken: Vec<String>, cx: &mut Context<Self>) {
         self.taken = taken;
         self.visible = true;
         self.pending_focus = true;
-        self.stash_index = stash_index;
+        self.stash = Some(stash);
         self.editor.update(cx, |e, cx| e.clear(cx));
         self.set_error(None, cx);
         cx.notify();
@@ -126,14 +129,15 @@ impl StashBranchDialog {
             cx.notify();
             return;
         }
-        let idx = self.stash_index;
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
         self.set_error(None, cx);
-        cx.emit(StashBranchDialogEvent::CreateBranch {
-            name: branch_name,
-            stash_index: idx,
-        });
+        if let Some(stash) = self.stash.take() {
+            cx.emit(StashBranchDialogEvent::CreateBranch {
+                name: branch_name,
+                stash: stash.oid,
+            });
+        }
         cx.notify();
     }
 }
@@ -156,7 +160,10 @@ impl Render for StashBranchDialog {
             .child(context_line(
                 t!("branch_dialog.from_stash.from"),
                 IconName::Stash,
-                format!("stash@{{{}}}", self.stash_index),
+                self.stash
+                    .as_ref()
+                    .map(|stash| stash.message.clone())
+                    .unwrap_or_default(),
             ))
             .child(
                 field(t!("branch_dialog.name"), self.editor.clone()).child(field_note(
@@ -194,74 +201,49 @@ impl Render for StashBranchDialog {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use rgitui_test_support::ViewTest;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     // --- StashBranchDialogEvent tests ---
 
     #[test]
     fn stash_branch_dialog_event_debug() {
-        let event = super::StashBranchDialogEvent::Dismissed;
+        let event = StashBranchDialogEvent::Dismissed;
         assert_eq!(format!("{:?}", event), "Dismissed");
     }
 
     #[test]
-    fn stash_branch_dialog_event_create_branch() {
-        let event = super::StashBranchDialogEvent::CreateBranch {
-            name: "feature-x".to_string(),
-            stash_index: 2,
+    fn a_branch_is_made_from_the_stash_the_dialog_was_opened_on() {
+        let stash = StashEntry {
+            index: 1,
+            message: "On main: parser".into(),
+            oid: git2::Oid::from_bytes(&[7; 20]).unwrap(),
         };
-        let debug_str = format!("{:?}", event);
-        assert!(debug_str.contains("CreateBranch"));
-        assert!(debug_str.contains("feature-x"));
-        assert!(debug_str.contains("2"));
-    }
-
-    #[test]
-    fn stash_branch_dialog_event_clone() {
-        let event = super::StashBranchDialogEvent::CreateBranch {
-            name: "test".to_string(),
-            stash_index: 5,
-        };
-        let cloned = event.clone();
-        if let super::StashBranchDialogEvent::CreateBranch { name, stash_index } = cloned {
-            assert_eq!(name, "test");
-            assert_eq!(stash_index, 5);
-        } else {
-            panic!("Clone should produce CreateBranch variant");
-        }
-    }
-
-    #[test]
-    fn stash_branch_dialog_event_create_branch_name_differs() {
-        let a = super::StashBranchDialogEvent::CreateBranch {
-            name: "a".to_string(),
-            stash_index: 0,
-        };
-        let b = super::StashBranchDialogEvent::CreateBranch {
-            name: "b".to_string(),
-            stash_index: 0,
-        };
-        assert_ne!(format!("{:?}", a), format!("{:?}", b));
-    }
-
-    #[test]
-    fn stash_branch_dialog_event_create_branch_stash_index_differs() {
-        let a = super::StashBranchDialogEvent::CreateBranch {
-            name: "feature".to_string(),
-            stash_index: 0,
-        };
-        let b = super::StashBranchDialogEvent::CreateBranch {
-            name: "feature".to_string(),
-            stash_index: 1,
-        };
-        assert_ne!(format!("{:?}", a), format!("{:?}", b));
-    }
-
-    #[test]
-    fn stash_branch_dialog_event_dismissed_vs_create_branch() {
-        let dismissed = super::StashBranchDialogEvent::Dismissed;
-        let create = super::StashBranchDialogEvent::CreateBranch {
-            name: "feature".to_string(),
-            stash_index: 0,
-        };
-        assert_ne!(format!("{:?}", dismissed), format!("{:?}", create));
+        let mut dialog = ViewTest::open(|_, cx| StashBranchDialog::new(cx));
+        let created = Rc::new(RefCell::new(None));
+        dialog.update({
+            let created = created.clone();
+            let stash = stash.clone();
+            move |dialog, _, cx| {
+                let this = cx.entity();
+                cx.subscribe(&this, move |_, _, event: &StashBranchDialogEvent, _| {
+                    if let StashBranchDialogEvent::CreateBranch { name, stash } = event {
+                        *created.borrow_mut() = Some((name.clone(), *stash));
+                    }
+                })
+                .detach();
+                dialog.show_visible(stash, vec![], cx);
+                dialog
+                    .editor
+                    .update(cx, |editor, cx| editor.set_text("rescue", cx));
+                dialog.try_create(cx);
+            }
+        });
+        assert_eq!(
+            created.borrow().clone(),
+            Some(("rescue".to_string(), stash.oid))
+        );
     }
 }

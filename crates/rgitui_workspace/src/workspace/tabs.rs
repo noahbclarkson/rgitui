@@ -314,6 +314,8 @@ impl Workspace {
             !proj.status().staged.is_empty(),
             has_token,
         )
+        .with_undo(self.undo_count() > 0)
+        .with_untracked(self.changed_file_counts(cx).1 > 0)
         .with_multi_commit_selection(tab.graph.read(cx).selected_commit_count() > 1)
         .with_previous_branch(proj.previous_branch().is_some())
         .with_ai_ready(
@@ -330,8 +332,10 @@ impl Workspace {
     /// Call this after refresh operations so predicates stay accurate.
     pub fn update_command_context(&mut self, cx: &mut Context<Self>) {
         let ctx = self.build_command_context(cx);
+        let undo = self.undo_stack.latest().map(|entry| entry.label.clone());
         self.overlays.command_palette.update(cx, |cp, _cx| {
             cp.set_context(ctx);
+            cp.set_undo_label(undo);
         });
     }
 

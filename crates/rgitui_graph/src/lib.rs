@@ -20,7 +20,7 @@ use gpui::{
     SharedString, Size, UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::agents::agent_identity;
-use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow};
+use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow, ResetMode};
 use rgitui_i18n::{key, t};
 use rgitui_settings::{AgentPattern, AppSettings, GraphNodeStyle, GraphStyle, SettingsState};
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
@@ -666,7 +666,7 @@ enum GraphMenuAction {
     CreateTag,
     BisectGood,
     BisectBad,
-    Reset,
+    Reset(ResetMode),
     InteractiveRebase,
     SquashSelected,
     CopySha,
@@ -759,11 +759,21 @@ const GRAPH_MENU_ITEMS: &[GraphMenuItem] = &[
     )
     .destructive(),
     GraphMenuItem::new(
-        key!("graph.menu.reset"),
-        IconName::Trash,
-        GraphMenuAction::Reset,
+        key!("graph.menu.reset_soft"),
+        IconName::Undo,
+        GraphMenuAction::Reset(ResetMode::Soft),
     )
-    .grouped()
+    .grouped(),
+    GraphMenuItem::new(
+        key!("graph.menu.reset_mixed"),
+        IconName::Undo,
+        GraphMenuAction::Reset(ResetMode::Mixed),
+    ),
+    GraphMenuItem::new(
+        key!("graph.menu.reset_hard"),
+        IconName::Trash,
+        GraphMenuAction::Reset(ResetMode::Hard),
+    )
     .destructive(),
     GraphMenuItem::new(
         key!("common.interactive_rebase"),
@@ -866,7 +876,7 @@ pub enum GraphViewEvent {
     /// Open this commit on GitHub (or compatible host).
     ViewOnGithub(git2::Oid),
     CreateTagAtCommit(git2::Oid),
-    ResetToCommit(git2::Oid),
+    ResetToCommit(git2::Oid, ResetMode),
     /// Request to load more commits beyond the current set.
     LoadMoreCommits,
     /// Toggle "My Commits" filter — show only commits authored by the current user.
@@ -2034,7 +2044,7 @@ impl GraphView {
             GraphMenuAction::CreateTag => GraphViewEvent::CreateTagAtCommit(oid),
             GraphMenuAction::BisectGood => GraphViewEvent::BisectGood(oid),
             GraphMenuAction::BisectBad => GraphViewEvent::BisectBad(oid),
-            GraphMenuAction::Reset => GraphViewEvent::ResetToCommit(oid),
+            GraphMenuAction::Reset(mode) => GraphViewEvent::ResetToCommit(oid, mode),
             GraphMenuAction::InteractiveRebase => GraphViewEvent::InteractiveRebase(oid),
             GraphMenuAction::SquashSelected => GraphViewEvent::SquashSelected,
             GraphMenuAction::CopySha => GraphViewEvent::CopyCommitSha(oid.to_string()),
@@ -5324,6 +5334,26 @@ mod tests {
         assert!(
             !GRAPH_MENU_ITEMS[0].separator_before,
             "a separator above the first row draws a stray line inside the border"
+        );
+    }
+
+    /// Only the reset that throws changes away is drawn as dangerous.
+    #[test]
+    fn every_way_to_reset_is_offered_by_what_it_keeps() {
+        let resets: Vec<_> = GRAPH_MENU_ITEMS
+            .iter()
+            .filter_map(|item| match item.action {
+                GraphMenuAction::Reset(mode) => Some((mode, item.destructive)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resets,
+            [
+                (ResetMode::Soft, false),
+                (ResetMode::Mixed, false),
+                (ResetMode::Hard, true),
+            ]
         );
     }
 

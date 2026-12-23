@@ -31,9 +31,9 @@
 // invocation site; `always_show` is the default and is referenced through
 // `$crate`, so it is not imported here.
 use crate::command_palette::{
-    ai_ready, has_changes, has_github_token, has_multi_commit_selection, has_previous_branch,
-    has_remotes, has_staged, has_stashes, in_progress_operation, is_bisecting, worktree_clean,
-    CommandContext,
+    ai_ready, can_undo, has_changes, has_github_token, has_multi_commit_selection,
+    has_previous_branch, has_remotes, has_staged, has_stashes, has_untracked,
+    in_progress_operation, is_bisecting, worktree_clean, CommandContext,
 };
 
 /// Static description of a single command.
@@ -121,7 +121,7 @@ commands! {
         /// Discard every uncommitted change.
         DiscardAll unbound if has_changes;
         /// Delete untracked files.
-        CleanUntracked unbound;
+        CleanUntracked unbound if has_untracked;
         /// Reset the working tree and index to HEAD.
         ResetHard unbound if has_changes;
         /// Abort the merge, rebase, cherry-pick or revert in progress.
@@ -177,7 +177,7 @@ commands! {
         /// Blame the selected file.
         Blame unbound;
         /// Undo the last git operation.
-        Undo unbound;
+        Undo unbound if can_undo;
         /// Show the commit history of the selected file.
         FileHistory unbound;
         /// Show the reflog.
