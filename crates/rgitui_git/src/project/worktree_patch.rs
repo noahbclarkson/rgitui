@@ -39,7 +39,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context as _, Result};
 use git2::{FileMode, IndexEntry, IndexTime, Oid, Repository};
@@ -932,7 +932,7 @@ fn run_git_with_input(
     input_file
         .rewind()
         .with_context(|| format!("Failed to rewind Git input while {description}"))?;
-    let output = Command::new("git")
+    let output = super::git_command()
         .arg("-C")
         .arg(workdir)
         .args(arguments)
