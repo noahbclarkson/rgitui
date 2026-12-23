@@ -21,9 +21,9 @@ use rgitui_i18n::{key, t};
 use rgitui_settings::SettingsState;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, DiffStat, EnterFrom, IconButton,
-    IconName, Label, LabelSize, MotionDuration, MotionExt, Scrollbar, TextInput, TextInputEvent,
-    Tooltip,
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, ContextMenu, ContextMenuItem, DiffStat,
+    EnterFrom, IconButton, IconName, Label, LabelSize, MotionDuration, MotionExt, Scrollbar,
+    TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::keymap;
@@ -1112,7 +1112,7 @@ impl Sidebar {
         let last = self.cached_nav_items.len().saturating_sub(1);
         match cmd {
             CommandId::Cancel => {
-                if self.row_menu.take().is_some() || self.close_popover(window, cx) {
+                if self.close_popover(window, cx) {
                     cx.notify();
                 } else {
                     cx.propagate();
@@ -2485,32 +2485,6 @@ struct RowMenuState {
 
 /// Minimum width of a row menu.
 const ROW_MENU_WIDTH: f32 = 200.0;
-/// Height of one row-menu entry.
-const ROW_MENU_ITEM_HEIGHT: f32 = 26.0;
-/// Height of a row-menu separator.
-const ROW_MENU_SEPARATOR_HEIGHT: f32 = 9.0;
-/// Padding inside the menu's border.
-const ROW_MENU_VERTICAL_PADDING: f32 = 4.0;
-
-/// Rendered size of a menu with `items`, used to keep it inside the panel.
-fn row_menu_size(items: &[Option<RowMenuItem>]) -> Size<Pixels> {
-    let height: f32 = items
-        .iter()
-        .map(|item| {
-            if item.is_some() {
-                ROW_MENU_ITEM_HEIGHT
-            } else {
-                ROW_MENU_SEPARATOR_HEIGHT
-            }
-        })
-        .sum();
-    // Padding on both sides plus the 1px border on both sides.
-    Size::new(
-        px(ROW_MENU_WIDTH),
-        px(height + 2.0 * ROW_MENU_VERTICAL_PADDING + 2.0),
-    )
-}
-
 /// How a worktree row is marked.
 #[derive(Clone, Copy)]
 struct WorktreeRowState {
@@ -3024,7 +2998,7 @@ impl Render for Sidebar {
                     }),
             )
             .child(overflow_tracker)
-            .children(self.render_row_menu(&colors, cx))
+            .children(self.render_row_menu(cx))
     }
 }
 
@@ -4568,84 +4542,22 @@ impl Sidebar {
         }
     }
 
-    /// The right-click menu, positioned at the press and kept inside the panel.
-    fn render_row_menu(
-        &self,
-        colors: &rgitui_theme::ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    /// The right-click menu, at the press that opened it.
+    fn render_row_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
         let menu_state = self.row_menu.as_ref()?;
-        let items = menu_state.target.items();
-        let menu_size = row_menu_size(&items);
-        let container_bounds = self.container_bounds;
-        let position = menu_state.position;
-        let max_x = (container_bounds.size.width - menu_size.width).max(px(0.));
-        let max_y = (container_bounds.size.height - menu_size.height).max(px(0.));
-        let left = (position.x - container_bounds.origin.x)
-            .max(px(0.))
-            .min(max_x);
-        let top = (position.y - container_bounds.origin.y)
-            .max(px(0.))
-            .min(max_y);
-
-        let hover_bg = colors.ghost_element_hover;
-        let active_bg = colors.ghost_element_active;
         let weak = cx.weak_entity();
-
-        let mut menu = div()
-            .id("sidebar-row-menu")
-            .absolute()
-            .left(left)
-            .top(top)
-            .v_flex()
-            .min_w(menu_size.width)
-            .p(px(ROW_MENU_VERTICAL_PADDING))
-            .elevation_2(cx)
-            .on_mouse_down(
-                MouseButton::Left,
-                |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation(),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation(),
-            )
-            .on_mouse_move(|_: &MouseMoveEvent, _: &mut Window, cx: &mut App| {
-                cx.stop_propagation();
-            })
-            // A press anywhere outside the menu closes it, including in other
-            // panels. A right-click on another row then opens that row's menu.
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.dismiss_row_menu(cx);
-            }));
-
-        for (index, item) in items.into_iter().enumerate() {
+        let mut menu = ContextMenu::new().min_width(ROW_MENU_WIDTH);
+        for item in menu_state.target.items() {
             let Some(item) = item else {
-                menu = menu.child(
-                    div()
-                        .h(px(ROW_MENU_SEPARATOR_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(div().w_full().h(px(1.)).bg(colors.border_variant)),
-                );
+                menu = menu.separator();
                 continue;
             };
             let weak = weak.clone();
             let event = item.event;
-            menu = menu.child(
-                div()
-                    .id(ElementId::NamedInteger(
-                        "row-menu-item".into(),
-                        index as u64,
-                    ))
-                    .h_flex()
-                    .w_full()
-                    .h(px(ROW_MENU_ITEM_HEIGHT))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .rounded_medium()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
+            menu = menu.item(
+                ContextMenuItem::new(item.label)
+                    .icon(item.icon)
+                    .destructive(item.destructive)
                     .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         let event = event.clone();
                         weak.update(cx, |this, cx| {
@@ -4653,32 +4565,12 @@ impl Sidebar {
                             cx.emit(event);
                         })
                         .ok();
-                    })
-                    .child(
-                        rgitui_ui::Icon::new(item.icon)
-                            .size(rgitui_ui::IconSize::XSmall)
-                            .color(if item.destructive {
-                                Color::Deleted
-                            } else {
-                                Color::Muted
-                            }),
-                    )
-                    .child(Label::new(item.label).size(LabelSize::XSmall).color(
-                        if item.destructive {
-                            Color::Deleted
-                        } else {
-                            Color::Default
-                        },
-                    )),
+                    }),
             );
         }
-
-        // Placed at the pointer, so it fades in where it stands rather than
-        // sliding: the same 100ms as the graph's context menu.
-        Some(
-            menu.fade_in("sidebar-row-menu-entrance", MotionDuration::Fast)
-                .into_any_element(),
-        )
+        Some(menu.open_at(menu_state.position, move |_, cx| {
+            weak.update(cx, |this, cx| this.dismiss_row_menu(cx)).ok();
+        }))
     }
 }
 
@@ -5041,17 +4933,6 @@ mod tests {
             let destructive = items.iter().flatten().filter(|i| i.destructive).count();
             assert_eq!(destructive, 1, "{target:?} has one destructive entry");
         }
-    }
-
-    #[test]
-    fn a_menu_is_measured_from_its_entries_and_separators() {
-        let items = RowMenuTarget::Stash(git2::Oid::ZERO_SHA1).items();
-        let size = row_menu_size(&items);
-        let expected = 4.0 * ROW_MENU_ITEM_HEIGHT
-            + ROW_MENU_SEPARATOR_HEIGHT
-            + 2.0 * ROW_MENU_VERTICAL_PADDING
-            + 2.0;
-        assert_eq!(size.height, px(expected));
     }
 
     #[test]

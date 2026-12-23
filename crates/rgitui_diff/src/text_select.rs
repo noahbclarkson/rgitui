@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, deferred, div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, MouseButton,
-    MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Window,
+    px, AnyElement, App, ClickEvent, ClipboardItem, Context, Pixels, Point, ScrollStrategy,
+    SharedString, Window,
 };
 use rgitui_git::FileDiff;
 use rgitui_i18n::t;
@@ -656,29 +656,14 @@ impl DiffViewer {
                 cx,
             ));
         let view = cx.weak_entity();
-        Some(
-            deferred(
-                anchored()
-                    .position(position)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .on_mouse_down_out(
-                                move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                                    view.update(cx, |this, cx| {
-                                        this.context_menu = None;
-                                        cx.notify();
-                                    })
-                                    .ok();
-                                },
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(menu),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        let menu = menu.open_at(position, move |_, cx| {
+            view.update(cx, |this, cx| {
+                this.context_menu = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        Some(menu.into_any_element())
     }
 }
 

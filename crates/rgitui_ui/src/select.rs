@@ -16,7 +16,7 @@ use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, point, px, Anchor, App, Bounds, ClickEvent, Context,
     ElementId, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Render, ScrollHandle, SharedString, StyleRefinement, Window,
+    Pixels, Render, ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
 };
 use rgitui_theme::{rems_from_px, ActiveTheme, Color, MotionDuration, Radius, StyledExt};
 
@@ -119,7 +119,7 @@ pub struct Select {
     id: ElementId,
     options: Vec<SelectOption>,
     selected: Option<SharedString>,
-    placeholder: SharedString,
+    placeholder: Option<SharedString>,
     open: bool,
     highlighted: usize,
     full_width: bool,
@@ -132,6 +132,8 @@ pub struct Select {
     menu_scroll: ScrollHandle,
     type_ahead: String,
     type_ahead_at: Option<Instant>,
+    /// Held while the menu is open; see [`Self::take_escape`].
+    escape: Option<Subscription>,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -148,7 +150,7 @@ impl Select {
             id: id.into(),
             options: Vec::new(),
             selected: None,
-            placeholder: "Select…".into(),
+            placeholder: None,
             open: false,
             highlighted: 0,
             full_width: false,
@@ -159,6 +161,7 @@ impl Select {
             menu_scroll: ScrollHandle::new(),
             type_ahead: String::new(),
             type_ahead_at: None,
+            escape: None,
         }
     }
 
@@ -179,7 +182,7 @@ impl Select {
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
+        self.placeholder = Some(placeholder.into());
         cx.notify();
     }
 
@@ -192,6 +195,7 @@ impl Select {
         self.disabled = disabled;
         if disabled {
             self.open = false;
+            self.escape = None;
         }
         cx.notify();
     }
@@ -227,7 +231,8 @@ impl Select {
                 .selected
                 .clone()
                 .filter(|selected| !selected.is_empty())
-                .unwrap_or_else(|| self.placeholder.clone()),
+                .or_else(|| self.placeholder.clone())
+                .unwrap_or_else(|| rgitui_i18n::t!("select.placeholder")),
         }
     }
 
@@ -239,21 +244,40 @@ impl Select {
         if self.open {
             self.highlighted = self.selected_index().unwrap_or(0);
             self.menu_scroll.scroll_to_item(self.highlighted);
+            self.take_escape(cx);
         } else {
+            self.escape = None;
             cx.emit(SelectEvent::Dismissed);
         }
         cx.notify();
     }
 
+    /// Has the next Escape close the menu. The window around it usually binds
+    /// Escape to its own Cancel, and gpui runs a binding before any key
+    /// listener, so without this Escape would close that window instead.
+    fn take_escape(&mut self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        self.escape = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if this.open && this.focus_handle.is_focused(window) {
+                    this.close(cx);
+                    cx.stop_propagation();
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// Close the menu, emitting `Dismissed` if it was open.
-    ///
-    /// For a host that owns an Esc binding: gpui runs a binding before this
-    /// element's own key listener, so the listener never sees that Esc.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
         }
         self.open = false;
+        self.escape = None;
         cx.emit(SelectEvent::Dismissed);
         cx.notify();
     }
@@ -268,6 +292,7 @@ impl Select {
         let id = option.id.clone();
         self.selected = Some(id.clone());
         self.open = false;
+        self.escape = None;
         cx.emit(SelectEvent::Changed(id));
         cx.notify();
     }
@@ -333,7 +358,6 @@ impl Select {
                 self.close(cx);
                 return;
             }
-            "escape" => self.close(cx),
             "enter" => {
                 let index = self.highlighted;
                 self.commit(index, cx);
@@ -404,20 +428,18 @@ impl Render for Select {
             })
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        Label::new(label)
-                            .size(LabelSize::Small)
-                            .color(if self.disabled {
-                                Color::Disabled
-                            } else if is_placeholder {
-                                Color::Muted
-                            } else {
-                                Color::Default
-                            }),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .color(if self.disabled {
+                            Color::Disabled
+                        } else if is_placeholder {
+                            Color::Muted
+                        } else {
+                            Color::Default
+                        })
+                        .truncate(),
+                ),
             )
             .child(
                 Icon::new(IconName::ChevronDown)
@@ -429,7 +451,11 @@ impl Render for Select {
                     move |bounds, _, _| trigger_bounds.set(bounds),
                     |_, _, _, _| {},
                 )
+                // Pinned to the corner: unpinned, it starts where the row's
+                // next child would, inside the padding.
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             );
 
@@ -671,6 +697,7 @@ mod tests {
         struct Host {
             select: Entity<Select>,
             dismissed: usize,
+            window_closed: usize,
         }
 
         impl Host {
@@ -689,19 +716,42 @@ mod tests {
                 Self {
                     select,
                     dismissed: 0,
+                    window_closed: 0,
                 }
             }
         }
 
         impl Render for Host {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().child(self.select.clone())
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .on_action(cx.listener(|host, _: &CloseWindow, _, _| host.window_closed += 1))
+                    .child(self.select.clone())
             }
         }
 
-        /// The settings window closes an open dropdown on Esc before closing
-        /// itself, which relies on `close` reporting a dismissal once and
-        /// doing nothing to a dropdown that is already shut.
+        gpui::actions!(select_test, [CloseWindow]);
+
+        /// The settings window binds Escape to closing itself.
+        #[test]
+        fn escape_closes_an_open_menu_and_leaves_the_window_alone() {
+            let mut view = ViewTest::open(Host::new);
+            view.update(|host, window, cx| {
+                cx.bind_keys([gpui::KeyBinding::new("escape", CloseWindow, None)]);
+                let focus = host.select.read(cx).focus_handle.clone();
+                focus.focus(window, cx);
+                host.select.update(cx, |select, cx| select.toggle(cx));
+            });
+            view.draw();
+            view.simulate_keystroke("escape");
+            view.read(|host, cx| {
+                assert!(!host.select.read(cx).is_open());
+                assert_eq!((host.dismissed, host.window_closed), (1, 0));
+            });
+            view.draw();
+            view.simulate_keystroke("escape");
+            view.read(|host, _| assert_eq!((host.dismissed, host.window_closed), (1, 1)));
+        }
+
         #[test]
         fn close_dismisses_an_open_menu_once_and_leaves_a_closed_one_alone() {
             let mut view = ViewTest::open(Host::new);

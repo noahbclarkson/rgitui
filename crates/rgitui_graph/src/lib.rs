@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, point, px,
-    uniform_list, App, Background, BorderStyle, Bounds, ClickEvent, ContentMask, Context,
-    CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, ListSizingBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Size, UniformListScrollHandle, WeakEntity, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, point, px, uniform_list, App, Background,
+    BorderStyle, Bounds, ClickEvent, ContentMask, Context, CursorStyle, ElementId, Entity,
+    EventEmitter, FocusHandle, ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, PathBuilder, Pixels, Point, Render, ScrollStrategy, SharedString, Size,
+    UniformListScrollHandle, WeakEntity, Window,
 };
 use rgitui_git::agents::agent_identity;
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow, ResetMode};
@@ -2608,11 +2608,6 @@ impl GraphView {
             self.current_match = 0;
             self.graph_focus.focus(window, cx);
             cx.notify();
-            return;
-        }
-
-        if self.context_menu.is_some() {
-            self.dismiss_context_menu(cx);
         }
     }
 
@@ -4047,24 +4042,11 @@ impl Render for GraphView {
                     );
                 }
 
-                // Opened at the press and kept inside the window; a press
-                // anywhere outside it closes it, in this panel or another.
-                container = container.child(deferred(
-                    anchored()
-                        .position(menu_state.position)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .id("graph-context-menu")
-                                .occlude()
-                                .on_mouse_down_out(cx.listener(
-                                    |this, _: &MouseDownEvent, _, cx| {
-                                        this.dismiss_context_menu(cx);
-                                    },
-                                ))
-                                .child(menu),
-                        ),
-                ));
+                let weak = cx.weak_entity();
+                container = container.child(menu.open_at(menu_state.position, move |_, cx| {
+                    weak.update(cx, |this, cx| this.dismiss_context_menu(cx))
+                        .ok();
+                }));
             }
         }
 

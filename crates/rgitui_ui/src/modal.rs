@@ -22,7 +22,7 @@ type CardMapper = Box<dyn FnOnce(Stateful<Div>) -> Stateful<Div> + 'static>;
 /// [`Modal::map_card`] (`track_focus`, `key_context`, `on_action`).
 ///
 /// Anatomy follows Zed's modal: header (optional icon, title, optional muted
-/// description, optional close button), body sections, and a footer split
+/// description, and a close button when it can be dismissed), body sections, and a footer split
 /// into a start slot (a hint or secondary link) and an end slot (buttons,
 /// Cancel first and the primary action last).
 #[derive(IntoElement)]
@@ -35,7 +35,6 @@ pub struct Modal {
     footer_start: Option<AnyElement>,
     footer: Option<AnyElement>,
     width: f32,
-    dismiss_button: bool,
     on_dismiss: Option<DismissHandler>,
     map_card: Option<CardMapper>,
 }
@@ -57,7 +56,6 @@ impl Modal {
             footer_start: None,
             footer: None,
             width: 480.0,
-            dismiss_button: false,
             on_dismiss: None,
             map_card: None,
         }
@@ -110,15 +108,8 @@ impl Modal {
         self
     }
 
-    /// Show a close button in the header. It calls the
-    /// [`Modal::on_dismiss`] handler, so set one.
-    pub fn dismiss_button(mut self, show: bool) -> Self {
-        self.dismiss_button = show;
-        self
-    }
-
     /// Called when the user presses the mouse on the backdrop outside the
-    /// card, or clicks the header's close button.
+    /// card, or clicks the close button this puts in the header.
     pub fn on_dismiss(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(handler));
         self
@@ -142,17 +133,13 @@ impl RenderOnce for Modal {
         // in a small window.
         let mut card = overlay_card("modal-card", cx).w(px(self.width));
 
-        let close = if self.dismiss_button {
-            self.on_dismiss.clone().map(|on_dismiss| {
-                IconButton::new("modal-dismiss", IconName::X)
-                    .size(ButtonSize::Compact)
-                    .color(Color::Muted)
-                    .tooltip(rgitui_i18n::t!("common.close"))
-                    .on_click(move |_, window, cx| on_dismiss(window, cx))
-            })
-        } else {
-            None
-        };
+        let close = self.on_dismiss.clone().map(|on_dismiss| {
+            IconButton::new("modal-dismiss", IconName::X)
+                .size(ButtonSize::Compact)
+                .color(Color::Muted)
+                .tooltip(rgitui_i18n::t!("common.close"))
+                .on_click(move |_, window, cx| on_dismiss(window, cx))
+        });
 
         if self.title.is_some() || self.icon.is_some() || close.is_some() {
             let mut header = OverlayHeader::new(self.title.unwrap_or_default());

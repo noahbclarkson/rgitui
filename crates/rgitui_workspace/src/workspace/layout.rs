@@ -281,6 +281,7 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         let mut root = div()
             .id("workspace-root")
+            .map(rgitui_ui::track_presses)
             .key_context(self.workspace_key_context(cx))
             .size_full()
             .font(ui_font)
