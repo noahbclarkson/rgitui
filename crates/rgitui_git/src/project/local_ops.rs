@@ -2280,15 +2280,23 @@ impl GitProject {
         })
     }
 
-    /// Create a new Git worktree.
+    /// Create the worktree `name` at `path` with `branch` checked out. A
+    /// branch that does not exist yet is created at the commit the checkout at
+    /// `from` is on. A relative `path` is taken from there too.
     pub fn create_worktree(
         &mut self,
         name: String,
         path: PathBuf,
-        branch: Option<String>,
+        branch: String,
+        from: &Path,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        log::info!("create_worktree: name={} path={}", name, path.display());
+        log::info!(
+            "create_worktree: name={} path={} branch={}",
+            name,
+            path.display(),
+            branch
+        );
         let name_clone = name.clone();
         let operation_id = self.begin_operation(
             GitOperationKind::Worktree,
@@ -2297,36 +2305,20 @@ impl GitProject {
             self.head_branch.clone(),
             cx,
         );
-        let repo_path = self.repo_path.clone();
+        let from = from.to_path_buf();
         let refresh = self.operation_refresh(&self.repo_path);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let repo = Repository::open(&repo_path)?;
-
-                    // Resolve branch reference before building options (lifetime constraint).
-                    let reference = if let Some(ref branch_name) = branch {
-                        repo.find_branch(branch_name, git2::BranchType::Local)
-                            .ok()
-                            .map(|b| b.into_reference())
-                    } else {
-                        None
-                    };
-
-                    let mut opts = git2::WorktreeAddOptions::new();
-                    if let Some(ref r) = reference {
-                        opts.reference(Some(r));
-                    }
-
-                    repo.worktree(&name, &path, Some(&opts))?;
+                    add_worktree(&Repository::open(&from)?, &name, &from.join(path), &branch)?;
                     refresh.gather()
                 })
                 .await;
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    match result {
+                    let outcome = match result {
                         Ok(data) => {
                             this.apply_operation_refresh(data, cx);
                             this.complete_op(
@@ -2337,6 +2329,7 @@ impl GitProject {
                                 cx,
                             );
                             cx.emit(GitProjectEvent::RepositoryChanged);
+                            Ok(())
                         }
                         Err(e) => {
                             this.fail_op(
@@ -2347,10 +2340,11 @@ impl GitProject {
                                 (None, this.head_branch.clone(), false),
                                 cx,
                             );
+                            Err(e)
                         }
-                    }
+                    };
                     cx.notify();
-                    Ok(())
+                    outcome
                 })
             })?
         })
@@ -4427,6 +4421,38 @@ fn rollback_worktree_after_error(
         Ok(()) => operation_error,
         Err(rollback_error) => anyhow::anyhow!("{operation_error}; {rollback_error}"),
     }
+}
+
+/// Add the worktree `name` at `path` to `repo` with `branch` checked out,
+/// creating the branch at `repo`'s HEAD when there is none of that name.
+fn add_worktree(repo: &Repository, name: &str, path: &Path, branch: &str) -> Result<()> {
+    let existing = match repo.find_branch(branch, git2::BranchType::Local) {
+        Ok(branch) => Some(branch),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let created = existing.is_none();
+    let branch = match existing {
+        Some(branch) => branch,
+        None => repo.branch(branch, &repo.head()?.peel_to_commit()?, false)?,
+    };
+    let reference = branch.into_reference();
+    let mut opts = git2::WorktreeAddOptions::new();
+    opts.reference(Some(&reference));
+    // Git keeps a worktree under a directory of its own name, one level deep.
+    let added = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+        .and_then(|()| Ok(repo.worktree(&name.replace('/', "-"), path, Some(&opts))?));
+    if let (Err(_), true) = (&added, created) {
+        // The branch was only for the worktree.
+        if let Err(e) = git2::Branch::wrap(reference).delete() {
+            log::warn!("could not delete the branch of a worktree that failed: {e}");
+        }
+    }
+    added?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -6642,6 +6668,54 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert!(!worktree_path.exists());
+    }
+
+    fn head_branch_of(path: &std::path::Path) -> String {
+        let repo = git2::Repository::open(path).unwrap();
+        let head = repo.head().unwrap();
+        head.shorthand().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_worktree_gets_the_branch_that_was_asked_for() {
+        let fixture = make_test_repo();
+        let repo = fixture.repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("free", &head, false).unwrap();
+
+        let existing = elsewhere.path().join("existing");
+        super::add_worktree(repo, "existing", &existing, "free").unwrap();
+        assert_eq!(head_branch_of(&existing), "free");
+
+        // Not one named after the worktree.
+        let new = elsewhere.path().join("new");
+        super::add_worktree(repo, "new", &new, "team/topic").unwrap();
+        assert_eq!(head_branch_of(&new), "team/topic");
+        assert!(repo.find_branch("new", git2::BranchType::Local).is_err());
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_created_leaves_no_branch() {
+        let fixture = make_test_repo();
+        let repo = fixture.repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let taken = elsewhere.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("file"), "here first").unwrap();
+
+        super::add_worktree(repo, "taken", &taken, "topic").unwrap_err();
+        assert!(repo.find_branch("topic", git2::BranchType::Local).is_err());
+        assert!(taken.join("file").exists());
+    }
+
+    #[test]
+    fn a_worktree_name_may_have_a_slash() {
+        let fixture = make_test_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("deep/er");
+        super::add_worktree(fixture.repo(), "team/topic", &path, "team/topic").unwrap();
+        assert_eq!(head_branch_of(&path), "team/topic");
     }
 
     // -------------------------------------------------------------------------

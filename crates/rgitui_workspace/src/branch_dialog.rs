@@ -1,23 +1,43 @@
 use gpui::prelude::*;
 use gpui::{div, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Render, Window};
 use rgitui_i18n::{key, t};
-use rgitui_ui::{Button, ButtonSize, ButtonStyle, IconName, TextInput, TextInputEvent};
+use rgitui_ui::{
+    Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconName, TextInput, TextInputEvent,
+};
 
-use crate::dialog_frame::{field, field_note, Dialog};
+use crate::dialog_frame::{context_line, field, field_note, Dialog};
 use crate::ref_name::{self, NameProblem, RefKind};
 use crate::CommandId;
 
 /// Events emitted by the branch creation dialog.
 #[derive(Debug, Clone)]
 pub enum BranchDialogEvent {
-    CreateBranch { name: String, base_ref: String },
+    CreateBranch {
+        name: String,
+        /// The revision the branch starts at.
+        base_ref: String,
+        /// Whether to check it out once it exists.
+        switch: bool,
+    },
     Dismissed,
+}
+
+/// Where a new branch starts.
+#[derive(Debug, Clone, Default)]
+pub struct BranchBase {
+    pub revision: String,
+    /// What to call it: `main (c22de99)`, or a commit's id and subject.
+    pub label: String,
+    /// It is the tip of a branch rather than some commit.
+    pub is_branch: bool,
 }
 
 /// A modal dialog for creating a new Git branch.
 pub struct BranchDialog {
     editor: Entity<TextInput>,
-    base_ref: String,
+    base: BranchBase,
+    /// Kept from one use to the next.
+    switch: bool,
     error: Option<NameProblem>,
     /// Names already used by refs of this kind in the repository, so a
     /// clash is caught in the dialog rather than reported by git after it
@@ -58,7 +78,8 @@ impl BranchDialog {
 
         Self {
             editor,
-            base_ref: "HEAD".to_string(),
+            base: BranchBase::default(),
+            switch: true,
             error: None,
             taken: Vec::new(),
             visible: false,
@@ -67,21 +88,15 @@ impl BranchDialog {
         }
     }
 
-    /// Show the dialog, based on `base_ref` (the current branch when `None`
-    /// is given, shown as `HEAD`), and focus the branch-name field on the next
-    /// render.
-    pub fn show_visible(
-        &mut self,
-        base_ref: Option<String>,
-        taken: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Show the dialog for a branch starting at `base`, and focus the
+    /// branch-name field on the next render.
+    pub fn show_visible(&mut self, base: BranchBase, taken: Vec<String>, cx: &mut Context<Self>) {
         self.taken = taken;
         self.visible = true;
         self.pending_focus = true;
         self.editor.update(cx, |e, cx| e.clear(cx));
         self.set_error(None, cx);
-        self.base_ref = base_ref.unwrap_or_else(|| "HEAD".to_string());
+        self.base = base;
         cx.notify();
     }
 
@@ -113,13 +128,14 @@ impl BranchDialog {
             return;
         }
 
-        let base_ref = self.base_ref.clone();
+        let base_ref = self.base.revision.clone();
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
         self.set_error(None, cx);
         cx.emit(BranchDialogEvent::CreateBranch {
             name: branch_name,
             base_ref,
+            switch: self.switch,
         });
         cx.notify();
     }
@@ -151,11 +167,35 @@ impl Render for BranchDialog {
 
         Dialog::new("branch-dialog", t!("branch_dialog.title"))
             .icon(IconName::GitBranch)
+            .child(context_line(
+                t!("branch_dialog.from"),
+                if self.base.is_branch {
+                    IconName::GitBranch
+                } else {
+                    IconName::GitCommit
+                },
+                self.base.label.clone(),
+            ))
             .child(
                 field(t!("branch_dialog.name"), self.editor.clone()).child(field_note(
-                    Some(t!("branch_dialog.based_on_ref", base = self.base_ref)),
+                    None,
                     self.error.as_ref().map(NameProblem::message),
                 )),
+            )
+            .child(
+                Checkbox::new(
+                    "branch-dialog-switch",
+                    if self.switch {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Unchecked
+                    },
+                )
+                .label(t!("branch_dialog.switch"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.switch = !this.switch;
+                    cx.notify();
+                })),
             )
             .button(
                 Button::new("cancel-branch", t!("common.cancel"))
@@ -197,10 +237,11 @@ mod branch_dialog_event_tests {
         let event = BranchDialogEvent::CreateBranch {
             name: "feat/test".to_string(),
             base_ref: "HEAD".to_string(),
+            switch: true,
         };
         assert_eq!(
             format!("{:?}", event),
-            "CreateBranch { name: \"feat/test\", base_ref: \"HEAD\" }"
+            "CreateBranch { name: \"feat/test\", base_ref: \"HEAD\", switch: true }"
         );
     }
 
@@ -209,8 +250,9 @@ mod branch_dialog_event_tests {
         let event = BranchDialogEvent::CreateBranch {
             name: "feature".to_string(),
             base_ref: "main".to_string(),
+            switch: false,
         };
-        if let BranchDialogEvent::CreateBranch { name, base_ref } = event {
+        if let BranchDialogEvent::CreateBranch { name, base_ref, .. } = event {
             assert_eq!(name, "feature");
             assert_eq!(base_ref, "main");
         } else {

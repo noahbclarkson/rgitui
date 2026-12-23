@@ -142,7 +142,7 @@ impl NameProblem {
 /// Whether two ref names would be the same ref. On Windows and macOS the
 /// default file systems ignore case, so git cannot create `Main` beside
 /// `main` there and the check has to ignore case too.
-fn same_ref(a: &str, b: &str) -> bool {
+pub(crate) fn same_ref(a: &str, b: &str) -> bool {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         a.eq_ignore_ascii_case(b)
     } else {

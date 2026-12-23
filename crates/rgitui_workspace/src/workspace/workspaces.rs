@@ -139,6 +139,10 @@ impl Workspace {
                     .repo_clone_dialog
                     .update(cx, |dialog, cx| dialog.show_visible(None, cx));
             }
+            WorkspaceHomeEvent::TypePath { creating } => self
+                .overlays
+                .repo_opener
+                .update(cx, |opener, cx| opener.ask_for_path(creating, cx)),
             WorkspaceHomeEvent::Dismissed => self.hide_home(cx),
         }
     }
@@ -164,7 +168,7 @@ impl Workspace {
     }
 
     /// Creates a repository in `path` off the UI thread and opens it.
-    fn init_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn init_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let result = cx
                 .background_executor()

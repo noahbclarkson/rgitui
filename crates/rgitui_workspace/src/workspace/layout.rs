@@ -6,8 +6,8 @@ use gpui::{
 use rgitui_i18n::{t, tp};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    resize_handle, Button, ButtonSize, ButtonStyle, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, Scrollbar, Tab, TabBar, Tooltip,
+    resize_handle, Button, ButtonSize, ButtonStyle, ContextMenu, ContextMenuItem, Icon, IconButton,
+    IconName, IconSize, Label, LabelSize, Tab, TabBar, Tooltip,
 };
 
 use crate::keymap;
@@ -237,6 +237,15 @@ impl Workspace {
         px(clamped as f32 * BASELINE_REM_SIZE / DEFAULT_UI_FONT_SIZE as f32)
     }
 
+    /// The rem size every window uses, from the interface font size setting.
+    pub(crate) fn rem_size(cx: &gpui::App) -> gpui::Pixels {
+        Self::rem_size_for_font_size(
+            cx.try_global::<rgitui_settings::SettingsState>()
+                .map(|s| s.settings().font_size)
+                .unwrap_or(DEFAULT_UI_FONT_SIZE),
+        )
+    }
+
     /// `height` clamped to what the content area, as last measured, has room
     /// for in the bottom panel.
     ///
@@ -447,11 +456,7 @@ impl Render for Workspace {
         // Apply the configured UI font size. Every `rgitui_ui` component sizes
         // itself in `rems`, so setting the window's rem size scales the whole
         // interface from this one call.
-        window.set_rem_size(Self::rem_size_for_font_size(
-            cx.try_global::<rgitui_settings::SettingsState>()
-                .map(|s| s.settings().font_size)
-                .unwrap_or(DEFAULT_UI_FONT_SIZE),
-        ));
+        window.set_rem_size(Self::rem_size(cx));
 
         let colors = cx.colors().clone();
 
@@ -486,7 +491,11 @@ impl Render for Workspace {
                 .child(self.home.clone())
                 .child(self.toast_layer.clone())
                 .children(self.overlay_layers());
-            let title_bar = self.title_bar_chrome(TitleBar::home(), cx);
+            let title_bar = self
+                .title_bar_chrome(TitleBar::home(), cx)
+                .on_settings(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.dispatch_command(CommandId::Settings, window, cx)
+                }));
             return root
                 .v_flex()
                 .child(title_bar)
@@ -671,6 +680,17 @@ impl Render for Workspace {
                 .on_click(move |_event, _window, cx| {
                     ws.update(cx, |ws, cx| ws.set_active_tab(i, cx)).ok();
                 })
+                .on_secondary_click({
+                    let ws = workspace_handle.clone();
+                    let project = tab.project.entity_id();
+                    move |event, _window, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.overlays.tab_menu = Some((project, event.position));
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
                 .on_close(move |_event, _window, cx| {
                     ws_close
                         .update(cx, |ws, cx| {
@@ -716,16 +736,13 @@ impl Render for Workspace {
                 label
             }
         });
-        // A commit whose hooks are running can be stopped from here.
+        // The operation named here can be stopped from here while it waits for
+        // a commit's hooks or for a remote.
         if let Some(id) = operations
             .active_operations
             .last()
             .map(|op| op.id)
-            .filter(|id| {
-                operations.active_git_operation.as_ref().is_some_and(|op| {
-                    op.id == *id && op.kind == rgitui_git::GitOperationKind::Commit
-                }) && active_tab.project.read(cx).can_cancel_operation(*id)
-            })
+            .filter(|id| active_tab.project.read(cx).can_cancel_operation(*id))
         {
             let project = active_tab.project.downgrade();
             status_bar = status_bar.on_cancel(move |_, _, cx| {
@@ -1211,6 +1228,7 @@ impl Render for Workspace {
             })
             .when_some(detached_head_banner, |el, banner| el.child(banner))
             .when(show_tab_bar, |el| el.child(tab_bar))
+            .children(self.render_tab_menu(cx))
             // Main content area — drag_move listeners live here so they fire globally
             .child({
                 let entity = cx.entity();
@@ -1685,7 +1703,12 @@ impl Render for Workspace {
                                     .size_full(),
                                 )
                                 // Right panel tab bar (Details / Issues / PRs / ...)
-                                .child(self.render_right_tab_bar(active_tab.right_panel_mode, cx))
+                                .child(self.render_right_tab_bar(
+                                    active_tab.right_panel_mode,
+                                    px(detail_panel_width),
+                                    window,
+                                    cx,
+                                ))
                                 // Panel content area — shows either details or issues
                                 .child(
                                     div()
@@ -3158,46 +3181,115 @@ impl Workspace {
         self.execute_command(command, cx);
     }
 
+    /// The menu of the repository tab that was right-clicked.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
+        let (project, position) = self.overlays.tab_menu?;
+        self.tabs
+            .iter()
+            .find(|tab| tab.project.entity_id() == project)?;
+        let entry = |label: SharedString, run: fn(&mut Self, usize, &mut Context<Self>)| {
+            let workspace = cx.entity().downgrade();
+            ContextMenuItem::new(label).on_click(move |_, _, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        this.overlays.tab_menu = None;
+                        // Looked up again: a tab may have closed meanwhile.
+                        if let Some(index) = this
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.project.entity_id() == project)
+                        {
+                            run(this, index, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+            })
+        };
+        let menu = ContextMenu::new()
+            .item(entry(t!("common.close"), |this, index, cx| {
+                this.close_tab(index, cx)
+            }))
+            .item(
+                entry(t!("workspace.tab.close_others"), Self::close_other_tabs)
+                    .disabled(self.tabs.len() < 2),
+            )
+            .separator()
+            .item(entry(t!("diff.copy_path.tooltip"), |this, index, cx| {
+                let path = this.tabs[index].effective_repo_path(cx);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.display().to_string()));
+                this.show_toast(t!("diff.copy_path.copied"), crate::ToastKind::Success, cx);
+            }))
+            .item(entry(
+                t!("workspace.home.repo.reveal.tooltip"),
+                |this, index, cx| open_file_explorer(&this.tabs[index].effective_repo_path(cx)),
+            ));
+        let workspace = cx.entity().downgrade();
+        Some(menu.open_at(position, move |_, cx| {
+            workspace
+                .update(cx, |this, cx| {
+                    this.overlays.tab_menu = None;
+                    cx.notify();
+                })
+                .ok();
+        }))
+    }
+
     /// The right panel's tab strip. Every view the panel can show has a tab,
     /// so whichever one is up is always named and one click away from the rest.
-    fn render_right_tab_bar(&self, current: RightPanelMode, cx: &mut Context<Self>) -> gpui::Div {
+    ///
+    /// In a column `width` too narrow for every label only the open view keeps
+    /// its own; the others are icons, named by their tooltips.
+    fn render_right_tab_bar(
+        &self,
+        current: RightPanelMode,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let labelled = width / window.rem_size() >= RIGHT_TABS_LABELLED_REMS;
         let colors = cx.colors().clone();
         let tabs = [
             (
                 "right-tab-details",
                 t!("common.details"),
+                IconName::Info,
                 RightPanelMode::Details,
                 CommandId::FocusDetailPanel,
             ),
             (
                 "right-tab-issues",
                 t!("common.issues"),
+                IconName::CheckCircle,
                 RightPanelMode::Issues,
                 CommandId::ToggleIssues,
             ),
             (
                 "right-tab-prs",
                 t!("workspace.prs_tab"),
+                IconName::GitPullRequest,
                 RightPanelMode::PullRequests,
                 CommandId::TogglePullRequests,
             ),
             (
                 "right-tab-branch-health",
                 t!("workspace.branch_health_tab"),
+                IconName::GitBranch,
                 RightPanelMode::BranchHealth,
                 CommandId::ToggleBranchHealth,
             ),
             (
                 "right-tab-stashes",
                 t!("common.stashes"),
+                IconName::Stash,
                 RightPanelMode::Stashes,
                 CommandId::ToggleStashes,
             ),
         ];
 
-        // Every tab keeps its whole label; a column too narrow for all of
-        // them scrolls the strip sideways rather than dropping or clipping
-        // the last ones.
+        // A column too narrow even for the icons scrolls the strip sideways
+        // rather than dropping or clipping the last ones. No scrollbar: there
+        // is only room for one across the tabs themselves.
         let scroll = self.layout.right_tab_scroll.clone();
         div()
             .relative()
@@ -3218,8 +3310,14 @@ impl Workspace {
                     .gap(px(2.))
                     .overflow_x_scroll()
                     .track_scroll(&scroll)
-                    .children(tabs.into_iter().map(|(id, label, mode, command)| {
-                        panel_tab(id, label.clone(), mode == current, true, &colors)
+                    .children(tabs.into_iter().map(|(id, label, icon, mode, command)| {
+                        let active = mode == current;
+                        let shown = if labelled || active {
+                            TabFace::Label(label.clone())
+                        } else {
+                            TabFace::Icon(icon)
+                        };
+                        panel_tab(id, shown, active, true, &colors)
                             .flex_shrink_0()
                             .tooltip(keymap::command_tooltip(label, command))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3227,7 +3325,6 @@ impl Workspace {
                             }))
                     })),
             )
-            .child(Scrollbar::horizontal("right-tab-strip-scrollbar", scroll).overlay())
     }
 
     /// A tab for a bottom-panel view the strip has no permanent tab for (the
@@ -3302,6 +3399,21 @@ impl Workspace {
     }
 }
 
+/// The narrowest right column, in rems, whose tabs all fit with their labels.
+const RIGHT_TABS_LABELLED_REMS: f32 = 20.;
+
+/// What a panel tab shows of its view.
+enum TabFace {
+    Label(SharedString),
+    Icon(IconName),
+}
+
+impl From<SharedString> for TabFace {
+    fn from(label: SharedString) -> Self {
+        Self::Label(label)
+    }
+}
+
 /// A tab in a panel's header strip: the bottom panel's Diff, History and
 /// Blame, and the right panel's Details, Issues and the rest. The active tab is
 /// underlined in the accent colour, as the repository tabs are; the underline
@@ -3309,11 +3421,18 @@ impl Workspace {
 /// nothing.
 fn panel_tab(
     id: &'static str,
-    label: SharedString,
+    face: impl Into<TabFace>,
     active: bool,
     enabled: bool,
     colors: &rgitui_theme::ThemeColors,
 ) -> gpui::Stateful<gpui::Div> {
+    let color = if !enabled {
+        Color::Disabled
+    } else if active {
+        Color::Default
+    } else {
+        Color::Muted
+    };
     let hover_bg = colors.ghost_element_hover;
     let focus_bg = colors.ghost_element_selected;
     div()
@@ -3337,18 +3456,17 @@ fn panel_tab(
             el.cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.bg(hover_bg))
         })
-        .child(
-            Label::new(label)
+        .child(match face.into() {
+            TabFace::Label(label) => Label::new(label)
                 .size(LabelSize::XSmall)
-                .color(if !enabled {
-                    Color::Disabled
-                } else if active {
-                    Color::Default
-                } else {
-                    Color::Muted
-                })
-                .truncate(),
-        )
+                .color(color)
+                .truncate()
+                .into_any_element(),
+            TabFace::Icon(icon) => Icon::new(icon)
+                .size(IconSize::Small)
+                .color(color)
+                .into_any_element(),
+        })
 }
 
 /// The 2px accent line across the top of the panel holding keyboard focus.

@@ -235,6 +235,29 @@ impl Workspace {
         !self.home_shown() && self.active_project() == Some(project)
     }
 
+    /// Take away the banner and the toasts about `kind` failing in `project`:
+    /// the dialog the operation was started from says so itself.
+    pub(super) fn retire_failure(
+        &mut self,
+        project: &Entity<GitProject>,
+        kind: GitOperationKind,
+        cx: &mut Context<Self>,
+    ) {
+        let toasts = self
+            .operations_of(project)
+            .map(|operations| {
+                if (operations.last_failed_git_operation.as_ref())
+                    .is_some_and(|failed| failed.kind == kind)
+                {
+                    operations.last_failed_git_operation = None;
+                }
+                operations.retire_toasts(|toast| toast.kind == kind)
+            })
+            .unwrap_or_default();
+        self.dismiss_toasts(toasts, cx);
+        cx.notify();
+    }
+
     fn dismiss_toasts(&self, toasts: Vec<usize>, cx: &mut Context<Self>) {
         if toasts.is_empty() {
             return;

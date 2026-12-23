@@ -12,18 +12,26 @@ use rgitui_ui::{
     IconSize, Label, LabelSize, OverlayHeader, OverlayPlacement, TextInput, TextInputEvent,
 };
 
+use crate::dialog_frame::field_note;
+use crate::folder_picker::{pick_folder, typed_path, FolderPick};
 use crate::keymap;
 use crate::CommandId;
 
 #[derive(Debug, Clone)]
 pub enum RepoOpenerEvent {
     OpenRepo(PathBuf),
+    /// Create a repository in this folder and open it.
+    InitRepository(PathBuf),
     Dismissed,
     ShowCloneDialog,
 }
 
 pub struct RepoOpener {
     editor: Entity<TextInput>,
+    /// The path typed is for a new repository rather than for one to open.
+    creating: bool,
+    /// The system has no folder dialog, which the field says.
+    no_folder_dialog: bool,
     recent_repos: Vec<PathBuf>,
     filtered_indices: Vec<usize>,
     selected_index: Option<usize>,
@@ -62,6 +70,8 @@ impl RepoOpener {
 
         Self {
             editor,
+            creating: false,
+            no_folder_dialog: false,
             recent_repos: Vec::new(),
             filtered_indices: Vec::new(),
             selected_index: None,
@@ -76,6 +86,8 @@ impl RepoOpener {
         if self.visible {
             self.editor.update(cx, |e, cx| e.clear(cx));
             self.selected_index = None;
+            self.creating = false;
+            self.no_folder_dialog = false;
             self.recent_repos = cx
                 .global::<rgitui_settings::SettingsState>()
                 .settings()
@@ -99,6 +111,8 @@ impl RepoOpener {
         if self.visible {
             self.editor.update(cx, |e, cx| e.clear(cx));
             self.selected_index = None;
+            self.creating = false;
+            self.no_folder_dialog = false;
             self.recent_repos = cx
                 .global::<rgitui_settings::SettingsState>()
                 .settings()
@@ -107,6 +121,20 @@ impl RepoOpener {
             self.update_filter(cx);
         }
         cx.notify();
+    }
+
+    /// Asks for a path to be typed because the system has no folder dialog to
+    /// pick one with: of a repository to open, or with `creating` of a folder
+    /// to make one in.
+    pub(crate) fn ask_for_path(&mut self, creating: bool, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.toggle_visible(cx);
+        self.creating = creating;
+        self.no_folder_dialog = true;
+        if creating {
+            self.recent_repos.clear();
+            self.update_filter(cx);
+        }
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -152,48 +180,46 @@ impl RepoOpener {
                 None => return,
             }
         } else {
-            let query = self.editor.read(cx).text().to_string();
-            if query.is_empty() {
+            let query = self.editor.read(cx).text();
+            if query.trim().is_empty() {
                 return;
             }
-            if let Some(stripped) = query.strip_prefix('~') {
-                if let Some(home) = dirs::home_dir() {
-                    home.join(stripped.trim_start_matches('/'))
-                } else {
-                    PathBuf::from(&query)
-                }
-            } else {
-                PathBuf::from(&query)
-            }
+            typed_path(query)
         };
 
         self.visible = false;
         self.editor.update(cx, |e, cx| e.clear(cx));
-        cx.emit(RepoOpenerEvent::OpenRepo(path));
+        cx.emit(if self.creating {
+            RepoOpenerEvent::InitRepository(path)
+        } else {
+            RepoOpenerEvent::OpenRepo(path)
+        });
         cx.notify();
     }
 
     fn browse_folder(&mut self, cx: &mut Context<Self>) {
-        let title = t!("repo_opener.browse.title").to_string();
+        let title = if self.creating {
+            t!("workspace.home.init.title")
+        } else {
+            t!("repo_opener.browse.title")
+        };
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let folder = async {
-                rfd::AsyncFileDialog::new()
-                    .set_title(title)
-                    .pick_folder()
-                    .await
-                    .map(|handle| handle.path().to_path_buf())
-            }
-            .await;
-            if let Some(path) = folder {
-                cx.update(|cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.visible = false;
-                        this.editor.update(cx, |e, cx| e.clear(cx));
-                        cx.emit(RepoOpenerEvent::OpenRepo(path));
-                        cx.notify();
-                    });
-                });
-            }
+            let pick = pick_folder(title).await;
+            this.update(cx, |this, cx| {
+                match pick {
+                    FolderPick::Picked(path) => {
+                        this.editor.update(cx, |e, cx| {
+                            e.set_text(path.to_string_lossy().into_owned(), cx)
+                        });
+                        this.selected_index = None;
+                        this.try_open(cx);
+                    }
+                    FolderPick::Unavailable => this.no_folder_dialog = true,
+                    FolderPick::Cancelled => {}
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -261,21 +287,25 @@ impl Render for RepoOpener {
             .max_h(px(480.));
 
         modal = modal.child(
-            OverlayHeader::new(t!("common.open_repository"))
-                .icon(IconName::Folder)
-                .divider()
-                .end(
-                    IconButton::new("repo-opener-close-btn", IconName::X)
-                        .size(ButtonSize::Compact)
-                        .color(Color::Muted)
-                        .tooltip_fn(keymap::command_tooltip(
-                            t!("common.cancel"),
-                            CommandId::Cancel,
-                        ))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.dismiss(cx);
-                        })),
-                ),
+            OverlayHeader::new(if self.creating {
+                t!("repo_opener.create.title")
+            } else {
+                t!("common.open_repository")
+            })
+            .icon(IconName::Folder)
+            .divider()
+            .end(
+                IconButton::new("repo-opener-close-btn", IconName::X)
+                    .size(ButtonSize::Compact)
+                    .color(Color::Muted)
+                    .tooltip_fn(keymap::command_tooltip(
+                        t!("common.cancel"),
+                        CommandId::Cancel,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dismiss(cx);
+                    })),
+            ),
         );
 
         modal = modal.child(
@@ -325,10 +355,15 @@ impl Render for RepoOpener {
                                     cx.notify();
                                 })),
                         ),
-                ),
+                )
+                .when(self.no_folder_dialog, |el| {
+                    el.child(field_note(Some(t!("folder_picker.unavailable")), None))
+                }),
         );
 
-        if !self.recent_repos.is_empty() {
+        if self.creating {
+            // Nothing to pick from: the folder may not even exist yet.
+        } else if !self.recent_repos.is_empty() {
             modal = modal.child(
                 div()
                     .h_flex()
@@ -487,11 +522,18 @@ impl Render for RepoOpener {
                         })),
                 )
                 .child(
-                    Button::new("open-repo", t!("repo_opener.open"))
-                        .style(ButtonStyle::Primary)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.try_open(cx);
-                        })),
+                    Button::new(
+                        "open-repo",
+                        if self.creating {
+                            t!("common.create")
+                        } else {
+                            t!("repo_opener.open")
+                        },
+                    )
+                    .style(ButtonStyle::Primary)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.try_open(cx);
+                    })),
                 ),
         );
 

@@ -30,7 +30,7 @@ use gpui::prelude::*;
 use gpui::{div, Bounds, Context, Entity, EventEmitter, Focusable, Render, Window, WindowHandle};
 use rgitui_ai::AiGenerator;
 use rgitui_git::GitProject;
-use rgitui_i18n::Message;
+use rgitui_i18n::{t, Message};
 
 use crate::{ToastKind, ToastLayer};
 
@@ -722,6 +722,7 @@ impl Workspace {
                 command_palette,
                 interactive_rebase,
                 repo_opener,
+                tab_menu: None,
                 shortcuts_help,
                 theme_editor,
                 workspace_switcher,
@@ -1197,7 +1198,17 @@ impl Workspace {
         let Some(project) = self.active_project().map(Entity::downgrade) else {
             return;
         };
-        self.dialogs.stash_target = Some((project, self.effective_worktree_path(cx)));
+        let worktree_path = self.effective_worktree_path(cx);
+        let nothing_to_stash = self.tabs.get(self.active_tab).is_some_and(|tab| {
+            let project = tab.project.read(cx);
+            let (status, _) = events::active_worktree_status(tab, project);
+            project.has_loaded() && status.staged.is_empty() && status.unstaged.is_empty()
+        });
+        if nothing_to_stash {
+            self.show_toast(t!("toolbar.stash.nothing.tooltip"), ToastKind::Info, cx);
+            return;
+        }
+        self.dialogs.stash_target = Some((project, worktree_path));
         self.dialogs
             .stash_save_dialog
             .update(cx, |dialog, cx| dialog.show_visible(cx));

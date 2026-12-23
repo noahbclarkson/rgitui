@@ -11,7 +11,7 @@ use crate::ref_picker::{
 use crate::{CommandId, CommitPanelEvent, ConfirmAction, ToastKind};
 use rgitui_diff::{CopyKind, SelectionStep};
 use rgitui_git::{
-    BisectMark, BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions,
+    BisectMark, BranchInfo, FileChangeKind, GitProject, PullLocalChanges, PullOptions, ResetMode,
     WorkingTreeStatus,
 };
 use rgitui_graph::GraphViewEvent;
@@ -534,12 +534,7 @@ impl Workspace {
             CommandId::Settings => {
                 self.open_or_focus_settings(cx);
             }
-            CommandId::CreateBranch => {
-                let taken = self.local_branch_names(cx);
-                self.dialogs.branch_dialog.update(cx, |bd, cx| {
-                    bd.show_visible(None, taken, cx);
-                });
-            }
+            CommandId::CreateBranch => self.open_branch_dialog(None, cx),
             CommandId::OpenRepo => {
                 self.overlays.repo_opener.update(cx, |ro, cx| {
                     ro.toggle_visible(cx);
@@ -891,21 +886,11 @@ impl Workspace {
                     self.show_toast(t!("workspace.tag.no_head"), ToastKind::Error, cx);
                 }
             }
-            CommandId::CreateWorktree => {
-                let worktree_path = self.effective_worktree_path(cx);
-                let branch = tab.project.read(cx).head_branch_at(&worktree_path);
-                self.dialogs.worktree_dialog.update(cx, |wd, cx| {
-                    wd.show_visible(branch, cx);
-                });
-            }
+            CommandId::CreateWorktree => self.open_worktree_dialog(cx),
             CommandId::CreatePr => {
                 self.open_create_pr_dialog(cx);
             }
-            CommandId::ResetHard => {
-                self.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ResetHard("HEAD".to_string()), cx);
-                });
-            }
+            CommandId::ResetHard => self.confirm_reset(ResetMode::Hard, None, cx),
             CommandId::RenameBranch => {
                 let worktree_path = self.effective_worktree_path(cx);
                 if let Some(name) = tab.project.read(cx).head_branch_at(&worktree_path) {
@@ -1381,6 +1366,106 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// What the checkout at `worktree` is on, for a dialog: `main (c22de99)`,
+    /// or the commit alone while HEAD is detached.
+    fn head_label(project: &rgitui_git::GitProject, worktree: &std::path::Path) -> String {
+        let commit = project.head_oid_at(worktree).map(|oid| format!("{oid:.7}"));
+        match (project.head_branch_at(worktree), commit) {
+            (Some(branch), Some(commit)) => format!("{branch} ({commit})"),
+            (Some(branch), None) => branch,
+            (None, commit) => commit.unwrap_or_default(),
+        }
+    }
+
+    /// Ask for the name of a branch starting at `commit`, or at the HEAD of
+    /// the checkout in view.
+    pub(super) fn open_branch_dialog(&mut self, commit: Option<git2::Oid>, cx: &mut Context<Self>) {
+        let worktree = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let base = match commit {
+            Some(oid) => crate::branch_dialog::BranchBase {
+                revision: oid.to_string(),
+                label: match project.recent_commits().iter().find(|c| c.oid == oid) {
+                    Some(commit) => format!("{oid:.7} {}", commit.summary),
+                    None => format!("{oid:.7}"),
+                },
+                is_branch: false,
+            },
+            None => crate::branch_dialog::BranchBase {
+                revision: "HEAD".to_string(),
+                label: Self::head_label(project, &worktree),
+                is_branch: project.head_branch_at(&worktree).is_some(),
+            },
+        };
+        let taken = self.local_branch_names(cx);
+        self.dialogs
+            .branch_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(base, taken, cx));
+    }
+
+    /// Ask what worktree to make from the checkout in view.
+    pub(super) fn open_worktree_dialog(&mut self, cx: &mut Context<Self>) {
+        let checkout = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let checked_out_at = |branch: &str| {
+            project
+                .worktrees()
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch))
+                .map(|worktree| worktree.path.clone())
+        };
+        let source = crate::worktree_dialog::WorktreeSource {
+            repo_name: project.repo_name().to_string(),
+            head: Self::head_label(project, &checkout),
+            branches: project
+                .branches()
+                .iter()
+                .filter(|branch| !branch.is_remote)
+                .map(|branch| (branch.name.clone(), checked_out_at(&branch.name)))
+                .collect(),
+            checkout,
+        };
+        self.dialogs
+            .worktree_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(source, cx));
+    }
+
+    /// Ask before resetting the checkout in view to `commit`, or to the commit
+    /// it is on without one, naming the branch and the checkout.
+    pub(super) fn confirm_reset(
+        &mut self,
+        mode: ResetMode,
+        commit: Option<git2::Oid>,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.effective_worktree_path(cx);
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.read(cx);
+        let action = ConfirmAction::Reset {
+            mode,
+            commit,
+            branch: project.head_branch_at(&worktree),
+            worktree_name: (project.worktrees().len() > 1).then(|| {
+                worktree
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| worktree.display().to_string())
+            }),
+            worktree,
+        };
+        self.dialogs
+            .confirm_dialog
+            .update(cx, |dialog, cx| dialog.show_visible(action, cx));
     }
 
     /// The active repository's tag names.

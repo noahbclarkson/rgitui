@@ -132,6 +132,9 @@ pub(crate) struct OverlayState {
     pub theme_editor: Entity<ThemeEditorDialog>,
     pub workspace_switcher: Entity<crate::WorkspaceSwitcher>,
     pub ref_picker: Entity<crate::ref_picker::RefPicker>,
+    /// The repository whose tab was right-clicked, and where, while its menu
+    /// is open.
+    pub tab_menu: Option<(gpui::EntityId, gpui::Point<gpui::Pixels>)>,
 }
 
 /// The commit panel one AI generation belongs to, captured when the request is

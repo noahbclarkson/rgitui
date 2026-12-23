@@ -585,7 +585,11 @@ pub(super) fn subscribe_branch_dialog(
     cx.subscribe(
         branch_dialog,
         |this, _bd, event: &BranchDialogEvent, cx| match event {
-            BranchDialogEvent::CreateBranch { name, base_ref } => {
+            BranchDialogEvent::CreateBranch {
+                name,
+                base_ref,
+                switch,
+            } => {
                 if let Some(tab) = this.tabs.get(this.active_tab) {
                     let project = tab.project.clone();
                     let name = name.clone();
@@ -595,12 +599,26 @@ pub(super) fn subscribe_branch_dialog(
                     } else {
                         Some(base_ref.as_str())
                     };
-                    // The operation reports its own outcome when it finishes;
+                    // The operations report their own outcome when they finish;
                     // a toast here would announce success before it happened.
-                    project.update(cx, |proj, cx| {
+                    let created = project.update(cx, |proj, cx| {
                         proj.create_branch_at(&name, base, &worktree_path, cx)
-                            .detach();
                     });
+                    if !*switch {
+                        created.detach();
+                        return;
+                    }
+                    let project = project.downgrade();
+                    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                        if created.await.is_ok() {
+                            project
+                                .update(cx, |proj, cx| {
+                                    proj.checkout_branch_at(&name, &worktree_path, cx).detach()
+                                })
+                                .ok();
+                        }
+                    })
+                    .detach();
                 }
             }
             BranchDialogEvent::Dismissed => {}
@@ -733,18 +751,36 @@ pub(super) fn subscribe_worktree_dialog(
 ) {
     cx.subscribe(
         worktree_dialog,
-        |this, _wd, event: &WorktreeDialogEvent, cx| match event {
+        |this, dialog, event: &WorktreeDialogEvent, cx| match event {
             WorktreeDialogEvent::CreateWorktree { name, path, branch } => {
-                if let Some(tab) = this.tabs.get(this.active_tab) {
-                    let project = tab.project.clone();
-                    let name = name.clone();
-                    let path = std::path::PathBuf::from(path.clone());
-                    let branch = branch.clone();
-                    // Reports its own progress and outcome.
-                    project.update(cx, |proj, cx| {
-                        proj.create_worktree(name, path, branch, cx).detach();
+                let from = this.effective_worktree_path(cx);
+                let Some(tab) = this.tabs.get(this.active_tab) else {
+                    return;
+                };
+                let project = tab.project.clone();
+                let created = project.update(cx, |proj, cx| {
+                    proj.create_worktree(name.clone(), path.clone(), branch.clone(), &from, cx)
+                });
+                let (project, dialog) = (project.downgrade(), dialog.downgrade());
+                cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+                    let result = created.await.map_err(|error| {
+                        super::outcome::readable_output(&error.to_string()).into()
                     });
-                }
+                    let failed = result.is_err();
+                    let shown = dialog
+                        .update(cx, |dialog, cx| dialog.finished(result, cx))
+                        .unwrap_or(false);
+                    // The dialog, still open, says why; one place is enough.
+                    if failed && shown {
+                        this.update(cx, |this, cx| {
+                            if let Some(project) = project.upgrade() {
+                                this.retire_failure(&project, GitOperationKind::Worktree, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
             }
             WorktreeDialogEvent::Dismissed => {}
         },
@@ -867,15 +903,12 @@ pub(super) fn subscribe_confirm_dialog(
                                 cx,
                             );
                         }
-                        ConfirmAction::ResetHard(target) => {
-                            this.reset(&project, ResetMode::Hard, target, cx);
-                        }
-                        ConfirmAction::ResetSoft(target) => {
-                            this.reset(&project, ResetMode::Soft, target, cx);
-                        }
-                        ConfirmAction::ResetMixed(target) => {
-                            this.reset(&project, ResetMode::Mixed, target, cx);
-                        }
+                        ConfirmAction::Reset {
+                            mode,
+                            commit,
+                            worktree,
+                            ..
+                        } => this.reset(&project, *mode, *commit, worktree.clone(), cx),
                         ConfirmAction::RemoveRemote(name) => {
                             let name = name.clone();
                             project.update(cx, |proj, cx| {
@@ -940,6 +973,7 @@ pub(super) fn subscribe_repo_opener(cx: &mut Context<Workspace>, repo_opener: &E
                     this.refresh_active_tab(cx);
                 }
             }
+            RepoOpenerEvent::InitRepository(path) => this.init_repository(path.clone(), cx),
             RepoOpenerEvent::Dismissed => {}
             RepoOpenerEvent::ShowCloneDialog => {
                 // Show the clone dialog when user clicks Clone button
@@ -1471,10 +1505,11 @@ pub(super) fn subscribe_project(
             GitProjectEvent::OperationUpdated(update) => {
                 let is_running = update.state == GitOperationState::Running;
                 this.report_operation(&project, update, cx);
-                toolbar.update(cx, |tb, cx| {
-                    tb.set_fetching(is_running && update.kind == GitOperationKind::Fetch, cx);
-                    tb.set_pulling(is_running && update.kind == GitOperationKind::Pull, cx);
-                    tb.set_pushing(is_running && update.kind.is_push(), cx);
+                toolbar.update(cx, |tb, cx| match update.kind {
+                    GitOperationKind::Fetch => tb.set_fetching(is_running, cx),
+                    GitOperationKind::Pull => tb.set_pulling(is_running, cx),
+                    kind if kind.is_push() => tb.set_pushing(is_running, cx),
+                    _ => {}
                 });
             }
         }
@@ -1793,12 +1828,7 @@ pub(super) fn subscribe_sidebar(
                     this.inspect_worktree_at(&path, cx);
                 }
             }
-            SidebarEvent::WorktreeCreate => {
-                let branch = project.read(cx).head_branch().map(|s| s.to_string());
-                this.dialogs.worktree_dialog.update(cx, |wd, cx| {
-                    wd.show_visible(branch, cx);
-                });
-            }
+            SidebarEvent::WorktreeCreate => this.open_worktree_dialog(cx),
             SidebarEvent::WorktreeRemove(index) => {
                 let worktrees = project.read(cx).worktrees().to_vec();
                 if let Some(wt) = worktrees.get(*index) {
@@ -1840,12 +1870,7 @@ pub(super) fn subscribe_sidebar(
             SidebarEvent::MergeBranch(name) => {
                 this.merge(&project, name.clone(), cx);
             }
-            SidebarEvent::BranchCreate => {
-                let taken = this.local_branch_names(cx);
-                this.dialogs.branch_dialog.update(cx, |bd, cx| {
-                    bd.show_visible(None, taken, cx);
-                });
-            }
+            SidebarEvent::BranchCreate => this.open_branch_dialog(None, cx),
             SidebarEvent::BranchDelete(name) => this.confirm_branch_delete(name.clone(), cx),
             SidebarEvent::SectionsChanged(ids) => {
                 this.layout.sidebar_sections = Some(ids.clone());
@@ -2320,11 +2345,7 @@ pub(super) fn subscribe_graph(
                     this.revert(&project, *oid, cx);
                 }
                 GraphViewEvent::CreateBranchAtCommit(oid) => {
-                    let sha = oid.to_string();
-                    let taken = this.local_branch_names(cx);
-                    this.dialogs.branch_dialog.update(cx, |bd, cx| {
-                        bd.show_visible(Some(sha), taken, cx);
-                    });
+                    this.open_branch_dialog(Some(*oid), cx)
                 }
                 GraphViewEvent::CheckoutCommit(oid) => {
                     let oid = *oid;
@@ -2449,15 +2470,7 @@ pub(super) fn subscribe_graph(
                 }
                 GraphViewEvent::CreateTagAtCommit(oid) => this.open_tag_dialog(*oid, cx),
                 GraphViewEvent::ResetToCommit(oid, mode) => {
-                    let target = oid.to_string();
-                    let action = match mode {
-                        ResetMode::Soft => ConfirmAction::ResetSoft(target),
-                        ResetMode::Mixed => ConfirmAction::ResetMixed(target),
-                        ResetMode::Hard => ConfirmAction::ResetHard(target),
-                    };
-                    this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                        cd.show_visible(action, cx);
-                    });
+                    this.confirm_reset(*mode, Some(*oid), cx)
                 }
                 GraphViewEvent::BisectGood(oid) => {
                     this.mark_bisect(rgitui_git::BisectMark::Good, Some(*oid), cx)
@@ -3614,12 +3627,7 @@ pub(super) fn subscribe_toolbar(
             ToolbarEvent::StashPop => {
                 this.pop_latest_stash(cx);
             }
-            ToolbarEvent::Branch => {
-                let taken = this.local_branch_names(cx);
-                this.dialogs.branch_dialog.update(cx, |bd, cx| {
-                    bd.show_visible(None, taken, cx);
-                });
-            }
+            ToolbarEvent::Branch => this.open_branch_dialog(None, cx),
             ToolbarEvent::Refresh => {
                 _project.update(cx, |proj, cx| {
                     proj.refresh(cx).detach();
@@ -3768,14 +3776,14 @@ pub(super) fn subscribe_reflog_view(
                 );
             }
             ReflogViewEvent::ResetHard(oid) => {
-                this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ResetHard(oid.clone()), cx);
-                });
+                if let Ok(oid) = git2::Oid::from_str(oid) {
+                    this.confirm_reset(ResetMode::Hard, Some(oid), cx);
+                }
             }
             ReflogViewEvent::ResetSoft(oid) => {
-                this.dialogs.confirm_dialog.update(cx, |cd, cx| {
-                    cd.show_visible(ConfirmAction::ResetSoft(oid.clone()), cx);
-                });
+                if let Ok(oid) = git2::Oid::from_str(oid) {
+                    this.confirm_reset(ResetMode::Soft, Some(oid), cx);
+                }
             }
         }
     })
