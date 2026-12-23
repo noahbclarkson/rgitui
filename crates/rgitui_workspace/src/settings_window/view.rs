@@ -1851,32 +1851,28 @@ impl SettingsView {
                     cx,
                 )),
         );
-        section = section.child(
-            Self::setting_card(cx).child(Self::toggle_row(
-                "fetch-avatars-toggle",
-                t!("settings.fetch_avatars.title"),
-                Some(t!("settings.fetch_avatars.description")),
-                self.fetch_avatars,
-                |this, cx| {
-                    this.fetch_avatars = !this.fetch_avatars;
-                    this.save_settings(cx);
-                },
-                cx,
-            )),
-        );
-        section = section.child(
-            Self::setting_card(cx).child(Self::toggle_row(
-                "fetch-remote-images-toggle",
-                t!("settings.fetch_remote_images.title"),
-                Some(t!("settings.fetch_remote_images.description")),
-                self.fetch_remote_images,
-                |this, cx| {
-                    this.fetch_remote_images = !this.fetch_remote_images;
-                    this.save_settings(cx);
-                },
-                cx,
-            )),
-        );
+        section = section.child(Self::setting_card(cx).child(Self::toggle_row(
+            "fetch-avatars-toggle",
+            t!("settings.fetch_avatars.title"),
+            Some(t!("settings.fetch_avatars.description")),
+            self.fetch_avatars,
+            |this, cx| {
+                this.fetch_avatars = !this.fetch_avatars;
+                this.save_settings(cx);
+            },
+            cx,
+        )));
+        section = section.child(Self::setting_card(cx).child(Self::toggle_row(
+            "fetch-remote-images-toggle",
+            t!("settings.fetch_remote_images.title"),
+            Some(t!("settings.fetch_remote_images.description")),
+            self.fetch_remote_images,
+            |this, cx| {
+                this.fetch_remote_images = !this.fetch_remote_images;
+                this.save_settings(cx);
+            },
+            cx,
+        )));
 
         // External tools card
         let mut tools_card = Self::setting_card(cx);
