@@ -729,7 +729,7 @@ impl RepoState {
         }
     }
 
-    /// The state as a label: "Merging", "Rebasing (interactive)".
+    /// The state as a label: "Merging", "Rebasing".
     pub fn label(&self) -> Message {
         match self {
             RepoState::Clean => msg!("git.state.clean"),
@@ -740,7 +740,8 @@ impl RepoState {
             RepoState::CherryPickSequence => msg!("git.state.cherry_picking"),
             RepoState::Bisect => msg!("git.state.bisecting"),
             RepoState::Rebase => msg!("git.state.rebasing"),
-            RepoState::RebaseInteractive => msg!("git.state.rebasing_interactive"),
+            // Also what a plain `git rebase` leaves behind when it stops.
+            RepoState::RebaseInteractive => msg!("git.state.rebasing"),
             RepoState::RebaseMerge => msg!("git.state.rebasing"),
             RepoState::ApplyMailbox => msg!("git.state.applying_patches"),
             RepoState::ApplyMailboxOrRebase => msg!("git.state.applying_patches"),
@@ -1233,10 +1234,7 @@ mod tests {
         );
         assert_eq!(RepoState::Bisect.label().english(), "Bisecting");
         assert_eq!(RepoState::Rebase.label().english(), "Rebasing");
-        assert_eq!(
-            RepoState::RebaseInteractive.label().english(),
-            "Rebasing (interactive)"
-        );
+        assert_eq!(RepoState::RebaseInteractive.label().english(), "Rebasing");
         assert_eq!(RepoState::RebaseMerge.label().english(), "Rebasing");
         assert_eq!(
             RepoState::ApplyMailbox.label().english(),

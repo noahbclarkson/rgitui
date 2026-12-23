@@ -581,10 +581,14 @@ impl Render for Workspace {
         // worktree is mid-merge would announce "all conflicts resolved" over
         // the top of conflicts, and offer a Continue that `ContinueMerge` then
         // refuses.
-        let conflict_count = match inspected {
-            Some(worktree) => project.conflicted_files_at(&worktree.path).len(),
-            None => project.conflicted_files().len(),
+        let conflicts = match inspected {
+            Some(worktree) => project.conflicted_files_at(&worktree.path),
+            None => project.conflicted_files(),
         };
+        let conflict_count = conflicts.len();
+        let first_conflict = conflicts
+            .first()
+            .map(|file| file.path.display().to_string());
         // Only the main checkout's detached HEAD gets this banner. An inspected
         // worktree's is already named by the inspection banner, and a rebase or
         // bisect detaches HEAD as part of an operation its own banner covers.
@@ -756,15 +760,7 @@ impl Render for Workspace {
                 .as_ref()
                 .map(|details| details.translated())
                 .unwrap_or_default();
-            let mut text = super::outcome::FailureText::of(&raw_details);
-            // A refusal of credentials reads as a sentence, and what git said
-            // backs it up.
-            if let Some(rgitui_git::OperationFailure::Auth(auth)) = &update.failure {
-                text = super::outcome::FailureText {
-                    reason: crate::accounts::auth_failure_message(auth).to_string(),
-                    full: Some(super::outcome::readable_output(&raw_details)),
-                };
-            }
+            let text = super::outcome::FailureText::of(update.failure.as_ref(), &raw_details);
             let details_open = operations.failure_details_open;
             let failure_action = update
                 .failure
@@ -926,9 +922,9 @@ impl Render for Workspace {
                     .v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .bg(cx.status().error_background)
-                    .border_b_1()
-                    .border_color(cx.status().error)
+                    .map(|el| {
+                        banner_ground(el, cx.status().error, cx.status().error_background, cx)
+                    })
                     .child(summary_row)
                     .when_some(text.full.filter(|_| details_open), |el, full| {
                         el.child(super::operations::render_git_output(
@@ -1046,16 +1042,18 @@ impl Render for Workspace {
                         .py(px(4.))
                         .gap(px(6.))
                         .items_center()
-                        .bg(match tone {
-                            InProgressTone::Conflicts => cx.status().warning_background,
-                            InProgressTone::Ready => cx.status().success_background,
-                            InProgressTone::Bisecting => cx.status().info_background,
-                        })
-                        .border_b_1()
-                        .border_color(match tone {
-                            InProgressTone::Conflicts => cx.status().warning,
-                            InProgressTone::Ready => cx.status().success,
-                            InProgressTone::Bisecting => cx.status().info,
+                        .map(|el| {
+                            let status = cx.status();
+                            let (color, tint) = match tone {
+                                InProgressTone::Conflicts => {
+                                    (status.warning, status.warning_background)
+                                }
+                                InProgressTone::Ready => {
+                                    (status.success, status.success_background)
+                                }
+                                InProgressTone::Bisecting => (status.info, status.info_background),
+                            };
+                            banner_ground(el, color, tint, cx)
                         })
                         .child(
                             Icon::new(match tone {
@@ -1131,11 +1129,30 @@ impl Render for Workspace {
                                 .flatten(),
                         )
                         .children(show_first_bad)
+                        .when_some(first_conflict, |el, path| {
+                            let sidebar = active_tab.sidebar.clone();
+                            el.child(
+                                Button::new("conflict-resolve", t!("workspace.conflict.resolve"))
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Primary)
+                                    .tooltip(t!("workspace.conflict.resolve.tooltip"))
+                                    .on_click(move |_: &gpui::ClickEvent, _, cx| {
+                                        sidebar.update(cx, |sidebar, cx| {
+                                            sidebar.select_file(&path, false, cx)
+                                        });
+                                    }),
+                            )
+                        })
                         .when(repo_state.continue_subcommand().is_some(), |el| {
                             el.child(
                                 Button::new("conflict-continue", t!("workspace.conflict.continue"))
                                     .size(ButtonSize::Compact)
-                                    .style(ButtonStyle::Primary)
+                                    // One next step at a time.
+                                    .style(if has_conflicts {
+                                        ButtonStyle::Filled
+                                    } else {
+                                        ButtonStyle::Primary
+                                    })
                                     .disabled(has_conflicts)
                                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                         this.execute_command(CommandId::ContinueMerge, cx);
@@ -1179,13 +1196,15 @@ impl Render for Workspace {
                         .py(px(4.))
                         .gap(px(6.))
                         .items_center()
-                        .bg(cx.status().warning_background)
-                        .border_b_1()
-                        .border_color(cx.status().warning)
+                        // Looking at another worktree is nothing to be warned
+                        // about.
+                        .map(|el| {
+                            banner_ground(el, cx.status().info, cx.status().info_background, cx)
+                        })
                         .child(
                             Icon::new(IconName::GitBranch)
                                 .size(IconSize::Small)
-                                .color(Color::Warning),
+                                .color(Color::Info),
                         )
                         .child(
                             Label::new(label)
@@ -1200,10 +1219,9 @@ impl Render for Workspace {
                             // be on any branch — or be a linked worktree itself.
                             Button::new("exit-worktree-inspection", t!("workspace.worktree.exit"))
                                 .size(ButtonSize::Compact)
-                                .style(ButtonStyle::Subtle)
-                                .color(Color::Warning)
+                                .style(ButtonStyle::Filled)
                                 .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    super::events::set_inspecting_worktree(this, None, cx);
+                                    this.exit_inspected_worktree(cx);
                                 })),
                         ),
                 )
@@ -1830,6 +1848,20 @@ impl Render for Workspace {
     }
 }
 
+/// Puts a banner on a wash of its status colour. The wash lies on the toolbar's
+/// background: on the window's own, the darkest a theme has, it turns muddy.
+pub(super) fn banner_ground<E: Styled>(
+    banner: E,
+    color: gpui::Hsla,
+    tint: gpui::Hsla,
+    cx: &App,
+) -> E {
+    banner
+        .bg(cx.colors().toolbar_background.blend(tint))
+        .border_b_1()
+        .border_color(color.opacity(0.4))
+}
+
 /// How the in-progress banner presents a repository state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InProgressTone {
@@ -1936,9 +1968,7 @@ impl Workspace {
             .py(px(4.))
             .gap(px(6.))
             .items_center()
-            .bg(cx.status().warning_background)
-            .border_b_1()
-            .border_color(cx.status().warning)
+            .map(|el| banner_ground(el, cx.status().warning, cx.status().warning_background, cx))
             .child(
                 Icon::new(IconName::GitCommit)
                     .size(IconSize::Small)
@@ -1979,8 +2009,6 @@ impl Workspace {
     /// an "X" button to dismiss for the remainder of the session.
     pub(super) fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let update = self.update_notification.as_ref()?.clone();
-        let accent = cx.status().info;
-        let bg = cx.status().info_background;
         let release_url = SharedString::from(update.release_url.clone());
         let message = t!(
             "workspace.update.available",
@@ -1999,9 +2027,7 @@ impl Workspace {
                 .py(px(4.))
                 .gap(px(8.))
                 .items_center()
-                .bg(bg)
-                .border_b_1()
-                .border_color(accent)
+                .map(|el| banner_ground(el, cx.status().info, cx.status().info_background, cx))
                 .child(
                     Icon::new(IconName::Info)
                         .size(IconSize::Small)

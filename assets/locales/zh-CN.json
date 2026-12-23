@@ -409,7 +409,6 @@
     "git.state.clean": "干净",
     "git.state.merging": "正在合并",
     "git.state.rebasing": "正在变基",
-    "git.state.rebasing_interactive": "正在变基（交互式）",
     "git.state.reverting": "正在还原",
     "git.state_operation.bisect": "二分查找",
     "git.state_operation.cherry_pick": "拣选",

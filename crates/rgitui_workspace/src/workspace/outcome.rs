@@ -81,8 +81,24 @@ pub(super) struct FailureText {
 }
 
 impl FailureText {
-    pub(super) fn of(details: &str) -> Self {
+    pub(super) fn of(failure: Option<&OperationFailure>, details: &str) -> Self {
         let full = readable_output(details);
+        // Refused credentials and a hook that said no read as a sentence of
+        // our own, and what git or the hook printed backs it up. A hook's
+        // first line is as a rule only what it was about to check.
+        let sentence = match failure {
+            Some(OperationFailure::Auth(auth)) => Some(crate::accounts::auth_failure_message(auth)),
+            Some(OperationFailure::HookRejected { hook }) => {
+                Some(t!("workspace.operation.hook_rejected", hook = hook))
+            }
+            _ => None,
+        };
+        if let Some(sentence) = sentence {
+            return Self {
+                reason: sentence.to_string(),
+                full: (!full.is_empty()).then_some(full),
+            };
+        }
         // Git leads with what it was doing and says why on a line of its own.
         let reason = full
             .lines()
@@ -527,19 +543,35 @@ mod tests {
         assert!(operations.last_failed_git_operation.is_some());
     }
 
+    /// The first thing a hook prints is what it is about to do, not why it
+    /// said no.
+    #[test]
+    fn a_hook_that_said_no_is_named_and_its_output_kept() {
+        let hook = OperationFailure::HookRejected {
+            hook: "pre-commit".into(),
+        };
+        let text = FailureText::of(Some(&hook), "Checking formatting...\na.rs: too long");
+        assert_eq!(text.reason, "The pre-commit hook stopped it.");
+        assert_eq!(
+            text.full.as_deref(),
+            Some("Checking formatting...\na.rs: too long")
+        );
+    }
+
     #[test]
     fn the_reason_is_the_line_that_says_why() {
         let text = FailureText::of(
+            None,
             "To ../origin.git\n ! [remote rejected] main -> main (denied)\nerror: failed to push some refs to '../origin.git'",
         );
         assert_eq!(text.reason, "failed to push some refs to '../origin.git'");
         assert!(text.full.is_some_and(|full| full.contains("(denied)")));
 
-        let sentence = FailureText::of("There is no saved sign-in for github.com.");
+        let sentence = FailureText::of(None, "There is no saved sign-in for github.com.");
         assert_eq!(sentence.reason, "There is no saved sign-in for github.com.");
         assert_eq!(sentence.full, None);
         assert_eq!(
-            FailureText::of("fatal: no space left").reason,
+            FailureText::of(None, "fatal: no space left").reason,
             "no space left"
         );
     }

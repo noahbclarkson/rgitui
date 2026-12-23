@@ -81,9 +81,14 @@ impl Workspace {
                 .id("operation-output-bar")
                 .v_flex()
                 .w_full()
-                .bg(cx.status().success_background)
-                .border_b_1()
-                .border_color(cx.status().success)
+                .map(|el| {
+                    super::layout::banner_ground(
+                        el,
+                        cx.status().success,
+                        cx.status().success_background,
+                        cx,
+                    )
+                })
                 .child(header)
                 .child(render_git_output(
                     "operation-output",
