@@ -40,6 +40,13 @@ pub fn prepared_commit_message(worktree_path: &Path) -> Option<String> {
     merge_message(&repo)
 }
 
+/// The message of the last commit in `worktree_path`.
+pub fn head_commit_message(worktree_path: &Path) -> Option<String> {
+    let repo = Repository::open(worktree_path).ok()?;
+    let head = repo.head().ok()?.peel_to_commit().ok()?;
+    Some(String::from_utf8_lossy(head.message_bytes()).into_owned())
+}
+
 /// `MERGE_MSG` without its comments (the list of conflicts), if that leaves
 /// anything.
 fn merge_message(repo: &Repository) -> Option<String> {

@@ -173,14 +173,14 @@ pub use refresh::{enrich_commit_info, extract_co_authors};
 pub use refresh::{gather_refresh_data, previous_branch_in};
 pub use reversal::{
     DeletedBranch, DeletedTag, DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
-    ReversalError,
+    ReversalError, UndoneCommit,
 };
 pub use review::{
     compute_checkout_diff, compute_compare_diff, compute_review_diff, trunk_branch, ReviewDiff,
     ReviewSummary,
 };
 pub use search::git_grep;
-pub use sequencer::prepared_commit_message;
+pub use sequencer::{head_commit_message, prepared_commit_message};
 pub use signing::{
     expand_home, list_gpg_secret_keys, resolve_sign_plan, test_signing, GitSigningConfig,
     GpgSecretKey, SignPlan, SignatureFormat,

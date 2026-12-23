@@ -877,6 +877,16 @@ impl Workspace {
                     );
                 } else if tab.project.read(cx).has_conflicts_at(&worktree_path) {
                     self.show_toast(t!("workspace.continue.conflicts"), ToastKind::Error, cx);
+                } else if matches!(
+                    state,
+                    rgitui_git::RepoState::Merge
+                        | rgitui_git::RepoState::CherryPick
+                        | rgitui_git::RepoState::Revert
+                ) && tab.commit_panel.update(cx, |panel, cx| {
+                    panel.commits_to(&worktree_path) && panel.request_commit(cx)
+                }) {
+                    // One commit concludes these, and the panel holds its
+                    // message, so Continue is the panel's Commit button.
                 } else {
                     tab.project.update(cx, |proj, cx| {
                         proj.continue_operation_at(&worktree_path, cx).detach();

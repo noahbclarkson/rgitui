@@ -189,23 +189,28 @@ pub(super) fn update_commit_panel_for_active_worktree(
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
-    let (staged_count, stopped) = {
+    let (staged_count, stopped, worktree_path, head, has_conflicts) = {
         let proj = tab.project.read(cx);
         let (status, worktree_path) = active_worktree_status(tab, proj);
         let state = proj.repo_state_at(&worktree_path);
         let head = proj
             .worktree_at(&worktree_path)
             .and_then(|worktree| worktree.head_oid);
+        let has_conflicts = proj.has_conflicts_at(&worktree_path);
         (
             status.staged.len(),
             state.continue_subcommand().map(|_| StoppedOperation {
-                worktree_path,
+                worktree_path: worktree_path.clone(),
                 state,
                 head,
             }),
+            worktree_path,
+            head,
+            has_conflicts,
         )
     };
     let wants_message = tab.commit_panel.update(cx, |commit_panel, cx| {
+        commit_panel.set_commit_target(&worktree_path, head, has_conflicts, cx);
         commit_panel.set_staged_count(staged_count, cx);
         commit_panel.set_stopped_operation(stopped.clone(), cx)
     });
@@ -1264,8 +1269,22 @@ pub(super) fn subscribe_project(
                     g.set_all_loaded(!has_more, cx);
                     g.set_worktree_statuses(worktree_graph_infos, cx);
                 });
+                // Until its status is known, whether it has pending changes to
+                // select is not either.
+                let checkout_path = this.effective_worktree_path(cx);
+                if let Some(checkout) = worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == checkout_path && worktree.status.is_some())
+                {
+                    let head = checkout.head_oid;
+                    graph.update(cx, |g, cx| g.follow_checkout(&checkout_path, head, cx));
+                }
 
-                detail_panel_ref.update(cx, |dp, cx| dp.refresh_working_tree(&worktrees, cx));
+                let commits = project.read(cx).recent_commits_arc();
+                detail_panel_ref.update(cx, |dp, cx| {
+                    dp.refresh_working_tree(&worktrees, cx);
+                    dp.refresh_refs(&commits, cx);
+                });
                 sidebar.update(cx, |s, cx| {
                     s.update_branches(branches, cx);
                     s.update_tags(tags, cx);
@@ -1302,6 +1321,13 @@ pub(super) fn subscribe_project(
                 });
                 if let Some((proj, issues_panel, prs_panel)) = github_panels {
                     this.configure_github_panels(&proj, &issues_panel, &prs_panel, cx);
+                    let github = prs_panel.read(cx).shown_remote().map(|remote| {
+                        crate::markdown_view::GithubRepoRef {
+                            owner: remote.repo.owner.clone(),
+                            repo: remote.repo.name.clone(),
+                        }
+                    });
+                    detail_panel_ref.update(cx, |dp, cx| dp.set_github_repo(github, cx));
                 }
 
                 // Leave worktree inspection only when the worktree itself is
@@ -1384,6 +1410,7 @@ pub(super) fn subscribe_project(
                     // selection (nor its detail panel).
                     let viewer_generation = diff_viewer.read(cx).generation();
                     let dp = detail_panel_ref.clone();
+                    let sidebar = sidebar.clone();
                     // Recompute against the checkout the diff was read from. Using
                     // the main repository here found no changes for a file that is
                     // only modified inside an inspected worktree, and the empty
@@ -1422,7 +1449,9 @@ pub(super) fn subscribe_project(
                                     // staged). Clear rather than render an empty
                                     // pane for a file that's left the change set.
                                     dv.update(cx, |dv, cx| dv.clear(cx));
-                                    dp.update(cx, |dp, cx| dp.clear(cx));
+                                    dp.update(cx, |dp, cx| dp.clear_working_file(cx));
+                                    sidebar
+                                        .update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
                                 } else {
                                     dv.update(cx, |dv, cx| {
                                         let source = DiffSource::working_tree(is_staged);
@@ -1435,10 +1464,6 @@ pub(super) fn subscribe_project(
                                         }
                                         dv.set_diff(diff, path_str_for_update, source, cx);
                                     });
-                                    // The detail panel only ever shows commit/stash
-                                    // details, never the working tree. Keep it
-                                    // cleared while a working-tree diff is shown.
-                                    dp.update(cx, |dp, cx| dp.clear(cx));
                                 }
                             });
                         }
@@ -1513,12 +1538,11 @@ pub(super) fn subscribe_sidebar(
                 let is_staged = *staged;
                 let repo_path = this.effective_worktree_path(cx);
                 let dv = diff_viewer.clone();
-                let dp = detail_panel_ref.clone();
                 let source = DiffSource::working_tree(is_staged);
                 let request_generation = dv.update(cx, |dv, cx| {
                     dv.set_diff_loading(p.clone(), source.clone(), cx)
                 });
-                dp.update(cx, |panel, cx| panel.clear(cx));
+                show_file_in_details(this, &sidebar_ref, path, is_staged, cx);
                 let options = diff_content_options(cx);
 
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
@@ -1563,11 +1587,10 @@ pub(super) fn subscribe_sidebar(
                     .map(|tab| tab.effective_repo_path(cx))
                     .unwrap_or_else(|| this.effective_worktree_path(cx));
                 let dv = diff_viewer.clone();
-                let dp = detail_panel_ref.clone();
                 let request_generation = dv.update(cx, |dv, cx| {
                     dv.set_conflict_loading(path_string.clone(), cx)
                 });
-                dp.update(cx, |panel, cx| panel.clear(cx));
+                show_file_in_details(this, &sidebar_ref, path, false, cx);
                 cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
                     let result = cx
                         .background_executor()
@@ -1676,6 +1699,7 @@ pub(super) fn subscribe_sidebar(
             }
             SidebarEvent::StashSelected(oid) => {
                 let oid = *oid;
+                sidebar_ref.update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
                 let repo_path = project.read(cx).repo_path().to_path_buf();
                 let dv = diff_viewer.clone();
                 let dp = detail_panel_ref.clone();
@@ -2123,6 +2147,11 @@ pub(super) fn subscribe_graph(
                 GraphViewEvent::CommitSelected(oid) => {
                     let commit_oid = *oid;
                     log::info!("CommitSelected: oid={:.7}", commit_oid);
+                    // The diff shows the commit's files from here on.
+                    if let Some(tab) = this.tabs.iter().find(|tab| tab.graph == graph_entity) {
+                        tab.sidebar
+                            .update(cx, |sidebar, cx| sidebar.clear_selected_file(cx));
+                    }
 
                     // Extract everything we need from the project before
                     // releasing the immutable borrow on cx.
@@ -2502,12 +2531,26 @@ pub(super) fn subscribe_graph(
                     });
                     set_inspecting_worktree(this, inspecting, cx);
                     this.mark_worktree_seen(&worktree_path, cx);
-                    // Selecting the row cleared the details; say what the row
-                    // is instead of "no commit selected".
+                    // Selecting the row cleared the details and the diff: list
+                    // its files, and open the first as a commit's would be.
                     let worktrees = project.read(cx).worktrees().to_vec();
-                    detail_panel_ref.update(cx, |dp, cx| {
-                        dp.show_working_tree(&worktree_path, &worktrees, cx)
+                    let first = detail_panel_ref.update(cx, |dp, cx| {
+                        dp.show_working_tree(&worktree_path, &worktrees, None, cx);
+                        dp.first_working_file()
                     });
+                    let sidebar = this
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.graph == graph_entity)
+                        .map(|tab| tab.sidebar.clone());
+                    if let Some(sidebar) = sidebar {
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.clear_selected_file(cx);
+                            if let Some((path, staged)) = first {
+                                sidebar.select_file(&path, staged, cx);
+                            }
+                        });
+                    }
                 }
                 GraphViewEvent::InteractiveRebase(target_oid) => {
                     this.open_interactive_rebase(Some(*target_oid), cx);
@@ -2606,91 +2649,78 @@ pub(super) fn subscribe_detail_panel(
                     graph.update(cx, |_, cx| cx.emit(GraphViewEvent::CommitSelected(oid)));
                 }
             }
-            DetailPanelEvent::NavigatePrevCommit | DetailPanelEvent::NavigateNextCommit => {
-                let is_prev = matches!(event, DetailPanelEvent::NavigatePrevCommit);
-                let proj = project.read(cx);
-                let commits = proj.recent_commits();
-                if commits.is_empty() {
-                    return;
-                }
-                // Get current commit OID from detail panel's displayed commit
-                let Some(current_oid) = detail_panel_cloned.read(cx).commit().map(|c| c.oid) else {
-                    return;
-                };
-                let Some(pos) = commits.iter().position(|c| c.oid == current_oid) else {
-                    return;
-                };
-                let target_pos = if is_prev {
-                    pos.saturating_sub(1) // older = higher index (next older)
-                } else {
-                    pos.saturating_add(1) // newer = lower index (next newer)
-                };
-                if target_pos >= commits.len() || target_pos == pos {
-                    return;
-                }
-                let target_oid = commits[target_pos].oid;
-                let _ = proj;
-
-                // Re-fetch commit info and diff for the target
-                let repo_path = project.read(cx).repo_path().to_path_buf();
-                let dv = diff_viewer.clone();
-                let dp = detail_panel_cloned.clone();
-                let project_for_async = project.clone();
-                let request_generation = dv.update(cx, |dv, cx| dv.begin_diff_request(cx));
-                let options = diff_content_options(cx);
-                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            rgitui_git::compute_commit_diff(&repo_path, target_oid, options)
-                        })
-                        .await;
-                    cx.update(|cx| {
-                        if dv.read(cx).generation() != request_generation {
-                            return;
-                        }
-                        let commit_info = project_for_async
-                            .read(cx)
-                            .recent_commits()
-                            .iter()
-                            .find(|c| c.oid == target_oid)
-                            .cloned();
-                        match (commit_info, result) {
-                            (Some(info), Ok(commit_diff)) => {
-                                dp.update(cx, |dp, cx| {
-                                    dp.set_commit(info.clone(), commit_diff.clone(), cx)
-                                });
-                                if let Some(first_file) = commit_diff.files.first() {
-                                    let path = first_file.path.display().to_string();
-                                    let oid_str = target_oid.to_string();
-                                    dv.update(cx, |dv, cx| {
-                                        dv.set_diff(
-                                            first_file.clone(),
-                                            path,
-                                            DiffSource::Commit(oid_str),
-                                            cx,
-                                        )
-                                    });
-                                } else {
-                                    dv.update(cx, |dv, cx| dv.clear(cx));
-                                }
-                            }
-                            (_, Err(error)) => {
-                                log::error!("Failed to get commit diff: {}", error);
-                                dv.update(cx, |dv, cx| {
-                                    dv.set_error(format!("Failed to load commit: {}", error), cx)
-                                });
-                            }
-                            (None, Ok(_)) => {
-                                dv.update(cx, |dv, cx| dv.clear(cx));
-                            }
-                        }
+            DetailPanelEvent::WorkingFileSelected { path, staged } => {
+                if let Some(tab) = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.detail_panel == detail_panel_cloned)
+                {
+                    tab.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.select_file(path, *staged, cx);
                     });
-                })
-                .detach();
+                }
+            }
+            DetailPanelEvent::ShowCommit(oid) => {
+                if let Some(tab) = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.detail_panel == detail_panel_cloned)
+                {
+                    tab.graph
+                        .update(cx, |graph, cx| graph.reveal_ancestor(*oid, cx));
+                }
+            }
+            // The graph's selection is the one place that shows a commit, and
+            // going through it keeps the graph on the commit shown.
+            DetailPanelEvent::NavigatePrevCommit | DetailPanelEvent::NavigateNextCommit => {
+                let commits = project.read(cx).recent_commits_arc();
+                let Some(position) = detail_panel_cloned
+                    .read(cx)
+                    .commit()
+                    .and_then(|shown| commits.iter().position(|commit| commit.oid == shown.oid))
+                else {
+                    return;
+                };
+                let target = if matches!(event, DetailPanelEvent::NavigatePrevCommit) {
+                    position.checked_sub(1)
+                } else {
+                    position.checked_add(1)
+                };
+                let Some(target) = target.and_then(|target| commits.get(target)) else {
+                    return;
+                };
+                let graph = this
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.detail_panel == detail_panel_cloned)
+                    .map(|tab| tab.graph.clone());
+                if let Some(graph) = graph {
+                    graph.update(cx, |graph, cx| graph.scroll_to_commit(target.oid, cx));
+                }
             }
         }
     })
+}
+
+/// Lists the checkout's changes in the details, with `path` marked, while the
+/// diff shows that file, and moves the graph onto the row they belong to.
+fn show_file_in_details(
+    workspace: &Workspace,
+    sidebar: &Entity<Sidebar>,
+    path: &str,
+    staged: bool,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(tab) = workspace.tabs.iter().find(|tab| &tab.sidebar == sidebar) else {
+        return;
+    };
+    let checkout = tab.effective_repo_path(cx);
+    let worktrees = tab.project.read(cx).worktrees().to_vec();
+    tab.detail_panel.update(cx, |panel, cx| {
+        panel.show_working_tree(&checkout, &worktrees, Some((path.to_string(), staged)), cx)
+    });
+    tab.graph
+        .update(cx, |graph, cx| graph.mark_worktree_selected(&checkout, cx));
 }
 
 /// A diff viewer's request to read the diff it shows again under the options
@@ -3315,38 +3345,37 @@ pub(super) fn subscribe_commit_panel(
         move |this, _cp, event: &CommitPanelEvent, cx| match event {
             CommitPanelEvent::CommitRequested {
                 message,
+                worktree_path,
                 amend,
+                replaces,
                 skip_hooks,
             } => {
-                let worktree_path = this.effective_worktree_path(cx);
+                let worktree_path = worktree_path
+                    .clone()
+                    .unwrap_or_else(|| this.effective_worktree_path(cx));
                 // Capture the pre-commit HEAD of the worktree the commit targets
                 // (not the main repo's log, which may be a different branch) so a
                 // later undo moves back the branch the commit was actually made on.
                 let before = project.read(cx).head_position_at(&worktree_path);
-                let msg = message.clone();
                 let is_amend = *amend;
                 let options = rgitui_git::CommitOptions {
                     amend: is_amend,
                     skip_hooks: *skip_hooks,
+                    replaces: *replaces,
                 };
                 let commit = project.update(cx, |proj, cx| {
-                    proj.commit_at(&msg, options, &worktree_path, cx)
+                    proj.commit_at(message, options, &worktree_path, cx)
                 });
-                commit_panel_ref.update(cx, |cp, cx| {
-                    cp.set_message(String::new(), cx);
-                });
-                // The panel cleared itself when the commit was requested; if
-                // the commit fails, give the message back rather than losing it.
                 let panel = commit_panel_ref.downgrade();
-                let failed_message = msg.clone();
                 let project = project.clone();
                 cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-                    if commit.await.is_err() {
-                        panel
-                            .update(cx, |cp, cx| {
-                                cp.restore_failed_message(failed_message, is_amend, cx)
-                            })
-                            .ok();
+                    let committed = commit.await.is_ok();
+                    panel
+                        .update(cx, |cp, cx| {
+                            cp.commit_finished(&worktree_path, committed, cx)
+                        })
+                        .ok();
+                    if !committed {
                         return;
                     }
                     this.update(cx, |this, cx| {
@@ -3374,7 +3403,27 @@ pub(super) fn subscribe_commit_panel(
                 let worktree_path = this.effective_worktree_path(cx);
                 if let Some(message) = head_message(&project, &worktree_path, cx) {
                     commit_panel_ref.update(cx, |cp, cx| cp.prefill_amend_message(message, cx));
+                    return;
                 }
+                // Not among the loaded commits: an author filter hides it.
+                let panel = commit_panel_ref.downgrade();
+                let path = worktree_path.clone();
+                let message = cx
+                    .background_executor()
+                    .spawn(async move { rgitui_git::head_commit_message(&path) });
+                cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                    let Some(message) = message.await else {
+                        return;
+                    };
+                    panel
+                        .update(cx, |cp, cx| {
+                            if cp.commits_to(&worktree_path) {
+                                cp.prefill_amend_message(message, cx)
+                            }
+                        })
+                        .ok();
+                })
+                .detach();
             }
             CommitPanelEvent::GenerateAiMessage => {
                 start_ai_generation(this, &project, &ai, CommitAiRequest::Generate, cx);
@@ -3449,6 +3498,9 @@ pub(super) fn start_ai_generation(
         return;
     };
     let commit_panel = tab.commit_panel.clone();
+    if commit_panel.read(cx).is_committing() {
+        return;
+    }
     let amend = commit_panel.read(cx).is_amending();
 
     let settings_state = cx.global::<rgitui_settings::SettingsState>();

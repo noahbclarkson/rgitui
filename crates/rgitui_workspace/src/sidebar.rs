@@ -1558,6 +1558,28 @@ impl Sidebar {
         }
     }
 
+    /// Selects a changed file and shows it, as clicking its row does.
+    pub(crate) fn select_file(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) {
+        let files = if staged { &self.staged } else { &self.unstaged };
+        let Some(kind) = files
+            .iter()
+            .find(|file| file.path == std::path::Path::new(path))
+            .map(|file| file.kind)
+        else {
+            return;
+        };
+        self.selected_file = Some((path.to_string(), staged));
+        cx.emit(Self::file_selection_event(path.to_string(), staged, kind));
+        cx.notify();
+    }
+
+    /// Unmarks the changed file, when something else is shown in its place.
+    pub(crate) fn clear_selected_file(&mut self, cx: &mut Context<Self>) {
+        if self.selected_file.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn file_selection_event(path: String, staged: bool, kind: FileChangeKind) -> SidebarEvent {
         if !staged && kind == FileChangeKind::Conflicted {
             SidebarEvent::ConflictFileSelected(path)
