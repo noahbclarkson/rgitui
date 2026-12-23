@@ -1,24 +1,206 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::AsyncReadExt;
 use gpui::http_client::AsyncBody;
 use gpui::prelude::*;
 use gpui::{
     div, px, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Task, Window,
+    SharedString, Task, WeakEntity, Window,
 };
 use http_client::HttpClient;
 use rgitui_ai::{AiEvent, AiGenerator, AiOutput, AiRequest, AiTask, GenerationId, PullRequestTask};
+use rgitui_git::{BranchInfo, GitProject, PushTarget};
 use rgitui_i18n::{key, msg, t, Message};
 use rgitui_theme::Color;
 use rgitui_ui::{
     Button, ButtonSize, ButtonStyle, CheckState, Checkbox, IconButton, IconName, Label, LabelSize,
-    Spinner, SpinnerSize, TextInput, TextInputEvent,
+    Select, SelectEvent, SelectOption, Spinner, SpinnerSize, TextInput, TextInputEvent,
 };
 
 use crate::dialog_frame::{context_line, field, field_note, Dialog, DIALOG_WIDTH_WIDE};
+use crate::github_api::{format_github_detail_error, send_to_github, unreachable_message};
+use crate::github_remote::{parse_github_repo, GithubRemote, GithubRemotes, GithubRepo};
 use crate::CommandId;
+
+/// Which branch a pull request is written for: the repository's path and the
+/// branch checked out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DraftKey {
+    repo_path: PathBuf,
+    branch: String,
+}
+
+/// A pull request as far as it has been written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PrDraft {
+    title: String,
+    body: String,
+    draft: bool,
+    base: Option<String>,
+}
+
+/// Whether GitHub has the commits the pull request is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushState {
+    Pushed,
+    /// The branch is on the remote, without the newest commits.
+    Ahead,
+    /// The branch is not on the remote at all.
+    Unpublished,
+}
+
+/// Where `branch` stands against `target`, as of the last fetch. Pure.
+fn push_state(branches: &[BranchInfo], branch: &str, target: &PushTarget) -> PushState {
+    let remote_name = format!("{}/{}", target.remote, target.branch);
+    let find = |name: &str, remote: bool| {
+        branches
+            .iter()
+            .find(|info| info.is_remote == remote && info.name == name)
+    };
+    let Some(remote) = find(&remote_name, true) else {
+        return PushState::Unpublished;
+    };
+    let Some(local) = find(branch, false) else {
+        return PushState::Pushed;
+    };
+    // The count is against the upstream, which can be another branch.
+    let only_behind =
+        local.upstream.as_deref() == Some(remote_name.as_str()) && local.ahead == Some(0);
+    if local.tip_oid == remote.tip_oid || only_behind {
+        PushState::Pushed
+    } else {
+        PushState::Ahead
+    }
+}
+
+/// The branch new pull requests go into: the repository's default branch
+/// where the base repository has it, else the first name a default branch
+/// commonly has. Pure.
+fn default_base(base_branches: &[String], default_branch: Option<&str>) -> String {
+    [default_branch, Some("main"), Some("master")]
+        .into_iter()
+        .flatten()
+        .find(|wanted| base_branches.iter().any(|branch| branch == wanted))
+        .or(default_branch)
+        .unwrap_or("main")
+        .to_string()
+}
+
+/// What a pull request is opened from, and into.
+#[derive(Debug, Clone)]
+pub(crate) struct NewPullRequest {
+    key: DraftKey,
+    project: WeakEntity<GitProject>,
+    /// The checkout the branch is in.
+    worktree: PathBuf,
+    /// The repository the branch is pushed to, and its name there.
+    head_repo: GithubRepo,
+    head_branch: String,
+    push: PushState,
+    base_repo: GithubRepo,
+    base_remote: String,
+    /// The branches of the base repository, as of the last fetch.
+    base_branches: Vec<String>,
+    default_base: String,
+}
+
+impl NewPullRequest {
+    /// The pull request for the branch checked out in `worktree`, into
+    /// `base`, or why there cannot be one.
+    pub(crate) fn from_checkout(
+        project: &Entity<GitProject>,
+        worktree: PathBuf,
+        base: Option<GithubRemote>,
+        cx: &gpui::App,
+    ) -> Result<Self, Message> {
+        let git = project.read(cx);
+        let branch = git
+            .head_branch_at(&worktree)
+            .ok_or_else(|| msg!("create_pr.error.detached"))?;
+        let remotes = GithubRemotes::new(git.remotes());
+        let (Some(base), Some(own)) =
+            (base.or_else(|| remotes.shown(None).cloned()), remotes.own())
+        else {
+            return Err(msg!("create_pr.error.no_remote"));
+        };
+
+        let target = git.push_target_at(&worktree);
+        let pushed_to = target.and_then(|target| {
+            let remote = git
+                .remotes()
+                .iter()
+                .find(|remote| remote.name == target.remote)?;
+            let url = remote.push_url.as_deref().or(remote.url.as_deref())?;
+            Some((parse_github_repo(url)?, target))
+        });
+        let (head_repo, head_branch, push) = match pushed_to {
+            Some((repo, target)) => (
+                repo,
+                target.branch.clone(),
+                push_state(git.branches(), &branch, target),
+            ),
+            // Pushed somewhere else, so whether GitHub has it is not known.
+            None => (own.repo.clone(), branch.clone(), PushState::Pushed),
+        };
+
+        let prefix = format!("{}/", base.remote);
+        let mut base_branches: Vec<String> = git
+            .branches()
+            .iter()
+            .filter(|info| info.is_remote)
+            .filter_map(|info| info.name.strip_prefix(&prefix))
+            .filter(|name| *name != "HEAD")
+            .filter(|name| head_repo != base.repo || *name != head_branch)
+            .map(String::from)
+            .collect();
+        let default_base = default_base(&base_branches, git.default_branch());
+        if !base_branches.contains(&default_base) {
+            base_branches.insert(0, default_base.clone());
+        }
+        Ok(Self {
+            key: DraftKey {
+                repo_path: git.repo_path().to_path_buf(),
+                branch,
+            },
+            project: project.downgrade(),
+            worktree,
+            head_repo,
+            head_branch,
+            push,
+            base_repo: base.repo,
+            base_remote: base.remote,
+            base_branches,
+            default_base,
+        })
+    }
+
+    /// `base` as this repository names it, so the branch is compared with
+    /// what GitHub will compare it with, not with a local branch of the same
+    /// name that has fallen behind.
+    fn base_revision(&self, base: &str, cx: &gpui::App) -> String {
+        let remote_name = format!("{}/{base}", self.base_remote);
+        let known = self.project.upgrade().is_some_and(|project| {
+            project
+                .read(cx)
+                .branches()
+                .iter()
+                .any(|info| info.is_remote && info.name == remote_name)
+        });
+        if known {
+            remote_name
+        } else {
+            base.to_string()
+        }
+    }
+}
+
+/// How far sending a pull request has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendStep {
+    Pushing,
+    Creating,
+}
 
 /// Events emitted by the PR creation dialog.
 #[derive(Debug, Clone)]
@@ -28,17 +210,21 @@ pub enum CreatePrDialogEvent {
         number: u64,
         url: String,
     },
+    /// The pull request for `branch` was not created, and the dialog that
+    /// would say so is closed or shows another branch.
+    Failed {
+        branch: String,
+        error: Message,
+    },
     Dismissed,
 }
 
-/// Why the pull request could not be created. Translated when drawn; the
-/// message GitHub returned is shown as it came.
+/// Why the pull request could not be created. Translated when drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrError {
     TitleMissing,
     NoToken,
-    NoRemote,
-    Api(String),
+    Failed(Message),
 }
 
 impl PrError {
@@ -46,8 +232,7 @@ impl PrError {
         match self {
             Self::TitleMissing => t!("create_pr.error.title_missing"),
             Self::NoToken => t!("create_pr.error.no_token"),
-            Self::NoRemote => t!("create_pr.error.no_remote"),
-            Self::Api(message) => message.clone().into(),
+            Self::Failed(message) => message.translated(),
         }
     }
 }
@@ -61,6 +246,8 @@ enum AiDraft {
         progress: Option<Message>,
     },
     Failed(Message),
+    /// The model ran out of room, so the end of the text is missing.
+    CutOff,
 }
 
 /// Why drafting cannot start, or `None` when it can. Pure.
@@ -159,10 +346,16 @@ fn read_pr_template(worktree: &std::path::Path) -> Option<String> {
 pub struct CreatePrDialog {
     title_input: Entity<TextInput>,
     body_input: Entity<TextInput>,
-    head_branch: String,
+    /// What the dialog is open for, or was last.
+    request: Option<NewPullRequest>,
     base_branch: String,
-    /// The checkout the branches belong to, read when drafting with AI.
-    repo_path: Option<PathBuf>,
+    base_select: Entity<Select>,
+    /// What was written for each branch, until its pull request is created.
+    drafts: HashMap<DraftKey, PrDraft>,
+    /// The pull requests being created. The dialog stays open, says so in
+    /// place of the error line, and ignores further submits so a second
+    /// Shift+Enter cannot open a second one.
+    sending: HashMap<DraftKey, SendStep>,
     /// The dialog's own generator, so a draft never competes with the commit
     /// panel's and its events need no routing.
     ai: Entity<AiGenerator>,
@@ -171,19 +364,15 @@ pub struct CreatePrDialog {
     ai_generation: Option<GenerationId>,
     draft: bool,
     visible: bool,
-    /// True while the request is in flight. The dialog stays open, says so in
-    /// place of the error line, and ignores further submits so a second
-    /// Shift+Enter cannot open a second pull request.
-    is_loading: bool,
     error: Option<PrError>,
     github_token: Option<String>,
-    github_owner: String,
-    github_repo: String,
     /// Set when the dialog is opened without a `Window`, so the next render can
     /// take focus. gpui dispatches actions only along the focus path, so a
     /// dialog that never focuses cannot receive `menu::Cancel` (Esc).
     pending_focus: bool,
     focus_handle: FocusHandle,
+    /// The template the description started with.
+    template: Option<String>,
     /// Reading the pull request template for the branch the dialog shows.
     template_task: Option<Task<()>>,
 }
@@ -220,6 +409,21 @@ impl CreatePrDialog {
         )
         .detach();
 
+        let base_select = cx.new(|cx| {
+            let mut select = Select::new("create-pr-base", cx);
+            select.set_full_width(true, cx);
+            select
+        });
+        cx.subscribe(
+            &base_select,
+            |this: &mut Self, _, event: &SelectEvent, cx| {
+                if let SelectEvent::Changed(base) = event {
+                    this.set_base(base, cx);
+                }
+            },
+        )
+        .detach();
+
         let ai = cx.new(|_cx| AiGenerator::new());
         cx.subscribe(&ai, |this: &mut Self, _, event: &AiEvent, cx| {
             this.on_ai_event(event, cx);
@@ -229,70 +433,111 @@ impl CreatePrDialog {
         Self {
             title_input,
             body_input,
-            head_branch: String::new(),
+            request: None,
             base_branch: String::new(),
-            repo_path: None,
+            base_select,
+            drafts: HashMap::new(),
+            sending: HashMap::new(),
             ai,
             ai_draft: AiDraft::Idle,
             ai_generation: None,
             draft: false,
             visible: false,
             pending_focus: false,
-            is_loading: false,
             error: None,
             github_token: None,
-            github_owner: String::new(),
-            github_repo: String::new(),
             focus_handle: cx.focus_handle(),
+            template: None,
             template_task: None,
         }
     }
 
-    /// Configure the dialog with GitHub credentials.
-    pub fn configure(
+    /// Show the dialog for `request`, focusing the title on the next render.
+    /// What was written for the same branch before is still there, until its
+    /// pull request is created.
+    pub(crate) fn show_visible(
         &mut self,
         token: Option<String>,
-        owner: String,
-        repo: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.github_token = token;
-        self.github_owner = owner;
-        self.github_repo = repo;
-        cx.notify();
-    }
-
-    /// Show the dialog for `head_branch` into `base_branch`, focusing the
-    /// title on the next render.
-    pub fn show_visible(
-        &mut self,
-        head_branch: String,
-        base_branch: String,
-        repo_path: PathBuf,
+        request: NewPullRequest,
         cx: &mut Context<Self>,
     ) {
         self.visible = true;
         self.pending_focus = true;
-        self.head_branch = head_branch;
-        self.base_branch = base_branch;
-        self.repo_path = Some(repo_path);
+        self.github_token = token;
         self.ai.update(cx, |ai, cx| ai.cancel(cx));
         self.ai_draft = AiDraft::Idle;
         self.ai_generation = None;
-        self.is_loading = false;
         self.error = None;
-        self.title_input.update(cx, |e, cx| e.clear(cx));
-        self.body_input.update(cx, |e, cx| e.clear(cx));
-        self.draft = false;
-        self.load_template(cx);
+        self.template = None;
+        self.template_task = None;
+
+        let draft = self.drafts.get(&request.key).cloned();
+        let fresh = draft.is_none();
+        let draft = draft.unwrap_or_default();
+        self.title_input
+            .update(cx, |input, cx| input.set_text(draft.title, cx));
+        self.body_input
+            .update(cx, |input, cx| input.set_text(draft.body, cx));
+        self.draft = draft.draft;
+        self.base_branch = draft
+            .base
+            .filter(|base| request.base_branches.contains(base))
+            .unwrap_or_else(|| request.default_base.clone());
+        let options = request
+            .base_branches
+            .iter()
+            .map(|branch| SelectOption::new(branch.clone(), branch.clone()))
+            .collect();
+        let selected = SharedString::from(self.base_branch.clone());
+        self.base_select.update(cx, |select, cx| {
+            select.set_options(options, cx);
+            select.set_selected(Some(selected), cx);
+        });
+        self.request = Some(request);
+        if fresh {
+            self.load_template(cx);
+        }
+        cx.notify();
+    }
+
+    fn repo_path(&self) -> Option<&PathBuf> {
+        self.request.as_ref().map(|request| &request.worktree)
+    }
+
+    /// Remembers what is written for the branch on screen, unless that is
+    /// nothing beyond the template.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = &self.request else {
+            return;
+        };
+        let draft = PrDraft {
+            title: self.title_input.read(cx).text().to_string(),
+            body: self.body_input.read(cx).text().to_string(),
+            draft: self.draft,
+            base: Some(self.base_branch.clone()),
+        };
+        let untouched = draft.body.trim().is_empty() || self.template.as_ref() == Some(&draft.body);
+        if draft.title.trim().is_empty() && untouched {
+            self.drafts.remove(&request.key);
+        } else {
+            self.drafts.insert(request.key.clone(), draft);
+        }
+    }
+
+    fn set_base(&mut self, base: &str, cx: &mut Context<Self>) {
+        self.base_branch = base.to_string();
+        // It was being written about the difference from another branch.
+        if matches!(self.ai_draft, AiDraft::Drafting { .. }) {
+            self.cancel_ai_draft(cx);
+        }
+        self.error = None;
         cx.notify();
     }
 
     /// Starts the description with the repository's pull request template,
     /// read off the UI thread. Anything typed before it arrives is kept.
     fn load_template(&mut self, cx: &mut Context<Self>) {
-        let Some(repo_path) = self.repo_path.clone() else {
-            self.template_task = None;
+        let Some(repo_path) = self.repo_path().cloned() else {
             return;
         };
         self.template_task = Some(cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
@@ -305,8 +550,9 @@ impl CreatePrDialog {
                 return;
             };
             this.update(cx, |this, cx| {
-                let same_dialog = this.visible && this.repo_path.as_ref() == Some(&repo_path);
+                let same_dialog = this.visible && this.repo_path() == Some(&repo_path);
                 if same_dialog && this.body_input.read(cx).text().is_empty() {
+                    this.template = Some(template.clone());
                     this.body_input
                         .update(cx, |input, cx| input.set_text(template, cx));
                 }
@@ -320,6 +566,16 @@ impl CreatePrDialog {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        // Escape belongs to an open dropdown first.
+        if self.base_select.read(cx).is_open() {
+            self.base_select.update(cx, |select, cx| select.close(cx));
+            return;
+        }
+        self.keep_draft(cx);
+        self.close(cx);
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         // A draft nobody will see is not worth paying for.
         self.ai.update(cx, |ai, cx| ai.cancel(cx));
@@ -342,23 +598,23 @@ impl CreatePrDialog {
                 )
             })
             .unwrap_or((false, false));
-        if let Some(reason) = ai_draft_blocker(enabled, credentials_ready, self.repo_path.is_some())
-        {
+        if let Some(reason) = ai_draft_blocker(enabled, credentials_ready, self.request.is_some()) {
             self.ai_draft = AiDraft::Failed(reason);
             cx.notify();
             return;
         }
-        let Some(repo_path) = self.repo_path.clone() else {
+        let Some(request) = self.request.clone() else {
             return;
         };
         self.ai_draft = AiDraft::Drafting { progress: None };
         cx.notify();
 
         let base = self.base_branch.clone();
-        let head = self.head_branch.clone();
+        let head = request.key.branch.clone();
+        let repo_path = request.worktree.clone();
+        let range_base = request.base_revision(&base, cx);
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
             let range_repo = repo_path.clone();
-            let range_base = base.clone();
             let range_head = head.clone();
             let range = cx
                 .background_executor()
@@ -370,7 +626,7 @@ impl CreatePrDialog {
                 // Closed, or reopened for other branches, while the branch
                 // was being read.
                 if this.ai_draft != (AiDraft::Drafting { progress: None })
-                    || this.head_branch != head
+                    || !this.shows(&request.key)
                     || this.base_branch != base
                 {
                     return;
@@ -434,7 +690,11 @@ impl CreatePrDialog {
             }
             AiEvent::GenerationCompleted(_, result) => {
                 self.ai_generation = None;
-                self.ai_draft = AiDraft::Idle;
+                self.ai_draft = if result.truncated {
+                    AiDraft::CutOff
+                } else {
+                    AiDraft::Idle
+                };
                 if let AiOutput::PullRequest { title, body } = &result.output {
                     let (title, body) = (title.clone(), body.clone());
                     // Undoable, so Ctrl+Z gets back whatever was typed.
@@ -480,6 +740,12 @@ impl CreatePrDialog {
                     .color(Color::Error)
                     .into_any_element(),
             ),
+            AiDraft::CutOff => Some(
+                Label::new(t!("create_pr.ai.cut_off"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Warning)
+                    .into_any_element(),
+            ),
         };
         let drafting = matches!(self.ai_draft, AiDraft::Drafting { .. });
 
@@ -521,8 +787,12 @@ impl CreatePrDialog {
             .into_any_element()
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.is_loading {
+    /// Creates the pull request, pushing the branch first with `push`.
+    fn submit(&mut self, push: bool, cx: &mut Context<Self>) {
+        let Some(request) = self.request.clone() else {
+            return;
+        };
+        if self.sending.contains_key(&request.key) {
             return;
         }
         let title = self.title_input.read(cx).text().trim().to_string();
@@ -531,68 +801,141 @@ impl CreatePrDialog {
             cx.notify();
             return;
         }
-
-        let token = match &self.github_token {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => {
-                self.error = Some(PrError::NoToken);
-                cx.notify();
-                return;
-            }
-        };
-
-        if self.github_owner.is_empty() || self.github_repo.is_empty() {
-            self.error = Some(PrError::NoRemote);
+        let Some(token) = self.github_token.clone().filter(|token| !token.is_empty()) else {
+            self.error = Some(PrError::NoToken);
             cx.notify();
             return;
-        }
+        };
 
-        self.is_loading = true;
+        // Taken now, so a dialog closed while GitHub answers still has what
+        // was written if the answer is no.
+        self.keep_draft(cx);
         self.error = None;
+        let pushing = if push {
+            match self.push_branch(&request, cx) {
+                Ok(task) => Some(task),
+                Err(error) => {
+                    self.error = Some(PrError::Failed(error));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let step = if push {
+            SendStep::Pushing
+        } else {
+            SendStep::Creating
+        };
+        self.sending.insert(request.key.clone(), step);
         cx.notify();
 
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let head = self.head_branch.clone();
-        let base = self.base_branch.clone();
         let body = self.body_input.read(cx).text().trim().to_string();
-        let draft = self.draft;
+        let (base, draft) = (self.base_branch.clone(), self.draft);
         let http = cx.http_client();
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
+            if let Some(pushing) = pushing {
+                if let Err(error) = pushing.await {
+                    let error = msg!("create_pr.error.push_failed", error = error.to_string());
+                    this.update(cx, |dialog, cx| {
+                        dialog.finish_sending(&request.key, Err(error), cx)
+                    })
+                    .ok();
+                    return;
+                }
+                let gone = this
+                    .update(cx, |dialog, cx| {
+                        dialog
+                            .sending
+                            .insert(request.key.clone(), SendStep::Creating);
+                        // Should GitHub refuse, trying again need not push.
+                        if let Some(current) = dialog
+                            .request
+                            .as_mut()
+                            .filter(|current| current.key == request.key)
+                        {
+                            current.push = PushState::Pushed;
+                        }
+                        cx.notify();
+                    })
+                    .is_err();
+                if gone {
+                    return;
+                }
+            }
             let result = create_github_pr(CreatePrRequest {
                 http: &http,
                 token: &token,
-                owner: &owner,
-                repo: &repo,
+                base_repo: &request.base_repo,
+                head_repo: &request.head_repo,
                 title: &title,
                 body: if body.is_empty() { None } else { Some(&body) },
-                head: &head,
+                head: &request.head_branch,
                 base: &base,
                 draft,
             })
             .await;
-
-            cx.update(|cx| {
-                this.update(cx, |dialog, cx| {
-                    dialog.is_loading = false;
-                    match result {
-                        Ok(pr) => {
-                            dialog.visible = false;
-                            cx.emit(CreatePrDialogEvent::PrCreated {
-                                number: pr.0,
-                                url: pr.1,
-                            });
-                        }
-                        Err(e) => {
-                            dialog.error = Some(PrError::Api(e));
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            });
+            this.update(cx, |dialog, cx| {
+                dialog.finish_sending(&request.key, result, cx)
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// Pushes the branch the way the toolbar's Push does. That pushes
+    /// whatever is checked out, so the branch must still be.
+    fn push_branch(
+        &self,
+        request: &NewPullRequest,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<anyhow::Result<()>>, Message> {
+        let branch = &request.key.branch;
+        let still_there = request.project.upgrade().filter(|project| {
+            project.read(cx).head_branch_at(&request.worktree).as_ref() == Some(branch)
+        });
+        let Some(project) = still_there else {
+            return Err(msg!("create_pr.error.branch_changed", branch = branch));
+        };
+        Ok(project.update(cx, |project, cx| {
+            project.push_default_at(false, &request.worktree, cx)
+        }))
+    }
+
+    /// Whether the pull request `key` names is the one on screen.
+    fn shows(&self, key: &DraftKey) -> bool {
+        self.visible
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.key == *key)
+    }
+
+    /// Records how creating the pull request for `key` ended. The dialog may
+    /// have been closed since, or opened for another branch.
+    fn finish_sending(
+        &mut self,
+        key: &DraftKey,
+        result: Result<(u64, String), Message>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sending.remove(key);
+        match result {
+            Ok((number, url)) => {
+                self.drafts.remove(key);
+                if self.shows(key) {
+                    self.close(cx);
+                }
+                cx.emit(CreatePrDialogEvent::PrCreated { number, url });
+            }
+            Err(error) if self.shows(key) => self.error = Some(PrError::Failed(error)),
+            Err(error) => cx.emit(CreatePrDialogEvent::Failed {
+                branch: key.branch.clone(),
+                error,
+            }),
+        }
+        cx.notify();
     }
 
     /// Runs a keyboard command scoped to `CreatePrDialog`.
@@ -602,9 +945,15 @@ impl CreatePrDialog {
     fn dispatch_command(&mut self, cmd: CommandId, _window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             CommandId::Cancel => self.cancel(cx),
-            CommandId::SubmitPullRequest => self.submit(cx),
+            CommandId::SubmitPullRequest => self.submit(self.needs_push(), cx),
             _ => cx.propagate(),
         }
+    }
+
+    fn needs_push(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.push != PushState::Pushed)
     }
 
     fn set_draft(&mut self, draft: bool, cx: &mut Context<Self>) {
@@ -615,9 +964,9 @@ impl CreatePrDialog {
 
 impl Render for CreatePrDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
+        let Some(request) = self.request.clone().filter(|_| self.visible) else {
             return div().id("create-pr-dialog").into_any_element();
-        }
+        };
 
         if self.pending_focus {
             self.pending_focus = false;
@@ -628,7 +977,8 @@ impl Render for CreatePrDialog {
             self.title_input.focus_handle(cx),
             self.body_input.focus_handle(cx),
         ];
-        let can_submit = !self.is_loading && !self.title_input.read(cx).text().trim().is_empty();
+        let sending = self.sending.get(&request.key).copied();
+        let can_submit = sending.is_none() && !self.title_input.read(cx).text().trim().is_empty();
         let ai_row = self.render_ai_row(cx);
 
         let draft = div()
@@ -653,14 +1003,13 @@ impl Render for CreatePrDialog {
 
         // Progress and failure share one line under the form: the request runs
         // with the dialog open, and a failure keeps everything the user typed.
-        let status = if self.is_loading {
+        let status = if let Some(step) = sending {
             div()
                 .min_h(px(18.))
-                .child(
-                    Spinner::new()
-                        .size(SpinnerSize::Small)
-                        .label(t!("create_pr.creating")),
-                )
+                .child(Spinner::new().size(SpinnerSize::Small).label(match step {
+                    SendStep::Pushing => t!("create_pr.pushing", branch = request.key.branch),
+                    SendStep::Creating => t!("create_pr.creating"),
+                }))
                 .into_any_element()
         } else {
             // Plain Enter is a new line in the description, so how to submit is
@@ -672,6 +1021,19 @@ impl Render for CreatePrDialog {
             .into_any_element()
         };
 
+        let submit_label = if self.needs_push() {
+            t!("create_pr.push_and_submit")
+        } else {
+            t!("create_pr.submit")
+        };
+        let push_note = match request.push {
+            PushState::Pushed => None,
+            PushState::Ahead => Some(t!("create_pr.unpushed", branch = request.key.branch)),
+            PushState::Unpublished => {
+                Some(t!("create_pr.unpublished", branch = request.key.branch))
+            }
+        };
+
         Dialog::new("create-pr-dialog", t!("create_pr.title"))
             .icon(IconName::GitPullRequest)
             .width(DIALOG_WIDTH_WIDE)
@@ -679,11 +1041,18 @@ impl Render for CreatePrDialog {
             .child(context_line(
                 t!("create_pr.branches"),
                 IconName::GitBranch,
-                t!(
-                    "create_pr.head_into_base",
-                    head = self.head_branch.clone(),
-                    base = self.base_branch.clone()
-                ),
+                head_label(&request.head_repo, &request.base_repo, &request.head_branch),
+            ))
+            .when_some(push_note, |dialog, note| {
+                dialog.child(
+                    Label::new(note)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Warning),
+                )
+            })
+            .child(field(
+                t!("create_pr.base", repository = request.base_repo.full_name()),
+                self.base_select.clone(),
             ))
             .child(ai_row)
             .child(field(t!("create_pr.pr_title"), self.title_input.clone()))
@@ -701,14 +1070,28 @@ impl Render for CreatePrDialog {
                         this.cancel(cx);
                     })),
             )
+            .when(request.push == PushState::Ahead, |dialog| {
+                dialog.button(
+                    Button::new(
+                        "create-pr-without-push",
+                        t!("create_pr.submit_without_push"),
+                    )
+                    .size(ButtonSize::Default)
+                    .style(ButtonStyle::Outlined)
+                    .disabled(!can_submit)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.submit(false, cx);
+                    })),
+                )
+            })
             .button(
-                Button::new("create-pr-submit", t!("create_pr.submit"))
+                Button::new("create-pr-submit", submit_label)
                     .icon(IconName::GitPullRequest)
                     .size(ButtonSize::Default)
                     .style(ButtonStyle::Primary)
                     .disabled(!can_submit)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.submit(cx);
+                        this.submit(this.needs_push(), cx);
                     })),
             )
             .render(
@@ -727,8 +1110,10 @@ impl Render for CreatePrDialog {
 struct CreatePrRequest<'a> {
     http: &'a Arc<dyn HttpClient>,
     token: &'a str,
-    owner: &'a str,
-    repo: &'a str,
+    /// The repository the pull request is opened in.
+    base_repo: &'a GithubRepo,
+    /// The repository the branch is in: the same one, or a fork of it.
+    head_repo: &'a GithubRepo,
     title: &'a str,
     body: Option<&'a str>,
     head: &'a str,
@@ -736,61 +1121,67 @@ struct CreatePrRequest<'a> {
     draft: bool,
 }
 
+impl CreatePrRequest<'_> {
+    fn json(&self) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "title": self.title,
+            "head": head_label(self.head_repo, self.base_repo, self.head),
+            "base": self.base,
+            "draft": self.draft,
+        });
+        if let Some(body) = self.body {
+            json["body"] = serde_json::json!(body);
+        }
+        // An owner's name does not tell two repositories of theirs apart.
+        if self.head_repo != self.base_repo
+            && self
+                .head_repo
+                .owner
+                .eq_ignore_ascii_case(&self.base_repo.owner)
+        {
+            json["head_repo"] = serde_json::json!(self.head_repo.name);
+        }
+        json
+    }
+}
+
+/// `branch` as GitHub names it from `base_repo`: with its owner when it is in
+/// another repository.
+fn head_label(head_repo: &GithubRepo, base_repo: &GithubRepo, branch: &str) -> String {
+    if head_repo == base_repo {
+        branch.to_string()
+    } else {
+        format!("{}:{branch}", head_repo.owner)
+    }
+}
+
 /// Create a GitHub pull request via the API.
 /// Returns (pr_number, pr_url) on success.
-async fn create_github_pr(req: CreatePrRequest<'_>) -> Result<(u64, String), String> {
+async fn create_github_pr(req: CreatePrRequest<'_>) -> Result<(u64, String), Message> {
     let url = format!(
-        "https://api.github.com/repos/{}/{}/pulls",
-        req.owner, req.repo
+        "https://api.github.com/repos/{}/pulls",
+        req.base_repo.full_name()
     );
-
-    let mut request_body = serde_json::json!({
-        "title": req.title,
-        "head": req.head,
-        "base": req.base,
-        "draft": req.draft,
-    });
-    if let Some(b) = req.body {
-        request_body["body"] = serde_json::json!(b);
-    }
-
     let request = http_client::http::Request::builder()
         .uri(&url)
         .method(http_client::http::Method::POST)
         .header("Authorization", format!("Bearer {}", req.token))
         .header("Accept", "application/vnd.github.v3+json")
         .header("User-Agent", "rgitui")
-        .header("Content-Type", "application/json")
-        .body(AsyncBody::from(
-            serde_json::to_vec(&request_body).map_err(|e| e.to_string())?,
-        ))
-        .map_err(|e| e.to_string())?;
-
-    let response = req.http.send(request).await.map_err(|e| e.to_string())?;
-
-    let status = response.status();
-    let mut body = String::new();
-    let mut reader = response.into_body();
-    reader
-        .read_to_string(&mut body)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if !status.is_success() {
-        let detail = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from));
-        return Err(detail.unwrap_or_else(|| {
-            let snippet: String = body.chars().take(200).collect();
-            format!("GitHub API error {}: {}", status, snippet)
-        }));
+        .header("Content-Type", "application/json");
+    let (response, body) =
+        send_to_github(req.http, request, AsyncBody::from(req.json().to_string()))
+            .await
+            .map_err(|error| unreachable_message(&error))?;
+    if !response.status.is_success() {
+        return Err(format_github_detail_error(response.status, &body));
     }
 
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let number = json
         .get("number")
         .and_then(|v| v.as_u64())
-        .ok_or("Response missing PR number")?;
+        .ok_or_else(|| msg!("github.error.unreadable"))?;
     let url_str = json
         .get("html_url")
         .and_then(|v| v.as_str())
@@ -1011,5 +1402,250 @@ mod tests {
         };
         let dismissed = super::CreatePrDialogEvent::Dismissed;
         assert_ne!(format!("{:?}", pr), format!("{:?}", dismissed));
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    fn branch(name: &str, remote: bool, tip: u8) -> BranchInfo {
+        BranchInfo {
+            name: name.into(),
+            is_head: false,
+            is_remote: remote,
+            upstream: None,
+            ahead: None,
+            behind: None,
+            tip_oid: git2::Oid::from_bytes(&[tip; 20]).ok(),
+            author_email: None,
+            last_commit_time: None,
+            is_merged_into_main: None,
+            is_merged_into_head: None,
+        }
+    }
+
+    #[test]
+    fn a_branch_github_lacks_commits_of_needs_a_push() {
+        let target = PushTarget {
+            remote: "origin".into(),
+            branch: "topic".into(),
+            set_upstream: false,
+        };
+        let state = |branches: &[BranchInfo]| push_state(branches, "topic", &target);
+        let mut local = branch("topic", false, 2);
+
+        assert_eq!(state(&[local.clone()]), PushState::Unpublished);
+        assert_eq!(
+            state(&[local.clone(), branch("origin/topic", true, 2)]),
+            PushState::Pushed
+        );
+        let older = branch("origin/topic", true, 1);
+        assert_eq!(state(&[local.clone(), older.clone()]), PushState::Ahead);
+
+        // Started from `origin/main`, whose count says nothing about where
+        // the branch is pushed.
+        (local.upstream, local.ahead) = (Some("origin/main".into()), Some(0));
+        assert_eq!(state(&[local.clone(), older.clone()]), PushState::Ahead);
+        (local.upstream, local.ahead) = (Some("origin/topic".into()), Some(0));
+        assert_eq!(
+            state(&[local, older]),
+            PushState::Pushed,
+            "only behind: there is nothing to push"
+        );
+    }
+
+    #[test]
+    fn the_base_is_the_default_branch_where_the_repository_has_it() {
+        let branches = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let some = branches(&["develop", "main", "trunk"]);
+        assert_eq!(default_base(&some, Some("trunk")), "trunk");
+        assert_eq!(default_base(&some, Some("gone")), "main");
+        assert_eq!(default_base(&branches(&["master"]), None), "master");
+        assert_eq!(default_base(&[], Some("trunk")), "trunk", "never fetched");
+        assert_eq!(default_base(&[], None), "main");
+    }
+
+    #[test]
+    fn a_branch_in_a_fork_is_named_with_its_owner() {
+        let http: Arc<dyn HttpClient> = Arc::new(http_client::BlockedHttpClient::new());
+        let base_repo = GithubRepo::new("acme", "widgets");
+        let json = |head_repo: &GithubRepo| {
+            CreatePrRequest {
+                http: &http,
+                token: "token",
+                base_repo: &base_repo,
+                head_repo,
+                title: "Title",
+                body: None,
+                head: "topic",
+                base: "main",
+                draft: true,
+            }
+            .json()
+        };
+        assert_eq!(
+            json(&base_repo),
+            serde_json::json!({
+                "title": "Title", "head": "topic", "base": "main", "draft": true
+            })
+        );
+        assert_eq!(
+            json(&GithubRepo::new("ada", "widgets"))["head"],
+            "ada:topic"
+        );
+        let sibling = json(&GithubRepo::new("acme", "widgets-fork"));
+        assert_eq!(sibling["head"], "acme:topic");
+        assert_eq!(sibling["head_repo"], "widgets-fork");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use rgitui_test_support::{TempRepo, ViewTest};
+
+    use super::*;
+
+    fn request(repo: &TempRepo, branch: &str) -> NewPullRequest {
+        NewPullRequest {
+            key: DraftKey {
+                repo_path: repo.path().to_path_buf(),
+                branch: branch.into(),
+            },
+            project: WeakEntity::new_invalid(),
+            worktree: repo.path().to_path_buf(),
+            head_repo: GithubRepo::new("ada", "widgets"),
+            head_branch: branch.into(),
+            push: PushState::Pushed,
+            base_repo: GithubRepo::new("acme", "widgets"),
+            base_remote: "upstream".into(),
+            base_branches: vec!["develop".into(), "main".into()],
+            default_base: "main".into(),
+        }
+    }
+
+    /// The dialog in the window root its shortcuts are bound under.
+    struct Host {
+        dialog: Entity<CreatePrDialog>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Workspace")
+                .size_full()
+                .child(self.dialog.clone())
+        }
+    }
+
+    fn open() -> ViewTest<Host> {
+        ViewTest::open(|_, cx| {
+            rgitui_settings::init_test(cx);
+            let bindings = crate::keymap::loader::load_from_content("", cx).bindings;
+            cx.bind_keys(bindings);
+            Host {
+                dialog: cx.new(CreatePrDialog::new),
+            }
+        })
+    }
+
+    fn update(
+        host: &mut ViewTest<Host>,
+        f: impl FnOnce(&mut CreatePrDialog, &mut Context<CreatePrDialog>),
+    ) {
+        host.update(|host, _, cx| host.dialog.update(cx, f));
+    }
+
+    fn show(host: &mut ViewTest<Host>, request: NewPullRequest) {
+        update(host, |dialog, cx| {
+            dialog.show_visible(Some("token".into()), request, cx)
+        });
+        host.draw();
+    }
+
+    fn title(host: &ViewTest<Host>) -> String {
+        host.read(|host, cx| {
+            let input = &host.dialog.read(cx).title_input;
+            input.read(cx).text().to_string()
+        })
+    }
+
+    #[test]
+    fn closing_keeps_what_was_written_for_each_branch() {
+        let repo = TempRepo::init();
+        let mut dialog = open();
+        show(&mut dialog, request(&repo, "one"));
+        dialog.simulate_input("First");
+        update(&mut dialog, |dialog, cx| dialog.set_base("develop", cx));
+        dialog.simulate_keystroke("escape");
+        update(&mut dialog, |dialog, _| assert!(!dialog.is_visible()));
+
+        show(&mut dialog, request(&repo, "two"));
+        assert_eq!(title(&dialog), "");
+        update(&mut dialog, |dialog, _| {
+            assert_eq!(dialog.base_branch, "main")
+        });
+        dialog.simulate_keystroke("escape");
+
+        show(&mut dialog, request(&repo, "one"));
+        assert_eq!(title(&dialog), "First");
+        update(&mut dialog, |dialog, _| {
+            assert_eq!(dialog.base_branch, "develop")
+        });
+        update(&mut dialog, |dialog, _| {
+            assert_eq!(dialog.drafts.len(), 1, "an untouched form is not a draft")
+        });
+    }
+
+    #[test]
+    fn a_result_goes_to_the_pull_request_it_is_about() {
+        let repo = TempRepo::init();
+        let mut dialog = open();
+        show(&mut dialog, request(&repo, "one"));
+        dialog.simulate_input("First");
+        dialog.simulate_keystroke("escape");
+        show(&mut dialog, request(&repo, "two"));
+        dialog.simulate_input("Second");
+
+        let one = request(&repo, "one").key;
+        update(&mut dialog, |dialog, cx| {
+            dialog.finish_sending(&one, Ok((1, String::new())), cx);
+            assert!(dialog.is_visible(), "the other branch's form stays open");
+            assert!(!dialog.drafts.contains_key(&one));
+            dialog.finish_sending(&one, Err(Message::verbatim("late")), cx);
+            assert_eq!(dialog.error, None);
+
+            let two = request(&repo, "two").key;
+            dialog.finish_sending(&two, Err(Message::verbatim("No commits")), cx);
+            assert_eq!(
+                dialog.error,
+                Some(PrError::Failed(Message::verbatim("No commits")))
+            );
+            dialog.finish_sending(&two, Ok((2, String::new())), cx);
+            assert!(!dialog.is_visible());
+        });
+        show(&mut dialog, request(&repo, "two"));
+        assert_eq!(title(&dialog), "", "a created pull request leaves no draft");
+    }
+
+    #[test]
+    fn a_branch_no_longer_checked_out_is_not_pushed() {
+        let repo = TempRepo::init();
+        let mut dialog = open();
+        let mut unpublished = request(&repo, "one");
+        unpublished.push = PushState::Unpublished;
+        show(&mut dialog, unpublished);
+        dialog.simulate_input("First");
+        update(&mut dialog, |dialog, cx| {
+            dialog.submit(dialog.needs_push(), cx);
+            assert!(dialog.sending.is_empty());
+            assert_eq!(
+                dialog.error,
+                Some(PrError::Failed(msg!(
+                    "create_pr.error.branch_changed",
+                    branch = "one"
+                )))
+            );
+        });
     }
 }

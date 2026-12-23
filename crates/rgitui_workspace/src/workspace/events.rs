@@ -457,6 +457,7 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 return;
             };
             let usage = result.usage;
+            let truncated = result.truncated;
             match result.output.clone() {
                 rgitui_ai::AiOutput::Message(message) => {
                     panel.update(cx, |cp, cx| cp.apply_ai_message(message, usage, cx));
@@ -473,6 +474,21 @@ pub(super) fn subscribe_ai(cx: &mut Context<Workspace>, ai: &Entity<AiGenerator>
                 rgitui_ai::AiOutput::PullRequest { .. } => {
                     panel.update(cx, |cp, cx| cp.cancel_ai_generation(cx));
                 }
+            }
+            if truncated {
+                this.set_status_message(msg!("workspace.ai.cut_off"), cx);
+                let workspace = cx.entity().downgrade();
+                this.show_toast_with_action(
+                    rgitui_i18n::t!("workspace.ai.cut_off"),
+                    ToastKind::Warning,
+                    rgitui_i18n::t!("workspace.ai.open_settings"),
+                    move |_event, _window, cx| {
+                        workspace
+                            .update(cx, |this, cx| this.open_ai_settings(cx))
+                            .ok();
+                    },
+                    cx,
+                );
             }
         }
         AiEvent::GenerationFailed(id, failure) => {
@@ -659,10 +675,11 @@ pub(super) fn subscribe_create_pr_dialog(
                 // Refresh the PR list to show the new PR, bypassing the 60s fetch
                 // cache (a plain fetch_prs would be suppressed and the new PR would
                 // not appear for up to a minute).
-                if let Some(tab) = this.tabs.get(this.active_tab) {
-                    tab.prs_panel.update(cx, |panel, cx| {
-                        panel.force_fetch_prs(cx);
-                    });
+                // The tab it was written in may not be in front any more; a hidden
+                // panel only notes to ask once it is shown.
+                for tab in &this.tabs {
+                    tab.prs_panel
+                        .update(cx, |panel, cx| panel.force_fetch_prs(cx));
                 }
                 this.show_toast(
                     rgitui_i18n::t!("workspace.pr.created", number = number),
@@ -671,6 +688,15 @@ pub(super) fn subscribe_create_pr_dialog(
                 );
                 log::info!("Created PR #{}: {}", number, url);
             }
+            CreatePrDialogEvent::Failed { branch, error } => this.show_toast(
+                rgitui_i18n::t!(
+                    "workspace.pr.failed",
+                    branch = branch,
+                    error = error.translated()
+                ),
+                ToastKind::Error,
+                cx,
+            ),
             CreatePrDialogEvent::Dismissed => {}
         },
     )
@@ -2410,11 +2436,9 @@ pub(super) fn subscribe_graph(
                         .and_then(|r| r.url.clone());
 
                     if let Some(url) = remote_url {
-                        if let Some((owner, repo)) =
-                            crate::issues_panel::parse_github_owner_repo(&url)
-                        {
+                        if let Some(repo) = crate::github_remote::parse_github_repo(&url) {
                             let github_url =
-                                format!("https://github.com/{}/{}/commit/{}", owner, repo, oid);
+                                format!("https://github.com/{}/commit/{}", repo.full_name(), oid);
                             cx.open_url(&github_url);
                             this.show_toast(
                                 rgitui_i18n::t!(
@@ -3480,6 +3504,13 @@ pub(super) fn start_ai_generation(
     );
     let use_tools = settings.ai.use_tools;
 
+    // One generator writes for every tab, so the one running may belong to a
+    // tab that is not in front, where nothing shows it.
+    if ai.read(cx).is_generating() {
+        workspace.show_toast(rgitui_i18n::t!("workspace.ai.busy"), ToastKind::Info, cx);
+        return;
+    }
+
     match blocker {
         Some(crate::commit_panel::AiBlocker::NothingStaged) => {
             workspace.set_status_message(msg!("workspace.ai.nothing_staged"), cx);
@@ -3530,13 +3561,24 @@ pub(super) fn start_ai_generation(
     cx.spawn(async move |workspace, cx: &mut gpui::AsyncApp| {
         let files = cx
             .background_executor()
-            .spawn(async move {
-                rgitui_git::compute_prompt_diff(&diff_repo_path, base).unwrap_or_else(|error| {
-                    log::warn!("Couldn't read the staged change for the AI prompt: {error}");
-                    Vec::new()
-                })
-            })
+            .spawn(async move { rgitui_git::compute_prompt_diff(&diff_repo_path, base) })
             .await;
+        let files = match files {
+            Ok(files) => files,
+            Err(error) => {
+                log::error!("Couldn't read the staged change for the AI prompt: {error:#}");
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            rgitui_i18n::t!("workspace.ai.diff_failed", error = error),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    })
+                    .ok();
+                return;
+            }
+        };
         cx.update(|cx| {
             let started = ai_entity.update(cx, |generator, cx| {
                 // The generator owns the in-flight and cooldown guards and

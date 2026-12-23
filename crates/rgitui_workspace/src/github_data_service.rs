@@ -17,6 +17,7 @@ use async_channel::{Receiver, Sender};
 use futures::StreamExt;
 use gpui::{Context, Task};
 use http_client::HttpClient;
+use rgitui_i18n::{msg, Message};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -343,18 +344,17 @@ fn resolve_page<T: Clone>(
     match body {
         Some(body) => Ok(StoredPage {
             etag,
-            items: parse(&body).map_err(GithubCollectionError::transport)?,
+            items: parse(&body).map_err(|error| {
+                log::warn!("GitHub answer could not be read: {error}");
+                GithubCollectionError::transport(msg!("github.error.unreadable"))
+            })?,
         }),
         None => previous
             .map(|page| StoredPage {
                 etag: etag.or_else(|| page.etag.clone()),
                 items: page.items.clone(),
             })
-            .ok_or_else(|| {
-                GithubCollectionError::transport(
-                    "GitHub returned 304 without a cached response".into(),
-                )
-            }),
+            .ok_or_else(|| GithubCollectionError::transport(msg!("github.error.unreadable"))),
     }
 }
 
@@ -471,7 +471,7 @@ async fn revalidate<T: GithubRecord>(
         has_more,
         pages: &pages,
     })
-    .map_err(|error| GithubCollectionError::transport(error.to_string()))?;
+    .map_err(|error| GithubCollectionError::transport(Message::verbatim(error.to_string())))?;
     Ok(Revalidated {
         collection: StoredCollection::new(pages, has_more, fetched_at),
         serialized,

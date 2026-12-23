@@ -20,4 +20,6 @@ log.workspace = true
 rgitui_i18n.workspace = true
 
 [dev-dependencies]
+# A headless app, for its executor. Test builds only.
+gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

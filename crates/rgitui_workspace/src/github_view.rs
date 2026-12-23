@@ -9,7 +9,7 @@ use gpui::{
     div, img, px, relative, rems, Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId,
     SharedString, SharedUri, StyledImage, Window,
 };
-use rgitui_i18n::t;
+use rgitui_i18n::{t, Message};
 use rgitui_theme::motion::LOADING_DELAY;
 use rgitui_theme::{
     hex_to_hsla_strict, ActiveTheme, Color, MotionDuration, MotionEasing, StyledExt,
@@ -517,7 +517,7 @@ pub(crate) fn comment_thread(
 /// Why a list could not load, ready to show.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LoadError {
-    pub message: String,
+    pub message: Message,
     /// When GitHub's rate limit lifts, if that is what stopped the request.
     pub rate_limit_reset: Option<u64>,
 }
@@ -525,7 +525,7 @@ pub(crate) struct LoadError {
 impl LoadError {
     pub(crate) fn from_collection(error: &crate::github_api::GithubCollectionError) -> Self {
         Self {
-            message: error.message.clone(),
+            message: (*error.message).clone(),
             rate_limit_reset: (error.rate_limit.remaining == Some(0))
                 .then_some(error.rate_limit.reset_epoch_seconds)
                 .flatten(),
@@ -541,9 +541,33 @@ impl LoadError {
         {
             Some(time) if signed_in => t!("github.rate_limited.signed_in", time = time),
             Some(time) => t!("github.rate_limited", time = time),
-            None => self.message.clone().into(),
+            None => self.message.translated(),
         }
     }
+}
+
+/// The state shown for a repository GitHub will not show without an account,
+/// with the way to sign in.
+pub(crate) fn sign_in_state(
+    title: SharedString,
+    button_id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .child(
+            EmptyState::new(title)
+                .icon(IconName::Lock)
+                .description(t!("common.github_auth.description"))
+                .action(
+                    Button::new(button_id, t!("common.github_auth.sign_in"))
+                        .size(ButtonSize::Default)
+                        .style(ButtonStyle::Primary)
+                        .on_click(on_click),
+                ),
+        )
+        .into_any_element()
 }
 
 /// A quiet error state: what failed, why, and a way to try again.

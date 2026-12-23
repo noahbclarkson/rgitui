@@ -39,6 +39,7 @@ use rgitui_i18n::{msg, msgp, Message};
 use rgitui_settings::{AiEndpoint, AiProvider, SettingsState};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,8 +68,9 @@ use http::{
 };
 use prompt::{collect_project_context, PromptContext};
 use provider::{
-    auth_style, build_request_body, gemini_endpoint, openai_compat_endpoint, AuthStyle,
-    OpenAiCompatEndpoint, RequestShape, ToolUse, ANTHROPIC_ENDPOINT, ANTHROPIC_VERSION,
+    auth_style, body_without_rejected_parameter, build_request_body, gemini_endpoint,
+    openai_compat_endpoint, AuthStyle, OpenAiCompatEndpoint, RequestShape, ToolUse,
+    ANTHROPIC_ENDPOINT, ANTHROPIC_VERSION,
 };
 use tools::execute_tool_within;
 
@@ -111,6 +113,8 @@ pub struct AiResult {
     pub usage: TokenUsage,
     pub provider: AiProvider,
     pub model: String,
+    /// The model ran into the output limit, so the end is missing.
+    pub truncated: bool,
 }
 
 /// One generation to run.
@@ -235,6 +239,7 @@ impl GenerateRequest {
             opening_turn: self.opening_turn,
             temperature: self.temperature,
             max_tokens: self.max_tokens,
+            custom_endpoint: uses_custom_endpoint(self.provider, &self.endpoint),
         }
     }
 }
@@ -243,6 +248,8 @@ impl GenerateRequest {
 struct Reply {
     text: String,
     usage: TokenUsage,
+    /// The provider stopped it at the output limit.
+    truncated: bool,
 }
 
 /// Reports tool progress from the background task to the foreground.
@@ -454,6 +461,7 @@ impl AiGenerator {
                             usage: reply.usage,
                             provider,
                             model,
+                            truncated: reply.truncated,
                         })
                     })
                     .await;
@@ -584,7 +592,7 @@ async fn send_json(
     deadline: Instant,
 ) -> Result<Value> {
     let key = api_key(req)?;
-    let body_bytes = serde_json::to_vec(body)?;
+    let mut body = Cow::Borrowed(body);
 
     for attempt in 0..=MAX_RETRIES {
         let mut builder = Request::builder()
@@ -616,7 +624,7 @@ async fn send_json(
         }
 
         let request = builder
-            .body(AsyncBody::from(body_bytes.clone()))
+            .body(AsyncBody::from(serde_json::to_vec(&body)?))
             .with_context(|| {
                 AiFailure::new(
                     FailureKind::Other,
@@ -671,6 +679,19 @@ async fn send_json(
                 delay
             );
             req.executor.timer(delay).await;
+            continue;
+        }
+
+        let accepted = provider_error_message(&raw)
+            .filter(|_| status.as_u16() == 400 && attempt < MAX_RETRIES)
+            .and_then(|error| body_without_rejected_parameter(&body, &error));
+        if let Some(accepted) = accepted {
+            log::info!(
+                "{} does not accept a parameter for {}; asking again without it",
+                req.provider.display_name(),
+                req.model
+            );
+            body = Cow::Owned(accepted);
             continue;
         }
 
@@ -773,6 +794,11 @@ async fn generate_openai_compatible(
 
         let message = &json["choices"][0]["message"];
         let finish_reason = json["choices"][0]["finish_reason"].as_str().unwrap_or("");
+        let truncated = finish_reason == "length";
+        let refused = non_empty_text(message["refusal"].as_str()).is_some();
+        if finish_reason == "content_filter" || refused {
+            return Err(fail(msg!("ai.error.filtered", provider = name)));
+        }
         history.push(assistant_turn(message));
 
         let tool_calls: Vec<Value> = message["tool_calls"]
@@ -781,6 +807,11 @@ async fn generate_openai_compatible(
             .unwrap_or_default();
 
         if finish_reason == "tool_calls" || !tool_calls.is_empty() {
+            // Cut off in the middle of asking: what it asked for is not
+            // whole, and there is no message.
+            if truncated {
+                return Err(fail(msg!("ai.error.output_limit")));
+            }
             // A `tool_calls` finish reason with no array used to push the
             // assistant turn and loop until the iteration cap, then report the
             // generic "Max tool iterations reached".
@@ -815,14 +846,15 @@ async fn generate_openai_compatible(
         }
 
         if let Some(text) = non_empty_text(message["content"].as_str()) {
-            return Ok(Reply { text, usage });
+            return Ok(Reply {
+                text,
+                usage,
+                truncated,
+            });
         }
 
-        if finish_reason == "length" {
+        if truncated {
             return Err(fail(msg!("ai.error.output_limit")));
-        }
-        if finish_reason == "content_filter" {
-            return Err(fail(msg!("ai.error.filtered", provider = name)));
         }
 
         return Err(empty_reply(name, finish_reason));
@@ -872,6 +904,21 @@ async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Res
 
         let stop_reason = json["stop_reason"].as_str().unwrap_or("");
         let content = json["content"].as_array().cloned().unwrap_or_default();
+        let truncated = matches!(stop_reason, "max_tokens" | "model_context_window_exceeded");
+
+        // Before the content: a declined request is an HTTP 200, and any text
+        // that came before the refusal is not an answer.
+        if stop_reason == "refusal" {
+            return Err(fail(msg!("ai.error.filtered", provider = name)));
+        }
+        // Cut off in the middle of asking for a tool: the text beside the
+        // call is what it was about to do, not a message.
+        let calls_a_tool = content
+            .iter()
+            .any(|block| block["type"].as_str() == Some("tool_use"));
+        if truncated && calls_a_tool {
+            return Err(fail(msg!("ai.error.output_limit")));
+        }
 
         if stop_reason == "tool_use" {
             if is_final_iteration(iteration) {
@@ -917,10 +964,14 @@ async fn generate_anthropic(req: &GenerateRequest, status: &StatusSender) -> Res
         }
 
         if let Some(text) = first_text_block(&content) {
-            return Ok(Reply { text, usage });
+            return Ok(Reply {
+                text,
+                usage,
+                truncated,
+            });
         }
 
-        if stop_reason == "max_tokens" {
+        if truncated {
             return Err(fail(msg!("ai.error.output_limit")));
         }
 
@@ -993,6 +1044,11 @@ async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result
             .as_ref()
             .map(|content| content.parts.as_slice())
             .unwrap_or_default();
+
+        let truncated = candidate.finish_reason.as_deref() == Some("MAX_TOKENS");
+        if truncated && parts.iter().any(|part| part.function_call.is_some()) {
+            return Err(fail(msg!("ai.error.output_limit")));
+        }
 
         // Iterate every part. Gemini routinely returns a thought part followed
         // by a `functionCall`, or several parallel calls in one turn; taking
@@ -1072,7 +1128,11 @@ async fn generate_gemini(req: &GenerateRequest, status: &StatusSender) -> Result
         }
 
         if let Some(text) = non_empty_text(Some(&joined_text(parts))) {
-            return Ok(Reply { text, usage });
+            return Ok(Reply {
+                text,
+                usage,
+                truncated,
+            });
         }
 
         // Everything below used to surface as the same "Failed to parse Gemini
@@ -1617,5 +1677,194 @@ mod tests {
             result: Err("Refused: .env looks like a credentials file".into()),
         };
         assert!(tool_output(&result).starts_with("Error: Refused"));
+    }
+
+    // ── answers, from a stand-in for the provider ─────────────────
+
+    /// Gives the answers it was made with, one per request, and keeps what it
+    /// was asked.
+    struct Stub {
+        answers: std::sync::Mutex<Vec<(u16, Value)>>,
+        requests: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl Stub {
+        fn new(answers: impl IntoIterator<Item = (u16, Value)>) -> Arc<Self> {
+            let mut answers: Vec<_> = answers.into_iter().collect();
+            answers.reverse();
+            Arc::new(Self {
+                answers: answers.into(),
+                requests: Default::default(),
+            })
+        }
+    }
+
+    impl HttpClient for Stub {
+        fn user_agent(&self) -> Option<&gpui::http_client::http::HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&gpui::http_client::Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            request: Request<AsyncBody>,
+        ) -> futures::future::BoxFuture<'static, Result<gpui::http_client::Response<AsyncBody>>>
+        {
+            // A body made from bytes is there in full at once.
+            let mut sent = String::new();
+            futures::FutureExt::now_or_never(futures::AsyncReadExt::read_to_string(
+                &mut request.into_body(),
+                &mut sent,
+            ))
+            .unwrap()
+            .unwrap();
+            self.requests
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&sent).unwrap());
+            let (status, answer) = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("more requests than answers");
+            Box::pin(async move {
+                Ok(gpui::http_client::Response::builder()
+                    .status(status)
+                    .body(answer.to_string().into())?)
+            })
+        }
+    }
+
+    fn generate(provider: AiProvider, model: &str, stub: &Arc<Stub>) -> Result<Reply> {
+        let mut app = gpui::TestApp::new();
+        let executor = app.update(|cx| cx.background_executor().clone());
+        let request = GenerateRequest {
+            client: stub.clone(),
+            executor,
+            provider,
+            api_key: Some("key".into()),
+            model: model.into(),
+            prompt: "P".into(),
+            opening_turn: "Go",
+            temperature: 0.3,
+            max_tokens: 4096,
+            repo_path: PathBuf::new(),
+            use_tools: false,
+            endpoint: AiEndpoint::default(),
+            openrouter_attribution: false,
+        };
+        let (status, _progress) = mpsc::unbounded();
+        futures::executor::block_on(dispatch(&request, &status))
+    }
+
+    fn failure(reply: Result<Reply>) -> String {
+        reply.err().expect("the generation should fail").to_string()
+    }
+
+    #[test]
+    fn a_message_cut_off_at_the_limit_says_so_for_every_provider() {
+        let openai = |reason: &str| {
+            serde_json::json!({ "choices": [{
+                "finish_reason": reason, "message": { "content": "Add a" }
+            }] })
+        };
+        let anthropic = |reason: &str| {
+            serde_json::json!({
+                "stop_reason": reason, "content": [{ "type": "text", "text": "Add a" }]
+            })
+        };
+        let gemini = |reason: &str| {
+            serde_json::json!({ "candidates": [{
+                "finishReason": reason, "content": { "parts": [{ "text": "Add a" }] }
+            }] })
+        };
+        for (provider, model, answer, truncated) in [
+            (AiProvider::OpenAi, "gpt-5.6-luna", openai("length"), true),
+            (AiProvider::OpenAi, "gpt-5.6-luna", openai("stop"), false),
+            (
+                AiProvider::Anthropic,
+                "claude-haiku-4-5",
+                anthropic("max_tokens"),
+                true,
+            ),
+            (
+                AiProvider::Anthropic,
+                "claude-haiku-4-5",
+                anthropic("end_turn"),
+                false,
+            ),
+            (AiProvider::Gemini, "gemini", gemini("MAX_TOKENS"), true),
+            (AiProvider::Gemini, "gemini", gemini("STOP"), false),
+        ] {
+            let reply = generate(provider, model, &Stub::new([(200, answer)])).unwrap();
+            assert_eq!(reply.text, "Add a");
+            assert_eq!(reply.truncated, truncated, "{provider:?}");
+        }
+    }
+
+    /// The text beside a tool call that was cut off is a plan, not a message.
+    #[test]
+    fn a_tool_call_cut_off_at_the_limit_is_not_a_message() {
+        let answer = serde_json::json!({
+            "stop_reason": "max_tokens",
+            "content": [
+                { "type": "text", "text": "I'll read the diff first." },
+                { "type": "tool_use", "id": "1", "name": "get_diff", "input": {} }
+            ]
+        });
+        assert_eq!(
+            failure(generate(
+                AiProvider::Anthropic,
+                "claude-haiku-4-5",
+                &Stub::new([(200, answer)])
+            )),
+            msg!("ai.error.output_limit").english()
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_reported_whatever_text_came_with_it() {
+        let anthropic = serde_json::json!({
+            "stop_reason": "refusal", "content": [{ "type": "text", "text": "Add" }]
+        });
+        let openai = serde_json::json!({ "choices": [{
+            "finish_reason": "stop",
+            "message": { "content": null, "refusal": "I can't help with that." }
+        }] });
+        for (provider, model, answer) in [
+            (AiProvider::Anthropic, "claude-opus-5-6", anthropic),
+            (AiProvider::OpenAi, "gpt-5.6-luna", openai),
+        ] {
+            assert_eq!(
+                failure(generate(provider, model, &Stub::new([(200, answer)]))),
+                msg!("ai.error.filtered", provider = provider.display_name()).english()
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_refused_for_its_temperature_is_sent_again_without_it() {
+        let refused = serde_json::json!({
+            "error": { "message": "`temperature` is not supported for this model" }
+        });
+        let answer = serde_json::json!({ "choices": [{
+            "finish_reason": "stop", "message": { "content": "Add a" }
+        }] });
+        let stub = Stub::new([(400, refused.clone()), (200, answer)]);
+        let reply = generate(AiProvider::DeepSeek, "m", &stub).unwrap();
+        assert_eq!(reply.text, "Add a");
+        let requests = stub.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]["temperature"].is_number());
+        assert!(requests[1].get("temperature").is_none());
+        drop(requests);
+
+        // The same complaint again is an answer, not a reason to keep asking.
+        let stub = Stub::new([(400, refused.clone()), (400, refused)]);
+        assert!(failure(generate(AiProvider::DeepSeek, "m", &stub)).contains("temperature"));
     }
 }

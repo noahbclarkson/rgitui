@@ -3,7 +3,6 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use futures::AsyncReadExt;
 use gpui::prelude::*;
 use gpui::{
     div, http_client::AsyncBody, px, uniform_list, App, ClickEvent, Context, ElementId, Entity,
@@ -13,7 +12,9 @@ use gpui::{
 use http_client::HttpClient;
 use serde::{Deserialize, Serialize};
 
-use crate::github_api::{format_github_detail_error, page_url};
+use crate::github_api::{
+    format_github_detail_error, page_url, send_to_github, unreachable_message,
+};
 use crate::github_data_service::{
     now_secs, token_fingerprint, GithubDataService, GithubLoad, GithubRequest, GithubSnapshot,
     GithubUpdate, GithubUpdates, Pagination,
@@ -22,20 +23,24 @@ use crate::github_feed::{
     feed_notice, load_more_footer, prefetch_candidates, retained_selection, DetailPrefetcher,
     PagedRows, POLL_INTERVAL,
 };
+use crate::github_remote::{
+    repository_row, repository_select, update_repository_select, GithubRemote, GithubRemotes,
+    GithubRepo,
+};
 use crate::github_view::{
     comment_thread, error_state, github_item_url, loading_rows, open_on_github_tooltip,
-    parse_github_timestamp, small_avatar_url, CommentView, DetailHeader, GithubLabel, ItemRow,
-    ItemState, LoadError,
+    parse_github_timestamp, sign_in_state, small_avatar_url, CommentView, DetailHeader,
+    GithubLabel, ItemRow, ItemState, LoadError,
 };
 use crate::markdown_view::{
     render_markdown_with, GithubRepoRef, MarkdownOptions, MarkdownSelection,
 };
-use crate::Workspace;
-use rgitui_i18n::{key, t, tp};
+use rgitui_i18n::{key, t, tp, Message};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
     scrollable, Button, ButtonSize, ButtonStyle, EmptyState, Icon, IconButton, IconName, IconSize,
-    Label, LabelSize, Scrollbar, Spinner, SpinnerSize, TextInput, TintColor,
+    Label, LabelSize, Scrollbar, Select, SelectEvent, Spinner, SpinnerSize, TextInput,
+    TextInputEvent, TintColor,
 };
 
 use crate::keymap;
@@ -164,6 +169,11 @@ pub enum PrsPanelEvent {
     },
     /// What [`PrsPanel::branch_pull_requests`] answers has changed.
     BranchPullRequestsChanged,
+    /// The user asked for a new pull request from the panel. The workspace
+    /// opens the dialog, since it reads this panel to do so.
+    CreatePrRequested,
+    /// The user asked to sign in to GitHub from the panel.
+    SignInRequested,
 }
 
 /// The type of review action to submit.
@@ -172,6 +182,35 @@ pub enum ReviewAction {
     Approve,
     RequestChanges,
     Comment,
+}
+
+impl ReviewAction {
+    /// Whether GitHub refuses this review without a comment.
+    fn needs_text(self) -> bool {
+        match self {
+            ReviewAction::Approve => false,
+            ReviewAction::RequestChanges | ReviewAction::Comment => true,
+        }
+    }
+}
+
+/// A pull request someone may be reviewing: its repository, as `owner/name`,
+/// and its number.
+type ReviewKey = (String, u64);
+
+/// A review as far as the user has got with it.
+#[derive(Debug, Default)]
+struct Review {
+    text: String,
+    submitting: bool,
+    /// How the last submission ended: what was sent, or why it was not.
+    result: Option<Result<ReviewAction, Message>>,
+}
+
+impl Review {
+    fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
 }
 
 impl FromStr for ReviewAction {
@@ -253,6 +292,12 @@ pub struct PrsPanel {
     github_token: Option<String>,
     github_owner: String,
     github_repo: String,
+    /// The GitHub repositories the remotes point at; `github_owner` and
+    /// `github_repo` name the one shown.
+    remotes: GithubRemotes,
+    /// The repository picked in the panel, for as long as the tab is open.
+    chosen_repo: Option<GithubRepo>,
+    repo_select: Entity<Select>,
     view_mode: PrsPanelView,
     selected_pr: Option<PullRequest>,
     selected_comments: Vec<PrComment>,
@@ -260,8 +305,7 @@ pub struct PrsPanel {
     /// Detail-scoped error surfaced when a PR's comments fail to load. Kept
     /// separate from `error` so a transient comment-fetch failure
     /// renders inside the detail view instead of leaking into the list view.
-    comments_error: Option<String>,
-    workspace: WeakEntity<Workspace>,
+    comments_error: Option<LoadError>,
     /// The list the rows belong to.
     loaded_list_key: Option<PrListRequestKey>,
     /// When GitHub last confirmed the rows, in seconds since the epoch.
@@ -281,10 +325,11 @@ pub struct PrsPanel {
     comments_task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
     prefetch: DetailPrefetcher,
-    review_submitting: bool,
+    /// The comment of the review on screen.
     review_comment_input: Entity<TextInput>,
-    /// How the last review submission ended: what was sent, or the error.
-    review_result: Option<Result<(ReviewAction, u64), String>>,
+    /// Every review started, so going back to the list, or to another pull
+    /// request, keeps what was written.
+    reviews: HashMap<ReviewKey, Review>,
     /// Selection across the open pull request's title, body and comments.
     selection: MarkdownSelection,
     /// When the description was last copied, for the button's check mark.
@@ -300,11 +345,30 @@ pub struct PrsPanel {
 }
 
 impl PrsPanel {
-    pub(crate) fn new(
-        cx: &mut Context<Self>,
-        workspace: WeakEntity<Workspace>,
-        github_data: Entity<GithubDataService>,
-    ) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>, github_data: Entity<GithubDataService>) -> Self {
+        let repo_select = repository_select("prs-repository", cx);
+        cx.subscribe(&repo_select, |this, _, event: &SelectEvent, cx| {
+            if let SelectEvent::Changed(repo) = event {
+                this.choose_repository(repo, cx);
+            }
+        })
+        .detach();
+        let review_comment_input = cx.new(|cx| {
+            let mut ti = TextInput::new(cx).multiline();
+            ti.set_placeholder_message(key!("prs.review.comment.placeholder"));
+            ti
+        });
+        cx.subscribe(
+            &review_comment_input,
+            |this, input, event: &TextInputEvent, cx| {
+                if let (TextInputEvent::Changed(_), Some(key)) = (event, this.review_key()) {
+                    let text = input.read(cx).text().to_string();
+                    this.reviews.entry(key).or_default().text = text;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Self {
             github_data,
             prs: Vec::new().into(),
@@ -319,12 +383,14 @@ impl PrsPanel {
             github_token: None,
             github_owner: String::new(),
             github_repo: String::new(),
+            remotes: GithubRemotes::default(),
+            chosen_repo: None,
+            repo_select,
             view_mode: PrsPanelView::List,
             selected_pr: None,
             selected_comments: Vec::new(),
             comments_loading: false,
             comments_error: None,
-            workspace,
             loaded_list_key: None,
             fetched_at: None,
             loading_more: false,
@@ -337,13 +403,8 @@ impl PrsPanel {
             comments_task: None,
             poll_task: None,
             prefetch: DetailPrefetcher::default(),
-            review_submitting: false,
-            review_comment_input: cx.new(|cx| {
-                let mut ti = TextInput::new(cx).multiline();
-                ti.set_placeholder_message(key!("prs.review.comment.placeholder"));
-                ti
-            }),
-            review_result: None,
+            review_comment_input,
+            reviews: HashMap::new(),
             selection: MarkdownSelection::new(cx),
             body_copied_at: None,
             branch_prs: Arc::default(),
@@ -379,7 +440,13 @@ impl PrsPanel {
             return;
         }
         self.branch_prs_fetched_at = Some(fetched_at);
-        let branch_prs = branch_pull_requests(prs, &self.github_owner, &self.github_repo);
+        // The list may be the upstream project's while the branches are
+        // pushed to a fork.
+        let branch_prs = self
+            .remotes
+            .own()
+            .map(|own| branch_pull_requests(prs, &own.repo.owner, &own.repo.name))
+            .unwrap_or_default();
         if *self.branch_prs != branch_prs {
             self.branch_prs = Arc::new(branch_prs);
             cx.emit(PrsPanelEvent::BranchPullRequestsChanged);
@@ -443,26 +510,13 @@ impl PrsPanel {
         }
     }
 
-    /// Open the GitHub PR creation dialog via the workspace.
-    fn open_create_pr_dialog(&self, cx: &mut Context<Self>) {
-        let Some(ws) = self.workspace.upgrade() else {
-            return;
-        };
-        ws.update(cx, |ws, cx| {
-            ws.open_create_pr_dialog(cx);
-        });
-    }
-
     pub fn github_token(&self) -> Option<&str> {
         self.github_token.as_deref()
     }
 
-    pub fn github_owner(&self) -> &str {
-        &self.github_owner
-    }
-
-    pub fn github_repo(&self) -> &str {
-        &self.github_repo
+    /// The remote whose repository the panel shows.
+    pub(crate) fn shown_remote(&self) -> Option<&GithubRemote> {
+        self.remotes.shown(self.chosen_repo.as_ref())
     }
 
     fn request_identity(&self) -> Option<GithubRequestIdentity> {
@@ -494,52 +548,60 @@ impl PrsPanel {
         self.selected_comments.clear();
         self.comments_error = None;
         self.view_mode = PrsPanelView::List;
-        self.review_submitting = false;
-        self.review_result = None;
         self.review_comment_input
             .update(cx, |input, cx| input.clear(cx));
         self.pending_open = None;
         self.clear_branch_prs(cx);
     }
 
-    pub fn clear_configuration(&mut self, cx: &mut Context<Self>) {
-        if self.github_token.is_none()
-            && self.github_owner.is_empty()
-            && self.github_repo.is_empty()
-        {
-            return;
-        }
-        self.invalidate_requests_and_data(cx);
-        self.github_token = None;
-        self.github_owner.clear();
-        self.github_repo.clear();
-        self.error = None;
-        self.auth_required = false;
-        cx.notify();
-    }
-
-    pub fn configure(
+    /// Points the panel at the GitHub repositories among the remotes, or at
+    /// none. It shows the one picked in the panel, else the first.
+    pub(crate) fn configure(
         &mut self,
         token: Option<String>,
-        owner: String,
-        repo: String,
+        remotes: GithubRemotes,
         cx: &mut Context<Self>,
     ) {
+        let token = token.filter(|_| !remotes.is_empty());
         // Idempotent: a repository refresh fires on every working-tree change,
         // so skip the notify churn when nothing actually changed.
-        if self.github_token == token && self.github_owner == owner && self.github_repo == repo {
+        if self.github_token == token && self.remotes == remotes {
             return;
         }
-        let now_configured = !owner.is_empty() && !repo.is_empty();
+        self.remotes = remotes;
+        self.show_repository(token, cx);
+    }
+
+    fn choose_repository(&mut self, full_name: &str, cx: &mut Context<Self>) {
+        self.chosen_repo = self.remotes.named(full_name).cloned();
+        self.show_repository(self.github_token.clone(), cx);
+    }
+
+    fn show_repository(&mut self, token: Option<String>, cx: &mut Context<Self>) {
+        let shown = self
+            .remotes
+            .shown(self.chosen_repo.as_ref())
+            .map(|remote| remote.repo.clone());
+        update_repository_select(&self.repo_select, &self.remotes, shown.as_ref(), cx);
+        let (owner, repo) = shown
+            .map(|repo| (repo.owner, repo.name))
+            .unwrap_or_default();
+        if self.github_token == token && self.github_owner == owner && self.github_repo == repo {
+            // Which branches are the user's own may have changed with `origin`.
+            self.clear_branch_prs(cx);
+            self.read_stored_branch_prs(cx);
+            cx.notify();
+            return;
+        }
+        let now_configured = !owner.is_empty();
         self.invalidate_requests_and_data(cx);
         self.github_token = token;
         self.github_owner = owner;
         self.github_repo = repo;
-        // Clear an error from the previous remote once a valid one is known
-        // (it loads asynchronously after the tab opens).
+        // An error from the previous repository says nothing about this one.
+        self.error = None;
+        self.auth_required = false;
         if now_configured {
-            self.error = None;
-            self.auth_required = false;
             self.read_stored_branch_prs(cx);
             self.load_list(false, cx);
         }
@@ -1005,7 +1067,7 @@ impl PrsPanel {
             GithubUpdate::Failed(error) => {
                 self.comments_loading = false;
                 if self.selected_comments.is_empty() {
-                    self.comments_error = Some(error.message);
+                    self.comments_error = Some(LoadError::from_collection(&error));
                 }
             }
         }
@@ -1067,11 +1129,19 @@ impl PrsPanel {
         self.selected_comments = Vec::new();
         self.comments_error = None;
         self.view_mode = PrsPanelView::Detail;
+        let review = self.review_key().and_then(|key| self.reviews.get(&key));
+        let draft = review.map(|review| review.text.clone()).unwrap_or_default();
+        self.review_comment_input
+            .update(cx, |input, cx| input.set_text(draft, cx));
         self.load_comments(pr.number, false, cx);
         cx.notify();
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What was written is kept; how it went has been read.
+        if let Some(review) = self.review_key().and_then(|key| self.reviews.get_mut(&key)) {
+            review.result = None;
+        }
         self.focus_handle.focus(window, cx);
         self.selection.clear();
         self.comments_task = None;
@@ -1080,8 +1150,6 @@ impl PrsPanel {
         self.selected_pr = None;
         self.selected_comments = Vec::new();
         self.comments_error = None;
-        self.review_result = None;
-        self.review_comment_input.update(cx, |ti, cx| ti.clear(cx));
         cx.notify();
     }
 
@@ -1092,53 +1160,74 @@ impl PrsPanel {
         }
     }
 
+    /// The review of the pull request on screen.
+    fn review_key(&self) -> Option<ReviewKey> {
+        Some((self.github_repository()?, self.selected_number()?))
+    }
+
+    fn github_repository(&self) -> Option<String> {
+        self.request_identity()
+            .map(|identity| format!("{}/{}", identity.owner, identity.repo))
+    }
+
     fn submit_review(&mut self, action: ReviewAction, cx: &mut Context<Self>) {
-        let Some(pr) = self.selected_pr.clone() else {
+        let (Some(key), Some(token)) = (self.review_key(), self.request_token()) else {
             return;
         };
-        let token = match &self.github_token {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => return,
-        };
-        let owner = self.github_owner.clone();
-        let repo = self.github_repo.clone();
-        let pr_number = pr.number;
+        let (owner, repo) = (self.github_owner.clone(), self.github_repo.clone());
         let http = cx.http_client();
-        let body = self.review_comment_input.read(cx).text().to_string();
-
-        self.review_submitting = true;
-        self.review_result = None;
+        let review = self.reviews.entry(key.clone()).or_default();
+        if review.submitting || (action.needs_text() && review.is_blank()) {
+            return;
+        }
+        review.submitting = true;
+        review.result = None;
+        let body = review.text.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
-            let result =
-                submit_pr_review(&http, &token, &owner, &repo, pr_number, action, &body).await;
-            cx.update(|cx| {
-                this.update(cx, |panel, cx| {
-                    panel.review_submitting = false;
-                    match result {
-                        Ok(()) => {
-                            panel.review_result = Some(Ok((action, pr_number)));
-                            panel.review_comment_input.update(cx, |ti, cx| ti.clear(cx));
-                            cx.emit(PrsPanelEvent::ReviewSubmitted {
-                                number: pr_number,
-                                action: action.to_string(),
-                            });
-                            panel.force_fetch_prs(cx);
-                        }
-                        Err(e) => {
-                            panel.review_result = Some(Err(e.to_string()));
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            });
+            let result = submit_pr_review(&http, &token, &owner, &repo, key.1, action, &body).await;
+            this.update(cx, |panel, cx| {
+                panel.finish_review(&key, action, &body, result, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn render_review_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Records how sending `sent` as a review of pull request `key` ended.
+    /// Another one may be on screen by now, with a comment of its own.
+    fn finish_review(
+        &mut self,
+        key: &ReviewKey,
+        action: ReviewAction,
+        sent: &str,
+        result: Result<(), Message>,
+        cx: &mut Context<Self>,
+    ) {
+        let on_screen = self.review_key().as_ref() == Some(key);
+        let review = self.reviews.entry(key.clone()).or_default();
+        review.submitting = false;
+        let submitted = result.is_ok();
+        review.result = Some(result.map(|()| action));
+        if submitted {
+            if review.text == sent {
+                review.text.clear();
+                if on_screen {
+                    self.review_comment_input
+                        .update(cx, |input, cx| input.clear(cx));
+                }
+            }
+            cx.emit(PrsPanelEvent::ReviewSubmitted {
+                number: key.1,
+                action: action.to_string(),
+            });
+            self.force_fetch_prs(cx);
+        }
+        cx.notify();
+    }
+
+    fn render_review_actions(&self, number: u64, cx: &mut Context<Self>) -> impl IntoElement {
         let mut el = div().v_flex().w_full().gap(px(8.));
 
         // Review comment input
@@ -1148,7 +1237,9 @@ impl PrsPanel {
         // Review action buttons
         let mut buttons = div().h_flex().gap_2();
 
-        let submitting = self.review_submitting;
+        let review = self.review_key().and_then(|key| self.reviews.get(&key));
+        let submitting = review.is_some_and(|review| review.submitting);
+        let blank = review.is_none_or(Review::is_blank);
 
         buttons = buttons.child(
             Button::new("pr-review-approve", t!("prs.review.approve"))
@@ -1167,7 +1258,10 @@ impl PrsPanel {
             )
             .style(ButtonStyle::Tinted(TintColor::Error))
             .size(ButtonSize::Compact)
-            .disabled(submitting)
+            .disabled(submitting || blank)
+            .when(blank, |button| {
+                button.tooltip(t!("prs.review.needs_comment"))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.submit_review(ReviewAction::RequestChanges, cx);
             })),
@@ -1177,7 +1271,10 @@ impl PrsPanel {
             Button::new("pr-review-comment", t!("prs.review.comment"))
                 .style(ButtonStyle::Subtle)
                 .size(ButtonSize::Compact)
-                .disabled(submitting)
+                .disabled(submitting || blank)
+                .when(blank, |button| {
+                    button.tooltip(t!("prs.review.needs_comment"))
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.submit_review(ReviewAction::Comment, cx);
                 })),
@@ -1205,19 +1302,19 @@ impl PrsPanel {
         el = el.child(div().v_flex().w_full().gap_2().child(buttons));
 
         // Result message
-        if let Some(result) = &self.review_result {
+        if let Some(result) = review.and_then(|review| review.result.as_ref()) {
             let is_success = result.is_ok();
             let msg = match result {
-                Ok((ReviewAction::Approve, number)) => {
+                Ok(ReviewAction::Approve) => {
                     t!("prs.review.done.approve", number = number)
                 }
-                Ok((ReviewAction::RequestChanges, number)) => {
+                Ok(ReviewAction::RequestChanges) => {
                     t!("prs.review.done.request_changes", number = number)
                 }
-                Ok((ReviewAction::Comment, number)) => {
+                Ok(ReviewAction::Comment) => {
                     t!("prs.review.done.comment", number = number)
                 }
-                Err(error) => t!("prs.review.failed", error = error),
+                Err(error) => t!("prs.review.failed", error = error.translated()),
             };
             el = el.child(
                 div()
@@ -1382,9 +1479,16 @@ impl PrsPanel {
                 IconButton::new("prs-new", IconName::Plus)
                     .size(ButtonSize::Compact)
                     .style(ButtonStyle::Subtle)
-                    .tooltip(t!("prs.new"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_create_pr_dialog(cx);
+                    .disabled(!self.has_token())
+                    .tooltip(if self.has_token() {
+                        t!("prs.new")
+                    } else if self.remotes.is_empty() {
+                        t!("prs.no_remote")
+                    } else {
+                        t!("toolbar.create_pr.signed_out.tooltip")
+                    })
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(PrsPanelEvent::CreatePrRequested);
                     })),
             )
             .child(if self.list_loading && !self.prs.is_empty() {
@@ -1578,9 +1682,12 @@ impl PrsPanel {
                             .color(Color::Error),
                     )
                     .child(
-                        Label::new(t!("common.comments.failed", error = err))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Error),
+                        Label::new(t!(
+                            "common.comments.failed",
+                            error = err.description(self.has_token())
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Error),
                     ),
             );
         } else if !self.selected_comments.is_empty() {
@@ -1616,7 +1723,7 @@ impl PrsPanel {
         let mut content = div().v_flex().w_full().p_3().gap_3().child(text);
         // Reviews need a token; without one the buttons could only fail.
         if matches!(pr.state, PrState::Open) && self.has_token() {
-            content = content.child(self.render_review_actions(cx));
+            content = content.child(self.render_review_actions(pr.number, cx));
         }
 
         scrollable(
@@ -1668,6 +1775,10 @@ impl Render for PrsPanel {
             return panel.into_any_element();
         }
 
+        if self.remotes.len() > 1 {
+            panel = panel.child(repository_row(&self.repo_select, cx));
+        }
+
         if self.github_owner.is_empty() || self.github_repo.is_empty() {
             return panel
                 .child(self.render_empty_state(
@@ -1680,10 +1791,10 @@ impl Render for PrsPanel {
 
         if self.auth_required && !self.has_token() {
             return panel
-                .child(self.render_empty_state(
-                    IconName::Settings,
+                .child(sign_in_state(
                     t!("prs.sign_in"),
-                    t!("common.github_auth.description"),
+                    "prs-sign-in",
+                    cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PrsPanelEvent::SignInRequested)),
                 ))
                 .into_any_element();
         }
@@ -1898,7 +2009,7 @@ async fn submit_pr_review(
     pr_number: u64,
     action: ReviewAction,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/pulls/{}/reviews",
         owner, repo, pr_number
@@ -1915,23 +2026,13 @@ async fn submit_pr_review(
         .header("Authorization", format!("Bearer {}", token))
         .header("Accept", "application/vnd.github.v3+json")
         .header("User-Agent", "rgitui")
-        .header("Content-Type", "application/json")
-        .body(AsyncBody::from(
-            serde_json::to_string(&json_body).map_err(|e| e.to_string())?,
-        ))
-        .map_err(|e| e.to_string())?;
-
-    let response = http.send(request).await.map_err(|e| e.to_string())?;
-    let status = response.status();
-    let mut body_str = String::new();
-    let mut reader = response.into_body();
-    reader
-        .read_to_string(&mut body_str)
+        .header("Content-Type", "application/json");
+    let (response, answer) = send_to_github(http, request, AsyncBody::from(json_body.to_string()))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| unreachable_message(&error))?;
 
-    if !status.is_success() {
-        return Err(format_github_detail_error(status, &body_str));
+    if !response.status.is_success() {
+        return Err(format_github_detail_error(response.status, &answer));
     }
 
     Ok(())
@@ -2221,7 +2322,7 @@ mod tests {
 
 #[cfg(test)]
 mod view_tests {
-    use gpui::{div, point, px, Context, Entity, MouseButton, Render, WeakEntity, Window};
+    use gpui::{div, point, px, Context, Entity, MouseButton, Render, Window};
     use rgitui_test_support::ViewTest;
 
     use super::*;
@@ -2263,7 +2364,7 @@ mod view_tests {
             cx.bind_keys(bindings);
             let github_data = cx.new(|_| GithubDataService::new());
             let panel = cx.new(|cx| {
-                let mut panel = PrsPanel::new(cx, WeakEntity::new_invalid(), github_data);
+                let mut panel = PrsPanel::new(cx, github_data);
                 panel.github_owner = "noahbclarkson".into();
                 panel.github_repo = "rgitui".into();
                 panel.prs = vec![pull_request()].into();
@@ -2332,5 +2433,205 @@ mod view_tests {
         host.simulate_keystroke("escape");
         let back = host.read(|host, cx| host.panel.read(cx).view_mode == PrsPanelView::List);
         assert!(back, "the second Escape goes back to the list");
+    }
+
+    fn github_remote(name: &str, repo: &str) -> rgitui_git::RemoteInfo {
+        rgitui_git::RemoteInfo {
+            name: name.into(),
+            url: Some(format!("https://github.com/{repo}.git")),
+            push_url: None,
+        }
+    }
+
+    /// The panel on its list, with what it asked the workspace for.
+    struct Listing {
+        panel: Entity<PrsPanel>,
+        events: Vec<PrsPanelEvent>,
+    }
+
+    impl Listing {
+        fn new(token: Option<&str>, cx: &mut Context<Self>) -> Self {
+            rgitui_settings::init_test(cx);
+            let github_data = cx.new(|_| GithubDataService::new());
+            let panel = cx.new(|cx| PrsPanel::new(cx, github_data));
+            // As the workspace does: it reads the panel to answer.
+            cx.subscribe(&panel, |this, panel, event: &PrsPanelEvent, cx| {
+                let _ = panel.read(cx).shown_remote();
+                this.events.push(event.clone());
+            })
+            .detach();
+            let remotes = GithubRemotes::new(&[
+                github_remote("origin", "ada/widgets"),
+                github_remote("upstream", "acme/widgets"),
+            ]);
+            panel.update(cx, |panel, cx| {
+                panel.configure(token.map(String::from), remotes, cx)
+            });
+            Self {
+                panel,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl Render for Listing {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(430.)).h(px(600.)).child(self.panel.clone())
+        }
+    }
+
+    /// The new-pull-request button opens the dialog through the workspace.
+    /// Calling the workspace from inside the panel's own update is a crash.
+    #[test]
+    fn the_new_button_asks_the_workspace_for_the_dialog() {
+        let mut signed_in = ViewTest::open(|_, cx| Listing::new(Some("token"), cx));
+        signed_in.draw();
+        // Second from the right in the 32px toolbar.
+        for x in (330..420).step_by(6) {
+            signed_in.simulate_click(point(px(x as f32), px(16.)), MouseButton::Left);
+        }
+        signed_in.read(|listing, _| {
+            assert!(
+                listing
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, PrsPanelEvent::CreatePrRequested)),
+                "{:?}",
+                listing.events
+            )
+        });
+
+        let mut signed_out = ViewTest::open(|_, cx| Listing::new(None, cx));
+        signed_out.draw();
+        for x in (330..420).step_by(6) {
+            signed_out.simulate_click(point(px(x as f32), px(16.)), MouseButton::Left);
+        }
+        signed_out.read(|listing, _| assert!(listing.events.is_empty(), "{:?}", listing.events));
+    }
+
+    #[test]
+    fn a_repository_github_hides_offers_to_sign_in() {
+        let mut signed_out = ViewTest::open(|_, cx| Listing::new(None, cx));
+        signed_out.update(|listing, _, cx| {
+            listing.panel.update(cx, |panel, cx| {
+                panel.auth_required = true;
+                cx.notify();
+            })
+        });
+        signed_out.draw();
+        for y in (120..560).step_by(10) {
+            signed_out.simulate_click(point(px(215.), px(y as f32)), MouseButton::Left);
+        }
+        signed_out.read(|listing, _| {
+            assert!(
+                matches!(listing.events.first(), Some(PrsPanelEvent::SignInRequested)),
+                "{:?}",
+                listing.events
+            )
+        });
+    }
+
+    #[test]
+    fn a_fork_lists_the_upstream_projects_pull_requests_and_can_switch() {
+        let mut listing = ViewTest::open(|_, cx| Listing::new(Some("token"), cx));
+        listing.update(|listing, _, cx| {
+            listing.panel.update(cx, |panel, cx| {
+                assert_eq!(panel.github_repository().as_deref(), Some("acme/widgets"));
+                // A branch pushed to the fork is ours; upstream's own branch
+                // of the same name is not.
+                let mut ours = pull_request();
+                ours.state = PrState::Open;
+                ours.head_branch = "main".into();
+                let mut theirs = ours.clone();
+                (theirs.number, theirs.head_repo) = (7, Some("acme/widgets".into()));
+                (ours.number, ours.head_repo) = (8, Some("ada/widgets".into()));
+                panel.set_branch_prs(&[theirs, ours], 1, cx);
+                assert_eq!(
+                    panel.pull_request_for_branch("main").map(|pr| pr.number),
+                    Some(8)
+                );
+
+                panel.choose_repository("ada/widgets", cx);
+                assert_eq!(panel.github_repository().as_deref(), Some("ada/widgets"));
+                let remotes = panel.remotes.clone();
+                panel.configure(Some("another-token".into()), remotes, cx);
+                assert_eq!(
+                    panel.github_repository().as_deref(),
+                    Some("ada/widgets"),
+                    "the choice outlives a new token"
+                );
+            })
+        });
+    }
+
+    /// Reviews are kept per pull request: going back, or on to another one
+    /// while GitHub is still answering, loses nothing.
+    #[test]
+    fn a_late_review_result_leaves_another_draft_alone() {
+        let mut host = ViewTest::open(Host::new);
+        host.draw();
+        let panel = host.read(|host, _| host.panel.clone());
+        let write = |host: &mut ViewTest<Host>, text: &str| {
+            panel_focus_review(host);
+            host.simulate_input(text);
+        };
+        fn panel_focus_review(host: &mut ViewTest<Host>) {
+            host.update(|host, window, cx| {
+                let input = host.panel.read(cx).review_comment_input.clone();
+                input.update(cx, |input, cx| input.focus(window, cx));
+            });
+        }
+        host.update(|host, _, cx| {
+            host.panel.update(cx, |panel, cx| {
+                let mut second = pull_request();
+                second.number = 93;
+                let mut first = pull_request();
+                first.state = PrState::Open;
+                second.state = PrState::Open;
+                panel.github_token = Some("token".into());
+                panel.prs = vec![first, second].into();
+                panel.select_pr(0, cx);
+            })
+        });
+        host.draw();
+        write(&mut host, "on the first");
+        host.update(|host, _, cx| host.panel.update(cx, |panel, cx| panel.select_pr(1, cx)));
+        host.draw();
+        write(&mut host, "on the second");
+
+        host.update(|host, window, cx| {
+            host.panel.update(cx, |panel, cx| {
+                let text = |panel: &PrsPanel, cx: &Context<PrsPanel>| {
+                    panel.review_comment_input.read(cx).text().to_string()
+                };
+                let first = ("noahbclarkson/rgitui".to_string(), 92);
+                assert_eq!(panel.reviews[&first].text, "on the first");
+                assert_eq!(text(panel, cx), "on the second");
+
+                panel.finish_review(&first, ReviewAction::Comment, "on the first", Ok(()), cx);
+                assert_eq!(text(panel, cx), "on the second");
+                assert!(panel.reviews[&panel.review_key().unwrap()].result.is_none());
+
+                panel.go_back(window, cx);
+                panel.select_pr(1, cx);
+                assert_eq!(text(panel, cx), "on the second");
+                panel.select_pr(0, cx);
+                assert_eq!(text(panel, cx), "", "what was sent is not a draft any more");
+                assert!(panel.reviews[&first].is_blank());
+            })
+        });
+        drop(panel);
+    }
+
+    #[test]
+    fn only_an_approval_can_go_without_a_comment() {
+        assert!(!ReviewAction::Approve.needs_text());
+        assert!(ReviewAction::RequestChanges.needs_text());
+        assert!(ReviewAction::Comment.needs_text());
+        let review = Review {
+            text: " \n".into(),
+            ..Review::default()
+        };
+        assert!(review.is_blank());
     }
 }
