@@ -5639,6 +5639,7 @@ dependencies = [
  "sha2 0.11.3",
  "smol",
  "tempfile",
+ "url",
  "windows-sys 0.101.0",
 ]
 
