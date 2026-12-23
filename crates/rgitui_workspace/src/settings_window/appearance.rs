@@ -457,10 +457,21 @@ impl SettingsView {
             Appearance::Dark => t!("settings.appearance.theme.dark"),
         };
 
-        let mut list = div().v_flex().flex_1().min_w_0().gap_0p5().child(
-            div()
-                .pb_1()
-                .child(Label::new(title).caption().color(Color::Muted)),
+        let id = match appearance {
+            Appearance::Light => "theme-options-light",
+            Appearance::Dark => "theme-options-dark",
+        };
+        let names = available
+            .iter()
+            .filter(|theme| theme.appearance == appearance)
+            .map(|theme| theme.name.clone())
+            .collect();
+        let mut list = Self::radio_group(
+            div().id(id).v_flex().gap_0p5().p(px(1.)).rounded_medium(),
+            names,
+            current.clone(),
+            move |this, name, cx| this.pick_theme(appearance, name, cx),
+            cx,
         );
         for (idx, theme) in available
             .iter()
@@ -525,7 +536,13 @@ impl SettingsView {
                     }),
             );
         }
-        list
+        div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(Label::new(title).caption().color(Color::Muted))
+            .child(list)
     }
 
     fn accent_card(&self, settings: &AppSettings, cx: &mut Context<Self>) -> impl IntoElement {
@@ -559,12 +576,23 @@ impl SettingsView {
                 .child(div().size_full().rounded_full().bg(color))
         };
 
-        let mut swatches = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.));
+        let mut accents = vec![String::new()];
+        accents.extend(ACCENT_SWATCHES.iter().map(|hex| hex.to_string()));
+        let mut swatches = Self::radio_group(
+            div()
+                .id("accent-swatches")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .p(px(2.))
+                .rounded_medium(),
+            accents,
+            current.clone(),
+            Self::set_accent,
+            cx,
+        );
         swatches = swatches.child(
             swatch(
                 "accent-theme-default".into(),
@@ -595,11 +623,18 @@ impl SettingsView {
                 })),
             );
         }
-        swatches = swatches.child(
-            div()
-                .w(px(120.))
-                .child(self.appearance.accent_input.clone()),
-        );
+        let swatches = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(swatches)
+            .child(
+                div()
+                    .w(px(120.))
+                    .child(self.appearance.accent_input.clone()),
+            );
 
         let mut card = Self::setting_card(cx).child(Self::setting_label(
             t!("settings.appearance.accent.title"),

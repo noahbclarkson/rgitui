@@ -1,5 +1,6 @@
 use gpui::prelude::*;
 use gpui::{div, px, App, Hsla, SharedString, Window};
+use rgitui_theme::palette::{text_on_own_tint, CHIP_TINT_ALPHA};
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
 
 use crate::{Icon, IconName, IconSize, Label, LabelSize};
@@ -80,12 +81,12 @@ impl RenderOnce for Badge {
         let (color, bg) = if self.muted {
             (Color::Muted, cx.colors().ghost_element_hover)
         } else {
-            let text_color = self.color.color(cx);
+            let color = self.color.color(cx);
             (
-                self.color,
+                Color::Custom(text_on_own_tint(color, cx.colors())),
                 Hsla {
-                    a: 0.15,
-                    ..text_color
+                    a: CHIP_TINT_ALPHA,
+                    ..color
                 },
             )
         };

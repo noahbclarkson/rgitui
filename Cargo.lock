@@ -5706,6 +5706,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 
@@ -5729,6 +5730,7 @@ dependencies = [
  "rgitui_settings",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

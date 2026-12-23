@@ -10,7 +10,7 @@
 
 use gpui::prelude::*;
 use gpui::{div, relative, AnyElement, App, Div, ElementId, SharedString, Stateful, Window};
-use rgitui_theme::{modal_backdrop, ActiveTheme, Color, StyledExt};
+use rgitui_theme::{modal_backdrop, rems_from_px, ActiveTheme, Color, StyledExt};
 
 use crate::{EnterFrom, Icon, IconName, IconSize, Label, MotionExt};
 
@@ -126,10 +126,12 @@ impl RenderOnce for OverlayHeader {
             .pb_2()
             .when(self.divider, |row| row.border_b_1().border_color(border))
             .when_some(self.icon, |row, icon| {
-                // Nudge the icon onto the title's first line.
+                // As tall as the title's first line, so the icon centres on it.
                 row.child(
                     div()
-                        .pt_0p5()
+                        .h_flex()
+                        .flex_none()
+                        .h(rems_from_px(24.))
                         .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted)),
                 )
             })

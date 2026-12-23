@@ -1,7 +1,13 @@
+mod secrets;
+mod store;
+
+pub use secrets::SecretError;
+pub use store::LoadWarning;
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gpui::{App, Global};
-use keyring::Entry;
+use secrets::{MemoryStore, SecretStore, SystemKeyring};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -9,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use store::{InstanceLock, StoredFile};
 use uuid::Uuid;
 
 /// Controls the compactness of the UI layout.
@@ -1031,6 +1038,11 @@ pub struct AiSettings {
     pub provider: AiProvider,
     #[serde(rename = "api_key", default, skip_serializing)]
     pub legacy_api_key: Option<String>,
+    /// The provider `legacy_api_key` is for, recorded when it could not be
+    /// moved to the keychain, so switching provider meanwhile cannot send it
+    /// to another vendor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_api_key_provider: Option<AiProvider>,
     /// Whether the *active* provider holds a key. Derived from
     /// `has_api_key_for`; retained so existing readers keep working.
     #[serde(default)]
@@ -1075,6 +1087,13 @@ pub struct AiSettings {
 }
 
 impl AiSettings {
+    /// The key an older version left in the settings file, if it is for
+    /// `provider`.
+    fn legacy_key_for(&self, provider: AiProvider) -> Option<&str> {
+        let owner = self.legacy_api_key_provider.unwrap_or(self.provider);
+        self.legacy_api_key.as_deref().filter(|_| owner == provider)
+    }
+
     /// Where `provider`'s requests go. A provider that is not OpenAI
     /// compatible always gets the empty endpoint, whatever the file says.
     pub fn endpoint_for(&self, provider: AiProvider) -> AiEndpoint {
@@ -1430,6 +1449,7 @@ impl Default for AiSettings {
         Self {
             provider: default_ai_provider(),
             legacy_api_key: None,
+            legacy_api_key_provider: None,
             has_api_key: false,
             has_api_key_for: BTreeMap::new(),
             model: default_ai_model(),
@@ -1527,14 +1547,93 @@ impl AppSettings {
 pub struct SettingsState {
     pub settings: AppSettings,
     config_path: PathBuf,
-    load_warnings: Vec<String>,
+    load_warnings: Vec<LoadWarning>,
+    /// The settings as this process last read or wrote them, so a save can
+    /// tell its own changes from another instance's. Held by the writer
+    /// thread while it writes.
+    saved: Arc<Mutex<serde_json::Value>>,
+    instance: InstanceLock,
     /// Credentials as last read from or written to the keychain.
     secrets: SecretCache,
+    keychain: Arc<dyn SecretStore>,
 }
 
 impl Global for SettingsState {}
 
 impl SettingsState {
+    /// Reads the settings at `config_path` and brings them up to this
+    /// version. A file that is not JSON is set aside; anything else that
+    /// cannot be used is left in the file, and named in a warning.
+    fn load(config_path: PathBuf, keychain: Arc<dyn SecretStore>) -> Self {
+        let mut load_warnings = Vec::new();
+        let settings = match store::read_file(&config_path) {
+            StoredFile::Missing => AppSettings::default(),
+            StoredFile::Settings(stored) => {
+                let (settings, invalid) = store::parse_settings(&stored);
+                if !invalid.is_empty() {
+                    load_warnings.push(LoadWarning::InvalidValues(invalid));
+                }
+                // The provider falls back rather than failing, so only the
+                // raw value tells that it did.
+                if let Some(value) = raw_ai_provider(&stored) {
+                    if AiProvider::from_id(value).is_none() {
+                        load_warnings.push(LoadWarning::UnknownAiProvider {
+                            value: value.to_string(),
+                            using: settings.ai.provider.display_name(),
+                        });
+                    }
+                }
+                settings
+            }
+            StoredFile::Corrupt => {
+                let backup = store::set_aside_corrupt_file(&config_path)
+                    .inspect_err(|error| log::warn!("Could not back up the settings: {error}"))
+                    .ok();
+                load_warnings.push(LoadWarning::Corrupt { backup });
+                AppSettings::default()
+            }
+            StoredFile::Unreadable(error) => {
+                load_warnings.push(LoadWarning::Unreadable {
+                    path: config_path.clone(),
+                    error: error.to_string(),
+                });
+                AppSettings::default()
+            }
+        };
+
+        let mut state = Self {
+            saved: Arc::new(Mutex::new(store::to_json(&settings).unwrap_or_default())),
+            instance: InstanceLock::acquire(&config_path),
+            settings,
+            config_path,
+            load_warnings,
+            secrets: SecretCache::default(),
+            keychain,
+        };
+        state.migrate_settings();
+        state.migrate_legacy_workspace_data();
+        if let Err(error) = state.migrate_legacy_secrets() {
+            state
+                .load_warnings
+                .push(LoadWarning::SecretsLeftInFile(error));
+        }
+        state
+    }
+
+    /// Default settings that touch neither the user's file nor their
+    /// keychain, for tests.
+    fn for_tests(keychain: MemoryStore) -> Self {
+        Self {
+            settings: AppSettings::default(),
+            config_path: std::env::temp_dir().join("rgitui-test-settings.json"),
+            load_warnings: Vec::new(),
+            saved: Arc::default(),
+            instance: InstanceLock::assumed(),
+            secrets: SecretCache::default(),
+            keychain: Arc::new(keychain),
+        }
+    }
+
     pub fn settings(&self) -> &AppSettings {
         &self.settings
     }
@@ -1543,7 +1642,8 @@ impl SettingsState {
         &mut self.settings
     }
 
-    pub fn take_warnings(&mut self) -> Vec<String> {
+    /// What went wrong loading the settings, once.
+    pub fn take_warnings(&mut self) -> Vec<LoadWarning> {
         std::mem::take(&mut self.load_warnings)
     }
 
@@ -1570,7 +1670,8 @@ impl SettingsState {
         self.settings.main_window = Some(placement);
     }
 
-    /// Persist the current settings to disk.
+    /// Persist the current settings to disk, leaving alone what this process
+    /// has not changed: another instance may have (see [`store`]).
     ///
     /// A copy of the settings is taken on the calling thread, so the write
     /// reflects the state at the moment of the call, then handed to a single
@@ -1590,6 +1691,7 @@ impl SettingsState {
         enqueue_write(WriteRequest {
             config_path: self.config_path.clone(),
             settings: Box::new(self.settings.clone()),
+            saved: self.saved.clone(),
             ack: None,
         });
         Ok(())
@@ -1605,6 +1707,7 @@ impl SettingsState {
         enqueue_write(WriteRequest {
             config_path: self.config_path.clone(),
             settings: Box::new(self.settings.clone()),
+            saved: self.saved.clone(),
             ack: Some(ack_tx),
         });
         // The writer always sends the ack, even on write failure, so this only
@@ -1629,9 +1732,24 @@ impl SettingsState {
     pub fn add_recent_repo(&mut self, path: PathBuf) {
         self.settings.recent_repos.retain(|p| p != &path);
         self.settings.recent_repos.insert(0, path);
-        self.settings
-            .recent_repos
-            .truncate(self.settings.max_recent_repos);
+        self.set_max_recent_repos(self.settings.max_recent_repos);
+    }
+
+    /// Records the repositories open in the window, with the one in front
+    /// first among the recent ones.
+    pub fn add_open_repos(&mut self, repos: &[PathBuf], active: usize) {
+        for repo in repos.iter().rev() {
+            self.add_recent_repo(repo.clone());
+        }
+        if let Some(repo) = repos.get(active) {
+            self.add_recent_repo(repo.clone());
+        }
+    }
+
+    /// How many recent repositories are kept. Those beyond it are forgotten.
+    pub fn set_max_recent_repos(&mut self, max: usize) {
+        self.settings.max_recent_repos = max;
+        self.settings.recent_repos.truncate(max);
     }
 
     /// Drops `path` from the recent repositories.
@@ -1784,16 +1902,20 @@ impl SettingsState {
         self.settings.last_workspace.clear();
     }
 
-    /// Mark that the app is exiting cleanly (user-initiated close).
+    /// Mark that the app is exiting cleanly (user-initiated close). The flag
+    /// is about the first instance running; another leaves it alone.
     pub fn mark_clean_exit(&mut self) {
-        self.settings.clean_exit = true;
+        if self.instance.is_first() {
+            self.settings.clean_exit = true;
+        }
         let _ = self.save_blocking();
     }
 
     /// Mark that the app is starting up (clear the clean exit flag).
-    /// Returns whether the previous session ended cleanly.
+    /// Returns whether the previous session ended cleanly. While another
+    /// instance runs, its flag says nothing about a crash.
     pub fn mark_startup(&mut self) -> bool {
-        let was_clean = self.settings.clean_exit;
+        let was_clean = self.settings.clean_exit || !self.instance.is_first();
         self.settings.clean_exit = false;
         let _ = self.save();
         was_clean
@@ -2035,12 +2157,13 @@ impl SettingsState {
     /// Render paths must use this rather than `ai_api_key().is_some()`, which
     /// deep-clones every credential the app holds on every frame.
     pub fn has_ai_api_key(&self) -> bool {
-        self.settings.ai.has_key_for(self.settings.ai.provider)
+        self.has_ai_api_key_for(self.settings.ai.provider)
     }
 
     /// Whether `provider` has a key, without cloning any secret.
     pub fn has_ai_api_key_for(&self, provider: AiProvider) -> bool {
-        self.settings.ai.has_key_for(provider)
+        let ai = &self.settings.ai;
+        ai.has_key_for(provider) || ai.legacy_key_for(provider).is_some()
     }
 
     /// The token saved without a host (see [`GitSettings::has_https_token`]),
@@ -2059,7 +2182,7 @@ impl SettingsState {
     }
 
     /// Store (or clear) the API key for the active provider.
-    pub fn set_ai_api_key(&mut self, value: Option<&str>) -> Result<()> {
+    pub fn set_ai_api_key(&mut self, value: Option<&str>) -> Result<(), SecretError> {
         self.set_ai_api_key_for(self.settings.ai.provider, value)
     }
 
@@ -2068,22 +2191,34 @@ impl SettingsState {
     /// The keychain write happens *before* any settings mutation, so a failed
     /// write leaves the recorded flags and the resolved runtime key agreeing
     /// with what is actually in the keychain.
-    pub fn set_ai_api_key_for(&mut self, provider: AiProvider, value: Option<&str>) -> Result<()> {
+    pub fn set_ai_api_key_for(
+        &mut self,
+        provider: AiProvider,
+        value: Option<&str>,
+    ) -> Result<(), SecretError> {
         let has_key = self.store_secret(&ai_provider_account(provider.id()), value)?;
-        self.settings.ai.legacy_api_key = None;
+        if self.settings.ai.legacy_key_for(provider).is_some() {
+            self.settings.ai.legacy_api_key = None;
+            self.settings.ai.legacy_api_key_provider = None;
+        }
         self.settings.ai.set_has_key_for(provider, has_key);
         self.sync_auth_runtime();
         Ok(())
     }
 
-    pub fn set_git_https_token(&mut self, value: Option<&str>) -> Result<()> {
-        self.settings.git.legacy_https_token = None;
+    pub fn set_git_https_token(&mut self, value: Option<&str>) -> Result<(), SecretError> {
         self.settings.git.has_https_token = self.store_secret(GIT_DEFAULT_HTTPS_ACCOUNT, value)?;
+        self.settings.git.legacy_https_token = None;
         self.sync_auth_runtime();
         Ok(())
     }
 
-    pub fn replace_git_providers(&mut self, providers: Vec<GitProviderSettings>) {
+    /// Replaces the accounts. The settings change either way; an error means
+    /// the token of an account that was removed is still in the keychain.
+    pub fn replace_git_providers(
+        &mut self,
+        providers: Vec<GitProviderSettings>,
+    ) -> Result<(), SecretError> {
         let removed_ids: Vec<String> = self
             .settings
             .git
@@ -2094,15 +2229,24 @@ impl SettingsState {
             .collect();
 
         self.settings.git.providers = providers;
+        let mut failed = Ok(());
         for provider_id in removed_ids {
             let account = git_provider_account(&provider_id);
-            let _ = delete_secret(&account);
+            if let Err(error) = self.keychain.delete(&account) {
+                log::warn!("Failed to delete the secret for '{account}': {error}");
+                failed = Err(error);
+            }
             self.secrets.record(&account, None);
         }
         self.sync_auth_runtime();
+        failed
     }
 
-    pub fn set_git_provider_token(&mut self, provider_id: &str, value: Option<&str>) -> Result<()> {
+    pub fn set_git_provider_token(
+        &mut self,
+        provider_id: &str,
+        value: Option<&str>,
+    ) -> Result<(), SecretError> {
         // Write the secret unconditionally, keyed by provider id. A provider that
         // was just added in the settings window is not yet present in
         // `self.settings.git.providers` (it only arrives via
@@ -2125,12 +2269,24 @@ impl SettingsState {
 
     /// Writes `value` to the keychain under `account` (or deletes it when
     /// absent or blank) and records the outcome in memory. Returns whether a
-    /// secret is now stored.
-    fn store_secret(&mut self, account: &str, value: Option<&str>) -> Result<bool> {
-        let stored = write_secret(account, value)?;
-        self.secrets
-            .record(account, value.filter(|_| stored).map(str::to_string));
-        Ok(stored)
+    /// secret is now stored. An error means the keychain is as it was.
+    fn store_secret(&mut self, account: &str, value: Option<&str>) -> Result<bool, SecretError> {
+        let secret = value.filter(|secret| !secret.trim().is_empty());
+        match secret {
+            Some(secret) => self.keychain.write(account, secret)?,
+            None => self.keychain.delete(account)?,
+        }
+        self.secrets.record(account, secret.map(str::to_string));
+        Ok(secret.is_some())
+    }
+
+    /// The secret stored for `account`. A keychain that cannot be read counts
+    /// as holding none.
+    fn read_secret(&self, account: &str) -> Option<String> {
+        self.keychain.read(account).unwrap_or_else(|error| {
+            log::warn!("Failed to read secret for '{account}': {error}");
+            None
+        })
     }
 
     /// Reads from the keychain every credential the current settings can
@@ -2138,7 +2294,7 @@ impl SettingsState {
     fn load_secrets(&mut self) {
         let mut secrets = SecretCache::default();
         for account in secret_accounts(&self.settings) {
-            secrets.record(&account, read_secret(&account));
+            secrets.record(&account, self.read_secret(&account));
         }
         self.secrets = secrets;
     }
@@ -2154,16 +2310,59 @@ impl SettingsState {
 
     /// Moves credentials still held in the settings file into the keychain.
     ///
+    /// Each is moved on its own. One that the keychain refuses stays in the
+    /// settings, and so in the file, to be tried again at the next start;
+    /// the last such error is returned.
+    ///
     /// Run once at startup, before [`Self::load_secrets`] reads the keychain
     /// into memory, so its writes need not be recorded there.
-    fn migrate_legacy_secrets(&mut self) -> Result<bool> {
-        let mut migrated = false;
+    fn migrate_legacy_secrets(&mut self) -> Result<(), SecretError> {
+        let mut outcome = Ok(());
+        let keychain = self.keychain.clone();
+        // Whether `legacy` is in the keychain now, or was already.
+        let mut moved = |account: &str, stored: bool, legacy: &str| {
+            if stored && matches!(keychain.read(account), Ok(Some(_))) {
+                return true;
+            }
+            if legacy.trim().is_empty() {
+                return true;
+            }
+            match keychain.write(account, legacy) {
+                Ok(()) => true,
+                Err(error) => {
+                    outcome = Err(error);
+                    false
+                }
+            }
+        };
 
-        if let Some(api_key) = self.settings.ai.legacy_api_key.clone() {
-            if !self.settings.ai.has_api_key && write_secret(AI_SECRET_ACCOUNT, Some(&api_key))? {
-                self.settings.ai.has_api_key = true;
-                self.settings.ai.legacy_api_key = None;
-                migrated = true;
+        let ai = &mut self.settings.ai;
+        if let Some(api_key) = ai.legacy_api_key.take() {
+            let owner = ai.legacy_api_key_provider.take().unwrap_or(ai.provider);
+            let account = ai_provider_account(owner.id());
+            if !moved(&account, ai.has_key_for(owner), &api_key) {
+                ai.legacy_api_key = Some(api_key);
+                ai.legacy_api_key_provider = Some(owner);
+            }
+        }
+
+        let git = &mut self.settings.git;
+        if let Some(token) = git.legacy_https_token.take() {
+            if moved(GIT_DEFAULT_HTTPS_ACCOUNT, git.has_https_token, &token) {
+                git.has_https_token |= !token.trim().is_empty();
+            } else {
+                git.legacy_https_token = Some(token);
+            }
+        }
+
+        for provider in &mut git.providers {
+            if let Some(token) = provider.legacy_token.take() {
+                let account = git_provider_account(&provider.id);
+                if moved(&account, provider.has_token, &token) {
+                    provider.has_token |= !token.trim().is_empty();
+                } else {
+                    provider.legacy_token = Some(token);
+                }
             }
         }
 
@@ -2175,15 +2374,14 @@ impl SettingsState {
         if self.settings.ai.has_api_key {
             let active = self.settings.ai.provider;
             let account = ai_provider_account(active.id());
-            if read_secret(&account).is_none() {
-                if let Some(key) = read_secret(AI_SECRET_ACCOUNT) {
-                    if write_secret(&account, Some(&key))? {
-                        self.settings.ai.set_has_key_for(active, true);
-                        migrated = true;
-                        log::info!(
+            if self.read_secret(&account).is_none() {
+                if let Some(key) = self.read_secret(AI_SECRET_ACCOUNT) {
+                    match self.keychain.write(&account, &key) {
+                        Ok(()) => log::info!(
                             "Promoted the shared AI key into the '{}' provider slot",
                             active.id()
-                        );
+                        ),
+                        Err(error) => log::warn!("Failed to promote the shared AI key: {error}"),
                     }
                 }
             }
@@ -2193,36 +2391,15 @@ impl SettingsState {
         // holds. A flag that says "connected" for a provider with no key is
         // exactly the false-connected state the per-provider split fixes.
         for provider in AiProvider::ALL {
-            let present = read_secret(&ai_provider_account(provider.id())).is_some();
+            let present = self
+                .read_secret(&ai_provider_account(provider.id()))
+                .is_some();
             if self.settings.ai.has_key_for(*provider) != present {
                 self.settings.ai.set_has_key_for(*provider, present);
-                migrated = true;
             }
         }
 
-        if let Some(token) = self.settings.git.legacy_https_token.clone() {
-            if !self.settings.git.has_https_token
-                && write_secret(GIT_DEFAULT_HTTPS_ACCOUNT, Some(&token))?
-            {
-                self.settings.git.has_https_token = true;
-                self.settings.git.legacy_https_token = None;
-                migrated = true;
-            }
-        }
-
-        for provider in &mut self.settings.git.providers {
-            if let Some(token) = provider.legacy_token.clone() {
-                if !provider.has_token
-                    && write_secret(&git_provider_account(&provider.id), Some(&token))?
-                {
-                    provider.has_token = true;
-                    provider.legacy_token = None;
-                    migrated = true;
-                }
-            }
-        }
-
-        Ok(migrated)
+        outcome
     }
 }
 
@@ -2300,6 +2477,7 @@ pub fn keymap_path() -> PathBuf {
 struct WriteRequest {
     config_path: PathBuf,
     settings: Box<AppSettings>,
+    saved: Arc<Mutex<serde_json::Value>>,
     ack: Option<SyncSender<()>>,
 }
 
@@ -2326,10 +2504,12 @@ fn perform_writes(batch: Vec<WriteRequest>) {
         if superseded {
             continue;
         }
-        match serde_json::to_string_pretty(&request.settings) {
-            Ok(json) => write_settings_file(&request.config_path, &json),
-            Err(error) => log::error!("Failed to serialize settings: {}", error),
-        }
+        let mut saved = request
+            .saved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store::save(&request.config_path, &request.settings, &mut saved);
+        drop(saved);
         // Fire the ack on every path (including write failure) so a
         // `save_blocking` caller never deadlocks on a failed write.
         for ack in acks.drain(..) {
@@ -2372,117 +2552,11 @@ fn enqueue_write(request: WriteRequest) {
     }
 }
 
-/// Perform the actual atomic write of serialized settings JSON: write to a
-/// temp file then rename over the target, falling back to a direct write if the
-/// rename fails.
-fn write_settings_file(config_path: &Path, json: &str) {
-    if let Some(parent) = config_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            log::error!("Failed to create settings directory: {}", e);
-            return;
-        }
-    }
-    let tmp_path = config_path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp_path, json) {
-        log::error!("Failed to write settings temp file: {}", e);
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, config_path) {
-        log::error!("Failed to rename settings file: {}", e);
-        if let Err(e2) = std::fs::write(config_path, json) {
-            log::error!("Fallback write also failed: {}", e2);
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-}
-
 /// Initialize settings. Must be called during app init.
 pub fn init(cx: &mut App) {
-    let config_path = settings_path();
-    let mut load_warnings = Vec::new();
-    let settings = if config_path.exists() {
-        match std::fs::read_to_string(&config_path) {
-            Ok(json) => match serde_json::from_str::<AppSettings>(&json) {
-                Ok(settings) => {
-                    // The provider deserializer falls back rather than failing
-                    // the whole file, so re-read the raw value to tell the user
-                    // which id was not understood. Without this the settings UI
-                    // would simply show a different provider selected than the
-                    // one in their file.
-                    if let Some(raw) = raw_ai_provider(&json) {
-                        if AiProvider::from_id(&raw).is_none() {
-                            let msg = format!(
-                                "Unknown AI provider \"{}\" in settings.json; using {}. Valid values: {}.",
-                                raw,
-                                settings.ai.provider.id(),
-                                AiProvider::ALL
-                                    .iter()
-                                    .map(|provider| provider.id())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            );
-                            log::warn!("{}", msg);
-                            load_warnings.push(msg);
-                        }
-                    }
-                    settings
-                }
-                Err(e) => {
-                    // Preserve the unparseable file so the user can recover any
-                    // hand-edited content instead of silently overwriting it with
-                    // defaults. The timestamp suffix avoids `:` because that is an
-                    // illegal filename character on Windows.
-                    let stamp = Utc::now().format("%Y%m%d%H%M%S");
-                    let backup_name = format!(
-                        "{}.corrupt-{}",
-                        config_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "settings.json".to_string()),
-                        stamp
-                    );
-                    let backup_path = config_path.with_file_name(backup_name);
-                    let msg = match std::fs::rename(&config_path, &backup_path) {
-                        Ok(()) => format!(
-                            "Settings file could not be parsed and was preserved at {}. Defaults are in use: {}",
-                            backup_path.display(),
-                            e
-                        ),
-                        Err(rename_err) => format!(
-                            "Settings file could not be parsed (using defaults). Failed to back up the original ({}): {}",
-                            rename_err, e
-                        ),
-                    };
-                    log::warn!("{}", msg);
-                    load_warnings.push(msg);
-                    AppSettings::default()
-                }
-            },
-            Err(e) => {
-                let msg = format!("Failed to read settings file (using defaults): {}", e);
-                log::warn!("{}", msg);
-                load_warnings.push(msg);
-                AppSettings::default()
-            }
-        }
-    } else {
-        AppSettings::default()
-    };
-
-    let mut state = SettingsState {
-        settings,
-        config_path,
-        load_warnings,
-        secrets: SecretCache::default(),
-    };
-
-    // Run version-based migrations first
-    state.migrate_settings();
-
-    // Run legacy data migrations
-    state.migrate_legacy_workspace_data();
-    if let Err(error) = state.migrate_legacy_secrets() {
-        log::warn!("Failed to migrate secrets into keychain: {}", error);
+    let mut state = SettingsState::load(settings_path(), Arc::new(SystemKeyring));
+    for warning in &state.load_warnings {
+        log::warn!("Loading settings: {warning:?}");
     }
 
     // The one time the keychain is read: from here on the credentials are
@@ -2509,15 +2583,10 @@ fn follow_reduce_motion(cx: &mut App) {
     .detach();
 }
 
-/// The raw `ai.provider` string as it appears on disk, before the lenient
+/// The `ai.provider` string as it appears on disk, before the lenient
 /// deserializer has had a chance to substitute a fallback.
-fn raw_ai_provider(json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()?
-        .get("ai")?
-        .get("provider")?
-        .as_str()
-        .map(str::to_string)
+fn raw_ai_provider(stored: &serde_json::Value) -> Option<&str> {
+    stored.get("ai")?.get("provider")?.as_str()
 }
 
 /// Install default settings for a test app.
@@ -2529,12 +2598,12 @@ fn raw_ai_provider(json: &str) -> Option<String> {
 /// config path points into the temp directory purely so a stray `save()` in a
 /// view under test cannot land on the real file.
 pub fn init_test(cx: &mut App) {
-    cx.set_global(SettingsState {
-        settings: AppSettings::default(),
-        config_path: std::env::temp_dir().join("rgitui-test-settings.json"),
-        load_warnings: Vec::new(),
-        secrets: SecretCache::default(),
-    });
+    cx.set_global(SettingsState::for_tests(MemoryStore::default()));
+}
+
+/// [`init_test`] on a system with no keyring: saving any credential fails.
+pub fn init_test_without_keyring(cx: &mut App) {
+    cx.set_global(SettingsState::for_tests(MemoryStore::failing()));
 }
 
 /// Borrow the resolved credentials under the lock and return only what the
@@ -2606,7 +2675,6 @@ fn default_git_providers() -> Vec<GitProviderSettings> {
     vec![]
 }
 
-const KEYRING_SERVICE: &str = "rgitui";
 /// The pre-v3 single AI key slot. Retained so the v2 -> v3 migration can read
 /// it and so a downgrade still finds a key; new writes never target it.
 const AI_SECRET_ACCOUNT: &str = "ai/default";
@@ -2759,19 +2827,19 @@ fn resolve_ai_api_keys(settings: &AiSettings, secrets: &SecretCache) -> BTreeMap
         }
     }
 
-    // Pre-v3 files, and any install whose migration could not write to the
-    // keychain, still resolve through the shared slot for the active provider.
-    if !keys.contains_key(settings.provider.id()) {
-        let legacy = if settings.has_api_key {
-            secrets
-                .get(AI_SECRET_ACCOUNT)
-                .map(str::to_string)
-                .or_else(|| settings.legacy_api_key.clone())
-        } else {
-            settings.legacy_api_key.clone()
-        };
-        if let Some(secret) = legacy {
-            keys.insert(settings.provider.id().to_string(), secret);
+    // Pre-v3 files still resolve through the shared slot for the active
+    // provider, and a key that could not be moved to the keychain through the
+    // settings file.
+    let active = settings.provider.id();
+    if settings.has_api_key && !keys.contains_key(active) {
+        if let Some(secret) = secrets.get(AI_SECRET_ACCOUNT) {
+            keys.insert(active.to_string(), secret.to_string());
+        }
+    }
+    for provider in AiProvider::ALL {
+        if let Some(secret) = settings.legacy_key_for(*provider) {
+            keys.entry(provider.id().to_string())
+                .or_insert_with(|| secret.to_string());
         }
     }
 
@@ -2800,59 +2868,12 @@ fn resolve_provider_token(provider: &GitProviderSettings, secrets: &SecretCache)
     }
 }
 
-fn secret_entry(account: &str) -> Result<Entry> {
-    Ok(Entry::new(KEYRING_SERVICE, account)?)
-}
-
-fn write_secret(account: &str, value: Option<&str>) -> Result<bool> {
-    let entry = secret_entry(account)?;
-    match value {
-        Some(secret) if !secret.trim().is_empty() => {
-            entry.set_password(secret)?;
-            Ok(true)
-        }
-        _ => {
-            let _ = entry.delete_credential();
-            Ok(false)
-        }
-    }
-}
-
-fn read_secret(account: &str) -> Option<String> {
-    let entry = match secret_entry(account) {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("Failed to create keyring entry for '{}': {}", account, e);
-            return None;
-        }
-    };
-    match entry.get_password() {
-        Ok(password) => Some(password),
-        Err(keyring::Error::NoEntry) => None,
-        Err(e) => {
-            log::warn!("Failed to read secret for '{}': {}", account, e);
-            None
-        }
-    }
-}
-
-fn delete_secret(account: &str) -> Result<()> {
-    let entry = secret_entry(account)?;
-    let _ = entry.delete_credential();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_settings_state() -> SettingsState {
-        SettingsState {
-            settings: AppSettings::default(),
-            config_path: PathBuf::from("/tmp/rgitui-test-settings.json"),
-            load_warnings: Vec::new(),
-            secrets: SecretCache::default(),
-        }
+        SettingsState::for_tests(MemoryStore::default())
     }
 
     // ── Credentials ───────────────────────────────────────────────
@@ -2877,6 +2898,150 @@ mod tests {
             use_for_https: true,
             verified: None,
         }
+    }
+
+    fn legacy_secrets_file(dir: &Path) -> PathBuf {
+        let path = dir.join("settings.json");
+        let json = r#"{
+            "theme": "Nord",
+            "ai": {"provider": "openai", "api_key": "ai-secret"},
+            "git": {
+                "https_token": "git-secret",
+                "providers": [
+                    {"id": "p", "display_name": "GitHub", "host": "github.com", "token": "p-secret"}
+                ]
+            }
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn plaintext_secrets_move_to_the_keychain_and_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = legacy_secrets_file(dir.path());
+        let mut state = SettingsState::load(path.clone(), Arc::new(MemoryStore::default()));
+        assert!(state.take_warnings().is_empty());
+        state.load_secrets();
+        let runtime = build_auth_runtime(&state.settings, &state.secrets);
+        assert_eq!(runtime.ai_api_keys["openai"], "ai-secret");
+        assert_eq!(runtime.git.providers[0].token.as_deref(), Some("p-secret"));
+        assert_eq!(state.unscoped_https_token().as_deref(), Some("git-secret"));
+
+        state.save_blocking().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("secret\""), "{written}");
+        assert!(written.contains("Nord"));
+    }
+
+    #[test]
+    fn plaintext_secrets_stay_in_the_file_while_there_is_no_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = legacy_secrets_file(dir.path());
+        let mut state = SettingsState::load(path.clone(), Arc::new(MemoryStore::failing()));
+        assert_eq!(
+            state.take_warnings(),
+            [LoadWarning::SecretsLeftInFile(SecretError::NoStore)]
+        );
+        state.load_secrets();
+        assert!(state.has_ai_api_key_for(AiProvider::OpenAi));
+
+        // The key belongs to the provider it was saved for, whichever is
+        // active by the time it is used or moved.
+        state.settings.ai.set_active_provider(AiProvider::Anthropic);
+        let runtime = build_auth_runtime(&state.settings, &state.secrets);
+        assert_eq!(runtime.ai_api_keys.len(), 1);
+        assert_eq!(runtime.ai_api_keys["openai"], "ai-secret");
+        state.save_blocking().unwrap();
+        drop(state);
+
+        let mut state = SettingsState::load(path.clone(), Arc::new(MemoryStore::default()));
+        assert!(state.take_warnings().is_empty());
+        state.load_secrets();
+        let runtime = build_auth_runtime(&state.settings, &state.secrets);
+        assert_eq!(runtime.ai_api_keys["openai"], "ai-secret");
+        assert_eq!(runtime.ai_api_keys.len(), 1);
+        assert_eq!(runtime.git.providers[0].token.as_deref(), Some("p-secret"));
+        state.save_blocking().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("secret\""), "{written}");
+    }
+
+    #[test]
+    fn a_refused_credential_changes_nothing() {
+        let mut state = SettingsState::for_tests(MemoryStore::failing());
+        state.settings.git.providers = vec![provider("p", true)];
+        state
+            .secrets
+            .record(&git_provider_account("p"), Some("token".into()));
+
+        assert_eq!(
+            state.set_git_provider_token("p", None),
+            Err(SecretError::NoStore)
+        );
+        assert!(state.settings.git.providers[0].has_token);
+        assert_eq!(
+            state.set_ai_api_key_for(AiProvider::OpenAi, Some("key")),
+            Err(SecretError::NoStore)
+        );
+        assert!(!state.has_ai_api_key_for(AiProvider::OpenAi));
+        assert_eq!(
+            state.replace_git_providers(Vec::new()),
+            Err(SecretError::NoStore)
+        );
+        assert!(state.settings.git.providers.is_empty());
+    }
+
+    // ── Loading and running more than once ────────────────────────
+
+    #[test]
+    fn a_corrupt_file_is_set_aside_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ \"theme\": \"Nord\"").unwrap();
+        let mut state = SettingsState::load(path.clone(), Arc::new(MemoryStore::default()));
+        let warnings = state.take_warnings();
+        let [LoadWarning::Corrupt {
+            backup: Some(backup),
+        }] = warnings.as_slice()
+        else {
+            panic!("unexpected {warnings:?}");
+        };
+        assert!(backup.exists());
+        state.save_blocking().unwrap();
+        assert!(path.exists());
+    }
+
+    /// Two instances open at once: neither undoes the other's changes, and
+    /// the second does not take the first for a crash.
+    #[test]
+    fn two_instances_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let open = || SettingsState::load(path.clone(), Arc::new(MemoryStore::default()));
+
+        let mut first = open();
+        assert!(first.mark_startup());
+        first.save_blocking().unwrap();
+        let mut second = open();
+        assert!(second.mark_startup(), "the first is running, not crashed");
+        second.add_recent_repo("/second".into());
+        second.save_blocking().unwrap();
+
+        first.settings.confirm_destructive_operations = false;
+        first.add_recent_repo("/first".into());
+        first.save_blocking().unwrap();
+        second.mark_clean_exit();
+
+        drop(second);
+        drop(first);
+        let mut third = open();
+        assert!(!third.settings.confirm_destructive_operations);
+        assert_eq!(
+            third.settings.recent_repos,
+            [PathBuf::from("/first"), PathBuf::from("/second")]
+        );
+        assert!(!third.mark_startup(), "the first never exited cleanly");
     }
 
     #[test]
@@ -3080,6 +3245,7 @@ mod tests {
                         max_recent_repos: index,
                         ..AppSettings::default()
                     }),
+                    saved: Arc::default(),
                     ack: Some(ack),
                 }
             })
@@ -3403,7 +3569,8 @@ mod tests {
         assert_eq!(settings.ai.provider, AiProvider::default());
         // And the raw value is still recoverable, which is what lets `init`
         // tell the user which id it did not understand.
-        assert_eq!(raw_ai_provider(json).as_deref(), Some("bard"));
+        let stored = serde_json::from_str(json).unwrap();
+        assert_eq!(raw_ai_provider(&stored), Some("bard"));
     }
 
     #[test]
@@ -3823,6 +3990,17 @@ mod tests {
             state.settings.recent_repos,
             vec![PathBuf::from("/tmp/moved")]
         );
+    }
+
+    #[test]
+    fn lowering_the_recent_limit_forgets_the_rest_at_once() {
+        let mut state = test_settings_state();
+        let repos: Vec<PathBuf> = ["/a", "/b", "/c"].map(PathBuf::from).into();
+        state.add_open_repos(&repos, 1);
+        let order = ["/b", "/a", "/c"].map(PathBuf::from);
+        assert_eq!(state.settings.recent_repos, order);
+        state.set_max_recent_repos(2);
+        assert_eq!(state.settings.recent_repos, order[..2]);
     }
 
     #[test]

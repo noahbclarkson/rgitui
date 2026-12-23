@@ -521,9 +521,7 @@ impl Workspace {
         }
 
         let settings = cx.global_mut::<rgitui_settings::SettingsState>();
-        for repo in &repos {
-            settings.add_recent_repo(repo.clone());
-        }
+        settings.add_open_repos(&repos, self.active_tab);
 
         if let Some(workspace_id) = settings.save_workspace_snapshot(
             self.active_workspace_id.as_deref(),

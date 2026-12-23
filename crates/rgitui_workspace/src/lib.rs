@@ -37,6 +37,7 @@ mod repo_clone_dialog;
 mod repo_opener;
 mod row_height;
 mod search_panel;
+mod settings_problems;
 mod settings_window;
 mod shortcuts_help;
 mod sidebar;

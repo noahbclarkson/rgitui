@@ -163,6 +163,7 @@ impl Render for SettingsWindow {
 
         div()
             .id("settings-window-root")
+            .map(rgitui_ui::track_presses)
             .track_focus(&self.focus)
             .map(|el| {
                 keymap::bind_actions(el, "SettingsWindow", &["Menu"], cx, Self::dispatch_command)
