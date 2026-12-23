@@ -1055,7 +1055,7 @@ impl Workspace {
     }
 
     /// Show a temporary toast notification.
-    pub(super) fn show_toast(
+    pub(crate) fn show_toast(
         &mut self,
         text: impl Into<String>,
         kind: ToastKind,

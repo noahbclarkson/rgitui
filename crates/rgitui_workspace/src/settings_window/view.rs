@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::events::SettingsViewEvent;
 use super::{SettingsWindowAction, SettingsWindowActionGlobal};
+use crate::settings_problems::secret_error_text;
 use crate::CommandId;
 
 /// The commands the General section shows a keystroke for, each with the
@@ -119,7 +120,7 @@ pub(super) fn relative_age(elapsed: std::time::Duration) -> SharedString {
 ///
 /// Clamps rather than wrapping: a radio group that jumps from the last option
 /// back to the first makes it easy to overshoot a setting without noticing.
-pub(super) fn adjacent_option<T: Copy + PartialEq>(
+pub(super) fn adjacent_option<T: Clone + PartialEq>(
     options: &[T],
     selected: T,
     delta: isize,
@@ -129,7 +130,7 @@ pub(super) fn adjacent_option<T: Copy + PartialEq>(
     if next < 0 || next >= options.len() as isize {
         return None;
     }
-    options.get(next as usize).copied()
+    options.get(next as usize).cloned()
 }
 
 /// The name of the OS credential store, for the reassurance line under the key
@@ -392,6 +393,8 @@ pub struct SettingsView {
     /// Result of the last connection test, per provider.
     pub(super) ai_connection: BTreeMap<AiProvider, ConnectionState>,
     pub(super) ai_connection_error: BTreeMap<AiProvider, String>,
+    /// Why the key typed for a provider is not saved.
+    pub(super) ai_key_save_error: BTreeMap<AiProvider, SharedString>,
     /// The running connection test per provider. A single slot dropped — and
     /// so cancelled — the test another row was still showing as in progress.
     pub(super) ai_test_tasks: BTreeMap<AiProvider, Task<()>>,
@@ -460,8 +463,8 @@ pub struct SettingsView {
     detection_complete: bool,
     selected_terminal_index: Option<usize>,
     selected_editor_index: Option<usize>,
-    feedback_message: Option<String>,
-    feedback_is_error: bool,
+    pub(super) feedback_message: Option<String>,
+    pub(super) feedback_is_error: bool,
     /// Monotonic id for the current feedback message. An auto-clear timer
     /// captures the generation it was scheduled for and only clears the
     /// banner if it is still the active message, so a newer message is never
@@ -764,6 +767,7 @@ impl SettingsView {
             ai_base_url_editor,
             ai_connection: BTreeMap::new(),
             ai_connection_error: BTreeMap::new(),
+            ai_key_save_error: BTreeMap::new(),
             ai_test_tasks: BTreeMap::new(),
             ai_test_generation: 0,
             ai_test_in_flight: BTreeMap::new(),
@@ -954,22 +958,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Close whatever is open in front of the page — the model list or a
-    /// dropdown — returning whether anything was.
+    /// Close the model list if it is open in front of the page, returning
+    /// whether it was.
     ///
     /// Esc is bound to the settings window's Cancel, and gpui runs a binding
     /// before any key listener inside the page, so without this Esc would close
-    /// the whole window rather than the list or dropdown the user is in.
+    /// the whole window rather than the list. (An open `Select` takes Esc
+    /// before the bindings do.)
     pub(super) fn dismiss_open_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dismiss_model_picker(cx) {
-            return true;
-        }
-        let select_open = self.auto_fetch_select.read(cx).is_open();
-        if select_open {
-            self.auto_fetch_select
-                .update(cx, |select, cx| select.close(cx));
-        }
-        select_open
+        self.dismiss_model_picker(cx)
     }
 
     /// Commit any text fields that have not yet been submitted via Enter and
@@ -1001,20 +998,21 @@ impl SettingsView {
         let terminal_command = self.terminal_command_editor.read(cx).text().to_string();
         let editor_command = self.editor_command_editor.read(cx).text().to_string();
 
-        let result = cx.update_global::<SettingsState, _>(|state, _cx| -> anyhow::Result<()> {
-            // Every keychain write happens first. Mutating the global before
-            // the write meant a failed `set_password` left the in-memory
-            // provider pointing at one vendor while the resolved key was still
-            // the previous vendor's — and the next request sent that live
-            // credential to the wrong host.
-            for (provider, key) in &changed_keys {
-                state
-                    .set_ai_api_key_for(*provider, Some(key.as_str()).filter(|k| !k.is_empty()))?;
+        let mut stored_keys = Vec::new();
+        let mut refused_keys = Vec::new();
+        let result = cx.update_global::<SettingsState, _>(|state, _cx| {
+            // A key the keyring does not take holds up neither the other keys
+            // nor the settings that have nothing to do with it.
+            for (provider, key) in changed_keys {
+                let secret = Some(key.as_str()).filter(|key| !key.is_empty());
+                match state.set_ai_api_key_for(provider, secret) {
+                    Ok(()) => stored_keys.push((provider, key)),
+                    Err(error) => refused_keys.push((provider, error)),
+                }
             }
 
             {
                 let ai = &mut state.settings_mut().ai;
-                ai.legacy_api_key = None;
                 ai.provider = self.ai_provider;
                 ai.model = self.ai_model.clone();
                 ai.models_by_provider
@@ -1029,7 +1027,7 @@ impl SettingsView {
                 // keychain actually accepted.
                 ai.has_api_key = ai.has_key_for(self.ai_provider);
             }
-            state.settings_mut().max_recent_repos = self.max_recent_repos;
+            state.set_max_recent_repos(self.max_recent_repos);
             state.settings_mut().compactness = self.compactness;
             state.settings_mut().font_size = self.font_size;
             state.settings_mut().graph_style = self.graph_style;
@@ -1045,21 +1043,27 @@ impl SettingsView {
             state.settings_mut().watch_all_worktrees = self.watch_all_worktrees;
             state.settings_mut().terminal_command = terminal_command.trim().to_string();
             state.settings_mut().editor_command = editor_command.trim().to_string();
-            state.save()?;
-            Ok(())
+            state.save()
         });
+
+        // Only a key the keychain accepted becomes the "loaded" baseline, so
+        // one it refused is tried again with the next save.
+        for (provider, key) in stored_keys {
+            self.ai_key_save_error.remove(&provider);
+            self.ai_keys_loaded.insert(provider, key);
+        }
+        let keys_stored = refused_keys.is_empty();
+        for (provider, error) in refused_keys {
+            log::error!("Failed to save the {} key: {error}", provider.id());
+            self.ai_key_save_error
+                .insert(provider, secret_error_text(&error));
+        }
 
         let succeeded = match result {
             Ok(()) => {
-                // Only now that the keychain accepted them does the "loaded"
-                // baseline move, so a failed write is retried next save rather
-                // than being skipped as unchanged.
-                for (provider, key) in changed_keys {
-                    self.ai_keys_loaded.insert(provider, key);
-                }
                 self.clear_feedback(cx);
                 SettingsWindowActionGlobal::try_send(cx, SettingsWindowAction::SettingsChanged);
-                true
+                keys_stored
             }
             Err(error) => {
                 log::error!("Failed to save settings: {}", error);
@@ -1165,11 +1169,46 @@ impl SettingsView {
             .child(Label::new(description).caption().color(Color::Muted))
     }
 
-    // ── Helper: pill toggle group ───────────────────────────────────────
+    /// Has `group`, which holds one element for each of `options`, choose
+    /// between them from the keyboard.
     ///
-    /// The container is a single tab stop and Left/Right move within it, which
-    /// is the radio-group convention — putting every pill in the tab order
-    /// would make a four-option row cost four tabs to skip.
+    /// The container is a single tab stop and the arrow keys move within it,
+    /// which is the radio-group convention — putting every option in the tab
+    /// order would make a four-option row cost four tabs to skip. It gets a
+    /// border, which shows while the keyboard is on it.
+    pub(super) fn radio_group<T: Clone + PartialEq + 'static>(
+        group: gpui::Stateful<gpui::Div>,
+        options: Vec<T>,
+        selected: T,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focused = cx.colors().border_focused;
+        group
+            .tab_index(0)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |style: gpui::StyleRefinement| style.border_color(focused))
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let delta: isize = match event.keystroke.key.as_str() {
+                    "left" | "up" => -1,
+                    "right" | "down" => 1,
+                    _ => return,
+                };
+                let next = if options.contains(&selected) {
+                    adjacent_option(&options, selected.clone(), delta)
+                } else {
+                    options.first().cloned()
+                };
+                let Some(next) = next else {
+                    return;
+                };
+                cx.stop_propagation();
+                on_select(this, next, cx);
+            }))
+    }
+
+    // ── Helper: pill toggle group ───────────────────────────────────────
     /// A row of mutually exclusive pills. Each option pairs the value it
     /// selects with the label it shows, so the label can be translated without
     /// the selection depending on its text.
@@ -1195,7 +1234,7 @@ impl SettingsView {
         let keyboard_options: Vec<T> = options.iter().map(|(value, _)| *value).collect();
         let keyboard_select = on_select.clone();
 
-        let mut row = div()
+        let row = div()
             .id(ElementId::Name(SharedString::from(format!(
                 "pill-group-{group_id}"
             ))))
@@ -1206,26 +1245,14 @@ impl SettingsView {
             .gap(px(4.))
             .p(px(3.))
             .rounded_medium()
-            .bg(colors.element_background)
-            .tab_index(0)
-            .focus_visible({
-                let focused = colors.border_focused;
-                move |style: gpui::StyleRefinement| style.border_color(focused)
-            })
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                let delta: isize = match event.keystroke.key.as_str() {
-                    "left" | "up" => -1,
-                    "right" | "down" => 1,
-                    _ => return,
-                };
-                let Some(next) = adjacent_option(&keyboard_options, selected, delta) else {
-                    return;
-                };
-                cx.stop_propagation();
-                keyboard_select(this, next, cx);
-            }));
+            .bg(colors.element_background);
+        let mut row = Self::radio_group(
+            row,
+            keyboard_options,
+            selected,
+            move |this, value, cx| keyboard_select(this, value, cx),
+            cx,
+        );
 
         for (idx, (value, label)) in options.iter().cloned().enumerate() {
             let is_selected = value == selected;
@@ -1450,7 +1477,26 @@ impl SettingsView {
         };
         let selected = rgitui_i18n::language_selection();
 
-        let mut options = div().v_flex().w_full().gap(px(6.));
+        let mut selections = vec![rgitui_i18n::SYSTEM_LANGUAGE.to_string()];
+        selections.extend(
+            rgitui_i18n::available_locales()
+                .iter()
+                .map(|locale| locale.id.to_string()),
+        );
+        let options = div()
+            .id("language-options")
+            .v_flex()
+            .w_full()
+            .gap(px(6.))
+            .p(px(2.))
+            .rounded_medium();
+        let mut options = Self::radio_group(
+            options,
+            selections,
+            selected.to_string(),
+            Self::apply_language,
+            cx,
+        );
         options = options.child(self.language_option(
             0,
             rgitui_i18n::SYSTEM_LANGUAGE,
@@ -2389,6 +2435,14 @@ impl SettingsView {
     }
 }
 
+/// The page is drawn by [`super::SettingsWindow`]; a test opens it alone.
+#[cfg(test)]
+impl gpui::Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_window_body(window, cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2534,5 +2588,58 @@ mod tests {
     #[test]
     fn the_credential_store_is_named_for_this_platform() {
         assert!(!credential_store_name().is_empty());
+    }
+
+    mod headless {
+        use rgitui_test_support::ViewTest;
+
+        use super::*;
+
+        fn open(init: fn(&mut gpui::App)) -> ViewTest<SettingsView> {
+            ViewTest::open(move |_, cx| {
+                init(cx);
+                SettingsView::new(cx)
+            })
+        }
+
+        fn type_key(view: &mut ViewTest<SettingsView>, key: &str) -> bool {
+            view.update(|view, _, cx| {
+                let editor = view.ai_key_editors[&AiProvider::Anthropic].clone();
+                editor.update(cx, |editor, cx| editor.set_text(key, cx));
+                view.save_settings(cx)
+            })
+        }
+
+        #[test]
+        fn a_key_the_keyring_refuses_is_reported_and_holds_up_no_other_setting() {
+            let mut view = open(rgitui_settings::init_test_without_keyring);
+            view.update(|view, _, _| view.confirm_destructive_operations = false);
+            assert!(!type_key(&mut view, "sk-ant-1"));
+            view.read(|view, cx| {
+                let settings = cx.global::<SettingsState>().settings();
+                assert!(!settings.confirm_destructive_operations, "saved anyway");
+                assert!(!settings.ai.has_key_for(AiProvider::Anthropic));
+                assert!(view.ai_key_save_error.contains_key(&AiProvider::Anthropic));
+                assert_ne!(
+                    view.ai_keys_loaded.get(&AiProvider::Anthropic),
+                    Some(&"sk-ant-1".to_string()),
+                    "tried again with the next save"
+                );
+            });
+        }
+
+        #[test]
+        fn a_stored_key_reports_nothing() {
+            let mut view = open(rgitui_settings::init_test);
+            assert!(type_key(&mut view, "sk-ant-1"));
+            view.read(|view, cx| {
+                assert!(view.ai_key_save_error.is_empty());
+                assert!(cx
+                    .global::<SettingsState>()
+                    .settings()
+                    .ai
+                    .has_key_for(AiProvider::Anthropic));
+            });
+        }
     }
 }

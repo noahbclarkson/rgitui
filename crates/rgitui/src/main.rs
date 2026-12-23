@@ -247,6 +247,7 @@ impl AppRoot {
 
         workspace.update(cx, |ws, cx| {
             ws.show_crash_recovery_toast(cx);
+            ws.show_settings_problems(cx);
             // Startup keymap problems are reported here rather than during
             // `keymap::init`, which runs before any window exists.
             ws.show_keymap_problems(cx);

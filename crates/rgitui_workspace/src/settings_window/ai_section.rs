@@ -1343,6 +1343,10 @@ impl SettingsView {
                         )),
                     ),
             )
+            .when_some(
+                self.ai_key_save_error.get(&provider).cloned(),
+                |el, error| el.child(Label::new(error).caption().color(Color::Error)),
+            )
             .into_any_element()
     }
 
