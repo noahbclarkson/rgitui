@@ -614,6 +614,11 @@ pub struct AppSettings {
     /// opening a repository makes no avatar requests until the user opts in.
     #[serde(default = "default_fetch_avatars")]
     pub fetch_avatars: bool,
+    /// Load images embedded in pull request, issue and comment Markdown from
+    /// https URLs. Off by default so rendering GitHub Markdown makes no image
+    /// requests until the user opts in.
+    #[serde(default = "default_fetch_remote_images")]
+    pub fetch_remote_images: bool,
     /// Timestamp of the most recent successful GitHub release check. Used to
     /// throttle background update polling so restarts don't spam the API.
     #[serde(default)]
@@ -728,6 +733,10 @@ fn default_confirm_destructive() -> bool {
 }
 
 fn default_fetch_avatars() -> bool {
+    false
+}
+
+fn default_fetch_remote_images() -> bool {
     false
 }
 
@@ -1570,6 +1579,7 @@ impl Default for AppSettings {
             confirm_destructive_operations: default_confirm_destructive(),
             auto_check_updates: default_auto_check_updates(),
             fetch_avatars: default_fetch_avatars(),
+            fetch_remote_images: default_fetch_remote_images(),
             last_update_check_at: None,
             commit_limit: default_commit_limit(),
             watch_all_worktrees: false,
@@ -3383,6 +3393,15 @@ mod tests {
         assert!(!settings.fetch_avatars);
         let json = serde_json::to_value(AppSettings::default()).expect("settings serialize");
         assert_eq!(json["fetch_avatars"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn remote_images_are_off_by_default_and_in_old_settings_files() {
+        assert!(!AppSettings::default().fetch_remote_images);
+        let settings: AppSettings = serde_json::from_str("{}").expect("empty settings parse");
+        assert!(!settings.fetch_remote_images);
+        let json = serde_json::to_value(AppSettings::default()).expect("settings serialize");
+        assert_eq!(json["fetch_remote_images"], serde_json::json!(false));
     }
 
     // ── Pull with uncommitted changes ─────────────────────────────

@@ -1654,7 +1654,7 @@ impl PrsPanel {
             let options = MarkdownOptions {
                 flavor: MarkdownFlavor::Comment,
                 github: github.clone(),
-                load_remote_images: true,
+                load_remote_images: crate::markdown_view::remote_images_enabled_in(cx),
                 selection: Some(self.selection.scope(1)),
                 ..MarkdownOptions::default()
             };

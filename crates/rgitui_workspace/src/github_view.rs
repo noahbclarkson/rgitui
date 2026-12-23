@@ -470,6 +470,7 @@ pub(crate) fn comment_thread(
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
+    let load_remote_images = crate::markdown_view::remote_images_enabled_in(cx);
     let mut thread = div().v_flex().w_full();
     for (ix, comment) in comments.iter().enumerate() {
         let when = comment.created.map(|created| {
@@ -482,7 +483,7 @@ pub(crate) fn comment_thread(
         let options = MarkdownOptions {
             flavor: MarkdownFlavor::Comment,
             github: github.clone(),
-            load_remote_images: true,
+            load_remote_images,
             // Scope 0 is the title and 1 the body; comments follow in order.
             selection: Some(selection.scope(2 + ix as u64)),
             ..MarkdownOptions::default()
