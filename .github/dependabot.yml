@@ -1,0 +1,12 @@
+# Keeps the actions the workflows pin by commit up to date. The tools
+# release.yml pins by checksum (appimagetool, its runtime, Inno Setup) are
+# updated by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

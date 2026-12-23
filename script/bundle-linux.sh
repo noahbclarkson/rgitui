@@ -21,7 +21,7 @@ if [ -z "$VERSION" ]; then
 fi
 
 echo "Building rgitui $VERSION release binary..."
-cargo build --release --package rgitui
+cargo build --release --locked --package rgitui
 
 ARCH="$(uname -m)"
 APP_DIR="target/AppDir"
@@ -66,7 +66,11 @@ if command -v appimagetool &> /dev/null; then
     echo "Creating AppImage..."
     # appimagetool writes $VERSION into the desktop entry it embeds, which
     # agrees with the stamp above rather than guessing one from git.
-    VERSION="$VERSION" ARCH="$ARCH" appimagetool "$APP_DIR" "target/rgitui-${VERSION}-${ARCH}.AppImage"
+    # APPIMAGE_RUNTIME names the runtime to embed; without it appimagetool
+    # downloads the newest one.
+    VERSION="$VERSION" ARCH="$ARCH" appimagetool \
+        ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} \
+        "$APP_DIR" "target/rgitui-${VERSION}-${ARCH}.AppImage"
     echo "Done! AppImage created at target/rgitui-${VERSION}-${ARCH}.AppImage"
 else
     echo "appimagetool not found. Creating tarball instead..."
