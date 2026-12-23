@@ -25,7 +25,7 @@ use crate::{row_background, DiffViewer};
 
 /// Text past this size is shown without syntax colours: highlighting is
 /// sequential from the first line, so its cost has no bound but the file's.
-const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
 
 /// How a line of the file relates to the other side of the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -388,7 +388,7 @@ impl DiffViewer {
         let wrap_enabled = settings.diff.wrap_lines;
         let show_numbers = settings.diff.show_line_numbers;
         let code_scale = cx.typography().code_scale();
-        let row_height = row_height(code_scale, settings.compactness);
+        let row_height = row_height(code_scale, window.rem_size(), settings.compactness);
 
         let rows = Arc::clone(&self.file.rows);
         let palette = Arc::clone(&self.file.palette);
@@ -518,20 +518,22 @@ impl DiffViewer {
                         .font(painter.code_font.clone())
                         .text_color(text_color);
                     let content = if wrap_enabled {
-                        content.child(code).children(note)
+                        content
+                            .child(code)
+                            .children(note.map(|note| div().flex().ml(px(8.)).child(note)))
                     } else {
                         content
                             .h_flex()
                             .h_full()
-                            .gap(px(8.))
                             .pr(px(12.))
-                            .children(note)
                             .child(code)
+                            .children(note.map(|note| painter.pinned_note(note)))
                     };
 
                     let row_div = painter.with_context_menu(
                         div()
                             .id(ElementId::NamedInteger("file-line".into(), i as u64))
+                            .relative()
                             .w_full()
                             .flex()
                             .flex_row()
@@ -587,12 +589,14 @@ impl DiffViewer {
                 "file-vscroll",
                 EstimatedListScroll::new(self.file_list_state.clone(), row_count, px(row_height)),
             )
+            .overlay()
             .into_any_element()
         } else {
             Scrollbar::vertical(
                 "file-vscroll",
                 self.file_scroll_handle.0.borrow().base_handle.clone(),
             )
+            .overlay()
             .into_any_element()
         };
 
@@ -608,13 +612,15 @@ impl DiffViewer {
                     .min_w_0()
                     .v_flex()
                     .child(self.text_selection.tracker())
-                    .child(rows_list),
-            )
-            .child(vscroll);
+                    .child(rows_list)
+                    .child(vscroll),
+            );
         let mut body = div().v_flex().flex_grow(1.0).min_h(px(0.)).child(list_row);
         if !wrap_enabled {
             let handle = self.file_scroll_handle.0.borrow().base_handle.clone();
-            body = body.child(Scrollbar::horizontal("file-hscroll", handle));
+            if crate::overflows_sideways(&handle) {
+                body = body.child(Scrollbar::horizontal("file-hscroll", handle));
+            }
         }
         body.into_any_element()
     }

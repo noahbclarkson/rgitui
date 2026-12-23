@@ -414,9 +414,13 @@ impl DiffViewer {
         (!rows.is_empty()).then(|| (rows, side_of_scope(self.row_set(), start.key.scope)))
     }
 
-    /// Clear the text selection, or else the row selection. Returns whether
-    /// there was one to clear, so Escape can go on to close something else.
+    /// Close an open menu, or else clear the text selection, or else the row
+    /// selection. Returns whether there was one, so Escape can go on to close
+    /// something else.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.close_header_menu(cx) {
+            return true;
+        }
         if self.context_menu.take().is_some() {
             cx.notify();
             return true;

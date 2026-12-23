@@ -223,7 +223,11 @@ fn default_syntax_theme() -> String {
 #[serde(default)]
 pub struct DiffSettings {
     pub view_mode: DiffViewMode,
+    /// Wrap long lines in the unified diff and the whole file.
     pub wrap_lines: bool,
+    /// Wrap long lines in the side-by-side diff, whose halves cut off most of
+    /// them, and with them often the change itself.
+    pub wrap_lines_in_split: bool,
     pub show_line_numbers: bool,
     pub show_whitespace: WhitespaceDisplay,
     pub ignore_whitespace: IgnoreWhitespace,
@@ -240,6 +244,7 @@ impl Default for DiffSettings {
         Self {
             view_mode: DiffViewMode::default(),
             wrap_lines: false,
+            wrap_lines_in_split: true,
             show_line_numbers: true,
             show_whitespace: WhitespaceDisplay::default(),
             ignore_whitespace: IgnoreWhitespace::default(),
