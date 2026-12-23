@@ -362,6 +362,7 @@ mod tests {
             index: 0,
             message: "WIP on main: abc1234".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         let clone = entry.clone();
         assert_eq!(entry, clone);
@@ -373,11 +374,13 @@ mod tests {
             index: 0,
             message: "stash 0".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         let e1 = StashEntry {
             index: 1,
             message: "stash 0".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         assert_ne!(e0.index, e1.index);
         assert_ne!(e0, e1);
@@ -389,11 +392,13 @@ mod tests {
             index: 0,
             message: "WIP on main".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         let e1 = StashEntry {
             index: 0,
             message: "WIP on feature".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         assert_ne!(e0.message, e1.message);
         assert_ne!(e0, e1);
@@ -405,11 +410,13 @@ mod tests {
             index: 0,
             message: "stash 0".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         let e1 = StashEntry {
             index: 0,
             message: "stash 0".into(),
             oid: git2::Oid::from_str("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2").unwrap(),
+            time: None,
         };
         assert_ne!(e0.oid, e1.oid);
         assert_ne!(e0, e1);
@@ -421,6 +428,7 @@ mod tests {
             index: 3,
             message: "test".into(),
             oid: git2::Oid::ZERO_SHA1,
+            time: None,
         };
         let debug = format!("{:?}", entry);
         assert!(debug.contains("3"));

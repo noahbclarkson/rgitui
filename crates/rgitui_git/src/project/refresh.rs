@@ -1686,6 +1686,10 @@ fn read_refs(
                 index: stash_index,
                 message: message.to_string(),
                 oid: *oid,
+                time: repo
+                    .find_commit(*oid)
+                    .ok()
+                    .map(|commit| commit.time().seconds()),
             });
             true
         });

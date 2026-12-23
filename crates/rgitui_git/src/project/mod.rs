@@ -14,6 +14,7 @@ mod file_ops;
 mod history_cache;
 mod hooks;
 mod identity;
+mod ignore;
 mod local_ops;
 mod messages;
 mod network;

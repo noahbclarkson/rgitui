@@ -429,6 +429,7 @@ mod tests {
             index: 0,
             message: "On main: parser".into(),
             oid: git2::Oid::from_bytes(&[id; 20]).unwrap(),
+            time: None,
         })
     }
 

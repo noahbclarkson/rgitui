@@ -220,6 +220,7 @@ mod tests {
             index: 1,
             message: "On main: parser".into(),
             oid: git2::Oid::from_bytes(&[7; 20]).unwrap(),
+            time: None,
         };
         let mut dialog = ViewTest::open(|_, cx| StashBranchDialog::new(cx));
         let created = Rc::new(RefCell::new(None));

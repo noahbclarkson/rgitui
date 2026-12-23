@@ -5655,6 +5655,7 @@ mod popover_view_tests {
             index,
             message: format!("WIP {id}"),
             oid: git2::Oid::from_bytes(&[id; 20]).expect("an oid"),
+            time: None,
         };
         host.update(|host, _, cx| {
             host.sidebar.update(cx, |sidebar, cx| {

@@ -305,6 +305,55 @@ pub struct StashEntry {
     pub index: usize,
     pub message: String,
     pub oid: git2::Oid,
+    /// When it was made, as a Unix timestamp.
+    pub time: Option<i64>,
+}
+
+impl StashEntry {
+    /// The stash's message without the "On main:" git puts before it. A stash
+    /// saved without a message is named after the commit it was made on, as
+    /// `WIP: <subject>`.
+    pub fn name(&self) -> String {
+        let line = self.message.lines().next().unwrap_or_default().trim();
+        let name = match split_stash_message(line) {
+            Some((_, rest, false)) => rest.to_string(),
+            Some((_, rest, true)) => {
+                let subject = match rest.split_once(' ') {
+                    Some((id, subject)) if id.chars().all(|c| c.is_ascii_hexdigit()) => subject,
+                    _ => rest,
+                };
+                format!("WIP: {}", subject.trim())
+            }
+            None => line.to_string(),
+        };
+        if name.is_empty() {
+            format!("stash@{{{}}}", self.index)
+        } else {
+            name
+        }
+    }
+
+    /// The branch the stash was made on; `None` when HEAD was detached or the
+    /// message does not say.
+    pub fn branch(&self) -> Option<&str> {
+        let (branch, _, _) = split_stash_message(self.message.lines().next()?.trim())?;
+        (branch != "(no branch)").then_some(branch)
+    }
+}
+
+/// Splits git's "On <branch>: <message>" and "WIP on <branch>: <id> <subject>"
+/// into the branch, the rest, and whether it is the second.
+fn split_stash_message(line: &str) -> Option<(&str, &str, bool)> {
+    let (rest, unnamed) = match line.strip_prefix("WIP on ") {
+        Some(rest) => (rest, true),
+        None => (line.strip_prefix("On ")?, false),
+    };
+    let (branch, rest) = rest.split_once(": ")?;
+    // A branch name has no spaces, so this is a message that starts with "On".
+    if branch.contains(' ') && branch != "(no branch)" {
+        return None;
+    }
+    Some((branch, rest.trim(), unnamed))
 }
 
 /// Status of a file in the working tree.
@@ -817,6 +866,8 @@ pub enum GitOperationKind {
     Branch,
     Tag,
     Discard,
+    /// Adding a path to `.gitignore`.
+    Ignore,
     Rebase,
     Bisect,
     Worktree,
@@ -873,6 +924,7 @@ impl GitOperationKind {
             GitOperationKind::Branch => msg!("git.operation.branch"),
             GitOperationKind::Tag => msg!("git.operation.tag"),
             GitOperationKind::Discard => msg!("git.operation.discard"),
+            GitOperationKind::Ignore => msg!("git.operation.ignore"),
             GitOperationKind::Rebase => msg!("git.operation.rebase"),
             GitOperationKind::Bisect => msg!("git.operation.bisect"),
             GitOperationKind::Worktree => msg!("git.operation.worktree"),
@@ -945,6 +997,34 @@ pub struct PullAttempt {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stash_is_named_by_its_message_or_the_commit_it_was_made_on() {
+        let stash = |message: &str| StashEntry {
+            index: 2,
+            message: message.into(),
+            oid: git2::Oid::ZERO_SHA1,
+            time: None,
+        };
+        let named = stash("On feature/login: try a different epoch");
+        assert_eq!(named.name(), "try a different epoch");
+        assert_eq!(named.branch(), Some("feature/login"));
+
+        let unnamed = stash("WIP on main: 104db9e chore: vendor lib");
+        assert_eq!(unnamed.name(), "WIP: chore: vendor lib");
+        assert_eq!(unnamed.branch(), Some("main"));
+
+        let detached = stash("WIP on (no branch): 104db9e chore: vendor lib");
+        assert_eq!(detached.name(), "WIP: chore: vendor lib");
+        assert_eq!(detached.branch(), None);
+
+        let own_words = stash("On second thought: keep this");
+        assert_eq!(own_words.name(), "On second thought: keep this");
+        assert_eq!(own_words.branch(), None);
+
+        assert_eq!(stash("autostash").name(), "autostash");
+        assert_eq!(stash("").name(), "stash@{2}");
+    }
+
     #[test]
     fn a_change_summary_counts_each_file_once_and_adds_its_lines() {
         use super::{ChangeSummary, FileChangeKind, FileStatus, WorkingTreeStatus};

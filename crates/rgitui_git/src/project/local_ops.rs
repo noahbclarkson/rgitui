@@ -1408,16 +1408,20 @@ impl GitProject {
         )
     }
 
-    /// How messages name stash `oid`: its position in the list the user is
-    /// looking at, or the start of its id when it is not on it.
-    fn stash_number(&self, oid: git2::Oid) -> String {
-        self.stashes
+    /// How messages name stash `oid`: by what it holds, or by the start of its
+    /// id when it is not on the list the user is looking at.
+    fn stash_name(&self, oid: git2::Oid) -> String {
+        const MAX_CHARS: usize = 60;
+        let name = self
+            .stashes
             .iter()
             .find(|stash| stash.oid == oid)
-            .map_or_else(
-                || oid.to_string()[..7].to_string(),
-                |stash| stash.index.to_string(),
-            )
+            .map_or_else(|| oid.to_string()[..7].to_string(), StashEntry::name);
+        if name.chars().count() <= MAX_CHARS {
+            return name;
+        }
+        let start: String = name.chars().take(MAX_CHARS).collect();
+        format!("{}…", start.trim_end())
     }
 
     /// Apply stash `oid` to the given worktree and drop it. A stash that
@@ -1429,13 +1433,13 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!("stash_pop: {} worktree={}", oid, worktree_path.display());
-        let index = self.stash_number(oid);
+        let stash = self.stash_name(oid);
         self.run_local_op(
             GitOperationKind::Stash,
             WorktreeMessages {
-                running: msg!("git.stash_pop.running", index = &index),
-                done: msg!("git.stash_pop.done", index = &index),
-                failed: msg!("git.stash_pop.failed", index = &index),
+                running: msg!("git.stash_pop.running", stash = &stash),
+                done: msg!("git.stash_pop.done", stash = &stash),
+                failed: msg!("git.stash_pop.failed", stash = &stash),
             },
             self.head_branch_at(worktree_path),
             worktree_path,
@@ -1455,13 +1459,13 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         log::info!("stash_apply: {} worktree={}", oid, worktree_path.display());
-        let index = self.stash_number(oid);
+        let stash = self.stash_name(oid);
         self.run_local_op(
             GitOperationKind::Stash,
             WorktreeMessages {
-                running: msg!("git.stash_apply.running", index = &index),
-                done: msg!("git.stash_apply.done", index = &index),
-                failed: msg!("git.stash_apply.failed", index = &index),
+                running: msg!("git.stash_apply.running", stash = &stash),
+                done: msg!("git.stash_apply.done", stash = &stash),
+                failed: msg!("git.stash_apply.failed", stash = &stash),
             },
             self.head_branch_at(worktree_path),
             worktree_path,
@@ -1480,14 +1484,14 @@ impl GitProject {
         cx: &mut Context<Self>,
     ) -> Task<Result<DroppedStash>> {
         log::info!("stash_drop: {}", oid);
-        let index = self.stash_number(oid);
+        let stash = self.stash_name(oid);
         let repo_path = self.repo_path.clone();
         self.run_local_op(
             GitOperationKind::Stash,
             WorktreeMessages {
-                running: msg!("git.stash_drop.running", index = &index),
-                done: msg!("git.stash_drop.done", index = &index),
-                failed: msg!("git.stash_drop.failed", index = &index),
+                running: msg!("git.stash_drop.running", stash = &stash),
+                done: msg!("git.stash_drop.done", stash = &stash),
+                failed: msg!("git.stash_drop.failed", stash = &stash),
             },
             self.head_branch.clone(),
             &repo_path,
@@ -1513,18 +1517,41 @@ impl GitProject {
             oid,
             worktree_path.display()
         );
-        let index = self.stash_number(oid);
+        let stash = self.stash_name(oid);
         let branch = branch_name.to_string();
         self.run_local_op(
             GitOperationKind::Stash,
             WorktreeMessages {
-                running: msg!("git.stash_branch.running", branch = &branch, index = &index),
-                done: msg!("git.stash_branch.done", branch = &branch, index = &index),
-                failed: msg!("git.stash_branch.failed", index = &index),
+                running: msg!("git.stash_branch.running", branch = &branch, stash = &stash),
+                done: msg!("git.stash_branch.done", branch = &branch, stash = &stash),
+                failed: msg!("git.stash_branch.failed", stash = &stash),
             },
             self.head_branch_at(worktree_path),
             worktree_path,
             move |path| stash_branch_in(path, &branch, oid),
+            cx,
+        )
+    }
+
+    /// Add `path`, an untracked file or folder, to the `.gitignore` at the top
+    /// of the given worktree. A folder is named with a trailing slash.
+    pub fn ignore_path_at(
+        &mut self,
+        path: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let path = path.to_string();
+        self.run_local_op(
+            GitOperationKind::Ignore,
+            WorktreeMessages {
+                running: msg!("git.ignore.running", path = &path),
+                done: msg!("git.ignore.done", path = &path),
+                failed: msg!("git.ignore.failed", path = &path),
+            },
+            self.head_branch_at(worktree_path),
+            worktree_path,
+            move |worktree| super::ignore::ignore_path_in(worktree, &path),
             cx,
         )
     }
