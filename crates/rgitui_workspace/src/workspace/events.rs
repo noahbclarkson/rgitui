@@ -16,6 +16,8 @@ use rgitui_graph::{GraphView, GraphViewEvent, WorktreeGraphInfo};
 use rgitui_i18n::msg;
 use rgitui_settings::DiffContentOptions;
 
+use crate::commit_panel::StoppedOperation;
+
 use crate::{
     cache::LruCache, BisectView, BisectViewEvent, BlameView, BlameViewEvent, BranchDialog,
     BranchDialogEvent, CommandPalette, CommandPaletteEvent, CommitPanel, CommitPanelEvent,
@@ -181,14 +183,45 @@ pub(super) fn update_commit_panel_for_active_worktree(
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
-    let staged_count = {
+    let (staged_count, stopped) = {
         let proj = tab.project.read(cx);
-        let (status, _) = active_worktree_status(tab, proj);
-        status.staged.len()
+        let (status, worktree_path) = active_worktree_status(tab, proj);
+        let state = proj.repo_state_at(&worktree_path);
+        let head = proj
+            .worktree_at(&worktree_path)
+            .and_then(|worktree| worktree.head_oid);
+        (
+            status.staged.len(),
+            state.continue_subcommand().map(|_| StoppedOperation {
+                worktree_path,
+                state,
+                head,
+            }),
+        )
     };
-    tab.commit_panel.update(cx, |commit_panel, cx| {
-        commit_panel.set_staged_count(staged_count, cx)
+    let wants_message = tab.commit_panel.update(cx, |commit_panel, cx| {
+        commit_panel.set_staged_count(staged_count, cx);
+        commit_panel.set_stopped_operation(stopped.clone(), cx)
     });
+    let Some(stopped) = stopped.filter(|_| wants_message) else {
+        return;
+    };
+    let commit_panel = tab.commit_panel.downgrade();
+    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+        let path = stopped.worktree_path.clone();
+        let message = cx
+            .background_executor()
+            .spawn(async move { rgitui_git::prepared_commit_message(&path) })
+            .await;
+        if let Some(message) = message {
+            commit_panel
+                .update(cx, |panel, cx| {
+                    panel.prefill_operation_message(&stopped, message, cx)
+                })
+                .ok();
+        }
+    })
+    .detach();
 }
 
 pub(super) fn update_toolbar_for_active_worktree(

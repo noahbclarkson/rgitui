@@ -137,6 +137,7 @@ english_messages! {
     "commit.ai.undo.tooltip" => "Restore the message the AI replaced",
     "commit.ai.usage" => "{input} in / {output} out",
     "commit.amend" => "Amend",
+    "commit.amend.blocked.tooltip" => "Finish or abort the operation in progress first: the last commit is not part of it",
     "commit.amend.tooltip" => "Replace the last commit with this message and anything staged",
     "commit.amend_commit" => "Amend Commit",
     "commit.clear.tooltip" => "Clear the message",
