@@ -1,6 +1,6 @@
 //! Dialog for creating a stash with an optional message.
 //!
-//! Triggered by toolbar Stash button or Ctrl+Z. Provides an optional message
+//! Triggered by toolbar Stash button or Ctrl+Alt+S. Provides an optional message
 //! field; pressing Enter with an empty field creates `git stash push` (default "WIP" message).
 //! A checkbox takes untracked files into the stash as well, as
 //! `git stash push --include-untracked` does.

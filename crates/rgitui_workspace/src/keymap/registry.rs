@@ -91,9 +91,9 @@ commands! {
         /// Unstage everything currently staged.
         UnstageAll ["secondary-shift-s", "secondary-u"] if has_changes;
         /// Stash the working tree and index.
-        StashSave "secondary-z" if has_changes;
+        StashSave "secondary-alt-s" in "Workspace && !modal && !TextInput" if has_changes;
         /// Apply the latest stash entry and drop it.
-        StashPop "secondary-shift-z" if has_stashes;
+        StashPop "secondary-alt-p" in "Workspace && !modal && !TextInput" if has_stashes;
         /// Apply the latest stash entry and keep it.
         StashApply unbound if has_stashes;
         /// Delete a stash entry.
@@ -176,8 +176,10 @@ commands! {
         SwitchToPreviousBranch unbound if has_previous_branch;
         /// Blame the selected file.
         Blame unbound;
+        // Not from a text field: undoing a commit instead of a typo there would
+        // come as a surprise.
         /// Undo the last git operation.
-        Undo unbound if can_undo;
+        Undo "secondary-z" in "Workspace && !modal && !TextInput" if can_undo;
         /// Show the commit history of the selected file.
         FileHistory unbound;
         /// Show the reflog.

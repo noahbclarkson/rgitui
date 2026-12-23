@@ -67,7 +67,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 - **Commit message help**: length guides at 50 and 72 characters, co-authors, and a pasted message split into summary and description
 - **AI commit messages** from the staged diff, with *Suggest 3* for alternatives and your own instructions, language and style
 - **Stashes** with a message, with or without untracked files; pop, apply, drop, or turn one into a branch
-- **Undo** for commits, staging, discards, resets, applied hunks, and deleted branches and tags
+- **Undo** for commits, amends, cherry-picks, reverts, discards, resets, applied hunks, and deleted branches, tags and stashes
 
 ### Diffs
 
@@ -153,7 +153,8 @@ The essentials. On macOS, `Ctrl` is `Cmd` except where noted.
 | `Ctrl+S` / `Ctrl+U` | Stage all / unstage all |
 | `Ctrl+Enter` | Commit |
 | `Ctrl+G` | Write the commit message with AI |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Stash / pop the latest stash |
+| `Ctrl+Z` | Undo the last git operation |
+| `Ctrl+Alt+S` / `Ctrl+Alt+P` | Stash / pop the latest stash |
 | `Ctrl+Shift+R` | Fetch |
 | `j` / `k`, `g` / `Shift+G` | Move down / up, jump to first / last |
 | `[` / `]` | Previous / next hunk |
