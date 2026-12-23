@@ -725,20 +725,36 @@ fn execute_get_file_history(
 
 /// Get diff for staged, unstaged, or a specific commit.
 fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String, String> {
-    let args = match kind {
-        "staged" => vec!["diff", "--cached"],
-        "unstaged" => vec!["diff"],
+    let args: Vec<String> = match kind {
+        "staged" => vec!["diff".into(), "--cached".into()],
+        "unstaged" => vec!["diff".into()],
         "commit" => {
             if commit.is_empty() {
                 return Err("Commit SHA required when kind='commit'".to_string());
             }
-            if commit.starts_with('-') {
+            // A colon reaches a blob or tree object spec (`HEAD:.env`, `:.env`),
+            // which would make `git show` print file contents without a
+            // `diff --git` section for the filter to withhold.
+            if commit.starts_with('-') || commit.contains(':') {
                 return Err(format!("Invalid commit ref: {}", commit));
             }
-            // `--end-of-options` stops git from interpreting the revision as an
-            // option flag while still treating it as a revision (not a pathspec,
-            // which is what a bare `--` would force).
-            vec!["show", "--end-of-options", commit]
+            // Resolve the argument to a commit first so a blob, tree or tag
+            // cannot reach `git show` as something other than a commit diff.
+            let resolved = git_command()
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{commit}^{{commit}}"),
+                ])
+                .current_dir(repo_path)
+                .output()
+                .map_err(|e| format!("Failed to resolve commit: {}", e))?;
+            if !resolved.status.success() {
+                return Err(format!("Not a commit ref: {}", commit));
+            }
+            let sha = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+            vec!["show".into(), "--end-of-options".into(), sha]
         }
         _ => {
             return Err(format!(
@@ -774,6 +790,11 @@ fn execute_get_diff(repo_path: &Path, kind: &str, commit: &str) -> Result<String
 /// very content the prompt had just kept back.
 fn filter_diff_output(repo_path: &Path, output: &str) -> String {
     let (preamble, mut files) = split_unified_diff(output);
+    // Output with no file sections is not a diff — `git show` on a blob or tree
+    // prints raw content under a small header. Never hand it through verbatim.
+    if files.is_empty() {
+        return "[diff withheld: git output did not contain a file diff]\n".to_string();
+    }
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let generated = rgitui_git::linguist_generated_paths(repo_path, &paths);
     for file in &mut files {
@@ -1144,6 +1165,58 @@ mod tests {
         assert!(!output.contains("checksum"), "{output}");
         assert!(output.contains("[.env: 1 lines changed, content withheld]"));
         assert!(output.contains("+fn main() {}"));
+    }
+
+    #[test]
+    fn the_diff_tool_refuses_blob_specs_and_keeps_commit_diffs_filtered() {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let output = git_command()
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.path().join(".env"), "TOKEN=hunter2\n").unwrap();
+        fs::write(dir.path().join("Cargo.lock"), "checksum = \"abc\"\n").unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "-f", ".env", "Cargo.lock", "main.rs"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let blob = git(&["rev-parse", "HEAD:.env"]).trim().to_string();
+
+        for spec in [":.env", "HEAD:.env", blob.as_str()] {
+            let error = execute_get_diff(dir.path(), "commit", spec).unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("TOKEN"), "{error}");
+        }
+
+        // Even output that is not a file diff is withheld rather than passed on.
+        let blob_output = filter_diff_output(dir.path(), "TOKEN=hunter2\nmore secret\n");
+        assert!(!blob_output.contains("hunter2"), "{blob_output}");
+
+        let output = execute_get_diff(dir.path(), "commit", &commit).unwrap();
+        assert!(!output.contains("hunter2"), "{output}");
+        assert!(!output.contains("checksum"), "{output}");
+        assert!(output.contains("[.env: 1 lines changed, content withheld]"));
+        assert!(output.contains("[Cargo.lock: 1 lines changed, lockfile, content omitted]"));
+        assert!(output.contains("+fn main() {}"), "{output}");
     }
 
     #[test]
