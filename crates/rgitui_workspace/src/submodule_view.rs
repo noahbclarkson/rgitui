@@ -65,7 +65,7 @@ impl SubmoduleState {
         match self {
             Self::NotInitialized => Some((
                 t!("submodules.action.init"),
-                SubmoduleViewEvent::InitSubmodule(name.to_string()),
+                SubmoduleViewEvent::UpdateSubmodule(name.to_string()),
             )),
             Self::Modified | Self::NotCheckedOut => Some((
                 t!("submodules.action.update"),
@@ -79,9 +79,9 @@ impl SubmoduleState {
 /// Events emitted by the submodule view.
 #[derive(Debug, Clone)]
 pub enum SubmoduleViewEvent {
-    InitSubmodule(String),
+    /// Clone the submodule if need be, and check out the recorded commit.
     UpdateSubmodule(String),
-    InitAll,
+    /// The same for every submodule.
     UpdateAll,
     Dismissed,
 }
@@ -107,9 +107,13 @@ impl SubmoduleView {
     }
 
     pub fn set_submodules(&mut self, submodules: Vec<SubmoduleInfo>, cx: &mut Context<Self>) {
+        // The list is read again after every change to the repository.
+        let highlighted = self
+            .highlighted_row
+            .and_then(|row| self.submodules.get(row))
+            .and_then(|sub| submodules.iter().position(|other| other.name == sub.name));
         self.submodules = Arc::new(submodules);
-        self.highlighted_row = None;
-        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.highlighted_row = highlighted;
         cx.notify();
     }
 
@@ -196,6 +200,22 @@ impl SubmoduleView {
                         .color(Color::Muted),
                 )
             })
+            .when(
+                self.submodules
+                    .iter()
+                    .any(|sub| SubmoduleState::of(sub).action(&sub.name).is_some()),
+                |el| {
+                    el.child(
+                        Button::new("submodules-update-all", t!("submodules.action.update_all"))
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::Subtle)
+                            .tooltip(t!("submodules.action.update_all.tooltip"))
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(SubmoduleViewEvent::UpdateAll);
+                            })),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -445,14 +465,8 @@ mod tests {
         let event = SubmoduleViewEvent::Dismissed;
         assert_eq!(format!("{:?}", event), "Dismissed");
 
-        let event = SubmoduleViewEvent::InitSubmodule("libs/git2".to_string());
-        assert_eq!(format!("{:?}", event), "InitSubmodule(\"libs/git2\")");
-
         let event = SubmoduleViewEvent::UpdateSubmodule("libs/git2".to_string());
         assert_eq!(format!("{:?}", event), "UpdateSubmodule(\"libs/git2\")");
-
-        let event = SubmoduleViewEvent::InitAll;
-        assert_eq!(format!("{:?}", event), "InitAll");
 
         let event = SubmoduleViewEvent::UpdateAll;
         assert_eq!(format!("{:?}", event), "UpdateAll");
@@ -460,11 +474,11 @@ mod tests {
 
     #[test]
     fn test_submodule_view_event_match() {
-        let event = SubmoduleViewEvent::InitSubmodule("path/to/sub".to_string());
-        if let SubmoduleViewEvent::InitSubmodule(path) = event {
+        let event = SubmoduleViewEvent::UpdateSubmodule("path/to/sub".to_string());
+        if let SubmoduleViewEvent::UpdateSubmodule(path) = event {
             assert_eq!(path, "path/to/sub");
         } else {
-            panic!("Expected InitSubmodule");
+            panic!("Expected UpdateSubmodule");
         }
 
         let event = SubmoduleViewEvent::Dismissed;

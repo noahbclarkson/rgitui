@@ -148,7 +148,7 @@ fn english_messages_env(
 }
 
 pub use auth::url_without_credentials;
-pub use bisect::{compute_bisect_log, is_bisect_in_progress, BisectDecision, BisectLogEntry};
+pub use bisect::{compute_bisect_log, BisectDecision, BisectLogEntry, BisectMark};
 pub use blame::{compute_blame, BlameEntry, BlameLine};
 pub use content::{is_binary, read_file_versions, FileRevision, FileVersion, FileVersions};
 pub use diff::{
@@ -167,6 +167,7 @@ pub use prompt_diff::{
     PromptDiffBase, PromptFileDiff, RangePrompt,
 };
 pub use reflog::{compute_reflog, ReflogEntryInfo};
+pub(crate) use refresh::checked_out_branch;
 pub use refresh::{enrich_commit_info, extract_co_authors};
 pub use refresh::{gather_refresh_data, previous_branch_in};
 pub use reversal::{
@@ -184,10 +185,7 @@ pub use signing::{
     GpgSecretKey, SignPlan, SignatureFormat,
 };
 pub use staging::{apply_partial_change, DiffSelection, PartialAction, PartialChange};
-pub use submodule::{
-    compute_submodules, submodule_init, submodule_init_all, submodule_update, submodule_update_all,
-    SubmoduleInfo,
-};
+pub use submodule::{compute_submodules, SubmoduleInfo};
 pub use worktree_patch::{
     apply_worktree_patch, restore_worktree_files, snapshots_fit_undo_stack,
     WorktreeFilePermissions, WorktreeFileSnapshot, WorktreeFileState, WorktreePatchDirection,
@@ -250,6 +248,8 @@ pub struct RefreshData {
     pub push_targets: std::collections::HashMap<String, PushTarget>,
     pub stashes: Vec<StashEntry>,
     pub worktrees: Vec<WorktreeInfo>,
+    /// The commit each checkout's finished bisect found, by working directory.
+    pub first_bad_commits: std::collections::HashMap<PathBuf, BisectLogEntry>,
     /// The current checkout's status, the same `Arc` its entry in `worktrees`
     /// holds.
     pub status: Arc<WorkingTreeStatus>,
@@ -264,6 +264,8 @@ pub struct RefreshData {
     /// Current Git user email, read from repo config then global config.
     /// Used for "My Branches" / "My Commits" filtering.
     pub current_user_email: Option<String>,
+    /// The author filter `recent_commits` was loaded under.
+    author_filter: Option<String>,
     /// The changes this refresh took responsibility for. A result that is
     /// thrown away as stale hands them back, so the next refresh reads them.
     covered: refresh::Dirty,
@@ -278,6 +280,12 @@ pub enum GitProjectEvent {
     StatusChanged,
     HeadChanged,
     RefsChanged,
+    /// The repository could not be read, or could not be read again. What was
+    /// read last is still shown.
+    RefreshFailed(Message),
+    /// The filesystem watcher could not be started, or stopped seeing part of
+    /// the tree, so changes made outside the app may go unnoticed.
+    WatchFailed(Message),
     /// Emitted after ahead/behind for all branches has been recomputed in the background.
     AheadBehindRefreshed,
     OperationUpdated(GitOperationUpdate),
@@ -311,6 +319,7 @@ pub struct GitProject {
     push_targets: std::collections::HashMap<String, PushTarget>,
     stashes: Vec<StashEntry>,
     worktrees: Vec<WorktreeInfo>,
+    first_bad_commits: std::collections::HashMap<PathBuf, BisectLogEntry>,
     status: Arc<WorkingTreeStatus>,
     recent_commits: Arc<Vec<CommitInfo>>,
     /// Whether the repository has more commits beyond the loaded set.
@@ -361,6 +370,8 @@ pub struct GitProject {
     /// `Drop`: a task cancelled by a newer refresh has to lower the count too,
     /// or anything waiting for the project to go quiet would wait forever.
     background_work: Arc<AtomicUsize>,
+    /// Why the last refresh failed, until one succeeds.
+    refresh_error: Option<Message>,
     /// What the watcher loop reads about this project. The loop holds it
     /// weakly and stops once the project is dropped.
     watch: Arc<watcher::WatchState>,
@@ -403,6 +414,7 @@ impl GitProject {
             push_targets: std::collections::HashMap::new(),
             stashes: Vec::new(),
             worktrees: Vec::new(),
+            first_bad_commits: std::collections::HashMap::new(),
             status: Arc::new(WorkingTreeStatus::default()),
             recent_commits: Arc::new(Vec::new()),
             has_more_commits: false,
@@ -421,6 +433,7 @@ impl GitProject {
             load_more_in_flight: false,
             inspected_worktree: None,
             background_work: Arc::new(AtomicUsize::new(0)),
+            refresh_error: None,
             watch: Arc::new(watcher::WatchState::new(watcher::WatchConfig::default())),
             watch_all_worktrees: false,
             watch_all_requested: false,
@@ -521,6 +534,37 @@ impl GitProject {
     /// refreshes once it is brought forward again.
     pub fn set_active(&mut self, active: bool) {
         self.watch.set_active(active);
+    }
+
+    /// Something outside the app may have changed the checkouts in view, as
+    /// when the user comes back to the window: read them again soon, whether
+    /// or not the filesystem watcher noticed anything.
+    pub fn recheck_checkouts_in_view(&self) {
+        let roots = std::iter::once(self.repo_path.clone())
+            .chain(self.inspected_worktree.clone())
+            .collect();
+        self.refresh_caches.mark_dirty(refresh::Dirty {
+            roots,
+            repository: false,
+        });
+    }
+
+    /// Why the last refresh failed, if it did.
+    pub fn refresh_error(&self) -> Option<&Message> {
+        self.refresh_error.as_ref()
+    }
+
+    /// Keep and report why a refresh failed.
+    pub(crate) fn refresh_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        log::warn!(
+            "refresh of {} failed: {:#}",
+            self.repo_path.display(),
+            error
+        );
+        let message = error_message(error);
+        self.refresh_error = Some(message.clone());
+        cx.emit(GitProjectEvent::RefreshFailed(message));
+        cx.notify();
     }
 
     /// Whether the project's tab is the one in front.
@@ -762,7 +806,8 @@ impl GitProject {
             .unwrap_or("unknown")
     }
 
-    /// The checked-out branch, or `None` when HEAD is detached or unborn.
+    /// The checked-out branch, or `None` when HEAD is detached. In a new
+    /// repository it has no commits yet, and [`Self::head_oid`] is `None`.
     pub fn head_branch(&self) -> Option<&str> {
         self.head_branch.as_deref()
     }
@@ -1005,13 +1050,31 @@ impl GitProject {
         self.push_targets = data.push_targets;
         self.stashes = data.stashes;
         self.worktrees = data.worktrees;
+        self.first_bad_commits = data.first_bad_commits;
         self.status = data.status;
-        self.recent_commits = data.recent_commits;
-        self.has_more_commits = data.has_more_commits;
         self.default_branch = data.default_branch;
         self.current_user_email = data.current_user_email;
-        // Reset offset — the full refresh replaces all commits.
-        self.commit_offset = self.recent_commits.len();
+        self.refresh_error = None;
+        // The filter was switched, or more history paged in, after this
+        // snapshot was asked for: its list is not the one on screen. Keep that
+        // one, and have the watcher load the right list against the new refs. A
+        // list restored from the last run was not asked for, so the first
+        // refresh always replaces it.
+        let other_filter = data.author_filter != self.commit_author_filter;
+        let shorter_window = self.has_loaded()
+            && data.has_more_commits
+            && data.recent_commits.len() < self.recent_commits.len();
+        if other_filter || shorter_window {
+            self.refresh_caches.mark_dirty(refresh::Dirty {
+                repository: true,
+                ..Default::default()
+            });
+        } else {
+            self.recent_commits = data.recent_commits;
+            self.has_more_commits = data.has_more_commits;
+            // Reset offset — the full refresh replaces all commits.
+            self.commit_offset = self.recent_commits.len();
+        }
         // Advance the refresh generation so an in-flight watcher snapshot that
         // started before this apply discards its now-stale result.
         self.refresh_generation = self.refresh_generation.wrapping_add(1);

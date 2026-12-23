@@ -21,13 +21,13 @@ use gpui::{
 };
 use rgitui_git::agents::agent_identity;
 use rgitui_git::{compute_graph, CommitInfo, FileChangeKind, GraphEdge, GraphRow, ResetMode};
-use rgitui_i18n::{key, t};
+use rgitui_i18n::{key, t, Message};
 use rgitui_settings::{AgentPattern, AppSettings, GraphNodeStyle, GraphStyle, SettingsState};
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, ButtonSize, CheckState, Checkbox, ContextMenu, ContextMenuItem, EnterFrom,
-    Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionDuration, MotionExt, Scrollbar,
-    Spinner, SpinnerSize, Tooltip,
+    AvatarCache, Badge, Button, ButtonSize, CheckState, Checkbox, ContextMenu, ContextMenuItem,
+    EmptyState, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionDuration,
+    MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
 };
 
 pub use crate::refs::ref_chips;
@@ -824,16 +824,23 @@ const MIN_SQUASH_SELECTION: usize = 2;
 ///
 /// "Squash selected commits" is only offered once there are two commits to meld;
 /// below that it would always fail, so it is hidden rather than shown disabled.
-/// The rest of the rules — a contiguous run on HEAD's own first-parent chain, no
+/// Judging a commit is likewise only offered while a bisect is in progress.
+/// The rest of the squash rules — a contiguous run on HEAD's own first-parent chain, no
 /// merge commit in the way — belong to the workspace's `plan_squash`, which this
 /// crate sits below. Clicking the row therefore takes the same route as the
 /// `graph::SquashSelected` keystroke and a selection that does not qualify is
 /// refused there, in the same words.
-fn menu_items_for_selection(selected_commits: usize) -> Vec<&'static GraphMenuItem> {
-    let squashable = selected_commits >= MIN_SQUASH_SELECTION;
+fn menu_items_for_selection(
+    selected_commits: usize,
+    bisecting: bool,
+) -> Vec<&'static GraphMenuItem> {
     GRAPH_MENU_ITEMS
         .iter()
-        .filter(|item| squashable || item.action != GraphMenuAction::SquashSelected)
+        .filter(|item| match item.action {
+            GraphMenuAction::SquashSelected => selected_commits >= MIN_SQUASH_SELECTION,
+            GraphMenuAction::BisectGood | GraphMenuAction::BisectBad => bisecting,
+            _ => true,
+        })
         .collect()
 }
 
@@ -886,6 +893,8 @@ pub enum GraphViewEvent {
         worktree_path: PathBuf,
         name: String,
     },
+    /// Read the repository again, after it could not be read.
+    RetryLoad,
     /// Mark commit as "good" during bisect.
     BisectGood(git2::Oid),
     /// Mark commit as "bad" during bisect.
@@ -1454,6 +1463,12 @@ pub struct GraphView {
     loading_more: bool,
     /// Whether HEAD is detached, which changes how the HEAD row is marked.
     head_detached: bool,
+    /// Whether the checkout in view is being bisected.
+    bisecting: bool,
+    /// The branch HEAD is on while it has no commit yet.
+    unborn_branch: Option<String>,
+    /// Why the repository could not be read.
+    load_error: Option<Message>,
     /// The branch the current worktree has checked out, which the HEAD row's
     /// ref chips mark when several branches point at HEAD's commit.
     head_branch: Option<String>,
@@ -1545,6 +1560,9 @@ impl GraphView {
             my_commits_active: false,
             loading_more: false,
             head_detached: false,
+            bisecting: false,
+            unborn_branch: None,
+            load_error: None,
             head_branch: None,
             container_bounds: Bounds::new(Point::new(px(0.), px(0.)), Size::new(px(0.), px(0.))),
             dragging_oid: None,
@@ -1796,6 +1814,29 @@ impl GraphView {
         }
     }
 
+    /// Record whether the checkout in view is being bisected.
+    pub fn set_bisecting(&mut self, bisecting: bool, cx: &mut Context<Self>) {
+        if self.bisecting != bisecting {
+            self.bisecting = bisecting;
+            cx.notify();
+        }
+    }
+
+    /// Record the branch HEAD is on while it has no commit yet.
+    pub fn set_unborn_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
+        if self.unborn_branch != branch {
+            self.unborn_branch = branch;
+            cx.notify();
+        }
+    }
+
+    /// Record why the repository could not be read, to be shown in place of the
+    /// commits while there are none.
+    pub fn set_load_error(&mut self, error: Option<Message>, cx: &mut Context<Self>) {
+        self.load_error = error;
+        cx.notify();
+    }
+
     /// Select HEAD's commit and scroll it into view, loading history until it
     /// arrives.
     ///
@@ -2030,7 +2071,7 @@ impl GraphView {
     /// The context-menu rows to show for the selection as it stands. See
     /// [`menu_items_for_selection`].
     fn context_menu_items(&self) -> Vec<&'static GraphMenuItem> {
-        menu_items_for_selection(self.selected_commit_count())
+        menu_items_for_selection(self.selected_commit_count(), self.bisecting)
     }
 
     /// The event a context-menu row emits, bound to the commit it was opened on.
@@ -2633,6 +2674,33 @@ impl GraphView {
     }
 }
 
+impl GraphView {
+    /// What to say where the commits would be: why they could not be read, how
+    /// to get a first one, or that none match.
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(error) = &self.load_error {
+            return EmptyState::new(t!("graph.load_failed"))
+                .icon(IconName::AlertTriangle)
+                .description(error.translated())
+                .action(
+                    Button::new("graph-retry-load", t!("common.retry"))
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(GraphViewEvent::RetryLoad);
+                        })),
+                )
+                .into_any_element();
+        }
+        if let Some(branch) = &self.unborn_branch {
+            return EmptyState::new(t!("graph.no_commits_yet"))
+                .icon(IconName::GitCommit)
+                .description(t!("graph.no_commits_yet.hint", branch = branch))
+                .into_any_element();
+        }
+        EmptyState::new(t!("graph.empty")).into_any_element()
+    }
+}
+
 impl Render for GraphView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         log::trace!(
@@ -2681,10 +2749,7 @@ impl Render for GraphView {
                             .label(t!("graph.loading_more"))
                             .into_any_element()
                     } else {
-                        Label::new(t!("graph.empty"))
-                            .color(Color::Muted)
-                            .size(LabelSize::Small)
-                            .into_any_element()
+                        self.render_empty_state(cx)
                     },
                 ))
                 .into_any_element();
@@ -5260,7 +5325,7 @@ mod tests {
     fn squash_is_offered_only_once_two_commits_are_selected() {
         for selected in [0, 1] {
             assert!(
-                !menu_items(selected)
+                !menu_items(selected, false)
                     .iter()
                     .any(|item| item.action == GraphMenuAction::SquashSelected),
                 "squash offered with {selected} commit(s) selected"
@@ -5268,12 +5333,29 @@ mod tests {
         }
         for selected in [2, 5] {
             assert!(
-                menu_items(selected)
+                menu_items(selected, false)
                     .iter()
                     .any(|item| item.action == GraphMenuAction::SquashSelected),
                 "squash missing with {selected} commits selected"
             );
         }
+    }
+
+    #[test]
+    fn commits_are_judged_only_while_bisecting() {
+        let judging = |bisecting| {
+            menu_items(1, bisecting)
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.action,
+                        GraphMenuAction::BisectGood | GraphMenuAction::BisectBad
+                    )
+                })
+                .count()
+        };
+        assert_eq!(judging(false), 0);
+        assert_eq!(judging(true), 2);
     }
 
     #[test]

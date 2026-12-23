@@ -1247,32 +1247,17 @@ impl Sidebar {
         self.flattened_remote_branches = Rc::new(self.filtered_remote_indices());
     }
 
-    pub fn update_branches(&mut self, branches: Vec<BranchInfo>, cx: &mut Context<Self>) {
-        // Lowercase once per branch, not twice per comparison. A comparison
-        // sort visits O(n log n) pairs, so the old form allocated two strings
-        // for every one of them — on the order of a hundred thousand
-        // allocations for a repository with a few thousand refs, on the main
-        // thread, every time a refresh landed.
-        let mut keyed: Vec<(BranchInfo, String)> = branches
-            .into_iter()
-            .map(|branch| {
-                let key = branch.name.to_lowercase();
-                (branch, key)
-            })
-            .collect();
-        keyed.sort_by(|(a, a_key), (b, b_key)| {
+    pub fn update_branches(&mut self, mut branches: Vec<BranchInfo>, cx: &mut Context<Self>) {
+        branches.sort_by(|a, b| {
             if a.is_remote != b.is_remote {
                 return a.is_remote.cmp(&b.is_remote);
             }
             if a.is_head != b.is_head {
                 return b.is_head.cmp(&a.is_head);
             }
-            a_key.cmp(b_key)
+            rgitui_git::natural_cmp(&a.name, &b.name)
         });
-        let (local, remote): (Vec<_>, Vec<_>) = keyed
-            .into_iter()
-            .map(|(branch, _)| branch)
-            .partition(|b| !b.is_remote);
+        let (local, remote): (Vec<_>, Vec<_>) = branches.into_iter().partition(|b| !b.is_remote);
         if *self.local_branches == local && *self.remote_branches == remote {
             return;
         }
@@ -1286,7 +1271,7 @@ impl Sidebar {
     }
 
     pub fn update_tags(&mut self, mut tags: Vec<TagInfo>, cx: &mut Context<Self>) {
-        tags.sort_by_key(|a| a.name.to_lowercase());
+        tags.sort_by(|a, b| rgitui_git::newest_tag_first(&a.name, &b.name));
         if *self.tags == tags {
             return;
         }
@@ -5585,6 +5570,36 @@ mod popover_view_tests {
             });
             Self { sidebar }
         }
+    }
+
+    #[test]
+    fn branches_are_listed_in_number_order() {
+        let mut host = ViewTest::open(Host::new);
+        let sidebar = host.read(|host, _| host.sidebar.clone());
+        let branch = |name: &str| rgitui_git::BranchInfo {
+            name: name.to_string(),
+            is_head: false,
+            is_remote: false,
+            upstream: None,
+            ahead: None,
+            behind: None,
+            tip_oid: None,
+            author_email: None,
+            last_commit_time: None,
+            is_merged_into_main: None,
+            is_merged_into_head: None,
+        };
+        host.update(|_, _, cx| {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.update_branches(vec![branch("fix-10"), branch("fix-9")], cx);
+                let names: Vec<_> = sidebar
+                    .local_branches
+                    .iter()
+                    .map(|branch| branch.name.as_str())
+                    .collect();
+                assert_eq!(names, ["fix-9", "fix-10"]);
+            });
+        });
     }
 
     impl Render for Host {

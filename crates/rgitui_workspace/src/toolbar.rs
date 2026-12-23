@@ -69,8 +69,10 @@ fn push_button_text(target: Option<&(String, PushTarget)>) -> (SharedString, Sha
 
 /// The main toolbar with quick action buttons.
 pub struct Toolbar {
-    can_push: bool,
-    can_pull: bool,
+    /// There is a remote to fetch from, pull from and push to.
+    has_remote: bool,
+    /// HEAD has a commit to branch from.
+    has_commits: bool,
     has_stashes: bool,
     has_changes: bool,
     is_fetching: bool,
@@ -97,8 +99,8 @@ impl Default for Toolbar {
 impl Toolbar {
     pub fn new() -> Self {
         Self {
-            can_push: true,
-            can_pull: true,
+            has_remote: true,
+            has_commits: true,
             has_stashes: false,
             has_changes: false,
             is_fetching: false,
@@ -123,23 +125,23 @@ impl Toolbar {
 
     pub fn set_state(
         &mut self,
-        can_push: bool,
-        can_pull: bool,
+        has_remote: bool,
+        has_commits: bool,
         has_stashes: bool,
         has_changes: bool,
         has_github_token: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.can_push == can_push
-            && self.can_pull == can_pull
+        if self.has_remote == has_remote
+            && self.has_commits == has_commits
             && self.has_stashes == has_stashes
             && self.has_changes == has_changes
             && self.has_github_token == has_github_token
         {
             return;
         }
-        self.can_push = can_push;
-        self.can_pull = can_pull;
+        self.has_remote = has_remote;
+        self.has_commits = has_commits;
         self.has_stashes = has_stashes;
         self.has_changes = has_changes;
         self.has_github_token = has_github_token;
@@ -289,9 +291,12 @@ impl Toolbar {
     fn render_left_group(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         // The labels stay put while an operation runs, so nothing to their
         // right shifts; the spinner and the tooltip say it is running.
+        let has_remote = self.has_remote;
         let in_progress = |running: bool, idle: SharedString, busy: SharedString| {
             if running {
                 busy
+            } else if !has_remote {
+                t!("toolbar.no_remote.tooltip")
             } else {
                 idle
             }
@@ -303,7 +308,7 @@ impl Toolbar {
             t!("toolbar.fetch"),
             None,
             ToolbarButtonState {
-                disabled: false,
+                disabled: !has_remote,
                 loading: self.is_fetching,
                 tooltip_text: in_progress(
                     self.is_fetching,
@@ -321,7 +326,7 @@ impl Toolbar {
             t!("toolbar.pull"),
             (self.behind > 0).then_some(self.behind),
             ToolbarButtonState {
-                disabled: !self.can_pull,
+                disabled: !has_remote,
                 loading: self.is_pulling,
                 tooltip_text: in_progress(
                     self.is_pulling,
@@ -340,7 +345,7 @@ impl Toolbar {
             push_label,
             (self.ahead > 0).then_some(self.ahead),
             ToolbarButtonState {
-                disabled: !self.can_push,
+                disabled: !has_remote,
                 loading: self.is_pushing,
                 tooltip_text: in_progress(self.is_pushing, push_tooltip, t!("toolbar.pushing")),
                 command: Some(CommandId::Push),
@@ -366,8 +371,13 @@ impl Toolbar {
             .child(
                 Button::new("tb-branch", t!("toolbar.branch"))
                     .icon(IconName::GitBranch)
+                    .disabled(!self.has_commits)
                     .tooltip_fn(keymap::command_tooltip(
-                        t!("toolbar.branch.tooltip"),
+                        if self.has_commits {
+                            t!("toolbar.branch.tooltip")
+                        } else {
+                            t!("toolbar.branch.no_commits.tooltip")
+                        },
                         CommandId::CreateBranch,
                     ))
                     .on_click(

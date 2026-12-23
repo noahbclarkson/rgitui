@@ -241,8 +241,14 @@ pub(super) fn update_toolbar_for_active_worktree(
     let Some(tab) = workspace.tabs.get(workspace.active_tab) else {
         return;
     };
-    let (has_changes, has_stashes, ahead, behind, has_github_token, push) = {
+    let (has_remote, has_commits, has_changes, has_stashes, ahead, behind, has_github_token, push) = {
         let proj = tab.project.read(cx);
+        // Until the repository is read nothing is known to be missing.
+        let has_remote = !proj.has_loaded() || !proj.remotes().is_empty();
+        let has_commits = !proj.has_loaded()
+            || proj
+                .worktree_at(&tab.effective_repo_path(cx))
+                .is_none_or(|worktree| worktree.head_oid.is_some());
         let (status, _) = active_worktree_status(tab, proj);
         let has_changes = !status.staged.is_empty() || !status.unstaged.is_empty();
         let has_stashes = !proj.stashes().is_empty();
@@ -253,6 +259,8 @@ pub(super) fn update_toolbar_for_active_worktree(
             .head_branch_at(&worktree_path)
             .zip(proj.push_target_at(&worktree_path).cloned());
         (
+            has_remote,
+            has_commits,
             has_changes,
             has_stashes,
             ahead,
@@ -265,7 +273,14 @@ pub(super) fn update_toolbar_for_active_worktree(
         .active_branch_pull_request(cx)
         .map(|pull_request| pull_request.number);
     tab.toolbar.update(cx, |toolbar, cx| {
-        toolbar.set_state(true, true, has_stashes, has_changes, has_github_token, cx);
+        toolbar.set_state(
+            has_remote,
+            has_commits,
+            has_stashes,
+            has_changes,
+            has_github_token,
+            cx,
+        );
         toolbar.set_ahead_behind(ahead, behind, cx);
         toolbar.set_push_target(push, cx);
         toolbar.set_open_pr(open_pr, cx);
@@ -300,27 +315,37 @@ pub(super) fn set_inspecting_worktree_for_tab(
     };
     let leaving = inspecting.is_none();
     let watch_path = inspecting.as_ref().map(|worktree| worktree.path.clone());
+    let moved = watch_path != tab.inspecting_worktree.as_ref().map(|w| w.path.clone());
     tab.inspecting_worktree = inspecting;
 
     let project = tab.project.clone();
+    let global_search = tab.global_search_view.clone();
     let detail_panel = tab.detail_panel.clone();
     let diff_viewer = tab.diff_viewer.clone();
     let graph = tab.graph.clone();
-    let shows_reflog = tab.bottom_panel_mode == BottomPanelMode::Reflog;
 
     project.update(cx, |proj, _| proj.set_inspected_worktree(watch_path));
-    // HEAD's reflog is the checkout's own.
-    if shows_reflog {
-        workspace.load_reflog(project.clone(), cx);
+    // HEAD's reflog, the bisect log and the submodules are the checkout's own,
+    // and so is what a search finds.
+    workspace.refresh_listed_view(&project, cx);
+    if moved && tab_index == workspace.active_tab {
+        global_search.update(cx, |search, cx| search.checkout_changed(cx));
     }
     if tab_index == workspace.active_tab {
         update_sidebar_for_active_worktree(workspace, cx);
     }
     detail_panel.update(cx, |dp, cx| dp.clear(cx));
     diff_viewer.update(cx, |dv, cx| dv.clear(cx));
-    if leaving {
-        graph.update(cx, |g, cx| g.clear_worktree_selection(cx));
-    }
+    let bisecting = workspace.tabs.get(tab_index).is_some_and(|tab| {
+        let path = tab.effective_repo_path(cx);
+        project.read(cx).repo_state_at(&path) == rgitui_git::RepoState::Bisect
+    });
+    graph.update(cx, |g, cx| {
+        g.set_bisecting(bisecting, cx);
+        if leaving {
+            g.clear_worktree_selection(cx);
+        }
+    });
 }
 
 pub(super) fn update_sidebar_for_active_worktree(
@@ -959,16 +984,16 @@ pub(super) fn subscribe_global_search(
                 };
                 gs.update(cx, |g, cx| g.set_loading(true, cx));
                 let gs_clone = gs_for_async.clone();
-                let repo_path = project.read(cx).repo_path().to_path_buf();
+                // What is searched, and later opened, is the checkout in view.
+                let worktree_path = this.effective_worktree_path(cx);
                 let generation = *generation;
-                let task = project.update(cx, |proj, cx| proj.git_grep_async(query.clone(), cx));
+                let task = project.update(cx, |proj, cx| {
+                    proj.git_grep_async_at(query.clone(), &worktree_path, cx)
+                });
                 cx.spawn(async move |this, cx: &mut gpui::AsyncApp| {
                     let result = task.await;
                     this.update(cx, |workspace, cx| {
-                        let same_repo = workspace.active_project().is_some_and(|active| {
-                            active.read(cx).repo_path() == repo_path.as_path()
-                        });
-                        if !same_repo {
+                        if workspace.effective_worktree_path(cx) != worktree_path {
                             return;
                         }
                         match result {
@@ -994,10 +1019,7 @@ pub(super) fn subscribe_global_search(
                 }
 
                 // Get repo_path before borrowing this mutably for the tab
-                let repo_path = match this.active_project() {
-                    Some(project) => project.read(cx).repo_path().to_path_buf(),
-                    None => return,
-                };
+                let repo_path = this.effective_worktree_path(cx);
 
                 let tab = &mut this.tabs[this.active_tab];
                 tab.bottom_panel_mode = BottomPanelMode::Diff;
@@ -1110,7 +1132,31 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
 
     cx.subscribe(project, {
         move |this, project, event: &GitProjectEvent, cx| match event {
+            GitProjectEvent::RefreshFailed(error) => {
+                let loaded = project.read(cx).has_loaded();
+                // Before anything was read the graph is empty, and says why.
+                graph.update(cx, |g, cx| {
+                    g.set_load_error((!loaded).then(|| error.clone()), cx)
+                });
+                if loaded {
+                    this.show_toast(
+                        rgitui_i18n::t!("workspace.refresh.failed", error = error.translated()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            }
+            GitProjectEvent::WatchFailed(error) => this.show_toast(
+                rgitui_i18n::t!("workspace.watch.failed", error = error.translated()),
+                ToastKind::Warning,
+                cx,
+            ),
             GitProjectEvent::AheadBehindRefreshed => {
+                // The counts and merged marks this pass found are drawn on the
+                // branch rows too. `set_active_tab` shows a tab in the
+                // background its own.
+                let branches = project.read(cx).branches().to_vec();
+                sidebar.update(cx, |sidebar, cx| sidebar.update_branches(branches, cx));
                 // The overview shows each worktree's drift from the trunk,
                 // which this pass counts.
                 this.refresh_worktree_views(&project, cx);
@@ -1193,8 +1239,25 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                 let worktree_graph_infos = build_worktree_graph_infos(&worktrees);
                 let worktrees_for_sidebar = worktrees.clone();
                 let head_detached = project.read(cx).is_head_detached();
+                let (bisecting, unborn_branch) = {
+                    let path = this
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.project == project)
+                        .map(|tab| tab.effective_repo_path(cx));
+                    let proj = project.read(cx);
+                    let state = path.map_or(proj.repo_state(), |path| proj.repo_state_at(&path));
+                    let unborn = proj
+                        .head_branch()
+                        .filter(|_| proj.has_loaded() && proj.head_oid().is_none())
+                        .map(str::to_owned);
+                    (state == rgitui_git::RepoState::Bisect, unborn)
+                };
                 graph.update(cx, |g, cx| {
                     g.set_commits(commits, cx);
+                    g.set_load_error(None, cx);
+                    g.set_unborn_branch(unborn_branch, cx);
+                    g.set_bisecting(bisecting, cx);
                     g.set_head_detached(head_detached, cx);
                     g.set_all_loaded(!has_more, cx);
                     g.set_worktree_statuses(worktree_graph_infos, cx);
@@ -1269,6 +1332,7 @@ pub(super) fn subscribe_project(cx: &mut Context<Workspace>, subs: ProjectSubscr
                 }
 
                 update_sidebar_for_active_worktree(this, cx);
+                this.refresh_listed_view(&project, cx);
 
                 // Refresh diff viewer if currently displaying a working-tree
                 // diff. Commit and stash diffs are immutable (don't refresh)
@@ -2476,35 +2540,12 @@ pub(super) fn subscribe_graph(
                     });
                 }
                 GraphViewEvent::BisectGood(oid) => {
-                    let oid = *oid;
-                    let state = project.read(cx).repo_state();
-                    if !matches!(state, rgitui_git::RepoState::Bisect) {
-                        this.show_toast(
-                            rgitui_i18n::t!("workspace.bisect.none"),
-                            ToastKind::Warning,
-                            cx,
-                        );
-                    } else {
-                        project.update(cx, |proj, cx| {
-                            proj.bisect_good(Some(oid), cx).detach();
-                        });
-                    }
+                    this.mark_bisect(rgitui_git::BisectMark::Good, Some(*oid), cx)
                 }
                 GraphViewEvent::BisectBad(oid) => {
-                    let oid = *oid;
-                    let state = project.read(cx).repo_state();
-                    if !matches!(state, rgitui_git::RepoState::Bisect) {
-                        this.show_toast(
-                            rgitui_i18n::t!("workspace.bisect.none"),
-                            ToastKind::Warning,
-                            cx,
-                        );
-                    } else {
-                        project.update(cx, |proj, cx| {
-                            proj.bisect_bad(Some(oid), cx).detach();
-                        });
-                    }
+                    this.mark_bisect(rgitui_git::BisectMark::Bad, Some(*oid), cx)
                 }
+                GraphViewEvent::RetryLoad => this.refresh_active_tab(cx),
                 // Loading is shown on the graph's load-more row, where the
                 // user clicked, and the "my commits" filter in the graph's
                 // header; neither needs a toast.
@@ -3848,26 +3889,17 @@ pub(super) fn subscribe_submodule_view(
 
     cx.subscribe(&submodule_view, {
         move |this, _sv, event: &SubmoduleViewEvent, cx| match event {
-            SubmoduleViewEvent::InitSubmodule(name) => {
-                let name = name.clone();
-                project.update(cx, |proj, cx| {
-                    proj.submodule_init_async(name.clone(), cx).detach();
-                });
-            }
             SubmoduleViewEvent::UpdateSubmodule(name) => {
-                let name = name.clone();
+                let path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.submodule_update_async(name.clone(), true, cx).detach();
-                });
-            }
-            SubmoduleViewEvent::InitAll => {
-                project.update(cx, |proj, cx| {
-                    proj.submodule_init_all_async(cx).detach();
+                    proj.submodule_update_at(Some(name.clone()), &path, cx)
+                        .detach();
                 });
             }
             SubmoduleViewEvent::UpdateAll => {
+                let path = this.effective_worktree_path(cx);
                 project.update(cx, |proj, cx| {
-                    proj.submodule_update_all_async(true, cx).detach();
+                    proj.submodule_update_at(None, &path, cx).detach();
                 });
             }
             SubmoduleViewEvent::Dismissed => {
@@ -3883,12 +3915,10 @@ pub(super) fn subscribe_submodule_view(
 
 pub(super) fn subscribe_bisect_view(
     cx: &mut Context<Workspace>,
-    project: &Entity<GitProject>,
     bisect_view: &Entity<BisectView>,
     graph: &Entity<GraphView>,
 ) {
     let graph = graph.clone();
-    let project = project.clone();
 
     cx.subscribe(bisect_view, {
         move |this, _bv, event: &BisectViewEvent, cx| match event {
@@ -3905,60 +3935,7 @@ pub(super) fn subscribe_bisect_view(
                     cx.notify();
                 }
             }
-            BisectViewEvent::CopyOID(oid) => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(oid.clone()));
-                let short = &oid[..7.min(oid.len())];
-                this.show_toast(
-                    rgitui_i18n::t!("graph.copied.sha", sha = short),
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            BisectViewEvent::Good(oid) => {
-                if let Ok(git_oid) = git2::Oid::from_str(oid) {
-                    project.update(cx, |proj, cx| {
-                        proj.bisect_good(Some(git_oid), cx).detach();
-                    });
-                    this.show_toast(
-                        rgitui_i18n::t!(
-                            "workspace.bisect.marked_good",
-                            commit = &oid[..7.min(oid.len())]
-                        ),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-            }
-            BisectViewEvent::Bad(oid) => {
-                if let Ok(git_oid) = git2::Oid::from_str(oid) {
-                    project.update(cx, |proj, cx| {
-                        proj.bisect_bad(Some(git_oid), cx).detach();
-                    });
-                    this.show_toast(
-                        rgitui_i18n::t!(
-                            "workspace.bisect.marked_bad",
-                            commit = &oid[..7.min(oid.len())]
-                        ),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-            }
-            BisectViewEvent::Skip(oid) => {
-                if let Ok(git_oid) = git2::Oid::from_str(oid) {
-                    project.update(cx, |proj, cx| {
-                        proj.bisect_skip(Some(git_oid), cx).detach();
-                    });
-                    this.show_toast(
-                        rgitui_i18n::t!(
-                            "workspace.bisect.skipped",
-                            commit = &oid[..7.min(oid.len())]
-                        ),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-            }
+            BisectViewEvent::End => this.end_bisect(cx),
         }
     })
     .detach();

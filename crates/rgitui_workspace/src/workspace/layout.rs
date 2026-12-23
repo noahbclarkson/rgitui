@@ -64,12 +64,12 @@ fn clamp_diff_viewer_height(height: f32, available_height: f32) -> f32 {
 
 /// What the title and status bars call a checkout's HEAD: its branch, or the
 /// short id of the commit a detached HEAD sits on, so the bars say where HEAD
-/// is rather than only that it has left every branch.
+/// is rather than only that it has left every branch. Empty until HEAD is read.
 fn head_display_name(branch: Option<&str>, head_oid: Option<git2::Oid>) -> String {
     match (branch, head_oid) {
         (Some(branch), _) => branch.to_owned(),
         (None, Some(oid)) => format!("{oid:.7}"),
-        (None, None) => "detached".to_owned(),
+        (None, None) => String::new(),
     }
 }
 
@@ -553,6 +553,9 @@ impl Render for Workspace {
             Some(worktree) => worktree.state,
             None => project.repo_state(),
         };
+        let first_bad_commit = project
+            .first_bad_commit_at(&active_tab.effective_repo_path(cx))
+            .cloned();
         // From the same checkout `repo_state` came from. Counting the main
         // repository's conflicts while the banner is up because a linked
         // worktree is mid-merge would announce "all conflicts resolved" over
@@ -949,7 +952,32 @@ impl Render for Workspace {
                 let tone = InProgressTone::of(repo_state, conflict_count);
                 let has_conflicts = tone == InProgressTone::Conflicts;
                 let state_label = repo_state.label().translated();
-                let detail_msg = in_progress_detail(repo_state, conflict_count);
+                let bisecting = tone == InProgressTone::Bisecting;
+                let first_bad = first_bad_commit;
+                let detail_msg = match &first_bad {
+                    Some(commit) => t!(
+                        "workspace.in_progress.bisect_found",
+                        commit = &commit.sha[..commit.sha.len().min(7)],
+                        subject = commit.subject.as_deref().unwrap_or_default(),
+                    ),
+                    None => in_progress_detail(repo_state, conflict_count),
+                };
+                // Ending a bisect loses nothing, so it asks for no confirmation.
+                let (abort_label, abort_command) = if bisecting {
+                    (t!("bisect.end"), CommandId::BisectReset)
+                } else {
+                    (t!("common.abort"), CommandId::AbortOperation)
+                };
+                let show_first_bad = first_bad.map(|commit| {
+                    Button::new("bisect-show", t!("workspace.bisect.show"))
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            this.show_commit_in_graph(&commit.sha, cx);
+                        }))
+                });
+                // Once the commit is found there is nothing left to judge.
+                let judge = bisecting && show_first_bad.is_none();
 
                 el.child(
                     div()
@@ -1002,9 +1030,49 @@ impl Render for Workspace {
                                         .truncate(),
                                 ),
                         )
-                        // Bisect has no continuation — it advances by judging
-                        // the checked-out commit — so it gets no button rather
-                        // than one that can only report why it did nothing.
+                        // Bisect has no continuation: it advances by judging
+                        // the checked-out commit.
+                        .children(
+                            judge
+                                .then(|| {
+                                    [
+                                        (
+                                            "bisect-good",
+                                            t!("workspace.bisect.good"),
+                                            Color::Success,
+                                            CommandId::BisectGood,
+                                        ),
+                                        (
+                                            "bisect-bad",
+                                            t!("workspace.bisect.bad"),
+                                            Color::Error,
+                                            CommandId::BisectBad,
+                                        ),
+                                        (
+                                            "bisect-skip",
+                                            t!("workspace.conflict.skip"),
+                                            Color::Default,
+                                            CommandId::BisectSkip,
+                                        ),
+                                    ]
+                                    .map(
+                                        |(id, label, color, command)| {
+                                            Button::new(id, label)
+                                                .size(ButtonSize::Compact)
+                                                .style(ButtonStyle::Filled)
+                                                .color(color)
+                                                .on_click(cx.listener(
+                                                    move |this, _: &gpui::ClickEvent, _, cx| {
+                                                        this.execute_command(command, cx);
+                                                    },
+                                                ))
+                                        },
+                                    )
+                                })
+                                .into_iter()
+                                .flatten(),
+                        )
+                        .children(show_first_bad)
                         .when(repo_state.continue_subcommand().is_some(), |el| {
                             el.child(
                                 Button::new("conflict-continue", t!("workspace.conflict.continue"))
@@ -1034,12 +1102,12 @@ impl Render for Workspace {
                             )
                         })
                         .child(
-                            Button::new("conflict-abort", t!("common.abort"))
+                            Button::new("conflict-abort", abort_label)
                                 .size(ButtonSize::Compact)
                                 .style(ButtonStyle::Subtle)
                                 .color(Color::Error)
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    this.execute_command(CommandId::AbortOperation, cx);
+                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                    this.execute_command(abort_command, cx);
                                 })),
                         ),
                 )
@@ -3005,8 +3073,13 @@ mod head_display_name_tests {
     }
 
     #[test]
-    fn nothing_known_still_says_detached() {
-        assert_eq!(head_display_name(None, None), "detached");
+    fn a_branch_without_commits_is_named() {
+        assert_eq!(head_display_name(Some("main"), None), "main");
+    }
+
+    #[test]
+    fn nothing_known_says_nothing() {
+        assert_eq!(head_display_name(None, None), "");
     }
 }
 
