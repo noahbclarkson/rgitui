@@ -72,7 +72,7 @@ futures = "0.3"
 async-channel = "2"
 smol = "2"
 bytes = "1"
-reqwest = { version = "0.13", features = ["stream"] }
+reqwest = { version = "0.13", features = ["socks", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # FS watching

@@ -584,6 +584,29 @@ easier to read and to use from the keyboard.
   is.** Reopening a workspace brings the right tab to the front, and opening
   the repository again no longer adds a second tab.
 
+### Security
+
+- **Avatars and images in GitHub text are off until you turn them on.**
+  *Fetch Avatars* and *Load Remote Markdown Images* are in Settings. While
+  avatars are off, ones remembered from before are not drawn either. Author
+  addresses are no longer sent to GitHub's search.
+- **A saved token goes only to the host it belongs to.** Remote addresses are
+  parsed strictly, and nothing is offered over plain `http://`.
+- **The AI's tools hold back more secrets.** Conflicted files and merges are
+  filtered like any other diff, and objects named by path and links to
+  ignored files are refused.
+- **An AI key never follows a redirect** to another address.
+- **Links in Markdown open only web and mail addresses.** A comment can no
+  longer link to a local file or into another app.
+- **Settings and caches are readable only by you**, and logs leave out email
+  addresses and the credentials in a clone address.
+- **Release builds use pinned actions and tools**, and only the job that
+  publishes a release may write to the repository.
+
+### Internal
+
+- gpui comes from its own repository, at v0.3.0, in place of a Zed revision.
+
 ## [0.6.1] - 2026-12-12
 
 Diffs gain text selection and view options, the interface gets new fonts,
