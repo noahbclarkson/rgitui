@@ -1,4 +1,4 @@
-use super::messages::{error, error_message};
+use super::messages::error;
 use anyhow::{Context as _, Result};
 use git2::Repository;
 use gpui::{AsyncApp, Context, Task, WeakEntity};
@@ -10,6 +10,7 @@ use crate::types::*;
 use super::argsafe::sh_quote;
 use super::autostash::AutostashRestore;
 use super::ensure_clean_worktree;
+use super::failure::{failure, OperationFailure};
 use super::sequencer::run_abort;
 use super::{GitProject, GitProjectEvent, RefreshData};
 
@@ -266,7 +267,10 @@ fn skip_in_progress_operation(worktree_path: &Path) -> Result<Option<AutostashRe
         String::from_utf8_lossy(&output.stdout).trim()
     );
     if conflicted && stopped_on_conflict(&output) {
-        return Err(error(msg!("git.skip.next_conflicts")));
+        return Err(failure(
+            OperationFailure::StoppedOnConflict,
+            msg!("git.skip.next_conflicts"),
+        ));
     }
     anyhow::bail!("{}", essential_output(&output))
 }
@@ -323,7 +327,10 @@ impl GitProject {
                                     let detail = stopped_commit(&output);
                                     Some((
                                         msg!("git.rebase.paused"),
-                                        error(msg!("git.rebase.paused_detail", detail = detail)),
+                                        failure(
+                                            OperationFailure::StoppedOnConflict,
+                                            msg!("git.rebase.paused_detail", detail = detail),
+                                        ),
                                     ))
                                 }
                                 RebaseOutcome::Stopped(output) => Some((
@@ -348,11 +355,11 @@ impl GitProject {
                         );
                         return Ok(());
                     };
-                    this.fail_op(
+                    this.fail_op_with_error(
                         operation_id,
                         GitOperationKind::Rebase,
                         summary,
-                        error_message(&e),
+                        &e,
                         (None, branch_name.clone(), false),
                         cx,
                     );
@@ -424,11 +431,11 @@ impl GitProject {
                             Ok(())
                         }
                         Err(e) => {
-                            this.fail_op(
+                            this.fail_op_with_error(
                                 operation_id,
                                 kind,
                                 msg!("git.skip.failed", operation = &operation),
-                                error_message(&e),
+                                &e,
                                 (None, branch_name.clone(), false),
                                 cx,
                             );

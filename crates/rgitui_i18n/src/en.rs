@@ -603,6 +603,7 @@ english_messages! {
     "git.commit.running" => "Creating commit…",
     "git.continue.done" => "Completed {operation}",
     "git.continue.failed" => "Could not continue {operation}",
+    "git.continue.next_conflicts" => "The commit was applied, and the next one conflicts too. Resolve its conflicts and continue, or skip it.",
     "git.continue.running" => "Continuing {operation}…",
     "git.continue.skipped_empty" => "The commit was skipped: everything in it was resolved to what the branch already had.",
     "git.create_branch.detail" => "Base: {base}",

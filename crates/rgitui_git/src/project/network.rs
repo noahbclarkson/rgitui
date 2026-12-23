@@ -641,7 +641,7 @@ impl GitProject {
                                         summary.clone(),
                                         details,
                                         (false, false),
-                                        None,
+                                        Some(OperationFailure::StoppedOnConflict),
                                         cx,
                                     );
                                     Err(error(summary))
