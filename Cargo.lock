@@ -5527,6 +5527,7 @@ dependencies = [
  "rgitui_ui",
  "rgitui_workspace",
  "rust-embed",
+ "semver",
  "tokio",
  "winresource",
 ]
