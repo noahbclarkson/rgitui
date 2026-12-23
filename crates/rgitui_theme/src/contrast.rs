@@ -8,8 +8,8 @@ use gpui::{Hsla, Rgba};
 
 /// Minimum contrast for body text (WCAG AA, normal text).
 pub const MIN_TEXT_CONTRAST: f32 = 4.5;
-/// Minimum contrast for secondary text that still has to be read: muted labels,
-/// placeholders, disabled labels that explain why something is unavailable.
+/// Minimum contrast for text in passing: placeholders, and coloured or muted
+/// text for as long as the row it is on is selected.
 pub const MIN_SECONDARY_TEXT_CONTRAST: f32 = 3.0;
 /// Minimum contrast for a non-text indicator the user must be able to find,
 /// such as a focus ring (WCAG 2.2 "focus appearance", 3:1).
@@ -119,15 +119,36 @@ mod tests {
     }
 
     #[test]
-    fn muted_and_placeholder_text_stay_readable_in_every_builtin_theme() {
+    fn muted_text_is_legible_on_every_surface_of_every_builtin_theme() {
+        let bad = failures(MIN_TEXT_CONTRAST, |theme| {
+            text_surfaces(theme)
+                .into_iter()
+                .map(|(name, bg)| {
+                    (
+                        format!("text_muted on {name}"),
+                        contrast_ratio(theme.colors.text_muted, bg),
+                    )
+                })
+                .collect()
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+        for theme in builtin_themes() {
+            let c = &theme.colors;
+            assert!(
+                contrast_ratio(c.text_muted, c.panel_background)
+                    < contrast_ratio(c.text, c.panel_background),
+                "{}: muted text is not quieter than body text",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn placeholders_stay_readable_in_every_builtin_theme() {
         let bad = failures(MIN_SECONDARY_TEXT_CONTRAST, |theme| {
             let c = &theme.colors;
             let mut out = Vec::new();
             for (name, bg) in text_surfaces(theme) {
-                out.push((
-                    format!("text_muted on {name}"),
-                    contrast_ratio(c.text_muted, bg),
-                ));
                 out.push((
                     format!("text_placeholder on {name}"),
                     contrast_ratio(c.text_placeholder, bg),
@@ -322,35 +343,92 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
+    /// The colours file names, ref labels, links and messages are drawn in.
+    fn coloured_text(theme: &Theme) -> [(&'static str, Hsla); 11] {
+        let s = &theme.status;
+        let c = &theme.colors;
+        [
+            ("error", s.error),
+            ("warning", s.warning),
+            ("success", s.success),
+            ("info", s.info),
+            ("vc_added", c.vc_added),
+            ("vc_modified", c.vc_modified),
+            ("vc_deleted", c.vc_deleted),
+            ("vc_conflict", c.vc_conflict),
+            ("vc_renamed", c.vc_renamed),
+            ("vc_untracked", c.vc_untracked),
+            ("text_accent", c.text_accent),
+        ]
+    }
+
     #[test]
-    fn status_and_file_state_colours_are_legible_as_text_in_every_builtin_theme() {
-        // These colour file names, ref labels and messages, not just icons, so
-        // they are held to the secondary-text floor on the panels they sit on.
-        let bad = failures(MIN_SECONDARY_TEXT_CONTRAST, |theme| {
-            let s = &theme.status;
+    fn coloured_text_is_legible_in_the_panels_of_every_builtin_theme() {
+        let bad = failures(MIN_TEXT_CONTRAST, |theme| {
             let c = &theme.colors;
             let mut out = Vec::new();
             for (surface, bg) in [
                 ("surface_background", c.surface_background),
                 ("panel_background", c.panel_background),
             ] {
-                for (name, color) in [
-                    ("error", s.error),
-                    ("warning", s.warning),
-                    ("success", s.success),
-                    ("info", s.info),
-                    ("vc_added", c.vc_added),
-                    ("vc_modified", c.vc_modified),
-                    ("vc_deleted", c.vc_deleted),
-                    ("vc_conflict", c.vc_conflict),
-                    ("vc_renamed", c.vc_renamed),
-                    ("vc_untracked", c.vc_untracked),
-                    ("text_accent", c.text_accent),
-                ] {
+                for (name, color) in coloured_text(theme) {
                     out.push((format!("{name} on {surface}"), contrast_ratio(color, bg)));
+                    let tinted = bg.blend(Hsla {
+                        a: crate::palette::CHIP_TINT_ALPHA,
+                        ..color
+                    });
+                    let label = crate::palette::text_on_own_tint(color, c);
+                    out.push((
+                        format!("{name} chip on {surface}"),
+                        contrast_ratio(label, tinted),
+                    ));
                 }
             }
             out
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn muted_and_coloured_text_can_be_read_on_a_selected_row_of_every_builtin_theme() {
+        let bad = failures(MIN_SECONDARY_TEXT_CONTRAST, |theme| {
+            let c = &theme.colors;
+            let mut out = Vec::new();
+            for (surface, bg) in text_surfaces(theme) {
+                let selected = bg.blend(c.ghost_element_selected);
+                for (name, color) in coloured_text(theme)
+                    .into_iter()
+                    .chain([("text_muted", c.text_muted)])
+                {
+                    out.push((
+                        format!("{name} selected on {surface}"),
+                        contrast_ratio(color, selected),
+                    ));
+                }
+            }
+            out
+        });
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn signs_and_line_numbers_show_on_the_diff_gutter_of_every_builtin_theme() {
+        // As `rgitui_diff` tints it: 20% of the change's colour.
+        let bad = failures(MIN_SECONDARY_TEXT_CONTRAST, |theme| {
+            let c = &theme.colors;
+            [("added", c.vc_added), ("deleted", c.vc_deleted)]
+                .into_iter()
+                .flat_map(|(kind, color)| {
+                    let gutter = c.panel_background.blend(Hsla { a: 0.20, ..color });
+                    [
+                        (format!("{kind} sign"), contrast_ratio(color, gutter)),
+                        (
+                            format!("line number on {kind}"),
+                            contrast_ratio(c.text_muted, gutter),
+                        ),
+                    ]
+                })
+                .collect()
         });
         assert!(bad.is_empty(), "{bad:#?}");
     }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use gpui::Hsla;
@@ -170,41 +171,70 @@ pub fn load_theme_from_json(json: &str) -> Result<Theme> {
     )
 }
 
-fn theme_filename(name: &str) -> String {
+/// The most characters of a theme's name its file name takes: at four bytes
+/// each, still well below what any file system allows.
+const MAX_SLUG_CHARS: usize = 60;
+
+/// `name` as a file name, without its extension.
+fn theme_slug(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
-    let mut last_was_dash = false;
-
-    for ch in name.chars() {
-        let mapped = if ch.is_ascii_alphanumeric() {
-            Some(ch.to_ascii_lowercase())
-        } else if ch.is_whitespace() || ch.is_ascii_punctuation() || matches!(ch, '-' | '_') {
-            Some('-')
-        } else {
-            None
-        };
-
-        if let Some(ch) = mapped {
-            if ch == '-' {
-                if last_was_dash || slug.is_empty() {
-                    continue;
-                }
-                last_was_dash = true;
-            } else {
-                last_was_dash = false;
-            }
-            slug.push(ch);
+    let words = name.split(|ch: char| !ch.is_alphanumeric());
+    for word in words.filter(|word| !word.is_empty()) {
+        if !slug.is_empty() {
+            slug.push('-');
         }
+        slug.extend(word.chars().flat_map(char::to_lowercase));
     }
-
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-
     if slug.is_empty() {
-        "theme.json".to_string()
-    } else {
-        format!("{slug}.json")
+        return "theme".to_string();
     }
+    slug.chars().take(MAX_SLUG_CHARS).collect()
+}
+
+/// The name of the theme in the file at `path`, if it holds one of ours.
+fn theme_name_in(path: &Path) -> Option<String> {
+    let json = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<Value>(&json).ok()? {
+        // A Zed theme family also has a name, but holds several themes.
+        Value::Object(file) if !file.contains_key("themes") => {
+            Some(file.get("name")?.as_str()?.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The file in `dir` that holds the theme called `name`.
+fn find_theme_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .find(|path| theme_name_in(path).is_some_and(|found| found == name))
+}
+
+/// Where in `dir` to write the theme called `name`: over the file that holds
+/// it already, or to one that does not exist yet, so different themes whose
+/// names make the same file name each keep their own.
+fn theme_path(dir: &Path, name: &str) -> PathBuf {
+    if let Some(existing) = find_theme_file(dir, name) {
+        return existing;
+    }
+    let slug = theme_slug(name);
+    let mut path = dir.join(format!("{slug}.json"));
+    let mut suffix = 2;
+    while path.exists() {
+        path = dir.join(format!("{slug}-{suffix}.json"));
+        suffix += 1;
+    }
+    path
 }
 
 /// Serialize a theme to a JSON string for saving to disk.
@@ -219,28 +249,41 @@ pub fn serialize_theme_to_json(theme: &Theme) -> Result<String> {
 /// run with its state redirected — a measured run, which must not read the
 /// user's themes or write into their config — reads and writes themes under
 /// that root like every other piece of persisted state.
-pub fn themes_dir() -> std::path::PathBuf {
+pub fn themes_dir() -> PathBuf {
     rgitui_settings::config_dir().join("themes")
 }
 
-/// Save a theme to the user's themes directory (`<config>/rgitui/themes/`).
-/// Creates the directory if it does not exist.
-pub fn save_theme_to_file(theme: &Theme) -> Result<std::path::PathBuf> {
+/// Save a theme to the user's themes directory (`<config>/rgitui/themes/`),
+/// replacing the user theme of the same name. Creates the directory if it does
+/// not exist.
+pub fn save_theme_to_file(theme: &Theme) -> Result<PathBuf> {
+    save_theme_in(&themes_dir(), theme)
+}
+
+fn save_theme_in(dir: &Path, theme: &Theme) -> Result<PathBuf> {
     let json = serialize_theme_to_json(theme)?;
-    let themes_dir = themes_dir();
-    std::fs::create_dir_all(&themes_dir)?;
-    let path = themes_dir.join(theme_filename(&theme.name));
-    std::fs::write(&path, json)?;
+    std::fs::create_dir_all(dir)?;
+    let path = theme_path(dir, &theme.name);
+    // Written beside the target and moved over it, so a full disk or a crash
+    // leaves the old theme rather than half of the new one.
+    let partial = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, &path));
+    if let Err(error) = written {
+        std::fs::remove_file(&partial).ok();
+        return Err(error.into());
+    }
     Ok(path)
 }
 
 /// Delete the user theme file for the theme called `name`, if there is one.
 pub fn delete_theme_file(name: &str) -> Result<()> {
-    let path = themes_dir().join(theme_filename(name));
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    delete_theme_in(&themes_dir(), name)
+}
+
+fn delete_theme_in(dir: &Path, name: &str) -> Result<()> {
+    match find_theme_file(dir, name) {
+        Some(path) => Ok(std::fs::remove_file(path)?),
+        None => Ok(()),
     }
 }
 
@@ -485,13 +528,63 @@ mod tests {
     }
 
     #[test]
-    fn theme_filename_slugifies_for_cross_platform_paths() {
-        assert_eq!(theme_filename("My Theme"), "my-theme.json");
-        assert_eq!(theme_filename(" Theme:/Name? *v2* "), "theme-name-v2.json");
+    fn a_file_name_keeps_the_letters_of_any_script_and_nothing_a_path_minds() {
+        assert_eq!(theme_slug("My Theme"), "my-theme");
+        assert_eq!(theme_slug(" Theme:/Name? *v2* "), "theme-name-v2");
+        assert_eq!(theme_slug("深色 主题"), "深色-主题");
+        assert_eq!(theme_slug("Ночь"), "ночь");
+        assert_eq!(theme_slug(":/\\*?"), "theme");
+        assert_eq!(
+            theme_slug(&"あ".repeat(300)).chars().count(),
+            MAX_SLUG_CHARS
+        );
+    }
+
+    fn named(name: &str) -> Theme {
+        let mut theme = crate::builtin_theme("Nord").expect("built in");
+        theme.name = name.to_string();
+        theme
     }
 
     #[test]
-    fn theme_filename_falls_back_when_name_has_no_safe_characters() {
-        assert_eq!(theme_filename(":/\\*?"), "theme.json");
+    fn themes_whose_names_make_the_same_file_name_do_not_replace_each_other() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let first = save_theme_in(dir.path(), &named("My Theme")).expect("saved");
+        let second = save_theme_in(dir.path(), &named("My-Theme!")).expect("saved");
+        assert_eq!(first.file_name().unwrap(), "my-theme.json");
+        assert_eq!(second.file_name().unwrap(), "my-theme-2.json");
+        assert_eq!(theme_name_in(&first).as_deref(), Some("My Theme"));
+        assert_eq!(theme_name_in(&second).as_deref(), Some("My-Theme!"));
+
+        // Saving either again goes back to its own file.
+        let again = save_theme_in(dir.path(), &named("My-Theme!")).expect("saved");
+        assert_eq!(again, second);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_theme_is_deleted_by_its_name_and_not_by_its_file_name() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let other = save_theme_in(dir.path(), &named("Nord!")).expect("saved");
+        assert_eq!(other.file_name().unwrap(), "nord.json");
+        delete_theme_in(dir.path(), "Nord").expect("nothing to delete");
+        assert!(other.exists());
+
+        // A file the user named themselves.
+        let own = dir.path().join("mine.json");
+        std::fs::rename(&other, &own).unwrap();
+        delete_theme_in(dir.path(), "Nord!").expect("deleted");
+        assert!(!own.exists());
+    }
+
+    #[test]
+    fn a_zed_theme_family_is_never_written_over() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let family = dir.path().join("night.json");
+        std::fs::write(&family, r#"{"name": "Night", "themes": []}"#).unwrap();
+        let saved = save_theme_in(dir.path(), &named("Night")).expect("saved");
+        assert_eq!(saved.file_name().unwrap(), "night-2.json");
+        delete_theme_in(dir.path(), "Night").expect("deleted");
+        assert!(family.exists());
     }
 }
