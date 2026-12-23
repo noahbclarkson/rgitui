@@ -108,9 +108,9 @@ rgitui is organized as a Cargo workspace with the following crates:
 |-------|-------------|
 | `rgitui` | Main binary entry point |
 | `rgitui_workspace` | Root workspace view, panels, dialogs, and UI orchestration |
-| `rgitui_git` | Git operations via libgit2, repository management |
+| `rgitui_git` | Git operations via libgit2 and the `git` CLI, repository management |
 | `rgitui_graph` | Commit graph visualization and layout |
-| `rgitui_diff` | Diff viewer (unified and side-by-side) |
+| `rgitui_diff` | Diff viewer (unified, split, whole-file and conflict views) |
 | `rgitui_ui` | Reusable UI components (buttons, labels, modals, etc.) |
 | `rgitui_theme` | Theme system with semantic colors |
 | `rgitui_settings` | Settings persistence, keychain integration |
