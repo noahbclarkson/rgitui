@@ -44,7 +44,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 
 **Yours to shape.** 24 built-in themes, a live theme editor, and an importer for Zed theme files. Set an accent colour, the UI and code fonts, the density, and which panels are visible, or go to a focus mode with only the diff.
 
-**Private by default, AI only if you want it.** No account, no subscription, no telemetry. Avatars are off by default, so none are requested until you enable *Fetch Avatars* in Settings; when enabled, commit author avatars come from GitHub no-reply addresses or Gravatar hashes, never a plaintext email search on GitHub. Images in pull request, issue and comment Markdown are also off by default until you enable *Load Remote Markdown Images*, and repository Markdown previews always stay local. AI commit messages do nothing until you add your own key, and work with Gemini, OpenAI, Anthropic, DeepSeek, OpenRouter or a local model through Ollama, LM Studio or llama.cpp. Tokens are kept in your operating system's keychain.
+**Private by default, AI only if you want it.** No account, no subscription, no telemetry. Avatars come from GitHub and from Gravatar, which is asked with a hash of the author's email address, and one setting turns them off. Images in pull requests and issues load by themselves only from GitHub; the others wait for a click. AI commit messages do nothing until you add your own key, and work with Gemini, OpenAI, Anthropic, DeepSeek, OpenRouter or a local model through Ollama, LM Studio or llama.cpp. Tokens are kept in your operating system's keychain.
 
 **Open source.** MIT licensed and built in the open, with a detailed changelog and a documented codebase. See [Contributing](#contributing).
 

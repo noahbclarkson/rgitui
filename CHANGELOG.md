@@ -588,20 +588,27 @@ easier to read and to use from the keyboard.
 
 ### Security
 
-- **Avatars and images in GitHub text are off until you turn them on.**
-  *Fetch Avatars* and *Load Remote Markdown Images* are in Settings. While
-  avatars are off, ones remembered from before are not drawn either. Author
-  addresses are no longer sent to GitHub's search.
-- **A saved token goes only to the host it belongs to.** Remote addresses are
-  parsed strictly, and nothing is offered over plain `http://`.
-- **The AI's tools hold back more secrets.** Conflicted files and merges are
-  filtered like any other diff, and objects named by path and links to
-  ignored files are refused.
-- **An AI key never follows a redirect** to another address.
+- **Author email addresses are no longer sent to GitHub's search.** Avatars
+  come from GitHub for its no-reply addresses, and from Gravatar, asked with a
+  hash, for the others. Some authors show their initials again as a result.
+  *Fetch Avatars* in Settings turns every one of these requests off.
+- **Images in pull requests, issues and comments load by themselves only when
+  GitHub hosts them.** One on another site shows a button that loads it, so a
+  comment can no longer record who reads it. *Load Images From Other Sites* in
+  Settings brings the old behaviour back.
 - **Links in Markdown open only web and mail addresses.** A comment can no
   longer link to a local file or into another app.
-- **Settings and caches are readable only by you**, and logs leave out email
-  addresses and the credentials in a clone address.
+- **The AI is shown fewer secrets.** Conflicted files, merges and renamed files
+  are filtered like any other diff, files named by git object are refused, and
+  a `README.md` or `CLAUDE.md` that is really a link to `.env`, `.git/config`
+  or an ignored file is not read. More kinds of credential files are known.
+- **An AI key never follows a redirect** to another address. The error says to
+  enter the final address in Settings.
+- **A saved token goes only to the host it belongs to.** Remote addresses are
+  parsed strictly. A remote on plain `http://` is not offered one, and the
+  message now says that instead of claiming there is no saved sign-in.
+- **Settings and caches are written so that only you can read them.** Logs and
+  messages leave out email addresses and the credentials in a clone address.
 - **Release builds use pinned actions and tools**, and only the job that
   publishes a release may write to the repository.
 
