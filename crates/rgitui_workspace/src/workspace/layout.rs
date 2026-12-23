@@ -1004,6 +1004,22 @@ impl Render for Workspace {
                                     })),
                             )
                         })
+                        .when(repo_state.skip_subcommand().is_some(), |el| {
+                            el.child(
+                                Button::new("conflict-skip", t!("workspace.conflict.skip"))
+                                    .size(ButtonSize::Compact)
+                                    .style(ButtonStyle::Subtle)
+                                    .tooltip(t!("workspace.conflict.skip.tooltip"))
+                                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                        let worktree_path = this.effective_worktree_path(cx);
+                                        if let Some(project) = this.active_project().cloned() {
+                                            project.update(cx, |proj, cx| {
+                                                proj.skip_operation_at(&worktree_path, cx).detach();
+                                            });
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("conflict-abort", t!("common.abort"))
                                 .size(ButtonSize::Compact)

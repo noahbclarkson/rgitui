@@ -465,7 +465,7 @@ fn run_continue_subcommand(worktree_path: &Path, subcommand: &str) -> Result<Str
 /// that has a todo list, which is every rebase git has run since it moved to
 /// the sequencer. Git puts the branch back on the commit it started from and
 /// reapplies its own autostash.
-fn run_rebase_abort(worktree_path: &Path) -> Result<()> {
+pub(super) fn run_rebase_abort(worktree_path: &Path) -> Result<()> {
     let output = super::git_command()
         .current_dir(worktree_path)
         .args(["rebase", "--abort"])

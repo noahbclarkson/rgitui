@@ -289,7 +289,10 @@ pub(super) fn subscribe_interactive_rebase(
     cx.subscribe(
         interactive_rebase,
         |this, _ir, event: &InteractiveRebaseEvent, cx| match event {
-            InteractiveRebaseEvent::Execute(entries) => {
+            InteractiveRebaseEvent::Execute {
+                entries,
+                worktree_path,
+            } => {
                 use crate::interactive_rebase::RebaseAction;
 
                 if let Some(tab) = this.tabs.get(this.active_tab) {
@@ -319,7 +322,7 @@ pub(super) fn subscribe_interactive_rebase(
                     // The rebase reports its own progress and outcome through
                     // `OperationUpdated`, so nothing is announced here.
                     project.update(cx, |proj, cx| {
-                        proj.rebase_interactive(plan, cx).detach();
+                        proj.rebase_interactive_at(plan, worktree_path, cx).detach();
                     });
                 }
             }

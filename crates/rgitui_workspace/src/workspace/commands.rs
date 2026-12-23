@@ -124,22 +124,23 @@ impl Workspace {
         else {
             return;
         };
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_rebase(
                     proj.recent_commits(),
                     head_oid,
-                    proj.head_branch(),
+                    branch.as_deref(),
                     target,
                 )
             })
         };
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {
@@ -174,18 +175,19 @@ impl Workspace {
         let project = tab.project.clone();
         let selected = graph.read(cx).selected_commit_oids();
 
+        let worktree_path = self.effective_worktree_path(cx);
+        let branch = project.read(cx).head_branch_at(&worktree_path);
         let planned = {
             let proj = project.read(cx);
-            proj.head_oid_at(proj.repo_path()).map(|head_oid| {
+            proj.head_oid_at(&worktree_path).map(|head_oid| {
                 crate::squash::plan_squash(proj.recent_commits(), head_oid, &selected)
             })
         };
 
         match planned {
             Some(Ok(plan)) => {
-                let branch = project.read(cx).head_branch().map(str::to_string);
                 self.overlays.interactive_rebase.update(cx, |ir, cx| {
-                    ir.show_visible(plan.entries, branch, plan.base_label, cx);
+                    ir.show_visible(plan.entries, worktree_path, branch, plan.base_label, cx);
                 });
             }
             Some(Err(rejection)) => {

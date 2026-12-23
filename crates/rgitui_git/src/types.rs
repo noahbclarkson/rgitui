@@ -668,6 +668,17 @@ impl RepoState {
         }
     }
 
+    /// The `git` subcommand whose `--skip` leaves out the commit this state is
+    /// stopped at and carries on with the rest, or `None` where there is no
+    /// rest: a merge, or a single cherry-pick or revert, which is skipped by
+    /// aborting it.
+    pub fn skip_subcommand(&self) -> Option<&'static str> {
+        match self {
+            RepoState::Merge | RepoState::Revert | RepoState::CherryPick => None,
+            _ => self.continue_subcommand(),
+        }
+    }
+
     /// The operation kind this state belongs to, so continuing or aborting it
     /// is reported under the same kind that started it.
     pub fn operation_kind(&self) -> GitOperationKind {
@@ -726,6 +737,7 @@ impl RepoState {
 #[derive(Debug, Clone)]
 pub enum RebaseEntryAction {
     Pick,
+    /// Give the commit this subject, keeping the rest of its message.
     Reword(String),
     Squash,
     Fixup,
@@ -952,6 +964,26 @@ mod tests {
             RepoState::ApplyMailboxOrRebase.continue_subcommand(),
             Some("am")
         );
+    }
+
+    #[test]
+    fn only_a_run_of_commits_can_skip_one() {
+        assert_eq!(
+            RepoState::RebaseInteractive.skip_subcommand(),
+            Some("rebase")
+        );
+        assert_eq!(
+            RepoState::CherryPickSequence.skip_subcommand(),
+            Some("cherry-pick")
+        );
+        for state in [
+            RepoState::Clean,
+            RepoState::Merge,
+            RepoState::CherryPick,
+            RepoState::Bisect,
+        ] {
+            assert_eq!(state.skip_subcommand(), None);
+        }
     }
 
     #[test]
