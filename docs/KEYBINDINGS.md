@@ -148,6 +148,8 @@ The file is reloaded when you save it. Bindings you add win over the defaults. T
 | `up` or `k` | `GraphView && !modal` or `GraphView && !modal && !TextInput` | `graph::GraphSelectPrev` | Select the previous commit in the graph. |
 | `home` or `g` | `GraphView && !modal` or `GraphView && !modal && !TextInput` | `graph::GraphSelectFirst` | Select the newest commit in the graph. |
 | `end` or `shift-g` | `GraphView && !modal` or `GraphView && !modal && !TextInput` | `graph::GraphSelectLast` | Select the oldest loaded commit in the graph. |
+| `pagedown` | `GraphView && !modal` | `graph::GraphSelectPageDown` | Move down the graph by a screenful of commits. |
+| `pageup` | `GraphView && !modal` | `graph::GraphSelectPageUp` | Move up the graph by a screenful of commits. |
 | `shift-down` or `shift-j` | `GraphView && !modal && !TextInput` | `graph::GraphExtendSelectionNext` | Add the next commit in the graph to the selection. |
 | `shift-up` or `shift-k` | `GraphView && !modal && !TextInput` | `graph::GraphExtendSelectionPrev` | Add the previous commit in the graph to the selection. |
 | `s` | `GraphView && !modal && !TextInput` | `graph::SquashSelected` | Squash the selected commits into the oldest of them. |

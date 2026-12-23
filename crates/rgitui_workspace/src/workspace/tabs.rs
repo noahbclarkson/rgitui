@@ -205,9 +205,13 @@ impl Workspace {
             crate::avatar_resolver::resolve_avatars(authors, cx);
             let worktree_graph_infos = super::events::build_worktree_graph_infos(&worktrees);
             let head_detached = project.read(cx).is_head_detached();
+            let on_github = crate::github_remote::GithubRemotes::new(&remotes)
+                .own()
+                .is_some();
             graph.update(cx, |g, cx| {
                 g.set_commits(commits, cx);
                 g.set_head_detached(head_detached, cx);
+                g.set_on_github(on_github, cx);
                 g.set_all_loaded(!has_more, cx);
                 g.set_worktree_statuses(worktree_graph_infos, cx);
             });

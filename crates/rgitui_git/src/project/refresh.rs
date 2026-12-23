@@ -1841,6 +1841,41 @@ fn readable_tips(repo: &Repository) -> Vec<git2::Oid> {
     tips
 }
 
+/// Whether the commit list reaches `oid` once enough of it is loaded: whether
+/// a branch, a remote-tracking branch, a tag or a detached HEAD leads to it,
+/// which are the tips [`git_log`] reads from.
+///
+/// A commit only the reflog remembers is in no list however long, and paging
+/// for one would read the whole history to find that out.
+pub fn commit_is_in_history(repo_path: &Path, oid: git2::Oid) -> Result<bool> {
+    let repo = Repository::open(repo_path)?;
+    if repo.find_commit(oid).is_err() {
+        return Ok(false);
+    }
+    let output = git_command()
+        .current_dir(repo_path)
+        .args(["for-each-ref", "--count=1", "--format=%(refname)"])
+        .arg(format!("--contains={oid}"))
+        .args(["refs/heads", "refs/remotes", "refs/tags"])
+        .output()
+        .context("Failed to run git for-each-ref")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if !output.stdout.is_empty() {
+        return Ok(true);
+    }
+    for head in detached_heads(&repo) {
+        if head == oid || repo.graph_descendant_of(head, oid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Run `git log` for the commit list a refresh shows.
 ///
 /// Uses the subprocess rather than a libgit2 revwalk for commit-graph
@@ -3667,6 +3702,36 @@ mod commit_log_reuse_tests {
             .recent_commits
             .iter()
             .any(|commit| commit.oid == detached));
+    }
+
+    #[test]
+    fn a_commit_is_in_history_while_a_ref_or_a_detached_head_leads_to_it() {
+        let repo = TempRepo::with_commits(2);
+        let git = repo.repo();
+        let tip = repo.head_oid();
+        let parent = git.find_commit(tip).unwrap().parent_id(0).unwrap();
+        let tree = git.find_commit(tip).unwrap().tree().unwrap();
+        let signature = repo.signature();
+        let base = git.find_commit(tip).unwrap();
+        let loose = git
+            .commit(
+                None,
+                &signature,
+                &signature,
+                "on no branch",
+                &tree,
+                &[&base],
+            )
+            .unwrap();
+
+        let in_history = |oid| commit_is_in_history(repo.path(), oid).unwrap();
+        assert!(in_history(tip));
+        assert!(in_history(parent));
+        assert!(!in_history(loose));
+        assert!(!in_history(git2::Oid::from_bytes(&[7; 20]).unwrap()));
+
+        git.set_head_detached(loose).unwrap();
+        assert!(in_history(loose));
     }
 
     /// A sync tool's duplicate of a ref file, or a branch whose commit is lost.

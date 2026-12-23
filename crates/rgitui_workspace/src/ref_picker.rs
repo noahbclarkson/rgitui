@@ -263,13 +263,26 @@ pub(crate) fn local_branch_for<'a>(
     }
 }
 
-fn chips() -> Vec<PickerChip> {
-    vec![
-        PickerChip::new("", t!("ref_picker.chip.all")),
-        PickerChip::new(RefKind::Local.facet(), t!("ref_picker.chip.local")),
-        PickerChip::new(RefKind::Remote.facet(), t!("ref_picker.chip.remote")),
-        PickerChip::new(RefKind::Tag.facet(), t!("ref_picker.chip.tags")),
+/// The filters over what `mode` lists. None when it lists one kind of ref.
+fn chips(mode: RefPickerMode) -> Vec<PickerChip> {
+    let kinds: Vec<_> = [
+        (RefKind::Local, t!("ref_picker.chip.local")),
+        (RefKind::Remote, t!("ref_picker.chip.remote")),
+        (RefKind::Tag, t!("ref_picker.chip.tags")),
     ]
+    .into_iter()
+    .filter(|(kind, _)| mode.offers(*kind))
+    .collect();
+    if kinds.len() < 2 {
+        return Vec::new();
+    }
+    std::iter::once(PickerChip::new("", t!("ref_picker.chip.all")))
+        .chain(
+            kinds
+                .into_iter()
+                .map(|(kind, label)| PickerChip::new(kind.facet(), label)),
+        )
+        .collect()
 }
 
 pub struct RefPicker {
@@ -329,7 +342,7 @@ impl RefPicker {
             if let Some(placeholder) = mode.placeholder_for(source) {
                 picker.set_placeholder(placeholder, cx);
             }
-            picker.set_chips(chips(), cx);
+            picker.set_chips(chips(mode), cx);
             picker.set_rows(rows, cx);
             picker.set_selected(None, cx);
         });
@@ -507,6 +520,13 @@ mod tests {
         assert_eq!(filter_rows(&rows, "", "local").len(), 2);
         assert_eq!(filter_rows(&rows, "", "remote").len(), 2);
         assert_eq!(filter_rows(&rows, "", "tag").len(), 1);
+    }
+
+    #[test]
+    fn only_kinds_a_mode_lists_have_a_filter() {
+        assert_eq!(chips(RefPickerMode::Switch).len(), 4);
+        assert_eq!(chips(RefPickerMode::Merge).len(), 3);
+        assert!(chips(RefPickerMode::Delete).is_empty());
     }
 
     #[test]

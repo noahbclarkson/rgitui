@@ -170,7 +170,7 @@ pub use prompt_diff::{
 };
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub(crate) use refresh::checked_out_branch;
-pub use refresh::{enrich_commit_info, extract_co_authors};
+pub use refresh::{commit_is_in_history, enrich_commit_info, extract_co_authors};
 pub use refresh::{gather_refresh_data, previous_branch_in};
 pub use reversal::{
     DeletedBranch, DeletedTag, DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
