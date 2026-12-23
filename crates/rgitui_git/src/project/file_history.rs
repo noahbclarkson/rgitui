@@ -42,6 +42,9 @@ pub fn compute_file_history_at(
     let file_str = file_path.to_string_lossy();
 
     let mut args = vec![
+        // A name like `[id].tsx` is a pattern to git otherwise. Given here and
+        // not in `git_command`, because hooks inherit it.
+        "--literal-pathspecs".to_string(),
         "log".to_string(),
         "--follow".to_string(),
         format!("--format={}", commit_log_format()),
@@ -220,6 +223,17 @@ mod tests {
         let entries = compute_file_history(repo.path(), Path::new("new_name.txt"), 100).unwrap();
         let summaries: Vec<&str> = entries.iter().map(|entry| entry.summary.as_str()).collect();
         assert_eq!(summaries, ["rename to new_name.txt", "add old_name.txt"]);
+    }
+
+    #[test]
+    fn file_history_takes_the_name_literally() {
+        let repo = TempRepo::init();
+        repo.commit_file("[id].tsx", "one\n", "add [id].tsx");
+        repo.commit_file("i.tsx", "two\n", "add i.tsx");
+
+        let entries = compute_file_history(repo.path(), Path::new("[id].tsx"), 100).unwrap();
+        let summaries: Vec<&str> = entries.iter().map(|entry| entry.summary.as_str()).collect();
+        assert_eq!(summaries, ["add [id].tsx"]);
     }
 
     #[test]
