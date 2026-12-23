@@ -336,18 +336,34 @@ pub(super) fn set_inspecting_worktree_for_tab(
         update_sidebar_for_active_worktree(workspace, cx);
         workspace.update_command_context(cx);
     }
-    detail_panel.update(cx, |dp, cx| dp.clear(cx));
-    diff_viewer.update(cx, |dv, cx| dv.clear(cx));
-    let bisecting = workspace.tabs.get(tab_index).is_some_and(|tab| {
-        let path = tab.effective_repo_path(cx);
-        project.read(cx).repo_state_at(&path) == rgitui_git::RepoState::Bisect
-    });
-    graph.update(cx, |g, cx| {
+    let Some(tab) = workspace.tabs.get(tab_index) else {
+        return;
+    };
+    let path = tab.effective_repo_path(cx);
+    let (bisecting, head) = {
+        let proj = project.read(cx);
+        (
+            proj.repo_state_at(&path) == rgitui_git::RepoState::Bisect,
+            proj.worktree_at(&path)
+                .and_then(|worktree| worktree.head_oid),
+        )
+    };
+    let showing_commit = graph.update(cx, |g, cx| {
         g.set_bisecting(bisecting, cx);
         if leaving {
             g.clear_worktree_selection(cx);
         }
+        g.selected_commit().is_some()
     });
+    // A commit belongs to no checkout: it stays selected, and so what is shown
+    // of it stays too.
+    if !showing_commit {
+        detail_panel.update(cx, |dp, cx| dp.clear(cx));
+        diff_viewer.update(cx, |dv, cx| dv.clear(cx));
+    }
+    if moved {
+        graph.update(cx, |g, cx| g.show_checkout(&path, head, leaving, cx));
+    }
 }
 
 pub(super) fn update_sidebar_for_active_worktree(
@@ -1246,6 +1262,9 @@ pub(super) fn subscribe_project(
                 let worktree_graph_infos = build_worktree_graph_infos(&worktrees);
                 let worktrees_for_sidebar = worktrees.clone();
                 let head_detached = project.read(cx).is_head_detached();
+                let on_github = crate::github_remote::GithubRemotes::new(&remotes)
+                    .own()
+                    .is_some();
                 let (bisecting, unborn_branch) = {
                     let path = this
                         .tabs
@@ -1266,6 +1285,7 @@ pub(super) fn subscribe_project(
                     g.set_unborn_branch(unborn_branch, cx);
                     g.set_bisecting(bisecting, cx);
                     g.set_head_detached(head_detached, cx);
+                    g.set_on_github(on_github, cx);
                     g.set_all_loaded(!has_more, cx);
                     g.set_worktree_statuses(worktree_graph_infos, cx);
                 });
@@ -2355,6 +2375,25 @@ pub(super) fn subscribe_graph(
                         bd.show_visible(Some(sha), taken, cx);
                     });
                 }
+                GraphViewEvent::CheckoutBranch(branch) => {
+                    let worktree_path = this.effective_worktree_path(cx);
+                    project.update(cx, |proj, cx| {
+                        proj.checkout_branch_at(branch, &worktree_path, cx).detach();
+                    });
+                }
+                GraphViewEvent::MergeBranch(branch) => {
+                    this.merge(&project, branch.clone(), cx);
+                }
+                GraphViewEvent::RevealingUnloaded(oid) => {
+                    give_up_unreachable_reveal(&project, &graph_entity, *oid, cx);
+                }
+                GraphViewEvent::RevealFailed(oid) => {
+                    this.show_toast(
+                        rgitui_i18n::t!("graph.reveal.unreachable", hash = &oid.to_string()[..7]),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
                 GraphViewEvent::CheckoutCommit(oid) => {
                     let oid = *oid;
                     let worktree_path = this.effective_worktree_path(cx);
@@ -2440,41 +2479,28 @@ pub(super) fn subscribe_graph(
                     );
                 }
                 GraphViewEvent::ViewOnGithub(oid) => {
-                    let oid = *oid;
-                    let remotes = project.read(cx).remotes();
-                    let remote_url = remotes
-                        .iter()
-                        .find(|r| r.name == "origin")
-                        .or_else(|| remotes.first())
-                        .and_then(|r| r.url.clone());
-
-                    if let Some(url) = remote_url {
-                        if let Some(repo) = crate::github_remote::parse_github_repo(&url) {
-                            let github_url =
-                                format!("https://github.com/{}/commit/{}", repo.full_name(), oid);
-                            cx.open_url(&github_url);
-                            this.show_toast(
-                                rgitui_i18n::t!(
-                                    "workspace.github.opening_commit",
-                                    commit = &oid.to_string()[..7]
-                                ),
-                                ToastKind::Info,
-                                cx,
-                            );
-                        } else {
-                            this.show_toast(
-                                rgitui_i18n::t!("workspace.github.unknown_host"),
-                                ToastKind::Warning,
-                                cx,
-                            );
-                        }
-                    } else {
+                    let remotes =
+                        crate::github_remote::GithubRemotes::new(project.read(cx).remotes());
+                    // Offered only with a remote there, but the remotes may have
+                    // changed since the menu opened.
+                    let Some(remote) = remotes.own() else {
                         this.show_toast(
-                            rgitui_i18n::t!("workspace.github.no_remote"),
+                            rgitui_i18n::t!("workspace.github.unknown_host"),
                             ToastKind::Warning,
                             cx,
                         );
-                    }
+                        return;
+                    };
+                    let name = remote.repo.full_name();
+                    cx.open_url(&format!("https://github.com/{name}/commit/{oid}"));
+                    this.show_toast(
+                        rgitui_i18n::t!(
+                            "workspace.github.opening_commit",
+                            commit = &oid.to_string()[..7]
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
                 }
                 GraphViewEvent::CreateTagAtCommit(oid) => this.open_tag_dialog(*oid, cx),
                 GraphViewEvent::ResetToCommit(oid, mode) => {
@@ -2564,6 +2590,37 @@ pub(super) fn subscribe_graph(
     })
 }
 
+/// Stops `graph` paging for the commit at `oid` when no branch,
+/// tag or checkout leads to it: a commit out of the reflog, or one a rebase or
+/// a reset left behind.
+fn give_up_unreachable_reveal(
+    project: &Entity<GitProject>,
+    graph: &Entity<GraphView>,
+    oid: git2::Oid,
+    cx: &mut Context<Workspace>,
+) {
+    let repo_path = project.read(cx).repo_path().to_path_buf();
+    let graph = graph.downgrade();
+    cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+        let in_history = cx
+            .background_executor()
+            .spawn(async move { rgitui_git::commit_is_in_history(&repo_path, oid) })
+            .await;
+        match in_history {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(error) => {
+                log::warn!("Could not tell whether {oid} is in the history: {error}");
+                return;
+            }
+        }
+        graph
+            .update(cx, |graph, cx| graph.abandon_reveal(oid, cx))
+            .ok();
+    })
+    .detach();
+}
+
 /// Shows a page of history loading on the graph until `load` settles, and
 /// reports a failure.
 ///
@@ -2581,11 +2638,23 @@ fn track_commit_page_load(
     let graph = graph.downgrade();
     cx.spawn(async move |workspace, cx: &mut gpui::AsyncApp| {
         let result = load.await;
-        let still_loading = project
-            .read_with(cx, |project, _| project.is_loading_more_commits())
-            .unwrap_or(false);
+        let (still_loading, has_more) = project
+            .read_with(cx, |project, _| {
+                (
+                    project.is_loading_more_commits(),
+                    project.has_more_commits(),
+                )
+            })
+            .unwrap_or_default();
         graph
-            .update(cx, |g, cx| g.set_loading_more(still_loading, cx))
+            .update(cx, |g, cx| {
+                g.set_loading_more(still_loading, cx);
+                if result.is_err() {
+                    g.history_unavailable(cx);
+                } else if has_more && !still_loading {
+                    g.continue_reveal(cx);
+                }
+            })
             .ok();
         if let Err(error) = result {
             workspace

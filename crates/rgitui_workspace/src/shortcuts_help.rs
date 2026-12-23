@@ -348,6 +348,8 @@ fn panel_command_title(id: CommandId) -> Option<&'static str> {
         GraphSelectPrev => key!("shortcuts.title.graph_select_prev"),
         GraphSelectFirst => key!("shortcuts.title.graph_select_first"),
         GraphSelectLast => key!("shortcuts.title.graph_select_last"),
+        GraphSelectPageDown => key!("shortcuts.title.graph_select_page_down"),
+        GraphSelectPageUp => key!("shortcuts.title.graph_select_page_up"),
         GraphExtendSelectionNext => key!("shortcuts.title.graph_extend_selection_next"),
         GraphExtendSelectionPrev => key!("shortcuts.title.graph_extend_selection_prev"),
         SquashSelected => key!("shortcuts.title.squash_selected"),

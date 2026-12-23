@@ -453,6 +453,14 @@
           "description": "Select the oldest loaded commit in the graph. Command id: `graph_select_last`."
         },
         {
+          "const": "graph::GraphSelectPageDown",
+          "description": "Move down the graph by a screenful of commits. Command id: `graph_select_page_down`."
+        },
+        {
+          "const": "graph::GraphSelectPageUp",
+          "description": "Move up the graph by a screenful of commits. Command id: `graph_select_page_up`."
+        },
+        {
           "const": "graph::GraphExtendSelectionNext",
           "description": "Add the next commit in the graph to the selection. Command id: `graph_extend_selection_next`."
         },

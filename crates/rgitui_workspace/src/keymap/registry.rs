@@ -286,6 +286,10 @@ commands! {
         GraphSelectFirst ["home" in "GraphView && !modal", "g"] [hidden];
         /// Select the oldest loaded commit in the graph.
         GraphSelectLast ["end" in "GraphView && !modal", "shift-g"] [hidden];
+        /// Move down the graph by a screenful of commits.
+        GraphSelectPageDown ["pagedown" in "GraphView && !modal"] [hidden];
+        /// Move up the graph by a screenful of commits.
+        GraphSelectPageUp ["pageup" in "GraphView && !modal"] [hidden];
         /// Add the next commit in the graph to the selection.
         GraphExtendSelectionNext ["shift-down", "shift-j"] [hidden];
         /// Add the previous commit in the graph to the selection.
