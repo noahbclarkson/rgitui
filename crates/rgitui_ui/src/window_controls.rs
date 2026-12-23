@@ -72,7 +72,7 @@ impl RenderOnce for WindowControl {
             .w(px(28.))
             .h(px(28.))
             .cursor_pointer()
-            .content_center()
+            .items_center()
             .justify_center()
             .rounded(rgitui_theme::Radius::SMALL)
             .hover(move |s| gpui::Styled::bg(s, self.style.background_hover))
