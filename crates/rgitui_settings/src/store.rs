@@ -346,7 +346,7 @@ pub(crate) fn save(path: &Path, settings: &AppSettings, base: &mut Value) {
 fn try_save(path: &Path, settings: &AppSettings, base: &mut Value) -> std::io::Result<()> {
     let current = to_json(settings)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::create_private_dir_all(parent)?;
     }
     let _lock = lock_for_update(path);
     let merged = match read_file(path) {
@@ -412,7 +412,7 @@ pub(crate) struct InstanceLock {
 impl InstanceLock {
     pub(crate) fn acquire(config_path: &Path) -> Self {
         let parent = config_path.parent().unwrap_or(Path::new("."));
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::create_private_dir_all(parent);
         let Some(file) = open_lock_file(&parent.join("instance.lock")) else {
             return Self::assumed();
         };
@@ -459,21 +459,34 @@ fn resolve_link(path: &Path) -> PathBuf {
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     let target = resolve_link(path);
     let temporary = target.with_extension(format!("json.{}.tmp", std::process::id()));
-    let written = write_synced(&temporary, &target, text)
+    let written = write_synced(&temporary, text)
         .and_then(|()| std::fs::rename(&temporary, &target))
         // A file mounted on its own cannot be replaced, only written to.
-        .or_else(|_| std::fs::write(&target, text));
+        .or_else(|_| crate::write_private_file(&target, text.as_bytes()));
     let _ = std::fs::remove_file(&temporary);
     written
 }
 
-fn write_synced(temporary: &Path, target: &Path, text: &str) -> std::io::Result<()> {
-    let mut file = File::create(temporary)?;
-    if let Ok(existing) = std::fs::metadata(target) {
-        file.set_permissions(existing.permissions())?;
+fn write_synced(temporary: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(temporary)?;
+        crate::restrict_to_owner(&file, temporary);
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
     }
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+    #[cfg(not(unix))]
+    {
+        let mut file = File::create(temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    }
 }
 
 #[cfg(test)]
@@ -781,12 +794,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_file_is_written_where_it_points_and_keeps_its_mode() {
+    fn a_linked_file_is_written_where_it_points_and_made_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("dotfiles.json");
         std::fs::write(&target, "{}").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         let path = dir.path().join("settings.json");
         std::os::unix::fs::symlink("dotfiles.json", &path).unwrap();
 

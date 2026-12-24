@@ -476,6 +476,8 @@ pub struct SettingsView {
     confirm_destructive_operations: bool,
     auto_check_updates: bool,
     watch_all_worktrees: bool,
+    fetch_avatars: bool,
+    load_third_party_images: bool,
     terminal_command_editor: Entity<TextInput>,
     editor_command_editor: Entity<TextInput>,
     detected_terminals: Vec<DetectedApp>,
@@ -812,6 +814,8 @@ impl SettingsView {
             confirm_destructive_operations: settings.confirm_destructive_operations,
             auto_check_updates: settings.auto_check_updates,
             watch_all_worktrees: settings.watch_all_worktrees,
+            fetch_avatars: settings.fetch_avatars,
+            load_third_party_images: settings.load_third_party_images,
             terminal_command_editor,
             editor_command_editor,
             detected_terminals,
@@ -858,6 +862,8 @@ impl SettingsView {
             self.confirm_destructive_operations = s.confirm_destructive_operations;
             self.auto_check_updates = s.auto_check_updates;
             self.watch_all_worktrees = s.watch_all_worktrees;
+            self.fetch_avatars = s.fetch_avatars;
+            self.load_third_party_images = s.load_third_party_images;
             self.feedback_generation = self.feedback_generation.wrapping_add(1);
             self.feedback_message = None;
             self.feedback_is_error = false;
@@ -1056,6 +1062,8 @@ impl SettingsView {
                 self.confirm_destructive_operations;
             state.settings_mut().auto_check_updates = self.auto_check_updates;
             state.settings_mut().watch_all_worktrees = self.watch_all_worktrees;
+            state.settings_mut().fetch_avatars = self.fetch_avatars;
+            state.settings_mut().load_third_party_images = self.load_third_party_images;
             state.settings_mut().terminal_command = terminal_command.trim().to_string();
             state.settings_mut().editor_command = editor_command.trim().to_string();
             state.save()
@@ -1838,6 +1846,32 @@ impl SettingsView {
                     self.watch_all_worktrees,
                     |this, cx| {
                         this.watch_all_worktrees = !this.watch_all_worktrees;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                )),
+        );
+        section = section.child(
+            Self::setting_card(cx)
+                .child(Self::toggle_row(
+                    "fetch-avatars-toggle",
+                    t!("settings.fetch_avatars.title"),
+                    Some(t!("settings.fetch_avatars.description")),
+                    self.fetch_avatars,
+                    |this, cx| {
+                        this.fetch_avatars = !this.fetch_avatars;
+                        this.save_settings(cx);
+                    },
+                    cx,
+                ))
+                .child(Self::section_divider(cx))
+                .child(Self::toggle_row(
+                    "third-party-images-toggle",
+                    t!("settings.load_third_party_images.title"),
+                    Some(t!("settings.load_third_party_images.description")),
+                    self.load_third_party_images,
+                    |this, cx| {
+                        this.load_third_party_images = !this.load_third_party_images;
                         this.save_settings(cx);
                     },
                     cx,

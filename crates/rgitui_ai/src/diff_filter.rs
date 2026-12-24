@@ -4,7 +4,8 @@
 //! prompt withholds cannot be fetched by asking for it:
 //!
 //! - **Withheld**: anything [`denied_path`] refuses — credentials, keys, git
-//!   internals. Only its name and size go out.
+//!   internals. Only its name and size go out. So is a file that gains lines
+//!   the same diff takes out of one of those: a renamed or moved secret.
 //! - **Summarised**: lockfiles and generated files. They are real changes, but
 //!   their content says nothing a commit message needs and can be large enough
 //!   to crowd out every source file.
@@ -12,6 +13,8 @@
 //! The byte budget is shared fairly: the smallest files go in whole and the
 //! largest split what is left, instead of cutting the concatenated patch from
 //! the top, which let one early lockfile fill the whole budget.
+
+use std::collections::HashSet;
 
 use rgitui_git::PromptFileDiff;
 
@@ -64,6 +67,57 @@ pub fn withhold_reason(path: &str, generated: bool) -> Option<Withheld> {
     None
 }
 
+/// Which of `files` must stay out, in the same order, judged together.
+///
+/// A name alone says nothing about `.env` renamed to `settings.txt`, which
+/// arrives as one file deleted and another added. Rename detection would miss
+/// one edited heavily or in a very large change, so what counts is the content:
+/// a file that adds a line removed from a secret file is withheld as well.
+pub fn withheld_files(files: &[PromptFileDiff]) -> Vec<Option<Withheld>> {
+    let by_name: Vec<Option<Withheld>> = files
+        .iter()
+        .map(|file| withhold_reason(&file.path, file.generated))
+        .collect();
+    let removed: HashSet<&str> = files
+        .iter()
+        .zip(&by_name)
+        .filter(|(_, reason)| **reason == Some(Withheld::Secret))
+        .flat_map(|(file, _)| telling_lines(&file.patch, '-'))
+        .collect();
+    if removed.is_empty() {
+        return by_name;
+    }
+    files
+        .iter()
+        .zip(by_name)
+        .map(|(file, reason)| {
+            reason.or_else(|| {
+                telling_lines(&file.patch, '+')
+                    .any(|line| removed.contains(line))
+                    .then_some(Withheld::Secret)
+            })
+        })
+        .collect()
+}
+
+/// The lines of `patch` marked with `mark`, without marks and indentation.
+/// Lines too short to tell anything, such as a closing brace, are left out. A
+/// combined diff marks a line once per parent, so any mark counts.
+fn telling_lines(patch: &str, mark: char) -> impl Iterator<Item = &str> {
+    const MARKS: [char; 3] = ['+', '-', ' '];
+    patch
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| !line.starts_with("@@"))
+        .filter_map(move |line| {
+            let body = line.trim_start_matches(MARKS);
+            let marks = &line[..line.len() - body.len()];
+            let body = body.trim();
+            let telling = body.chars().filter(|c| c.is_alphanumeric()).count() >= 4;
+            (telling && marks.contains(mark)).then_some(body)
+        })
+}
+
 /// The one line that stands in for a withheld file.
 pub fn placeholder(path: &str, changed_lines: usize, reason: Withheld) -> String {
     let what = match reason {
@@ -87,7 +141,8 @@ const TRUNCATION_NOTE_RESERVE: usize = 96;
 pub fn render_files(files: &[PromptFileDiff], budget: usize) -> String {
     let texts: Vec<String> = files
         .iter()
-        .map(|file| match withhold_reason(&file.path, file.generated) {
+        .zip(withheld_files(files))
+        .map(|(file, withheld)| match withheld {
             Some(reason) => placeholder(&file.path, file.changed_lines(), reason),
             None => ensure_trailing_newline(&file.patch),
         })
@@ -135,15 +190,32 @@ pub fn fair_shares(lengths: &[usize], budget: usize) -> Vec<usize> {
 /// Split unified-diff output, as `git diff` or `git show` print it, into the
 /// text before the first file and one entry per file.
 ///
+/// A conflicted file or a merge is printed as a combined diff, headed
+/// `diff --cc` or `diff --combined`. Those start a file too: left in the
+/// preamble or in the file before, their content would skip the rules here.
+///
 /// Counts come from the `+`/`-` lines of each section; status and the
 /// generated flag are left for the caller.
 pub fn split_unified_diff(text: &str) -> (String, Vec<PromptFileDiff>) {
     let mut preamble = String::new();
     let mut files: Vec<PromptFileDiff> = Vec::new();
+    // A combined diff has one `+`/`-` column per parent, as many as its hunk
+    // header has `@` beyond the first. Zero until that header.
+    let mut combined_columns: Option<usize> = None;
     for line in text.split_inclusive('\n') {
-        if let Some(header) = line.strip_prefix("diff --git ") {
+        let combined_header = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "));
+        let path = match combined_header {
+            Some(header) => Some(header.trim_end().trim_matches('"').to_string()),
+            None => line
+                .strip_prefix("diff --git ")
+                .map(|header| path_from_header(header.trim_end())),
+        };
+        if let Some(path) = path {
+            combined_columns = combined_header.map(|_| 0);
             files.push(PromptFileDiff {
-                path: path_from_header(header.trim_end()),
+                path,
                 status: 'M',
                 patch: String::new(),
                 additions: 0,
@@ -156,7 +228,19 @@ pub fn split_unified_diff(text: &str) -> (String, Vec<PromptFileDiff>) {
             preamble.push_str(line);
             continue;
         };
-        if line.starts_with('+') && !line.starts_with("+++ ") {
+        if let Some(columns) = combined_columns.as_mut() {
+            if line.starts_with("@@@") {
+                *columns = line.bytes().take_while(|byte| *byte == b'@').count() - 1;
+            } else {
+                let marks = &line.as_bytes()[..line.len().min(*columns)];
+                if marks.contains(&b'+') {
+                    file.additions += 1;
+                } else if marks.contains(&b'-') {
+                    file.deletions += 1;
+                }
+            }
+            file.binary |= line.starts_with("Binary files ");
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
             file.additions += 1;
         } else if line.starts_with('-') && !line.starts_with("--- ") {
             file.deletions += 1;
@@ -274,6 +358,32 @@ mod tests {
         assert!(out.contains("+fn main() {}"));
     }
 
+    /// A name says nothing about where the content came from.
+    #[test]
+    fn lines_taken_out_of_a_secret_file_are_not_shown_in_another() {
+        let hunk = "@@ -1 +1 @@\n";
+        let files = [
+            file(
+                ".env",
+                &format!("--- a/.env\n+++ /dev/null\n{hunk}-TOKEN=hunter2\n-}}\n"),
+            ),
+            file(
+                "moved.txt",
+                &format!("{hunk}+# now here\n+  TOKEN=hunter2\r\n"),
+            ),
+            file("merged.txt", &format!("@@{hunk}++TOKEN=hunter2\n")),
+            // Neither a brace nor a header line makes a file a moved secret.
+            file(
+                "src/gone.rs",
+                &format!("--- a/src/gone.rs\n+++ /dev/null\n{hunk}-fn gone() {{\n"),
+            ),
+            file("src/main.rs", &format!("{hunk}+fn main() {{\n+}}\n")),
+        ];
+        let secret = Some(Withheld::Secret);
+        assert_eq!(withheld_files(&files), [secret, secret, secret, None, None]);
+        assert!(!render_files(&files, 40_000).contains("hunter2"));
+    }
+
     /// A lockfile bump early in path order used to fill the whole budget
     /// before any source file was reached.
     #[test]
@@ -338,6 +448,24 @@ mod tests {
         assert_eq!((files[0].additions, files[0].deletions), (1, 1));
         assert_eq!(files[1].path, "src/x.rs");
         assert!(files[1].patch.starts_with("diff --git"));
+    }
+
+    /// Git prints conflicted files as `diff --cc`, before or after the others.
+    #[test]
+    fn a_combined_diff_is_a_file_of_its_own() {
+        let env = "diff --cc app/.env\nindex 1,2..0\n--- a/app/.env\n+++ b/app/.env\n\
+                   @@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +A=hunter2\n++=======\n+ A=hunter3\n++>>>>>>> side\n";
+        let source =
+            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1 @@\n+fn x() {}\n";
+        for text in [format!("{env}{source}"), format!("{source}{env}")] {
+            let (preamble, files) = split_unified_diff(&text);
+            assert_eq!(preamble, "");
+            assert_eq!(files.len(), 2);
+            let out = render_files(&files, 40_000);
+            assert!(!out.contains("hunter"), "{out}");
+            assert!(out.contains("[app/.env: 5 lines changed, content withheld]"));
+            assert!(out.contains("+fn x() {}"));
+        }
     }
 
     #[test]

@@ -3,9 +3,43 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use gpui::Global;
+use gpui::{App, Global};
+use rgitui_settings::SettingsState;
 
 static DISK_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// A short identifier for an email address that is safe to log: the first
+/// character of the local part and the domain, never the full address.
+pub fn redact_email(email: &str) -> String {
+    let email = email.trim();
+    match email.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+            let first = local.chars().next().unwrap_or('*');
+            format!("{first}***@{domain}")
+        }
+        _ => "***".to_string(),
+    }
+}
+
+/// Whether the user lets rgitui fetch avatars. Off when no settings global has
+/// been installed yet.
+pub fn avatars_enabled(cx: &App) -> bool {
+    cx.try_global::<SettingsState>()
+        .is_some_and(|state| state.settings().fetch_avatars)
+}
+
+/// The picture to draw for `email`, or `None` while avatars are off.
+///
+/// Views ask here and not the cache itself: the cache file outlives the
+/// setting, and drawing a remembered URL downloads the image again.
+pub fn shown_avatar_url(email: &str, cx: &App) -> Option<String> {
+    if !avatars_enabled(cx) {
+        return None;
+    }
+    cx.try_global::<AvatarCache>()?
+        .avatar_url(email)
+        .map(str::to_string)
+}
 
 /// How long "this address has no picture anywhere" stands before the sources
 /// are asked again, in seconds.
@@ -269,7 +303,7 @@ impl AvatarCache {
     pub fn set_resolved(&mut self, email: String, url: String) {
         log::debug!(
             "AvatarCache::set_resolved: email={} cache_size={}",
-            email,
+            redact_email(&email),
             self.cache.len()
         );
         self.pending.remove(&email);
@@ -300,14 +334,17 @@ impl AvatarCache {
 
     /// Record that no source has a picture for `email`, as of `checked_at`.
     pub fn set_not_found(&mut self, email: String, checked_at: u64) {
-        log::debug!("AvatarCache::set_not_found: email={}", email);
+        log::debug!("AvatarCache::set_not_found: email={}", redact_email(&email));
         self.set_unresolved(email, AvatarState::NotFound { checked_at });
     }
 
     /// Record that `email` could not be looked up for now, and when to try
     /// again. Not persisted: the next session asks afresh.
     pub fn set_unavailable(&mut self, email: String, retry_at: u64) {
-        log::debug!("AvatarCache::set_unavailable: email={}", email);
+        log::debug!(
+            "AvatarCache::set_unavailable: email={}",
+            redact_email(&email)
+        );
         self.set_unresolved(email, AvatarState::Unavailable { retry_at });
     }
 
@@ -315,7 +352,10 @@ impl AvatarCache {
         self.pending.remove(&email);
         // Don't waste capacity on unresolved entries when the cache is full.
         if self.cache.len() >= Self::MAX_ENTRIES && !self.cache.contains_key(&email) {
-            log::debug!("AvatarCache: skipped (at capacity), email={}", email);
+            log::debug!(
+                "AvatarCache: skipped (at capacity), email={}",
+                redact_email(&email)
+            );
             return;
         }
         if let Some(pos) = self.order.iter().position(|k| k == &email) {
@@ -346,7 +386,7 @@ fn remove_if_present(path: &Path) {
 /// so a reader never sees half a file. Returns whether it landed.
 fn write_atomically(path: &Path, content: &str) -> bool {
     if let Some(parent) = path.parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
+        if let Err(error) = rgitui_settings::create_private_dir_all(parent) {
             log::warn!("Could not create {}: {error}", parent.display());
             return false;
         }
@@ -359,7 +399,7 @@ fn write_atomically(path: &Path, content: &str) -> bool {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    if let Err(error) = fs::write(&tmp_path, content) {
+    if let Err(error) = rgitui_settings::write_private_file(&tmp_path, content.as_bytes()) {
         log::warn!("Could not write {}: {error}", tmp_path.display());
         return false;
     }
@@ -519,6 +559,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_redacted_email_hides_the_full_address() {
+        let redacted = redact_email("alice@example.com");
+        assert_eq!(redacted, "a***@example.com");
+        assert!(!redacted.contains("alice"));
+        assert_eq!(redact_email("not-an-address"), "***");
+        assert_eq!(redact_email("@example.com"), "***");
+    }
+
     // --- AvatarCache in-memory behaviour tests ---
 
     #[test]
@@ -629,6 +678,26 @@ mod tests {
         assert_eq!(cache.order.len(), 2);
         assert_eq!(cache.order[0], "2@example.com");
         assert_eq!(cache.order[1], "1@example.com");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_cache_file_and_new_directory_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rgitui_avatar_mode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("nested");
+        let path = dir.join("avatars.tsv");
+        assert!(write_atomically(&path, "a=b\n"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

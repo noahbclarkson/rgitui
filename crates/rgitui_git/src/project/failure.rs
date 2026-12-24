@@ -22,6 +22,9 @@ pub enum AuthTransport {
 pub enum AuthFailureReason {
     /// Git had no credentials to send and was not allowed to ask.
     NoCredentials,
+    /// The remote is on plain `http://` and wants credentials. Saved ones are
+    /// not offered there.
+    InsecureTransport,
     /// The remote refused the credentials it was given.
     Rejected,
     /// The token works but lacks the `workflow` scope a push touching

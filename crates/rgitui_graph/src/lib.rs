@@ -28,9 +28,9 @@ use rgitui_settings::{
 };
 use rgitui_theme::{rems_from_px, scaled_px, ActiveTheme, Color, StyledExt};
 use rgitui_ui::{
-    AvatarCache, Badge, Button, ButtonSize, CheckState, Checkbox, ContextMenu, ContextMenuItem,
-    EmptyState, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize, MotionDuration,
-    MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
+    shown_avatar_url, Badge, Button, ButtonSize, CheckState, Checkbox, ContextMenu,
+    ContextMenuItem, EmptyState, EnterFrom, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+    MotionDuration, MotionExt, Scrollbar, Spinner, SpinnerSize, Tooltip,
 };
 
 use crate::menu::MenuContext;
@@ -543,7 +543,7 @@ fn column_resize_handle(id: &'static str, line: gpui::Hsla) -> gpui::Stateful<gp
 /// The top and bottom are clipped as well as the sides. Lines used to run a few
 /// pixels into the neighbouring rows to join them, but anything a row paints
 /// past its bounds chains gpui's draw order onto the next row, which stops the
-/// curves of different rows sharing a render pass (see `paint`). Lanes are
+/// curves of different rows sharing a draw call (see `paint`). Lanes are
 /// unrounded quads, which the shader does not antialias, so lane segments in
 /// adjacent rows meet without a seam and need no overlap.
 fn graph_cell_mask(bounds: Bounds<Pixels>) -> ContentMask<Pixels> {
@@ -707,7 +707,7 @@ fn paint_node_dot(
 }
 
 /// Paints a straight stretch of lane. Most of a wide graph is these, and a quad
-/// skips the tessellation and multisampled pass a path goes through.
+/// skips the binning and per-pixel coverage a path goes through.
 fn paint_vertical_lane(
     window: &mut Window,
     x: Pixels,
@@ -3950,10 +3950,7 @@ impl Render for GraphView {
                                     .size_full(),
                                 )
                                 .when(avatar_here, |cell| {
-                                    let avatar_url = cx
-                                        .try_global::<AvatarCache>()
-                                        .and_then(|cache| cache.avatar_url(&author_email))
-                                        .map(|url| url.to_string());
+                                    let avatar_url = shown_avatar_url(&author_email, cx);
                                     let (left, top, size) =
                                         graph_avatar_bounds(node_x, row_height, compact_mul);
                                     // Ringed in the lane's colour, which ties the
@@ -4145,10 +4142,7 @@ impl Render for GraphView {
                                     .overflow_x_hidden()
                                     .tooltip(Tooltip::text(author_tooltip))
                                     .when(avatar_by_author, |el| {
-                                        let avatar_url = cx
-                                            .try_global::<AvatarCache>()
-                                            .and_then(|cache| cache.avatar_url(&author_email))
-                                            .map(|url| url.to_string());
+                                        let avatar_url = shown_avatar_url(&author_email, cx);
                                         el.child(render_author_avatar(
                                             avatar_url,
                                             initials.clone(),

@@ -583,9 +583,44 @@ easier to read and to use from the keyboard.
 - **A repository opened through a symbolic link is recognised as the one it
   is.** Reopening a workspace brings the right tab to the front, and opening
   the repository again no longer adds a second tab.
+- **The window buttons on Linux are centred.** The minimise, maximise and close
+  icons sat at the top of their buttons.
 - **The Settings window has a title bar on GNOME Wayland.** It had none, so it
   could not be dragged and only Escape closed it. The main window can now be
   dragged by its title bar there too.
+
+### Security
+
+- **Author email addresses are no longer sent to GitHub's search.** Avatars
+  come from GitHub for its no-reply addresses, and from Gravatar, asked with a
+  hash, for the others. Some authors show their initials again as a result.
+  *Fetch Avatars* in Settings turns every one of these requests off.
+- **Images in pull requests, issues and comments load by themselves only when
+  GitHub hosts them.** One on another site shows a button that loads it, so a
+  comment can no longer record who reads it. *Load Images From Other Sites* in
+  Settings brings the old behaviour back.
+- **Links in Markdown open only web and mail addresses.** A comment can no
+  longer link to a local file or into another app.
+- **The AI is shown fewer secrets.** Conflicted files, merges and renamed files
+  are filtered like any other diff, so a renamed `.env` is no longer sent under
+  its new name. Files named by git object are refused, and a `README.md` or
+  `CLAUDE.md` that is really a link to `.env`, `.git/config` or an ignored file
+  is not read. More kinds of credential files are known.
+- **An AI key never follows a redirect** to another address. The error says to
+  enter the final address in Settings.
+- **A saved token goes only to the host it belongs to.** Remote addresses are
+  parsed strictly. A remote on plain `http://` is not offered one, and the
+  message now says that instead of claiming there is no saved sign-in.
+- **Settings and caches are written so that only you can read them.** Logs and
+  messages leave out email addresses and the credentials in a clone address.
+- **Release builds use pinned actions and tools**, and only the job that
+  publishes a release may write to the repository.
+
+### Internal
+
+- **GPUI comes from its own repository, at v0.3.0,** in place of a commit of
+  Zed's. Curves in the graph no longer need a separate full-window pass.
+- The app exits with an error that says why when its window cannot open.
 
 ## [0.6.1] - 2026-12-12
 

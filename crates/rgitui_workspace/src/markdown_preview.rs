@@ -11,7 +11,7 @@ use gpui::{AnyElement, App, Div, ElementId, Stateful};
 use rgitui_diff::{DocumentText, MarkdownBlock, MarkdownRenderer};
 
 use crate::markdown_view::{
-    render_markdown_with, MarkdownOptions, MarkdownScale, MarkdownSelection,
+    render_markdown_with, MarkdownOptions, MarkdownScale, MarkdownSelection, RemoteImages,
 };
 
 /// Renders preview blocks, and holds the text selection that can run across
@@ -38,7 +38,7 @@ impl MarkdownRenderer for PreviewRenderer {
             image_resolver: Some(std::rc::Rc::new(move |destination: &str| {
                 images(destination)
             })),
-            load_remote_images: false,
+            remote_images: RemoteImages::Never,
             selection: Some(self.selection.scope(block.scope)),
             ..MarkdownOptions::default()
         };

@@ -23,7 +23,9 @@ use parse::Document;
 use render::Renderer;
 
 pub use markdown_selection::{MarkdownSelection, SelectionScope};
-pub use render::{GithubRepoRef, ImageResolver, MarkdownFlavor, MarkdownOptions, MarkdownScale};
+pub use render::{
+    GithubRepoRef, ImageResolver, MarkdownFlavor, MarkdownOptions, MarkdownScale, RemoteImages,
+};
 
 const MARKDOWN_CACHE_MAX_ENTRIES: usize = 128;
 const MARKDOWN_CACHE_MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -103,6 +105,19 @@ pub fn render_markdown(text: &str, cx: &App) -> AnyElement {
     render_markdown_with(text, &MarkdownOptions::default(), cx)
 }
 
+/// What a body from GitHub does with its images, going by the settings. Only
+/// GitHub's own when no settings global has been installed yet.
+pub fn github_images(cx: &App) -> RemoteImages {
+    let anywhere = cx
+        .try_global::<rgitui_settings::SettingsState>()
+        .is_some_and(|state| state.settings().load_third_party_images);
+    if anywhere {
+        RemoteImages::Anywhere
+    } else {
+        RemoteImages::GithubOnly
+    }
+}
+
 /// Render `text` as Markdown with the given options. A single block renders
 /// with no margin of its own, so callers that lay blocks out themselves own
 /// the space between them.
@@ -141,6 +156,25 @@ pub fn markdown_plain_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_from_other_sites_follow_the_setting() {
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            assert_eq!(github_images(cx), RemoteImages::GithubOnly);
+            rgitui_settings::init_test(cx);
+            assert_eq!(github_images(cx), RemoteImages::GithubOnly);
+            cx.global_mut::<rgitui_settings::SettingsState>()
+                .settings_mut()
+                .load_third_party_images = true;
+            assert_eq!(github_images(cx), RemoteImages::Anywhere);
+        });
+        // Anything that is not a body from GitHub, such as a file's preview.
+        assert_eq!(
+            MarkdownOptions::default().remote_images,
+            RemoteImages::Never
+        );
+    }
 
     #[test]
     fn markdown_cache_reuses_parsed_documents() {

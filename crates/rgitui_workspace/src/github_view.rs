@@ -409,8 +409,8 @@ impl DetailHeader<'_> {
     }
 }
 
-/// A 16px author picture, or the author's initial while it loads or when
-/// there is none.
+/// A 16px author picture, or the author's initial while it loads, when there
+/// is none, or while fetching avatars is off.
 pub(crate) fn avatar(url: Option<&str>, name: &str, size: gpui::Rems, cx: &App) -> AnyElement {
     let colors = cx.colors();
     let initial: SharedString = name
@@ -432,7 +432,7 @@ pub(crate) fn avatar(url: Option<&str>, name: &str, size: gpui::Rems, cx: &App) 
             .child(initial)
             .into_any_element()
     };
-    let content = match url {
+    let content = match url.filter(|_| rgitui_ui::avatars_enabled(cx)) {
         Some(url) => {
             let loading = initial.clone();
             let failed = initial.clone();
@@ -470,6 +470,7 @@ pub(crate) fn comment_thread(
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
+    let remote_images = crate::markdown_view::github_images(cx);
     let mut thread = div().v_flex().w_full();
     for (ix, comment) in comments.iter().enumerate() {
         let when = comment.created.map(|created| {
@@ -482,7 +483,7 @@ pub(crate) fn comment_thread(
         let options = MarkdownOptions {
             flavor: MarkdownFlavor::Comment,
             github: github.clone(),
-            load_remote_images: true,
+            remote_images,
             // Scope 0 is the title and 1 the body; comments follow in order.
             selection: Some(selection.scope(2 + ix as u64)),
             ..MarkdownOptions::default()

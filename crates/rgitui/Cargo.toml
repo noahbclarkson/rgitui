@@ -45,7 +45,10 @@ log.workspace = true
 env_logger.workspace = true
 git2.workspace = true
 http_client.workspace = true
-reqwest_client.workspace = true
+bytes.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
 rust-embed.workspace = true
 
 [dev-dependencies]
@@ -53,6 +56,7 @@ git2.workspace = true
 chrono.workspace = true
 rgitui_git.workspace = true
 rgitui_test_support.workspace = true
+semver.workspace = true
 
 [build-dependencies]
 winresource = "0.1.31"
