@@ -583,6 +583,9 @@ easier to read and to use from the keyboard.
 - **A repository opened through a symbolic link is recognised as the one it
   is.** Reopening a workspace brings the right tab to the front, and opening
   the repository again no longer adds a second tab.
+- **The Settings window has a title bar on GNOME Wayland.** It had none, so it
+  could not be dragged and only Escape closed it. The main window can now be
+  dragged by its title bar there too.
 
 ## [0.6.1] - 2026-12-12
 

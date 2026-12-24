@@ -195,10 +195,11 @@ impl Render for SettingsWindow {
             .size_full()
             .font(ui_font)
             .bg(background)
-            .when(crate::CLIENT_CAPTION, |el| {
-                el.child(crate::TitleBar::window_caption(
-                    crate::settings_window_title(),
-                ))
+            .when(crate::title_bar::draws_window_caption(window), |el| {
+                el.child(
+                    crate::TitleBar::window_caption(crate::settings_window_title())
+                        .on_close(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                )
             })
             // No footer: the window has a title bar with a close button, and
             // Esc closes it too.

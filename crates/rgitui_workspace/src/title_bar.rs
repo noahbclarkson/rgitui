@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
     div, px, App, ClickEvent, Decorations, FontFallbacks, MouseButton, MouseDownEvent,
-    SharedString, Window, WindowControlArea,
+    MouseMoveEvent, SharedString, Window, WindowControlArea,
 };
 use rgitui_i18n::t;
 use rgitui_theme::{ActiveTheme, Color, StyledExt};
@@ -23,6 +23,13 @@ use crate::CommandId;
 /// platform still hit-tests as caption buttons, so snap layouts, double-click
 /// to maximise and the system menu keep working.
 pub const CLIENT_CAPTION: bool = cfg!(target_os = "windows");
+
+/// Whether `window` has no caption unless the app draws one: always on
+/// Windows, and on Linux where the compositor leaves decorations to the app,
+/// as GNOME does on Wayland. Only known once the window is open.
+pub(crate) fn draws_window_caption(window: &Window) -> bool {
+    CLIENT_CAPTION || matches!(window.window_decorations(), Decorations::Client { .. })
+}
 
 /// The settings window's title: the platform's window title and, where the
 /// app draws the caption, the text in it. One string so the two cannot drift.
@@ -67,6 +74,8 @@ pub struct TitleBar {
     /// Shown in place of the repository and branch by a window that is not
     /// the workspace (the settings window).
     window_title: Option<SharedString>,
+    /// Replaces what the close button drawn on Linux does.
+    on_close: Option<ClickHandler>,
     /// Whether to show the command palette and help hints.
     hints: bool,
 }
@@ -99,6 +108,7 @@ impl TitleBar {
             on_help_click: None,
             panel_toggles: None,
             window_title: None,
+            on_close: None,
             hints: true,
         }
     }
@@ -167,14 +177,24 @@ impl TitleBar {
     }
 
     /// The caption of a secondary window: its title as the drag area and the
-    /// caption buttons, nothing else. Only needed where [`CLIENT_CAPTION`] is
-    /// set; elsewhere the platform draws the caption.
+    /// caption buttons, nothing else. Only needed where
+    /// [`draws_window_caption`] says so; elsewhere the platform draws it.
     pub fn window_caption(title: impl Into<SharedString>) -> Self {
         Self {
             window_title: Some(title.into()),
             hints: false,
             ..Self::home()
         }
+    }
+
+    /// What the close button drawn on Linux does, for a window with something
+    /// to save first. The Windows button goes through the system's own close.
+    pub fn on_close(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_close = Some(Box::new(handler));
+        self
     }
 
     pub fn has_changes(mut self, has_changes: bool) -> Self {
@@ -538,8 +558,24 @@ impl RenderOnce for TitleBar {
         // On Linux with server decorations, the WM owns the window controls so we
         // don't render them here. On client decorations we render them.
         if matches!(window.window_decorations(), Decorations::Client { .. }) {
+            // The move starts once the pointer moves with the button down, not
+            // on the press: the compositor takes the pointer over from there.
+            let pressed = window.use_keyed_state("title-bar-pressed", cx, |_, _| false);
+            let pressed_on_move = pressed.clone();
+            bar = bar
+                .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
+                    pressed.update(cx, |pressed, _| *pressed = true);
+                })
+                .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+                    let was_pressed =
+                        pressed_on_move.update(cx, |pressed, _| std::mem::take(pressed));
+                    if was_pressed && event.pressed_button == Some(MouseButton::Left) {
+                        window.start_window_move();
+                    }
+                });
+
             // Window controls on the left (Linux CSD convention)
-            bar = bar.child(
+            bar = bar.child(claim_presses(
                 div()
                     .h_flex()
                     .pl(px(8.))
@@ -558,8 +594,11 @@ impl RenderOnce for TitleBar {
                         },
                         cx,
                     ))
-                    .child(WindowControl::new("close", WindowControlType::Close, cx)),
-            );
+                    .child(
+                        WindowControl::new("close", WindowControlType::Close, cx)
+                            .on_close(self.on_close),
+                    ),
+            ));
         }
 
         let mut identity = div().h_flex().min_w_0().pl(px(12.)).gap(px(6.)).child(

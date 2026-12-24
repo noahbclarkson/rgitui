@@ -4,7 +4,9 @@
 
 use crate::{Icon, IconName, IconSize};
 use gpui::prelude::*;
-use gpui::{div, px, App, ElementId, Hsla, RenderOnce, Styled, Window};
+use gpui::{div, px, App, ClickEvent, ElementId, Hsla, RenderOnce, Styled, Window};
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 pub enum WindowControlType {
@@ -46,6 +48,7 @@ pub struct WindowControl {
     id: ElementId,
     control_type: WindowControlType,
     style: WindowControlStyle,
+    on_close: Option<ClickHandler>,
 }
 
 impl WindowControl {
@@ -54,7 +57,15 @@ impl WindowControl {
             id: id.into(),
             control_type,
             style: WindowControlStyle::new(cx),
+            on_close: None,
         }
+    }
+
+    /// What the close button does instead of removing the window at once, for
+    /// a window with something to save first.
+    pub fn on_close(mut self, handler: Option<ClickHandler>) -> Self {
+        self.on_close = handler;
+        self
     }
 }
 
@@ -77,14 +88,17 @@ impl RenderOnce for WindowControl {
             .rounded(rgitui_theme::Radius::SMALL)
             .hover(move |s| gpui::Styled::bg(s, self.style.background_hover))
             .active(move |s| gpui::Styled::bg(s, self.style.background_hover))
-            .on_click(move |_, window: &mut Window, cx: &mut App| {
+            .on_click(move |event, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 match self.control_type {
                     WindowControlType::Minimize => window.minimize_window(),
                     WindowControlType::Restore | WindowControlType::Maximize => {
                         window.zoom_window()
                     }
-                    WindowControlType::Close => window.remove_window(),
+                    WindowControlType::Close => match &self.on_close {
+                        Some(on_close) => on_close(event, window, cx),
+                        None => window.remove_window(),
+                    },
                 }
             })
             .child(icon)
