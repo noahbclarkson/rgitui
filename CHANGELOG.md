@@ -585,6 +585,9 @@ easier to read and to use from the keyboard.
   the repository again no longer adds a second tab.
 - **The window buttons on Linux are centred.** The minimise, maximise and close
   icons sat at the top of their buttons.
+- **The Settings window has a title bar on GNOME Wayland.** It had none, so it
+  could not be dragged and only Escape closed it. The main window can now be
+  dragged by its title bar there too.
 
 ### Security
 
