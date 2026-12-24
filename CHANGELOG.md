@@ -613,6 +613,12 @@ easier to read and to use from the keyboard.
 - **Release builds use pinned actions and tools**, and only the job that
   publishes a release may write to the repository.
 
+### Internal
+
+- **GPUI comes from its own repository, at v0.3.0,** in place of a commit of
+  Zed's. Curves in the graph no longer need a separate full-window pass.
+- The app exits with an error that says why when its window cannot open.
+
 ## [0.6.1] - 2026-12-12
 
 Diffs gain text selection and view options, the interface gets new fonts,

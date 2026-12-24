@@ -1,12 +1,11 @@
 //! Graph primitives drawn as quads wherever a quad can draw them.
 //!
-//! gpui rasterizes every run of paths it cannot merge into a full-window,
-//! multisampled intermediate texture, then resolves and composites it. One such
-//! pass is cheap on a discrete GPU and expensive on an integrated one: on a
-//! Ryzen laptop, nine per frame (what the graph used to produce with a handful
-//! of rows on screen) was enough to back frames up in the GPU queue and push
-//! hover feedback 50–150ms behind the pointer. Quads, by contrast, are instanced
-//! and nearly free.
+//! A path costs more than a quad: gpui cuts it into tiles on the CPU each time it
+//! is painted, and the shader then works out the coverage of every pixel in them
+//! from the curves. Quads are instanced and nearly free. (Before gpui 0.3 the
+//! difference was far larger. Every run of paths that could not be merged took a
+//! full-window multisampled pass, and nine of those per frame were enough to
+//! push hover feedback 50–150ms behind the pointer on an integrated GPU.)
 //!
 //! So the rules for graph painting are:
 //!
@@ -14,10 +13,10 @@
 //!   curves, and the small chevron beside a pinned node, are paths.
 //! - Nothing a row paints leaves that row's bounds. gpui orders primitives by
 //!   which earlier ones they overlap; a line that overshoots into the next row
-//!   chains every row's draw order onto the one above, and paths at different
-//!   orders separated by text cannot share a pass. Kept inside its row, every
-//!   row's curves land on the same few orders and gpui draws all of them in one
-//!   or two passes however many rows are visible.
+//!   chains every row's draw order onto the one above, and primitives at
+//!   different orders cannot share a draw call. Kept inside its row, every row's
+//!   curves land on the same few orders and gpui draws all of them in one or two
+//!   calls however many rows are visible.
 //!
 //! Unrounded, borderless quads take the shader's no-antialiasing fast path, so
 //! line segments in adjacent rows tile without a seam.

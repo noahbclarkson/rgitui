@@ -39,13 +39,17 @@ fn changelog_releases() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-fn parse_version(version: &str) -> (u64, u64, u64) {
-    let mut parts = version.split('.').map(|part| {
-        part.parse::<u64>()
-            .unwrap_or_else(|_| panic!("unparseable version {version}"))
-    });
-    let mut next = || parts.next().unwrap_or(0);
-    (next(), next(), next())
+/// A version in the order releases come out: `0.7.0-rc.1` before `0.7.0`.
+fn parse_version(version: &str) -> semver::Version {
+    version
+        .parse()
+        .unwrap_or_else(|error| panic!("unparseable version {version}: {error}"))
+}
+
+#[test]
+fn a_release_candidate_comes_before_its_release() {
+    assert!(parse_version("0.6.1") < parse_version("0.7.0-rc.1"));
+    assert!(parse_version("0.7.0-rc.1") < parse_version("0.7.0"));
 }
 
 #[test]

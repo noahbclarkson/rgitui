@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+mod reqwest_client;
+
 // ---------------------------------------------------------------------------
 // AppRoot – transitions from splash screen to workspace
 // ---------------------------------------------------------------------------
@@ -647,27 +649,36 @@ fn main() {
 
         // The window opens with only the splash in it. Everything slow waits
         // for the splash to reach the screen.
-        let window = cx
-            .open_window(options, |window, cx| {
-                // Auto appearance switches theme when the system does.
-                rgitui_theme::follow_window_appearance(window, cx);
-                let root = cx.new(|cx| AppRoot {
-                    splash: Some(cx.new(rgitui_workspace::SplashScreen::new)),
-                    workspace: None,
-                    transitioning: false,
-                    maximize_on_show,
-                    needs_maximize: false,
-                    bounds_subscription: None,
-                    placement_save: None,
-                    focus: cx.focus_handle(),
+        let opened = cx.open_window(options, move |window, cx| {
+            // Auto appearance switches theme when the system does.
+            rgitui_theme::follow_window_appearance(window, cx);
+            let root = cx.new(|cx| AppRoot {
+                splash: Some(cx.new(rgitui_workspace::SplashScreen::new)),
+                workspace: None,
+                transitioning: false,
+                maximize_on_show,
+                needs_maximize: false,
+                bounds_subscription: None,
+                placement_save: None,
+                focus: cx.focus_handle(),
+            });
+            AppRoot::open_workspace_after_first_frame(root.downgrade(), init, window);
+            root
+        });
+        cx.spawn(async move |cx| match opened.await {
+            Ok(window) => {
+                log_startup("window opened");
+                cx.update(|cx| {
+                    rgitui_workspace::app::quit_when_closed(window.window_id(), cx);
                 });
-                AppRoot::open_workspace_after_first_frame(root.downgrade(), init, window);
-                root
-            })
-            .expect("Failed to open window");
-        log_startup("window opened");
-
-        rgitui_workspace::app::quit_when_closed(window.window_id(), cx);
+            }
+            Err(error) => {
+                log::error!("failed to open window: {error:#}");
+                eprintln!("rgitui could not open its window: {error:#}");
+                std::process::exit(1);
+            }
+        })
+        .detach();
     });
 }
 

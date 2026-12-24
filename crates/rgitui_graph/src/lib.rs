@@ -543,7 +543,7 @@ fn column_resize_handle(id: &'static str, line: gpui::Hsla) -> gpui::Stateful<gp
 /// The top and bottom are clipped as well as the sides. Lines used to run a few
 /// pixels into the neighbouring rows to join them, but anything a row paints
 /// past its bounds chains gpui's draw order onto the next row, which stops the
-/// curves of different rows sharing a render pass (see `paint`). Lanes are
+/// curves of different rows sharing a draw call (see `paint`). Lanes are
 /// unrounded quads, which the shader does not antialias, so lane segments in
 /// adjacent rows meet without a seam and need no overlap.
 fn graph_cell_mask(bounds: Bounds<Pixels>) -> ContentMask<Pixels> {
@@ -707,7 +707,7 @@ fn paint_node_dot(
 }
 
 /// Paints a straight stretch of lane. Most of a wide graph is these, and a quad
-/// skips the tessellation and multisampled pass a path goes through.
+/// skips the binning and per-pixel coverage a path goes through.
 fn paint_vertical_lane(
     window: &mut Window,
     x: Pixels,
