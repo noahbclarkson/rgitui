@@ -63,6 +63,7 @@ rgitui is a desktop Git client that draws its whole interface on the GPU. There 
 
 - **Stage, unstage and discard** whole files, hunks or single lines
 - **Commit and amend** with your Git hooks running as Git runs them (and a *Skip hooks* box for when you need it)
+- **Change the message of an unpushed commit** from its right-click menu in the graph, leaving staged and unstaged changes alone
 - **Signing** with GPG or SSH, following your Git configuration
 - **Commit message help**: length guides at 50 and 72 characters, co-authors, and a pasted message split into summary and description
 - **AI commit messages** from the staged diff, with *Suggest 3* for alternatives and your own instructions, language and style

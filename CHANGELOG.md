@@ -90,6 +90,11 @@ easier to read and to use from the keyboard.
   which branch moves; *Interactive rebase from here…* starts a rebase; and
   what could not work on that commit is left out, such as *View on GitHub*
   without a GitHub remote.
+- **Change the message of an unpushed commit.** The graph's right-click
+  menu offers *Change commit message* for commits that no remote-tracking
+  branch reaches. The latest commit leaves staged and unstaged changes
+  where they are; an earlier one rewrites it and the commits after it on
+  the current branch.
 - Searching the graph finds a commit by its hash, short or full.
 - Page Up and Page Down move through the graph by a screenful.
 - Double-click a column edge in the graph's header to give the column its
