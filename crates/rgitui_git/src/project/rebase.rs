@@ -106,7 +106,9 @@ fn write_plan(repo: &Repository, entries: &[RebasePlanEntry], dir: &Path) -> Res
     let mut todo = String::new();
     for (index, entry) in entries.iter().rev().enumerate() {
         let command = match &entry.action {
-            RebaseEntryAction::Pick | RebaseEntryAction::Reword(_) => "pick",
+            RebaseEntryAction::Pick
+            | RebaseEntryAction::Reword(_)
+            | RebaseEntryAction::RewordMessage(_) => "pick",
             RebaseEntryAction::Squash => "squash",
             RebaseEntryAction::Fixup => "fixup",
             RebaseEntryAction::Drop => "drop",
@@ -115,12 +117,21 @@ fn write_plan(repo: &Repository, entries: &[RebasePlanEntry], dir: &Path) -> Res
         let subject = entry.message.lines().next().unwrap_or_default();
         todo.push_str(&format!("{command} {} {subject}\n", entry.oid));
 
-        let RebaseEntryAction::Reword(subject) = &entry.action else {
-            continue;
-        };
         let commit = repo.find_commit(git2::Oid::from_str(&entry.oid)?)?;
-        let message = String::from_utf8_lossy(commit.message_raw_bytes());
-        let Some(message) = with_subject(&message, subject) else {
+        let original = String::from_utf8_lossy(commit.message_raw_bytes());
+        let message = match &entry.action {
+            RebaseEntryAction::Reword(subject) => with_subject(&original, subject),
+            RebaseEntryAction::RewordMessage(message) => {
+                let message = message.trim_end();
+                if message.trim().is_empty() || message == original.trim_end() {
+                    None
+                } else {
+                    Some(format!("{message}\n"))
+                }
+            }
+            _ => continue,
+        };
+        let Some(message) = message else {
             continue;
         };
         let name = format!("reword-{index}");
@@ -562,6 +573,31 @@ mod tests {
             "2nd `$(id)`\n\n# not a comment\n\nCo-authored-by: A <a@example.com>"
         );
         assert_eq!(messages[2], "1st\n\nWhy one.\n\nChange-Id: I111");
+    }
+
+    #[test]
+    fn a_full_message_reword_replaces_the_subject_body_and_trailers() {
+        let repo = history(&["one\n\nold body\n\nChange-Id: I1\n", "two"]);
+        let unchanged = repo.head_oid();
+        let plan = plan(
+            &repo,
+            vec![
+                RebaseEntryAction::Pick,
+                RebaseEntryAction::RewordMessage(
+                    "one reworded\n\nnew body\n\nChange-Id: I2".into(),
+                ),
+            ],
+        );
+
+        let outcome = run_rebase_plan(repo.path(), &plan).unwrap();
+
+        assert_eq!(outcome, RebaseOutcome::Finished);
+        assert_ne!(repo.head_oid(), unchanged);
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%B", "HEAD~1"]),
+            "one reworded\n\nnew body\n\nChange-Id: I2"
+        );
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "HEAD"]), "two");
     }
 
     #[test]

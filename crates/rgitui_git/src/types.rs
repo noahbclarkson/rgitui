@@ -840,6 +840,8 @@ pub enum RebaseEntryAction {
     Pick,
     /// Give the commit this subject, keeping the rest of its message.
     Reword(String),
+    /// Replace the commit's entire message with this one.
+    RewordMessage(String),
     Squash,
     Fixup,
     Drop,
