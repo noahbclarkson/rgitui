@@ -174,7 +174,7 @@ pub use prompt_diff::{
 };
 pub use reflog::{compute_reflog, ReflogEntryInfo};
 pub(crate) use refresh::checked_out_branch;
-pub use refresh::{commit_is_in_history, enrich_commit_info, extract_co_authors};
+pub use refresh::{commit_is_in_history, commit_message, enrich_commit_info, extract_co_authors};
 pub use refresh::{gather_refresh_data, previous_branch_in};
 pub use reversal::{
     DeletedBranch, DeletedTag, DroppedStash, HeadMove, HeadPosition, HeadRestore, Reversal,
@@ -262,6 +262,9 @@ pub struct RefreshData {
     /// Shared rather than owned: a refresh that finds the refs unchanged hands
     /// back the list it loaded last time instead of a copy.
     pub recent_commits: Arc<Vec<CommitInfo>>,
+    /// Loaded commits that are not reachable from any remote-tracking branch,
+    /// so rewriting them has not touched anything a remote already has.
+    pub unpushed_commits: Arc<std::collections::HashSet<git2::Oid>>,
     /// Whether there are more commits beyond the loaded limit.
     pub has_more_commits: bool,
     /// The remote default branch (e.g. "main", "master"), detected from
@@ -328,6 +331,8 @@ pub struct GitProject {
     first_bad_commits: std::collections::HashMap<PathBuf, BisectLogEntry>,
     status: Arc<WorkingTreeStatus>,
     recent_commits: Arc<Vec<CommitInfo>>,
+    /// Loaded commits no remote-tracking branch reaches.
+    unpushed_commits: Arc<std::collections::HashSet<git2::Oid>>,
     /// Whether the repository has more commits beyond the loaded set.
     has_more_commits: bool,
     /// Number of commits currently loaded (used by incremental load-more).
@@ -423,6 +428,7 @@ impl GitProject {
             first_bad_commits: std::collections::HashMap::new(),
             status: Arc::new(WorkingTreeStatus::default()),
             recent_commits: Arc::new(Vec::new()),
+            unpushed_commits: Arc::new(std::collections::HashSet::new()),
             has_more_commits: false,
             commit_offset: 0,
             next_operation_id: 1,
@@ -997,6 +1003,11 @@ impl GitProject {
         Arc::clone(&self.recent_commits)
     }
 
+    /// The loaded commits that no remote-tracking branch reaches.
+    pub fn unpushed_commits_arc(&self) -> Arc<std::collections::HashSet<git2::Oid>> {
+        Arc::clone(&self.unpushed_commits)
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.status.staged.is_empty() || !self.status.unstaged.is_empty()
     }
@@ -1088,6 +1099,7 @@ impl GitProject {
             });
         } else {
             self.recent_commits = data.recent_commits;
+            self.unpushed_commits = data.unpushed_commits;
             self.has_more_commits = data.has_more_commits;
             // Reset offset — the full refresh replaces all commits.
             self.commit_offset = self.recent_commits.len();
@@ -1132,8 +1144,14 @@ impl GitProject {
     }
 
     /// Replace the commit list with a longer window of the same history.
-    pub(super) fn set_commit_window(&mut self, commits: Arc<Vec<CommitInfo>>, has_more: bool) {
+    pub(super) fn set_commit_window(
+        &mut self,
+        commits: Arc<Vec<CommitInfo>>,
+        unpushed_commits: Arc<std::collections::HashSet<git2::Oid>>,
+        has_more: bool,
+    ) {
         self.recent_commits = commits;
+        self.unpushed_commits = unpushed_commits;
         self.commit_offset = self.recent_commits.len();
         self.has_more_commits = has_more;
         self.sync_watch_state();
@@ -1237,14 +1255,14 @@ impl GitProject {
                         return Ok(());
                     }
                     this.load_more_in_flight = false;
-                    let (combined, has_more) = result?;
+                    let (combined, has_more, unpushed) = result?;
                     // A refresh replaced the list while the page loaded, and
                     // the page continues a list no longer shown. The next
                     // request pages from the new one.
                     if !Arc::ptr_eq(&this.recent_commits, &base) {
                         return Ok(());
                     }
-                    this.set_commit_window(combined, has_more);
+                    this.set_commit_window(combined, unpushed, has_more);
                     cx.emit(GitProjectEvent::StatusChanged);
                     cx.notify();
                     Ok(())

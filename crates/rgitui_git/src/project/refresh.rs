@@ -81,6 +81,11 @@ impl Dirty {
     }
 }
 
+/// Commits no remote-tracking branch reaches.
+type UnpushedCommits = Arc<HashSet<git2::Oid>>;
+/// The cache key and value for [`RefreshCaches::unpushed_commits`].
+type UnpushedCacheEntry = (u64, usize, UnpushedCommits);
+
 /// What a project's refreshes carry from one to the next. Shared by the
 /// watcher, `GitProject::refresh` and every operation, so whichever of them
 /// reads something first saves the others reading it again.
@@ -101,6 +106,9 @@ pub(super) struct RefreshCaches {
     history_dir: Option<PathBuf>,
     history: Mutex<HistoryRecord>,
     graph: Mutex<GraphAnswers>,
+    /// Loaded commits no remote-tracking branch reaches, keyed by the history
+    /// and window size they were computed for.
+    unpushed: Mutex<Option<UnpushedCacheEntry>>,
 }
 
 /// Whether the saved history has been read, and what was last written.
@@ -180,6 +188,32 @@ fn commit_log_serves(
 }
 
 impl RefreshCaches {
+    /// The commits in `commits` that no remote-tracking branch reaches.
+    fn unpushed_commits(
+        &self,
+        repo_path: &Path,
+        history_key: u64,
+        commits: &Arc<Vec<CommitInfo>>,
+        has_remote: bool,
+    ) -> UnpushedCommits {
+        let cached = lock(&self.unpushed)
+            .as_ref()
+            .filter(|(key, len, _)| *key == history_key && *len == commits.len())
+            .map(|(_, _, set)| Arc::clone(set));
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let computed = match compute_unpushed_commits(repo_path, commits, has_remote) {
+            Ok(set) => Arc::new(set),
+            Err(error) => {
+                log::warn!("Could not tell which commits are unpushed: {error}");
+                Arc::new(HashSet::new())
+            }
+        };
+        *lock(&self.unpushed) = Some((history_key, commits.len(), Arc::clone(&computed)));
+        computed
+    }
+
     /// Caches that restore the commit list from, and save it to, `dir`.
     pub(super) fn saving_history_in(dir: PathBuf) -> Self {
         Self {
@@ -1494,6 +1528,12 @@ impl RefreshRequest {
                 (commits, has_more)
             }
         };
+        let has_remote = refs
+            .branches
+            .iter()
+            .any(|branch| branch.is_remote && branch.tip_oid.is_some());
+        let unpushed_commits =
+            caches.unpushed_commits(&self.repo_path, key, &recent_commits, has_remote);
 
         log::info!(
             "refresh gathered in {:?}: {} commits, {} branches, {} checkouts, staged={} unstaged={}",
@@ -1518,6 +1558,7 @@ impl RefreshRequest {
             first_bad_commits: refs.first_bad_commits.clone(),
             status,
             recent_commits,
+            unpushed_commits,
             has_more_commits,
             default_branch: refs.default_branch.clone(),
             current_user_email: refs.current_user_email.clone(),
@@ -1929,6 +1970,57 @@ fn run_commit_log(
     Ok((commits, has_more))
 }
 
+/// The full message of `oid` in the repository at `repo_path`.
+pub fn commit_message(repo_path: &Path, oid: git2::Oid) -> Result<String> {
+    let repo = Repository::open(repo_path)?;
+    let commit = repo.find_commit(oid)?;
+    Ok(String::from_utf8_lossy(commit.message_bytes()).into_owned())
+}
+
+/// The loaded commits that no remote-tracking branch reaches.
+fn compute_unpushed_commits(
+    repo_path: &Path,
+    commits: &[CommitInfo],
+    has_remote: bool,
+) -> Result<HashSet<git2::Oid>> {
+    if commits.is_empty() {
+        return Ok(HashSet::new());
+    }
+    if !has_remote {
+        return Ok(commits.iter().map(|commit| commit.oid).collect());
+    }
+    let mut child = git_command()
+        .current_dir(repo_path)
+        .args(["rev-list", "--stdin", "--not", "--remotes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to run git rev-list")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for commit in commits {
+            if writeln!(stdin, "{}", commit.oid).is_err() {
+                break;
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .context("Failed to run git rev-list")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git rev-list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let loaded: HashSet<git2::Oid> = commits.iter().map(|commit| commit.oid).collect();
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| git2::Oid::from_str(line.trim()).ok())
+        .filter(|oid| loaded.contains(oid))
+        .collect())
+}
+
 /// Enrich a commit with is_signed and co_authors (deferred from the revwalk).
 pub fn enrich_commit_info(repo_path: &Path, oid: git2::Oid) -> Result<(bool, Vec<Signature>)> {
     let repo = Repository::open(repo_path)?;
@@ -2119,7 +2211,7 @@ impl GitProject {
             } = request;
             let page = limit - base.len();
             let page_base = base.clone();
-            let (combined, has_more) = cx
+            let (combined, has_more, unpushed) = cx
                 .background_executor()
                 .spawn(async move {
                     extend_commit_window(
@@ -2142,7 +2234,7 @@ impl GitProject {
                     {
                         return;
                     }
-                    this.set_commit_window(combined, has_more);
+                    this.set_commit_window(combined, unpushed, has_more);
                     log::info!(
                         "refresh phase 2 applied in {:?}: {} commits total",
                         t.elapsed(),
@@ -2170,7 +2262,7 @@ pub(super) fn extend_commit_window(
     page: usize,
     labels: &CommitLabels,
     author_filter: Option<&str>,
-) -> Result<(Arc<Vec<CommitInfo>>, bool)> {
+) -> Result<(Arc<Vec<CommitInfo>>, bool, UnpushedCommits)> {
     let repo = Repository::open(repo_path)?;
     let key = history_key(
         &repo,
@@ -2199,6 +2291,11 @@ pub(super) fn extend_commit_window(
     );
     let combined = Arc::new(combined);
     let has_more = loaded.has_more;
+    let has_remote = labels
+        .branch_tips
+        .iter()
+        .any(|(_, is_remote, _)| *is_remote);
+    let unpushed = caches.unpushed_commits(repo_path, key, &combined, has_remote);
 
     let unchanged = history_key(
         &repo,
@@ -2220,7 +2317,7 @@ pub(super) fn extend_commit_window(
             );
         }
     }
-    Ok((combined, has_more))
+    Ok((combined, has_more, unpushed))
 }
 
 /// One page of history after the loaded window.
@@ -3794,6 +3891,35 @@ mod commit_log_reuse_tests {
     }
 
     #[test]
+    fn commits_no_remote_branch_reaches_are_unpushed() {
+        let repo = TempRepo::with_commits(3);
+        let head = repo.head_oid();
+        let parent = repo
+            .repo()
+            .find_commit(head)
+            .unwrap()
+            .parent(0)
+            .unwrap()
+            .id();
+        repo.repo()
+            .reference("refs/remotes/origin/main", parent, true, "test")
+            .unwrap();
+
+        let data = gather(&repo, &Arc::new(RefreshCaches::default()), 10);
+
+        assert!(data.unpushed_commits.contains(&head));
+        assert!(!data.unpushed_commits.contains(&parent));
+        assert_eq!(data.unpushed_commits.len(), 1);
+    }
+
+    #[test]
+    fn with_no_remote_every_loaded_commit_is_unpushed() {
+        let repo = TempRepo::with_commits(2);
+        let data = gather(&repo, &Arc::new(RefreshCaches::default()), 10);
+        assert_eq!(data.unpushed_commits.len(), data.recent_commits.len());
+    }
+
+    #[test]
     fn a_stale_result_hands_its_changes_back() {
         let repo = TempRepo::with_commits(1);
         let caches = Arc::new(RefreshCaches::default());
@@ -3814,7 +3940,7 @@ mod commit_log_reuse_tests {
         let first = gather(&repo, &caches, 3);
         let labels = CommitLabels::new(&first.branches, &first.tags);
 
-        let (window, has_more) = extend_commit_window(
+        let (window, has_more, _) = extend_commit_window(
             &caches,
             repo.path(),
             &first.recent_commits,
@@ -3826,7 +3952,7 @@ mod commit_log_reuse_tests {
         assert_eq!(window.len(), 3, "the author filter matches nothing new");
         assert!(!has_more);
 
-        let (window, has_more) = extend_commit_window(
+        let (window, has_more, _) = extend_commit_window(
             &caches,
             repo.path(),
             &first.recent_commits,

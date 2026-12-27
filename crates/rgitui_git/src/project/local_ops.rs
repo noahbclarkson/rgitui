@@ -548,6 +548,68 @@ pub(super) fn commit_in_worktree(
     Ok((oid, autostash))
 }
 
+/// Replace only the message of committed `HEAD`, leaving its tree, author,
+/// parents and both the index and working tree as they are.
+///
+/// `git commit --amend --only` is what keeps a staged or unstaged change out
+/// of the rewritten commit, and going through git keeps hooks and signing
+/// behaving as they do for any other commit.
+fn reword_head_in_worktree(worktree_path: &Path, message: &str) -> Result<git2::Oid> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(error(msg!("git.error.empty_message")));
+    }
+    let repo = Repository::open(worktree_path)?;
+    match RepoState::from_git2(repo.state()) {
+        RepoState::Clean | RepoState::Bisect => {}
+        RepoState::Rebase | RepoState::RebaseInteractive | RepoState::RebaseMerge => {
+            return Err(error(msg!("git.error.amend_during_rebase")));
+        }
+        state => {
+            return Err(error(msg!(
+                "git.error.amend_during_operation",
+                operation = state.operation()
+            )));
+        }
+    }
+    if repo.head().ok().and_then(|head| head.target()).is_none() {
+        return Err(error(msg!("git.error.nothing_to_amend")));
+    }
+
+    let mut message_file = tempfile::Builder::new()
+        .prefix("rgitui-message-")
+        .tempfile()
+        .context("Failed to create a temporary file for the commit message")?;
+    message_file.write_all(message.as_bytes())?;
+    message_file.write_all(b"\n")?;
+    message_file.flush()?;
+
+    let output = super::git_command()
+        .current_dir(worktree_path)
+        .args([
+            "commit",
+            "--amend",
+            "--only",
+            "--cleanup=whitespace",
+            "--file",
+        ])
+        .arg(message_file.path())
+        .env("GIT_EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .context("Failed to execute git commit --amend")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let said = if stderr.is_empty() { stdout } else { stderr };
+        anyhow::bail!("{said}");
+    }
+    Ok(Repository::open(worktree_path)?
+        .head()?
+        .peel_to_commit()?
+        .id())
+}
+
 /// Renders up to three paths inline, summarising the rest, for error messages.
 pub(super) fn format_path_list(paths: &[String]) -> Message {
     const SHOWN: usize = 3;
@@ -969,6 +1031,72 @@ impl GitProject {
                             );
                             Err(e)
                         }
+                    }
+                })
+            })?
+        })
+    }
+
+    /// Replace the message of the last commit in `worktree_path`, keeping its
+    /// tree and leaving any staged or unstaged changes untouched.
+    pub fn reword_head_at(
+        &mut self,
+        message: &str,
+        worktree_path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        log::info!("reword head commit");
+        let message = message.to_string();
+        let summary = message.lines().next().unwrap_or("").to_string();
+        let worktree_path = worktree_path.to_path_buf();
+        let refresh = self.operation_refresh(&worktree_path);
+        let branch_name = self.head_branch_at(&worktree_path);
+        let operation_id = self.begin_operation(
+            GitOperationKind::Commit,
+            msg!("git.amend.running"),
+            None,
+            branch_name.clone(),
+            cx,
+        );
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result: Result<(git2::Oid, RefreshData)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let oid = reword_head_in_worktree(&worktree_path, &message)?;
+                    let data = refresh.gather()?;
+                    Ok((oid, data))
+                })
+                .await;
+
+            cx.update(|cx| {
+                this.update(cx, |this, cx| match result {
+                    Ok((oid, data)) => {
+                        this.apply_operation_refresh(data, cx);
+                        this.complete_op(
+                            operation_id,
+                            GitOperationKind::Commit,
+                            msg!("git.amend.done", commit = &oid.to_string()[..7]),
+                            (
+                                Some(Message::verbatim(summary.clone())),
+                                None,
+                                branch_name.clone(),
+                            ),
+                            cx,
+                        );
+                        cx.emit(GitProjectEvent::RepositoryChanged);
+                        cx.notify();
+                        Ok(())
+                    }
+                    Err(e) => {
+                        this.fail_op_with_error(
+                            operation_id,
+                            GitOperationKind::Commit,
+                            msg!("git.amend.failed"),
+                            &e,
+                            (None, branch_name.clone(), false),
+                            cx,
+                        );
+                        Err(e)
                     }
                 })
             })?
@@ -7255,6 +7383,44 @@ mod commit_tests {
         let oid = commit(&repo, "second", CommitOptions::default()).unwrap();
         assert_eq!(repo.head_oid(), oid);
         assert!(repo.path().join("post-commit-ran").exists());
+    }
+
+    #[test]
+    fn rewording_head_changes_only_the_message_and_keeps_changes_in_place() {
+        let repo = TempRepo::init();
+        repo.commit_file("a.txt", "one\n", "original message");
+        repo.commit_file("a.txt", "two\n", "staged change");
+        repo.write_file("a.txt", "three\n");
+        repo.stage("a.txt");
+        repo.write_file("b.txt", "untracked\n");
+        let before_tree = repo.repo().find_commit(repo.head_oid()).unwrap().tree_id();
+        let parent = repo
+            .repo()
+            .find_commit(repo.head_oid())
+            .unwrap()
+            .parent_ids()
+            .collect::<Vec<_>>();
+
+        let oid = reword_head_in_worktree(repo.path(), "a new message\n\nWith a body.").unwrap();
+
+        let git_repo = Repository::open(repo.path()).unwrap();
+        let after = git_repo.find_commit(oid).unwrap();
+        assert_eq!(after.message().unwrap(), "a new message\n\nWith a body.\n");
+        assert_eq!(after.tree_id(), before_tree);
+        assert_eq!(after.parent_ids().collect::<Vec<_>>(), parent);
+        let status = git_repo.statuses(None).unwrap();
+        assert!(
+            status
+                .iter()
+                .any(|entry| entry.path().ok() == Some("a.txt")),
+            "the staged edit stays staged"
+        );
+        assert!(
+            status
+                .iter()
+                .any(|entry| entry.path().ok() == Some("b.txt")),
+            "the untracked file is left alone"
+        );
     }
 
     #[test]

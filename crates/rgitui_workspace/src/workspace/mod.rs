@@ -670,6 +670,7 @@ impl Workspace {
 
         let branch_dialog = cx.new(crate::BranchDialog::new);
         let tag_dialog = cx.new(crate::TagDialog::new);
+        let commit_message_dialog = cx.new(crate::CommitMessageDialog::new);
         let worktree_dialog = cx.new(crate::WorktreeDialog::new);
         let rename_dialog = cx.new(crate::RenameDialog::new);
         let confirm_dialog = cx.new(crate::ConfirmDialog::new);
@@ -696,6 +697,7 @@ impl Workspace {
         events::subscribe_command_palette(cx, &command_palette);
         events::subscribe_branch_dialog(cx, &branch_dialog);
         events::subscribe_tag_dialog(cx, &tag_dialog);
+        events::subscribe_commit_message_dialog(cx, &commit_message_dialog);
         events::subscribe_worktree_dialog(cx, &worktree_dialog);
         events::subscribe_rename_dialog(cx, &rename_dialog);
         events::subscribe_confirm_dialog(cx, &confirm_dialog);
@@ -739,6 +741,7 @@ impl Workspace {
             dialogs: DialogState {
                 branch_dialog,
                 tag_dialog,
+                commit_message_dialog,
                 rename_dialog,
                 confirm_dialog,
                 stash_save_dialog,

@@ -20,15 +20,15 @@ use crate::commit_panel::StoppedOperation;
 
 use crate::{
     cache::LruCache, BisectView, BisectViewEvent, BlameView, BlameViewEvent, BranchDialog,
-    BranchDialogEvent, CommandPalette, CommandPaletteEvent, CommitPanel, CommitPanelEvent,
-    ConfirmAction, ConfirmDialog, ConfirmDialogEvent, CreatePrDialog, CreatePrDialogEvent,
-    DetailPanel, DetailPanelEvent, FileHistoryView, FileHistoryViewEvent, GlobalSearchView,
-    GlobalSearchViewEvent, InteractiveRebase, InteractiveRebaseEvent, ReflogView, ReflogViewEvent,
-    RenameDialog, RenameDialogEvent, RepoCloneDialog, RepoCloneEvent, RepoOpener, RepoOpenerEvent,
-    ShortcutsHelp, ShortcutsHelpEvent, Sidebar, SidebarEvent, StashBranchDialog,
-    StashBranchDialogEvent, StashSaveDialog, StashSaveDialogEvent, SubmoduleView,
-    SubmoduleViewEvent, TagDialog, TagDialogEvent, ToastKind, Toolbar, ToolbarEvent,
-    WorktreeDialog, WorktreeDialogEvent,
+    BranchDialogEvent, CommandPalette, CommandPaletteEvent, CommitMessageDialog,
+    CommitMessageDialogEvent, CommitPanel, CommitPanelEvent, ConfirmAction, ConfirmDialog,
+    ConfirmDialogEvent, CreatePrDialog, CreatePrDialogEvent, DetailPanel, DetailPanelEvent,
+    FileHistoryView, FileHistoryViewEvent, GlobalSearchView, GlobalSearchViewEvent,
+    InteractiveRebase, InteractiveRebaseEvent, ReflogView, ReflogViewEvent, RenameDialog,
+    RenameDialogEvent, RepoCloneDialog, RepoCloneEvent, RepoOpener, RepoOpenerEvent, ShortcutsHelp,
+    ShortcutsHelpEvent, Sidebar, SidebarEvent, StashBranchDialog, StashBranchDialogEvent,
+    StashSaveDialog, StashSaveDialogEvent, SubmoduleView, SubmoduleViewEvent, TagDialog,
+    TagDialogEvent, ToastKind, Toolbar, ToolbarEvent, WorktreeDialog, WorktreeDialogEvent,
 };
 
 use super::shown_file::{file_to_show, load_failed, FilePanes};
@@ -665,6 +665,57 @@ pub(super) fn subscribe_tag_dialog(cx: &mut Context<Workspace>, tag_dialog: &Ent
                 }
             }
             TagDialogEvent::Dismissed => {}
+        },
+    )
+    .detach();
+}
+
+pub(super) fn subscribe_commit_message_dialog(
+    cx: &mut Context<Workspace>,
+    dialog: &Entity<CommitMessageDialog>,
+) {
+    cx.subscribe(
+        dialog,
+        |this, _dialog, event: &CommitMessageDialogEvent, cx| match event {
+            CommitMessageDialogEvent::ChangeMessage { oid, message } => {
+                let Some(tab) = this.tabs.get(this.active_tab) else {
+                    return;
+                };
+                let project = tab.project.clone();
+                let worktree_path = this.effective_worktree_path(cx);
+                let Some(head_oid) = project.read(cx).head_oid_at(&worktree_path) else {
+                    this.show_toast(
+                        crate::squash::RebaseRejection::HeadNotLoaded.message(),
+                        ToastKind::Warning,
+                        cx,
+                    );
+                    return;
+                };
+                if *oid == head_oid {
+                    let message = message.clone();
+                    project.update(cx, |proj, cx| {
+                        proj.reword_head_at(&message, &worktree_path, cx).detach();
+                    });
+                    return;
+                }
+                match crate::squash::plan_reword(
+                    project.read(cx).recent_commits(),
+                    head_oid,
+                    *oid,
+                    message,
+                ) {
+                    Ok(plan) => {
+                        project.update(cx, |proj, cx| {
+                            proj.rebase_interactive_at(plan, &worktree_path, cx)
+                                .detach();
+                        });
+                    }
+                    Err(rejection) => {
+                        this.show_toast(rejection.message(), ToastKind::Warning, cx);
+                    }
+                }
+            }
+            CommitMessageDialogEvent::Dismissed => {}
         },
     )
     .detach();
@@ -1318,8 +1369,10 @@ pub(super) fn subscribe_project(
                         .map(str::to_owned);
                     (state == rgitui_git::RepoState::Bisect, unborn)
                 };
+                let unpushed_commits = project.read(cx).unpushed_commits_arc();
                 graph.update(cx, |g, cx| {
                     g.set_commits(commits, cx);
+                    g.set_unpushed_commits(unpushed_commits, cx);
                     g.set_load_error(None, cx);
                     g.set_unborn_branch(unborn_branch, cx);
                     g.set_bisecting(bisecting, cx);
@@ -2434,6 +2487,9 @@ pub(super) fn subscribe_graph(
                     );
                 }
                 GraphViewEvent::CreateTagAtCommit(oid) => this.open_tag_dialog(*oid, cx),
+                GraphViewEvent::ChangeCommitMessage(oid) => {
+                    this.open_change_message_dialog(*oid, cx)
+                }
                 GraphViewEvent::ResetToCommit(oid, mode) => {
                     this.confirm_reset(*mode, Some(*oid), cx)
                 }
