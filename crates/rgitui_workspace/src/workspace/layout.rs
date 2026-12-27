@@ -279,6 +279,7 @@ impl Workspace {
             self.overlays.theme_editor.clone().into(),
             self.dialogs.branch_dialog.clone().into(),
             self.dialogs.tag_dialog.clone().into(),
+            self.dialogs.commit_message_dialog.clone().into(),
             self.dialogs.worktree_dialog.clone().into(),
             self.dialogs.rename_dialog.clone().into(),
             self.dialogs.stash_save_dialog.clone().into(),

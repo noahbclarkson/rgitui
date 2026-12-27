@@ -792,6 +792,9 @@ pub enum GraphViewEvent {
     /// HEAD back to it are listed for the user to reorder, squash, fixup,
     /// reword or drop.
     InteractiveRebase(git2::Oid),
+    /// Change the message of an unpushed commit by rewriting it and the commits
+    /// after it on the current branch.
+    ChangeCommitMessage(git2::Oid),
     /// Squash the selected commits together. The workspace validates the
     /// selection and pre-fills the interactive rebase dialog, or explains why it
     /// cannot — the same path the `graph::SquashSelected` keystroke takes, so the
@@ -1434,6 +1437,8 @@ pub struct GraphView {
     bisecting: bool,
     /// Whether a remote is on GitHub, where a commit can be looked at.
     on_github: bool,
+    /// Loaded commits that no remote-tracking branch reaches.
+    unpushed_commits: Arc<HashSet<git2::Oid>>,
     /// How many commits were listed when scrolling last asked for more. One
     /// that brings none is not repeated, or a page that cannot be read would be
     /// asked for on every frame.
@@ -1536,6 +1541,7 @@ impl GraphView {
             head_detached: false,
             bisecting: false,
             on_github: false,
+            unpushed_commits: Arc::new(HashSet::new()),
             loaded_ahead_at: None,
             row_height: ROW_HEIGHT,
             unborn_branch: None,
@@ -1897,6 +1903,18 @@ impl GraphView {
     pub fn set_on_github(&mut self, on_github: bool, cx: &mut Context<Self>) {
         if self.on_github != on_github {
             self.on_github = on_github;
+            cx.notify();
+        }
+    }
+
+    /// Record the loaded commits that no remote-tracking branch reaches.
+    pub fn set_unpushed_commits(
+        &mut self,
+        unpushed_commits: Arc<HashSet<git2::Oid>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !Arc::ptr_eq(&self.unpushed_commits, &unpushed_commits) {
+            self.unpushed_commits = unpushed_commits;
             cx.notify();
         }
     }
@@ -2326,6 +2344,7 @@ impl GraphView {
             selected_commits: self.selected_commit_count(),
             bisecting: self.bisecting,
             on_github: self.on_github,
+            unpushed: self.unpushed_commits.contains(&commit.oid),
         }
         .groups()
     }

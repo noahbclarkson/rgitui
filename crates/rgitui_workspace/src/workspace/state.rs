@@ -6,9 +6,9 @@ use rgitui_git::{
 };
 
 use crate::{
-    BranchDialog, CommandPalette, CommitPanel, ConfirmDialog, CreatePrDialog, InteractiveRebase,
-    RenameDialog, RepoCloneDialog, RepoOpener, ShortcutsHelp, StashBranchDialog, StashSaveDialog,
-    TagDialog, ThemeEditorDialog, WorktreeDialog,
+    BranchDialog, CommandPalette, CommitMessageDialog, CommitPanel, ConfirmDialog, CreatePrDialog,
+    InteractiveRebase, RenameDialog, RepoCloneDialog, RepoOpener, ShortcutsHelp, StashBranchDialog,
+    StashSaveDialog, TagDialog, ThemeEditorDialog, WorktreeDialog,
 };
 
 use super::focus::{DrawnPanels, OverlayFocus};
@@ -110,6 +110,7 @@ impl LayoutState {
 pub(crate) struct DialogState {
     pub branch_dialog: Entity<BranchDialog>,
     pub tag_dialog: Entity<TagDialog>,
+    pub commit_message_dialog: Entity<CommitMessageDialog>,
     pub rename_dialog: Entity<RenameDialog>,
     pub confirm_dialog: Entity<ConfirmDialog>,
     pub stash_save_dialog: Entity<StashSaveDialog>,

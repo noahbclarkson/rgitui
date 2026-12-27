@@ -16,7 +16,7 @@
 
 use git2::Oid;
 use gpui::SharedString;
-use rgitui_git::{CommitInfo, RefLabel};
+use rgitui_git::{CommitInfo, RebaseEntryAction, RebasePlanEntry, RefLabel};
 use rgitui_i18n::t;
 
 use crate::interactive_rebase::{RebaseAction, RebaseEntry};
@@ -168,6 +168,56 @@ pub(crate) fn plan_rebase(
             .collect(),
         base_label,
     })
+}
+
+/// The rebase plan that replaces the message of `target_oid` on HEAD's
+/// first-parent line, rewriting it and every commit after it.
+///
+/// The range must be replayable by the same interactive rebase the dialog
+/// uses: no merge commit inside it, and the oldest covered commit needs a
+/// parent to replay onto. Other commits are picked unchanged; only the target
+/// gets the new message.
+pub(crate) fn plan_reword(
+    commits: &[CommitInfo],
+    head_oid: Oid,
+    target_oid: Oid,
+    message: &str,
+) -> Result<Vec<RebasePlanEntry>, RebaseRejection> {
+    let chain = first_parent_chain(commits, head_oid);
+    if chain.is_empty() {
+        return Err(RebaseRejection::HeadNotLoaded);
+    }
+    let Some(position) = chain.iter().position(|commit| commit.oid == target_oid) else {
+        let short_id = commits
+            .iter()
+            .find(|commit| commit.oid == target_oid)
+            .map(|commit| commit.short_id.clone())
+            .unwrap_or_else(|| target_oid.to_string()[..7].to_owned());
+        return Err(RebaseRejection::NotOnHeadChain(short_id));
+    };
+    let covered = &chain[..=position];
+    if let Some(merge) = covered.iter().find(|commit| commit.parent_oids.len() > 1) {
+        return Err(RebaseRejection::CrossesMerge(merge.short_id.clone()));
+    }
+    if covered
+        .last()
+        .and_then(|commit| commit.parent_oids.first())
+        .is_none()
+    {
+        return Err(RebaseRejection::ReachesRootCommit);
+    }
+    Ok(covered
+        .iter()
+        .map(|commit| RebasePlanEntry {
+            oid: commit.oid.to_string(),
+            message: commit.summary.clone(),
+            action: if commit.oid == target_oid {
+                RebaseEntryAction::RewordMessage(message.to_string())
+            } else {
+                RebaseEntryAction::Pick
+            },
+        })
+        .collect())
 }
 
 /// A validated squash, ready to pre-fill the interactive rebase dialog.
@@ -533,6 +583,72 @@ mod tests {
         commits[2].refs = vec![RefLabel::Head];
         let plan = plan_squash(&commits, oid(5), &[oid(5), oid(4)]).unwrap();
         assert_eq!(plan.entries.len(), 2);
+    }
+
+    // ── plan_reword ──────────────────────────────────────────────
+
+    #[test]
+    fn rewording_head_rewrites_only_head() {
+        let commits = linear_history();
+        let plan = plan_reword(&commits, oid(5), oid(5), "new message").unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].oid, oid(5).to_string());
+        assert!(matches!(
+            &plan[0].action,
+            RebaseEntryAction::RewordMessage(message) if message == "new message"
+        ));
+    }
+
+    #[test]
+    fn rewording_an_older_commit_picks_the_newer_ones() {
+        let commits = linear_history();
+        let plan = plan_reword(&commits, oid(5), oid(3), "new message").unwrap();
+        let oids: Vec<_> = plan.iter().map(|entry| entry.oid.as_str()).collect();
+        assert_eq!(
+            oids,
+            [
+                oid(5).to_string().as_str(),
+                oid(4).to_string().as_str(),
+                oid(3).to_string().as_str(),
+            ]
+        );
+        assert!(matches!(plan[0].action, RebaseEntryAction::Pick));
+        assert!(matches!(plan[1].action, RebaseEntryAction::Pick));
+        assert!(matches!(
+            &plan[2].action,
+            RebaseEntryAction::RewordMessage(_)
+        ));
+    }
+
+    #[test]
+    fn rewording_a_commit_off_the_branch_or_across_a_merge_is_refused() {
+        let mut commits = linear_history();
+        commits.insert(1, commit(9, &[3]));
+        assert!(matches!(
+            plan_reword(&commits, oid(5), oid(9), "x"),
+            Err(RebaseRejection::NotOnHeadChain(_))
+        ));
+
+        let merge = vec![
+            commit(5, &[4]),
+            commit(4, &[3, 8]),
+            commit(3, &[2]),
+            commit(2, &[1]),
+            commit(1, &[]),
+        ];
+        assert!(matches!(
+            plan_reword(&merge, oid(5), oid(2), "x"),
+            Err(RebaseRejection::CrossesMerge(_))
+        ));
+    }
+
+    #[test]
+    fn rewording_the_root_commit_is_refused() {
+        let commits = vec![commit(1, &[])];
+        assert!(matches!(
+            plan_reword(&commits, oid(1), oid(1), "x"),
+            Err(RebaseRejection::ReachesRootCommit)
+        ));
     }
 
     // ── plan_rebase ──────────────────────────────────────────────

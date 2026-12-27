@@ -55,6 +55,7 @@ impl Workspace {
             self.overlays.ref_picker.read(cx).is_visible(),
             self.dialogs.branch_dialog.read(cx).is_visible(),
             self.dialogs.tag_dialog.read(cx).is_visible(),
+            self.dialogs.commit_message_dialog.read(cx).is_visible(),
             self.dialogs.worktree_dialog.read(cx).is_visible(),
             self.dialogs.rename_dialog.read(cx).is_visible(),
             self.dialogs.confirm_dialog.read(cx).is_visible(),

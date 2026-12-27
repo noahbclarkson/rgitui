@@ -206,8 +206,10 @@ impl Workspace {
             let on_github = crate::github_remote::GithubRemotes::new(&remotes)
                 .own()
                 .is_some();
+            let unpushed_commits = project.read(cx).unpushed_commits_arc();
             graph.update(cx, |g, cx| {
                 g.set_commits(commits, cx);
+                g.set_unpushed_commits(unpushed_commits, cx);
                 g.set_head_detached(head_detached, cx);
                 g.set_on_github(on_github, cx);
                 g.set_all_loaded(!has_more, cx);

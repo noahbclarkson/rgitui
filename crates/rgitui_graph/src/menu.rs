@@ -36,6 +36,7 @@ pub(crate) enum GraphMenuAction {
     BisectBad,
     Reset(ResetMode),
     InteractiveRebase,
+    ChangeMessage,
     SquashSelected,
     CopySha,
     CopyMessage,
@@ -60,6 +61,7 @@ impl GraphMenuAction {
             Self::BisectBad => GraphViewEvent::BisectBad(oid),
             Self::Reset(mode) => GraphViewEvent::ResetToCommit(oid, mode),
             Self::InteractiveRebase => GraphViewEvent::InteractiveRebase(oid),
+            Self::ChangeMessage => GraphViewEvent::ChangeCommitMessage(oid),
             Self::SquashSelected => GraphViewEvent::SquashSelected,
             Self::CopySha => GraphViewEvent::CopyCommitSha(oid.to_string()),
             Self::CopyMessage => GraphViewEvent::CopyCommitMessage(commit.message.clone()),
@@ -119,6 +121,9 @@ pub(crate) struct MenuContext<'a> {
     pub(crate) bisecting: bool,
     /// Whether a remote is on GitHub, where the commit can be looked at.
     pub(crate) on_github: bool,
+    /// Whether no remote-tracking branch reaches this commit, so rewriting
+    /// its message has not changed anything remote side.
+    pub(crate) unpushed: bool,
 }
 
 impl MenuContext<'_> {
@@ -213,6 +218,13 @@ impl MenuContext<'_> {
         }
 
         let mut rewrite = Vec::new();
+        if self.unpushed {
+            rewrite.push(item(
+                t!("graph.menu.change_message"),
+                IconName::Edit,
+                GraphMenuAction::ChangeMessage,
+            ));
+        }
         if self.selected_commits >= MIN_SQUASH_SELECTION {
             rewrite.push(item(
                 t!("graph.menu.squash"),
@@ -377,6 +389,20 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_message_is_offered_only_for_unpushed_commits() {
+        for unpushed in [false, true] {
+            let context = MenuContext {
+                unpushed,
+                ..on_another_commit(&[])
+            };
+            assert_eq!(
+                actions(&context).contains(&GraphMenuAction::ChangeMessage),
+                unpushed
+            );
+        }
+    }
+
+    #[test]
     fn squash_is_offered_only_once_two_commits_are_selected() {
         for (selected_commits, offered) in [(0, false), (1, false), (2, true), (5, true)] {
             let context = MenuContext {
@@ -462,6 +488,7 @@ mod tests {
             selected_commits: 3,
             bisecting: true,
             on_github: true,
+            unpushed: true,
             ..on_another_commit(&[])
         };
         let mut seen = Vec::new();

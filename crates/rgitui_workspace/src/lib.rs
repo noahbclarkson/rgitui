@@ -10,6 +10,7 @@ mod stashes_panel;
 mod branch_health_panel;
 mod cache;
 mod command_palette;
+mod commit_message_dialog;
 mod commit_panel;
 mod commit_trailers;
 mod confirm_dialog;
@@ -73,6 +74,7 @@ pub use stashes_panel::*;
 
 pub use branch_health_panel::*;
 pub use command_palette::*;
+pub use commit_message_dialog::*;
 pub use commit_panel::*;
 pub use confirm_dialog::*;
 pub use create_pr_dialog::*;

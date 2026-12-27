@@ -1620,6 +1620,44 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens the commit-message dialog for `oid`, prefilled with its full
+    /// message once it has been read off the repository.
+    pub(super) fn open_change_message_dialog(&mut self, oid: git2::Oid, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let project = tab.project.clone();
+        let (summary, fallback, repo_path) = {
+            let proj = project.read(cx);
+            let commit = proj
+                .recent_commits()
+                .iter()
+                .find(|commit| commit.oid == oid);
+            (
+                commit
+                    .map(|commit| commit.summary.clone())
+                    .unwrap_or_default(),
+                commit
+                    .map(|commit| commit.message.clone())
+                    .unwrap_or_default(),
+                proj.repo_path().to_path_buf(),
+            )
+        };
+        let dialog = self.dialogs.commit_message_dialog.downgrade();
+        let message = cx
+            .background_executor()
+            .spawn(async move { rgitui_git::commit_message(&repo_path, oid) });
+        cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+            let message = message.await.unwrap_or(fallback);
+            dialog
+                .update(cx, |dialog, cx| {
+                    dialog.show_visible(oid, message, summary, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     /// Opens the tag dialog for `oid`, naming the commit where it is loaded.
     pub(super) fn open_tag_dialog(&mut self, oid: git2::Oid, cx: &mut Context<Self>) {
         let summary = self.tabs.get(self.active_tab).and_then(|tab| {

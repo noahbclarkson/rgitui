@@ -729,6 +729,12 @@ pub const CONTEXT_TREE: &[KeyContextNode] = &[
         label: "the tag dialog",
     },
     KeyContextNode {
+        context: "CommitMessageDialog",
+        parent: Some("Workspace"),
+        modal: true,
+        label: "the commit message dialog",
+    },
+    KeyContextNode {
         context: "WorktreeDialog",
         parent: Some("Workspace"),
         modal: true,
