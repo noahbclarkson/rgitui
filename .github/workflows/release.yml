@@ -298,7 +298,7 @@ jobs:
       - name: Install cargo-deb
         # A prebuilt binary; `cargo install` compiled it from source on every
         # release.
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deb
 
@@ -485,7 +485,7 @@ jobs:
 
       - name: Create GitHub Release (with CHANGELOG notes)
         if: steps.notes.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
           name: rgitui ${{ needs.preflight.outputs.tag }}
@@ -498,7 +498,7 @@ jobs:
 
       - name: Create GitHub Release (auto-generated notes)
         if: steps.notes.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
           name: rgitui ${{ needs.preflight.outputs.tag }}
