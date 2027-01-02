@@ -133,6 +133,8 @@ easier to read and to use from the keyboard.
   needs it.
 - Claude Haiku 5.5, Sonnet 5.6 and Opus 5.6 are in the list of Anthropic
   models.
+- **AI API (aiapi.network)** is in the list of AI providers, with its own key,
+  model list and prices.
 - **Menus work from the keyboard.** Up, Down, Home, End, Enter and Escape
   work in every right-click menu, and a menu taller than the window scrolls.
 - **Text fields have a right-click menu** with Undo, Cut, Copy, Paste and

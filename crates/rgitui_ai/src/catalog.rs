@@ -62,8 +62,8 @@ pub struct ModelInfo {
     pub display_name: String,
     pub context_length: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    /// USD per million tokens. Only OpenRouter reports pricing; the rest leave
-    /// these `None` and the picker renders a blank column, which reads as
+    /// USD per million tokens. Only OpenRouter and AI API (aiapi.network)
+    /// report pricing; the rest leave these `None` and the picker renders a blank column, which reads as
     /// "unknown" correctly.
     pub prompt_price_per_mtok: Option<f64>,
     pub completion_price_per_mtok: Option<f64>,
@@ -324,6 +324,10 @@ pub async fn fetch_models(
                 "https://api.deepseek.com/models".to_string(),
                 Request::builder(),
             ),
+            AiProvider::AiApiNetwork => (
+                "https://api.aiapi.network/v1/models".to_string(),
+                Request::builder(),
+            ),
         },
     };
 
@@ -400,6 +404,7 @@ pub async fn fetch_models(
 pub fn parse_models(provider: AiProvider, json: &serde_json::Value) -> Vec<ModelInfo> {
     match provider {
         AiProvider::OpenRouter => parse_openrouter(json),
+        AiProvider::AiApiNetwork => parse_aiapi_network(json),
         AiProvider::Anthropic => parse_anthropic(json),
         AiProvider::Gemini => parse_gemini(json),
         AiProvider::OpenAi => parse_openai(json),
@@ -612,6 +617,40 @@ pub fn is_openai_o_series(id: &str) -> bool {
     }
     let tail = &rest[digits.len()..];
     tail.is_empty() || tail.starts_with('-')
+}
+
+/// AI API (aiapi.network) lists every kind of model it serves and reports
+/// `price_usd` as numbers, per million tokens. A base URL override can point
+/// this provider at a server that reports ids only, so each field is optional.
+fn parse_aiapi_network(json: &serde_json::Value) -> Vec<ModelInfo> {
+    let Some(items) = json["data"].as_array() else {
+        return Vec::new();
+    };
+    let tokens = |value: &serde_json::Value| value.as_u64().map(|value| value as u32);
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.to_string();
+            Some(ModelInfo {
+                display_name: item["name"].as_str().unwrap_or(&id).to_string(),
+                context_length: tokens(&item["context_length"]),
+                max_output_tokens: tokens(&item["max_output_tokens"]),
+                prompt_price_per_mtok: item["price_usd"]["input_per_1m"].as_f64(),
+                completion_price_per_mtok: item["price_usd"]["output_per_1m"].as_f64(),
+                tool_support: match item["features"].as_array() {
+                    Some(features) if features.iter().any(|feature| feature == "tools") => {
+                        ToolSupport::Supported
+                    }
+                    Some(_) => ToolSupport::Unsupported,
+                    None => ToolSupport::Unknown,
+                },
+                emits_text: item["type"].as_str().is_none_or(|kind| kind == "text"),
+                is_variant: false,
+                created: None,
+                id,
+            })
+        })
+        .collect()
 }
 
 /// An OpenAI-shaped `/models` list that carries ids and nothing else, as
@@ -1212,9 +1251,42 @@ mod tests {
             AiProvider::OpenAi,
             AiProvider::Anthropic,
             AiProvider::DeepSeek,
+            AiProvider::AiApiNetwork,
         ] {
             assert!(catalog_needs_key(provider, &endpoint("")));
         }
+    }
+
+    #[test]
+    fn aiapi_network_reports_kind_tools_and_prices() {
+        let json = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "text-model", "name": "Text Model", "type": "text",
+                    "context_length": 128000, "max_output_tokens": 16000,
+                    "price_usd": { "input_per_1m": 0.5, "output_per_1m": 2 },
+                    "features": ["tools"]
+                },
+                { "id": "image-model", "type": "image", "features": [] },
+                { "id": "id-only" },
+                { "name": "no id" }
+            ]
+        });
+        let models = parse_models(AiProvider::AiApiNetwork, &json);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].display_name, "Text Model");
+        assert_eq!(models[0].context_length, Some(128_000));
+        assert_eq!(models[0].max_output_tokens, Some(16_000));
+        assert_eq!(models[0].prompt_price_per_mtok, Some(0.5));
+        assert_eq!(models[0].completion_price_per_mtok, Some(2.0));
+        assert_eq!(models[0].tool_support, ToolSupport::Supported);
+        assert!(models[0].emits_text);
+        assert!(!models[1].emits_text);
+        assert_eq!(models[1].tool_support, ToolSupport::Unsupported);
+        assert_eq!(models[2].display_name, "id-only");
+        assert_eq!(models[2].tool_support, ToolSupport::Unknown);
+        assert!(models[2].emits_text);
     }
 
     /// A local server lists what is installed, tags and all.

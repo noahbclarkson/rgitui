@@ -207,6 +207,30 @@ const OPENROUTER: &[StaticModel] = &[
     ),
 ];
 
+const AIAPI_NETWORK: &[StaticModel] = &[
+    model(
+        "glm-5.3-flash",
+        "GLM 5.3 Flash",
+        1_048_576,
+        131_072,
+        ToolSupport::Supported,
+    ),
+    model(
+        "gpt-6.1-terra",
+        "GPT-6.1 Terra",
+        1_050_000,
+        128_000,
+        ToolSupport::Supported,
+    ),
+    model(
+        "glm-5.4",
+        "GLM 5.4",
+        1_000_000,
+        131_072,
+        ToolSupport::Supported,
+    ),
+];
+
 /// Common models pulled into a local server. Which ones are installed is only
 /// known from the server's own `/models`, so these are starting points, and
 /// tool support depends on the build the user runs.
@@ -235,6 +259,7 @@ pub(crate) fn static_models(provider: AiProvider) -> &'static [StaticModel] {
         AiProvider::Anthropic => ANTHROPIC,
         AiProvider::DeepSeek => DEEPSEEK,
         AiProvider::OpenRouter => OPENROUTER,
+        AiProvider::AiApiNetwork => AIAPI_NETWORK,
         AiProvider::Local => LOCAL,
     }
 }
