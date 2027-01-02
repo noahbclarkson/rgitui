@@ -36,9 +36,11 @@ pub(crate) fn auth_style(provider: AiProvider) -> AuthStyle {
     match provider {
         AiProvider::Gemini => AuthStyle::GoogleHeader,
         AiProvider::Anthropic => AuthStyle::AnthropicHeader,
-        AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter | AiProvider::Local => {
-            AuthStyle::Bearer
-        }
+        AiProvider::OpenAi
+        | AiProvider::DeepSeek
+        | AiProvider::OpenRouter
+        | AiProvider::AiApiNetwork
+        | AiProvider::Local => AuthStyle::Bearer,
     }
 }
 
@@ -85,6 +87,7 @@ fn builtin_openai_compat_url(provider: AiProvider) -> &'static str {
         AiProvider::OpenAi => "https://api.openai.com/v1/chat/completions",
         AiProvider::DeepSeek => "https://api.deepseek.com/chat/completions",
         AiProvider::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+        AiProvider::AiApiNetwork => "https://api.aiapi.network/v1/chat/completions",
         AiProvider::Local => "http://localhost:11434/v1/chat/completions",
         // Gemini and Anthropic have their own request shapes and never route
         // through here; the OpenAI URL is the only sane placeholder and the
@@ -1069,6 +1072,7 @@ mod tests {
         for provider in [
             AiProvider::DeepSeek,
             AiProvider::OpenRouter,
+            AiProvider::AiApiNetwork,
             AiProvider::Local,
         ] {
             let body = build_request_body(provider, "m", "P", None, ToolUse::Allowed, &[]);
@@ -1106,6 +1110,10 @@ mod tests {
             openai_compat_endpoint(AiProvider::OpenRouter, "", true).url,
             "https://openrouter.ai/api/v1/chat/completions"
         );
+        assert_eq!(
+            openai_compat_endpoint(AiProvider::AiApiNetwork, "", true).url,
+            "https://api.aiapi.network/v1/chat/completions"
+        );
     }
 
     #[test]
@@ -1118,8 +1126,10 @@ mod tests {
         let off = openai_compat_endpoint(AiProvider::OpenRouter, "", false);
         assert!(off.extra_headers.is_empty());
 
-        let other = openai_compat_endpoint(AiProvider::OpenAi, "", true);
-        assert!(other.extra_headers.is_empty());
+        for provider in [AiProvider::OpenAi, AiProvider::AiApiNetwork] {
+            let other = openai_compat_endpoint(provider, "", true);
+            assert!(other.extra_headers.is_empty(), "{provider:?}");
+        }
     }
 
     #[test]

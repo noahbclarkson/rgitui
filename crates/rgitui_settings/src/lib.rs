@@ -871,6 +871,9 @@ pub enum AiProvider {
     DeepSeek,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    /// AI API (aiapi.network), not to be confused with AI/ML API.
+    #[serde(rename = "aiapi-network")]
+    AiApiNetwork,
     /// Any OpenAI-compatible server the user runs or chooses: Ollama, LM
     /// Studio, a llama.cpp server, a self-hosted gateway.
     Local,
@@ -884,6 +887,7 @@ impl AiProvider {
         AiProvider::Anthropic,
         AiProvider::DeepSeek,
         AiProvider::OpenRouter,
+        AiProvider::AiApiNetwork,
         AiProvider::Local,
     ];
 
@@ -896,6 +900,7 @@ impl AiProvider {
             AiProvider::Anthropic => "anthropic",
             AiProvider::DeepSeek => "deepseek",
             AiProvider::OpenRouter => "openrouter",
+            AiProvider::AiApiNetwork => "aiapi-network",
             AiProvider::Local => "local",
         }
     }
@@ -907,6 +912,7 @@ impl AiProvider {
             AiProvider::Anthropic => "Anthropic",
             AiProvider::DeepSeek => "DeepSeek",
             AiProvider::OpenRouter => "OpenRouter",
+            AiProvider::AiApiNetwork => "AI API (aiapi.network)",
             AiProvider::Local => "Local / custom endpoint",
         }
     }
@@ -931,6 +937,7 @@ impl AiProvider {
             AiProvider::Anthropic => "claude-haiku-4-5",
             AiProvider::DeepSeek => "deepseek-v4-flash",
             AiProvider::OpenRouter => "google/gemini-3.1-flash-lite",
+            AiProvider::AiApiNetwork => "glm-5.3-flash",
             AiProvider::Local => "llama3.2",
         }
     }
@@ -944,6 +951,7 @@ impl AiProvider {
             AiProvider::Anthropic => Some("https://console.anthropic.com/settings/keys"),
             AiProvider::DeepSeek => Some("https://platform.deepseek.com/api_keys"),
             AiProvider::OpenRouter => Some("https://openrouter.ai/keys"),
+            AiProvider::AiApiNetwork => Some("https://aiapi.network/keys"),
             AiProvider::Local => None,
         }
     }
@@ -957,6 +965,7 @@ impl AiProvider {
             AiProvider::Anthropic => "api.anthropic.com",
             AiProvider::DeepSeek => "api.deepseek.com",
             AiProvider::OpenRouter => "openrouter.ai",
+            AiProvider::AiApiNetwork => "api.aiapi.network",
             AiProvider::Local => "localhost:11434",
         }
     }
@@ -966,7 +975,11 @@ impl AiProvider {
     pub fn is_openai_compatible(self) -> bool {
         matches!(
             self,
-            AiProvider::OpenAi | AiProvider::DeepSeek | AiProvider::OpenRouter | AiProvider::Local
+            AiProvider::OpenAi
+                | AiProvider::DeepSeek
+                | AiProvider::OpenRouter
+                | AiProvider::AiApiNetwork
+                | AiProvider::Local
         )
     }
 }
@@ -3550,6 +3563,10 @@ mod tests {
             AiProvider::from_id("openrouter"),
             Some(AiProvider::OpenRouter)
         );
+        assert_eq!(
+            AiProvider::from_id("aiapi-network"),
+            Some(AiProvider::AiApiNetwork)
+        );
         assert_eq!(AiProvider::from_id("bard"), None);
     }
 
@@ -3558,6 +3575,7 @@ mod tests {
         assert!(AiProvider::OpenAi.is_openai_compatible());
         assert!(AiProvider::DeepSeek.is_openai_compatible());
         assert!(AiProvider::OpenRouter.is_openai_compatible());
+        assert!(AiProvider::AiApiNetwork.is_openai_compatible());
         assert!(AiProvider::Local.is_openai_compatible());
         assert!(!AiProvider::Gemini.is_openai_compatible());
         assert!(!AiProvider::Anthropic.is_openai_compatible());

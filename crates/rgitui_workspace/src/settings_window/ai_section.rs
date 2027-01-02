@@ -2298,6 +2298,7 @@ fn key_prefix(provider: AiProvider) -> Option<&'static str> {
         AiProvider::OpenAi => Some("sk-"),
         AiProvider::Anthropic => Some("sk-ant-"),
         AiProvider::OpenRouter => Some("sk-or-"),
+        AiProvider::AiApiNetwork => Some("aiapi_"),
         // No hint rather than an invented one.
         AiProvider::DeepSeek | AiProvider::Local => None,
     }
